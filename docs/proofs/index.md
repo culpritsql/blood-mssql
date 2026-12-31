@@ -4,6 +4,15 @@
 
 **Full formal verification is open.** Three kinds of evidence answer different questions. Symbolic contracts apply to the emitted functions under specific input assumptions. Exhaustive model checks apply to reachable states of stated abstractions. Executions show the behavior of particular builds, inputs and hosts. A real SQL Server exchange can detect a mistake in both a model and a parser.
 
+At `34e929a` the [compiled proof run](proof-scheduling.md) passed for
+all **408 tracked TDS functions and trait implementations**, 154 of 364
+native client subjects and 26 of 27 adapter subjects. The [inventory](contract-backlog.md)
+counts a subject once it has one direct contract. A contract may establish
+only one field of a result or one path through a function. For example,
+the [response header](../../verification/llvm/tds.response_header.saw)
+covers every eight-byte header. That proof leaves the following payload
+and the state of the connection to separate arguments.
+
 ## Inside each boundary
 
 | Requirements | Implementations and arguments | What remains to prove |

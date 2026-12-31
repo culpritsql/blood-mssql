@@ -2,35 +2,28 @@
 
 [Proof scope](index.md) · [Verification plan](roadmap.md) · [Run the checks](../verification.md)
 
-This **31 December 2026** inventory lists the source functions and trait implementations without their own compiled contract. It compares the production sources at `8eb3c2f` with the contracts registered for Blood 0.0.28. The complete compiled check passed on this revision and its results match the table. To check a different build, compare the generated `proof-status.tsv` with its own source inventory.
+This **31 December 2026** inventory lists the source functions and trait implementations without their own compiled contract. It compares the production sources at `34e929a` with the contracts registered for Blood 0.0.28. The complete compiled check passed on this revision and its results match the table. To check a different build, compare the generated `proof-status.tsv` with its own source inventory.
 
 | Package | Registered | Reviewed | Open |
 | --- | ---: | ---: | ---: |
-| `tds` | 405 | 408 | 3 |
-| `mssql` | 136 | 361 | 225 |
+| `tds` | 408 | 408 | 0 |
+| `mssql` | 154 | 364 | 210 |
 | `mssql.sql` | 26 | 27 | 1 |
-| **Total** | **567** | **796** | **229** |
+| **Total** | **588** | **799** | **211** |
 
-The 595 contracts include 27 observers outside the source inventory. Two instantiations of `tds.take_first` contribute one source function. A direct contract can cover a single input partition or observable field. Compositions, loop proofs and tests may already exercise a function listed here. For example, the bulk release paths have separate composition checks.
+The 616 contracts include 27 observers outside the source inventory. Two instantiations of `tds.take_first` contribute one source function. A direct contract can cover a single input partition or observable field. Compositions, loop proofs and tests may already exercise a function listed here. For example, the bulk release paths have separate composition checks.
 
 **How to read the list.** Each row links to the owning file. Names omit the package prefix. Review the [requirements by function](../../verification/obligations.json) and each caller before choosing an input domain. A new helper, specialization or moved symbol requires a fresh comparison.
 
-## TDS protocol (3)
-
-| Source | Functions and trait implementations |
-| --- | --- |
-| [framing/bulk.blood](../../tds/framing/bulk.blood) | `BulkPacket.release`, `BulkPackets.discard` |
-| [requests/bulk_encoder.blood](../../tds/requests/bulk_encoder.blood) | `BulkEncoder.release` |
-
-## Native connection and transactions (137)
+## Native connection and transactions (130)
 
 | Source | Functions and trait implementations |
 | --- | --- |
 | [attention.blood](../../mssql/connection/attention.blood) | `recover_interruption` |
 | [batch.blood](../../mssql/connection/batch.blood) | `Conn.simple_batch`, `Tx.simple_batch` |
-| [bulk.blood](../../mssql/connection/bulk.blood) | `Conn.bulk_copy`, `Conn.bulk_insert`, `Conn.column_metadata`, `enter_bulk`, `finish_bulk`, `prepare_bulk` |
-| [bulk_writer.blood](../../mssql/connection/bulk_writer.blood) | `send_bulk_packet`, `write_bulk_row`, `write_bulk_rows`, `write_bulk_token` |
-| [channel.blood](../../mssql/connection/channel.blood) | `collect_bytes`, `read_message`, `read_packet`, `receive_available`, `release_channel`, `relieve_backpressure`, `require_boundary`, `response_boundary`, `send_all`, `supply_input`, `transfer`, `wait_until_idle` |
+| [bulk.blood](../../mssql/connection/bulk.blood) | `Conn.bulk_copy`, `Conn.bulk_insert`, `enter_bulk`, `finish_bulk` |
+| [bulk_writer.blood](../../mssql/connection/bulk_writer.blood) | `send_bulk_packet`, `write_bulk_row`, `write_bulk_rows` |
+| [channel.blood](../../mssql/connection/channel.blood) | `collect_bytes`, `read_message`, `read_packet`, `receive_available`, `release_channel`, `relieve_backpressure`, `send_all`, `supply_input` |
 | [conn.blood](../../mssql/connection/conn.blood) | `Conn.exec`, `Conn.query`, `Conn.query_with_notification`, `Conn.simple_query`, `discard_channel`, `statement_counts` |
 | [connect.blood](../../mssql/connection/connect.blood) | `close_opening`, `connect`, `connect_with_roots`, `dial_endpoint`, `establish`, `finish_open`, `open_endpoint`, `secure_endpoint`, `system_roots` |
 | [exchange.blood](../../mssql/connection/exchange.blood) | `execute_request`, `prepare_statement`, `read_reply`, `receive_response`, `run_statement`, `send_request` |
@@ -62,22 +55,22 @@ The 595 contracts include 27 observers outside the source inventory. Two instant
 | [transport.blood](../../mssql/transport/transport.blood) | `release_transport`, `try_receive`, `try_send`, `wait_for_stream` |
 | [watch.blood](../../mssql/transport/watch.blood) | `handshake_failure`, `release_watch`, `set_interest`, `wait_ready`, `watch_socket` |
 
-## Instance discovery (15)
+## Instance discovery (14)
 
 | Source | Functions and trait implementations |
 | --- | --- |
 | [exchange.blood](../../mssql/browser/exchange.blood) | `browser_watch`, `close_browser`, `query_browser`, `receive_browser_reply`, `retry_datagram`, `send_browser_request` |
-| [protocol.blood](../../mssql/browser/protocol.blood) | `browser_field`, `browser_identity`, `browser_request`, `browser_value` |
+| [protocol.blood](../../mssql/browser/protocol.blood) | `browser_identity`, `browser_request`, `browser_value` |
 | [resolve.blood](../../mssql/browser/resolve.blood) | `browser_targets`, `open_named_socket` |
 | [transports.blood](../../mssql/browser/transports.blood) | `browser_transports`, `check_via`, `skip_banyan_vines` |
 
-## Bulk operations (12)
+## Bulk operations (10)
 
 | Source | Functions and trait implementations |
 | --- | --- |
 | [catalog.blood](../../mssql/bulk/catalog.blood) | `project_column`, `project_table`, `read_catalog`, `record_column` |
 | [plan.blood](../../mssql/bulk/plan.blood) | `insert_bulk`, `order_sql`, `plan_bulk` |
-| [target.blood](../../mssql/bulk/target.blood) | `append_identifier`, `bulk_projection`, `metadata_query`, `projected_query`, `table_address` |
+| [target.blood](../../mssql/bulk/target.blood) | `append_identifier`, `metadata_query`, `projected_query` |
 
 ## Connection settings (4)
 
@@ -86,23 +79,23 @@ The 595 contracts include 27 observers outside the source inventory. Two instant
 | [properties.blood](../../mssql/configuration/properties.blood) | `add_setting`, `fold_property_name`, `take_setting` |
 | [quoted.blood](../../mssql/configuration/quoted.blood) | `copy_quoted_property` |
 
-## Connection pool (23)
+## Connection pool (19)
 
 | Source | Functions and trait implementations |
 | --- | --- |
-| [admission.blood](../../mssql/pool/admission.blood) | `checkout`, `discard_reservation`, `idle_failure`, `open_reserved`, `refuse_slot`, `reserve_connection`, `reserve_slot` |
+| [admission.blood](../../mssql/pool/admission.blood) | `checkout`, `discard_reservation`, `idle_failure`, `refuse_slot`, `reserve_connection`, `reserve_slot` |
 | [checkout.blood](../../mssql/pool/checkout.blood) | `Pool.exec`, `Pool.query`, `Pool.with_session` |
 | [policy.blood](../../mssql/pool/policy.blood) | `Show_for_PoolError` |
-| [pool.blood](../../mssql/pool/pool.blood) | `Pool.close`, `Pool.open`, `Pool.open_with_roots`, `Pool.stats`, `checked_limits`, `close_connections`, `create_pool`, `dispose_connection` |
-| [release.blood](../../mssql/pool/release.blood) | `close_session`, `publish_session`, `retire_session`, `settle_session` |
+| [pool.blood](../../mssql/pool/pool.blood) | `Pool.close`, `Pool.open`, `Pool.open_with_roots`, `Pool.stats`, `close_connections`, `create_pool` |
+| [release.blood](../../mssql/pool/release.blood) | `publish_session`, `retire_session`, `settle_session` |
 
-## Other native client functions (9)
+## Other native client functions (8)
 
 | Source | Functions and trait implementations |
 | --- | --- |
 | [deadline.blood](../../mssql/deadline.blood) | `after_ms`, `checkpoint`, `time_left` |
 | [error.blood](../../mssql/error.blood) | `Show_for_Error` |
-| [identifiers.blood](../../mssql/identifiers.blood) | `bracket`, `table_reference` |
+| [identifiers.blood](../../mssql/identifiers.blood) | `bracket` |
 | [update.blood](../../mssql/update.blood) | `Update.new`, `Update.set`, `Update.where_equal` |
 
 ## SQL adapter (1)

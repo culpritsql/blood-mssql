@@ -90,6 +90,7 @@ The external clock includes startup and publication.
 | `20f23b6` (revision `5263917`) | 10 | 507 | 2,767 | 818 | 20m53.56s | 20m54.80s |
 | `6dfa727` (revision `e22b409`) | 10 | 583 | 3,023 | 925 | 26m25.06s | 26m37.25s |
 | `bcf95e2` (revision `8eb3c2f`) | 10 | 595 | 3,147 | 949 | 36m49.49s | 36m54.21s |
+| `4323180` (revision `34e929a`) | 10 | 616 | 3,206 | 978 | 23m27.18s | 23m30.82s |
 
 The first run started 1,403 SAW processes. The second started 834.
 Running a changed expectation in an isolated scope inside the same
@@ -113,8 +114,7 @@ clock that run exceeded it by 16m37s.
 The connection pool added 36 subjects. The fourth run checked 567 of
 796 directly, with 58 additional partition laws. Of the 229 subjects
 without a direct contract, 225 belong to the native client, three to
-the protocol and one to the adapter. The [file inventory](contract-backlog.md)
-lists the gaps. Eight existing gaps closed and 32 newly added subjects
+the protocol and one to the adapter. Eight existing gaps closed and 32 newly added subjects
 still need a direct contract.
 
 The fourth run checked 2,620 direct, 377 loop, 103 composition, 42
@@ -124,6 +124,18 @@ for part of this measurement, alongside other builds on the same host.
 The external clock exceeded the ten-minute goal by 26m54s. Compare
 isolated runs on a quiet host before attributing elapsed changes to
 solver cost.
+
+The fifth run checked 2,665 direct, 377 loop, 117 composition, 42
+continuation and five allocation goals. It also checked 58 partition
+laws. The 990 proof transcripts exclude the declaration preflight.
+Eighteen existing subjects gained their first direct contract. All
+three new subjects have one. The [file inventory](contract-backlog.md)
+lists the 211 remaining gaps in the native client and adapter.
+
+The offline suite finished before this measurement began. Other builds
+still shared the host. Reported CPU time fell from 6,019.89 to 5,773.40
+seconds while elapsed time fell by 13m23s. The ten-minute goal remains
+13m31s away.
 
 ## Acceptance
 

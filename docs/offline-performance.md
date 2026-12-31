@@ -226,12 +226,19 @@ time gives the average number of busy cores attributed to this run.
 | Compiler upgrade | 893 | 646 | 263 | 2,313.01 | 4.72 | 8m10s |
 | Connection pool | 912 | 650 | 275 | 2,303.07 | 4.46 | 8m36s |
 | Checkout error paths and benchmark validation at `8eb3c2f` | 913 | 650 | 275 | 2,431.59 | 3.25 | 12m29s |
+| Browser and transport at `34e929a` | 916 | 653 | 286 | 2,439.45 | 8.08 | 5m02s |
 
-The last two runs executed exactly 5,588,932,304 VM instructions each.
-All 650 test names and 755 case counts matched. In the last run the
-compiled proofs were running at the same time. It used 5.6% more
-reported CPU time and 45.2% more elapsed time. Use separate runs when
-comparing development cycle times.
+The two pool runs executed exactly 5,588,932,304 VM instructions each.
+All 650 test names and 755 case counts matched. The run at `8eb3c2f`
+overlapped the compiled proofs and used 5.6% more reported CPU time
+and 45.2% more elapsed time than the previous pool run.
+
+At `34e929a` the offline suite ran separately from the compiled proofs.
+All 650 existing VM tests retained their cases, five used 251,232 fewer
+instructions in total and three new tests added 31,173,153. The 758 cases
+used 5,619,854,225 instructions. The longest VM group took 175.2 seconds.
+Higher CPU availability accounts for most of the elapsed improvement.
+The machine was shared with other builds during these measurements.
 
 ## Measuring work inside a test
 
