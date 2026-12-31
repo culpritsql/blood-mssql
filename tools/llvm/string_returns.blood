@@ -3,11 +3,30 @@
 // A forwarded result from the long-string path is left unchanged.
 namespace checks
 
+@derive(Copy, Eq)
+priv enum DescriptorEntry { Helper, CopyBytes, Owner }
+
 priv struct DescriptorBuilder {
+    priv entry: DescriptorEntry = .Helper,
     priv symbol: str,
     priv seeds: u64,
     priv forwards: Option<str> = .None,
     priv inlines: Option<str> = .None,
+}
+
+priv fn copy_builder() -> DescriptorBuilder {
+    .{
+        symbol: "blood$$std.rt.str_copy_bytes$$3df0532b986f1216a8fed06aa9e29db4", seeds: 2,
+        forwards: .Some("blood$$std.rt.str_copy_bytes_heap$$0f6282ce855d1bf0602ac03c580c06c2"),
+        entry: .CopyBytes,
+    }
+}
+
+// The runtime's empty slice has a static pointer, zero length and no
+// owning capacity. Leave this literal untouched and verify it occurs once.
+priv fn require_empty_string_return(body: str) fails { Failure } {
+    let literal = "\n  ret { ptr, i64, i64 } { ptr @.str_nl, i64 0, i64 0 }\n"
+    if body.split(literal).len() != 2 { fail .Evidence("wrong empty string return") }
 }
 
 priv fn descriptor_builders(inline_placement: bool = false) -> Vec<DescriptorBuilder> {
@@ -59,14 +78,19 @@ priv fn require_forwarded_descriptor(body: str, symbol: str) fails { Failure } {
 priv fn normalize_builder(ir: str, builder: DescriptorBuilder) -> str from {} fails { Failure } {
     let kind = aggregate_type(.StringDescriptor)
     let name = "@\"${builder.symbol}\"("
-    let signature = "\ndefine internal fastcc $kind $name"
+    let linkage = if builder.entry == .Owner { "hidden" } else { "internal" }
+    let signature = "\ndefine $linkage fastcc $kind $name"
     let .Ok(owner) = try std.text.split_once(ir, signature) else { fail .Evidence("missing descriptor builder") }
-    if owner.after.contains(signature) || !ir.contains(" call fastcc $kind $name") {
+    if owner.after.contains(signature) || (builder.entry != .Owner && !ir.contains(" call fastcc $kind $name")) {
         fail .Evidence("ambiguous or unused descriptor builder")
     }
     let .Ok(body) = try std.text.split_once(owner.after, "\n}") else { fail .Evidence("unterminated descriptor builder") }
     if builder.inlines is .Some(inlined) { require_inlined_builder(ir, body.before, inlined)? }
     let exits = builder.seeds
+    if builder.entry == .CopyBytes {
+        require_empty_string_return(body.before)?
+        exits += 1
+    }
     if builder.forwards is .Some(target) {
         require_forwarded_descriptor(body.before, target)?
         exits += 1
@@ -80,11 +104,17 @@ priv fn normalize_builder(ir: str, builder: DescriptorBuilder) -> str from {} fa
     "${owner.before}$signature$checked\n}${body.after}"
 }
 
-priv fn normalize_string_helpers(ir: str, symbol: str, budget: InliningBudget) -> str from {} fails { Failure } {
-    let entry = "\ndefine hidden fastcc void @\"$symbol\"("
-    if ir.split(entry).len() != 2 { fail .Evidence("missing or ambiguous string writer") }
+priv fn normalize_string_helpers(ir: str, symbol: str, spec: Contract) -> str from {} fails { Failure } {
     let checked = ir.clone()
-    for builder in descriptor_builders(budget == .Expanded) { checked = normalize_builder(checked, builder)? }
+    if spec.extraction == .InlineStringCopy {
+        let owner = DescriptorBuilder { symbol: symbol.clone(), seeds: 2, entry: .Owner }
+        checked = normalize_builder(checked, owner)?
+        checked = normalize_builder(checked, copy_builder())?
+    } else {
+        let entry = "\ndefine hidden fastcc void @\"$symbol\"("
+        if ir.split(entry).len() != 2 { fail .Evidence("missing or ambiguous string writer") }
+    }
+    for builder in descriptor_builders(spec.inlining == .Expanded) { checked = normalize_builder(checked, builder)? }
     if checked.contains(" = insertvalue ${aggregate_type(.StringDescriptor)} poison, ") {
         fail .Evidence("unreviewed string descriptor seed")
     }

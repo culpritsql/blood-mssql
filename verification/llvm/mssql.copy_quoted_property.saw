@@ -1,0 +1,72 @@
+set_path_sat_solver "z3";
+enable_what4_eval;
+
+let inline_copy bytes = do {
+    let words = {{ [join (reverse part) | part <- split bytes] : [3][64] }};
+    llvm_return (llvm_struct_value [llvm_term {{ words@0 }},llvm_term {{ words@1 }},llvm_term {{ words@2 }}]);
+};
+
+// With no escaped closing delimiter, the entire descriptor must agree
+// with the payload, zero padding and encoded length for every inline size.
+verbatim <- verify_reader (do {
+    close <- llvm_fresh_var "delimiter" (llvm_int 8);
+    n <- llvm_fresh_var "length" (llvm_int 64);
+    memory <- llvm_fresh_cryptol_var "input" {| Array [64] [8] |};
+    llvm_precond {{ n <= 23 }};
+    input <- llvm_symbolic_alloc true 1 n;
+    llvm_points_to_array_prefix input memory n;
+    llvm_execute_func [input, llvm_term n, llvm_term close, llvm_term {{ 0 : [64] }}];
+    let payload = {{ [if i < n then arrayLookup memory i else 0 | i <- [0 .. 22]] }};
+    inline_copy {{ payload # [128 + drop `{56} n] }};
+});
+
+let closing_byte = do {
+    close <- llvm_fresh_var "closing byte" (llvm_int 8);
+    llvm_precond {{ (close == 34) || (close == 39) || (close == 125) }};
+    return close;
+};
+let escaped_copy (n : Int) (pairs : Int) close bytes result = do {
+    input <- llvm_alloc_readonly (llvm_array n (llvm_int 8));
+    llvm_points_to input (llvm_term bytes);
+    llvm_execute_func [input, llvm_term {{ `n : [64] }}, llvm_term close, llvm_term {{ `pairs : [64] }}];
+    inline_copy result;
+};
+
+// One doubled delimiter with no surrounding text.
+doubled <- verify_reader (do {
+    close <- closing_byte;
+    escaped_copy 2 1 close {{ [close,close] }}
+        {{ [close] # (zero : [22][8]) # [129] }};
+});
+
+// Arbitrary ASCII around two adjacent escaped closing delimiters.
+surrounded <- verify_reader (do {
+    close <- closing_byte;
+    left <- llvm_fresh_var "prefix" (llvm_int 8);
+    right <- llvm_fresh_var "suffix" (llvm_int 8);
+    llvm_precond {{ (left < 128) && (right < 128) && (left != close) && (right != close) }};
+    escaped_copy 6 2 close {{ [left,close,close,close,close,right] }}
+        {{ [left,close,close,right] # (zero : [19][8]) # [132] }};
+});
+
+// The same supplementary scalar on both sides of one escaped delimiter.
+supplementary <- verify_reader (do {
+    close <- closing_byte;
+    hi <- llvm_fresh_var "leading bits" (llvm_int 8);
+    mid <- llvm_fresh_var "second group" (llvm_int 8);
+    lo <- llvm_fresh_var "third group" (llvm_int 8);
+    last_octet <- llvm_fresh_var "last group" (llvm_int 8);
+    llvm_precond {{ (hi >= 0xf0) && (hi <= 0xf4) && (mid >= 0x80) && (mid < 0xc0) &&
+                    ((hi != 0xf0) || (mid >= 0x90)) && ((hi != 0xf4) || (mid < 0x90)) &&
+                    (lo >= 0x80) && (lo < 0xc0) && (last_octet >= 0x80) && (last_octet < 0xc0) }};
+    let code = {{ [hi,mid,lo,last_octet] }};
+    escaped_copy 10 1 close {{ code # [close,close] # code }}
+        {{ code # [close] # code # (zero : [14][8]) # [137] }};
+});
+
+// Every pair collapses to a single byte at the last inline size.
+inline_limit <- verify_reader (do {
+    close <- closing_byte;
+    escaped_copy 46 23 close {{ repeat close : [46][8] }}
+        {{ (repeat close : [23][8]) # [151] }};
+});
