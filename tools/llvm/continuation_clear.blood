@@ -1,0 +1,67 @@
+// The remaining inline assembly is the compiler barrier itself. Keep it
+// in the owner, with its input and both successors bound to real regions.
+namespace checks
+
+priv const ROW_SCOPE: str = "tail call void @llvm.experimental.noalias.scope.decl(metadata !1)"
+
+priv fn clear_encoder() -> ContinuationProof {
+    .{
+        subject: "tds.BulkEncoder.clear", boundary: .ClearEncoder,
+        helpers: [BULK_CLEAR_SLOTS.clone(), VOLATILE_ZERO.clone()], final_profile: .UncachedWriter,
+        regions: [
+            LoopRegion {
+                name: "wipe", blocks: "bb4;bb9;bb10;bb15;bb17", goals: 2,
+                transition: .{
+                    expected: "(zero : [29][8]) # (drop before : [35][8])",
+                    incorrect: "(zero : [32][8]) # (drop before : [32][8])",
+                },
+            },
+            row_length_region("reset", "cleanup.reset"),
+            row_length_region("plans", "bb19;bb23;bb24"),
+        ],
+    }
+}
+
+priv fn row_length_region(name: str, blocks: str) -> LoopRegion from {} {
+    .{
+        name: name.clone(), blocks: blocks.clone(),
+        transition: .{ expected: "{{ 0 : [64] }}", incorrect: "{{ 1 : [64] }}" },
+    }
+}
+
+priv fn require_row_clear_edges(block: str) fails { Failure } {
+    let parts = block.split("\n\n")
+    if parts.len() != 3 { fail .Evidence("unexpected retained row control") }
+    require_transport_block(parts[0], "row length", [
+        "%i18.loc = alloca ptr, align 8",
+        ROW_SCOPE.clone(),
+        "%i1 = getelementptr inbounds nuw i8, ptr %arg, i64 24",
+        "%i2 = load i64, ptr %i1, align 8, !alias.scope !1",
+        "%i3 = icmp eq i64 %i2, 0",
+        "br i1 %i3, label %codeRepl2, label %codeRepl",
+    ])?
+    require_stream_arm(block, "codeRepl", [
+        "call void @llvm.lifetime.start.p0(i64 -1, ptr %i18.loc)",
+        "call void @\"<wipe.call>\"(ptr %arg, i64 %i2, ptr %i18.loc)",
+        "%i18.reload = load ptr, ptr %i18.loc, align 8",
+        "call void @llvm.lifetime.end.p0(i64 -1, ptr %i18.loc)",
+        row_barrier("%i18.reload", 2, 1),
+        "call void @\"<reset.call>\"(ptr %i1)",
+        "br label %codeRepl2",
+    ])?
+    require_stream_arm(block, "codeRepl2", [
+        "call void @\"<plans.call>\"(ptr %arg)",
+        "ret i8 0",
+    ])?
+}
+
+priv fn retained_regions(
+    modules: Modules, dir: str, spec: ContinuationProof, symbol: str,
+) -> str from {} needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let source = StorageSource {
+        name: "${spec.subject}.fragments", helpers: spec.helpers.clone(), action: .ClearRow,
+    }
+    let ir = storage_module(modules, dir, source, symbol, spec.regions)?
+    require_retained_wipe(ir)?
+    move ir
+}

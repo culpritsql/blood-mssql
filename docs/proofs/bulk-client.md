@@ -207,13 +207,46 @@ They assume ABI-valid results, the ordinary borrow rules and synchronous
 return on the same thread. The independent direct checks of
 [encoding](../../verification/llvm/tds.BulkEncoder.row.saw) and
 [clear](../../verification/llvm/tds.BulkEncoder.clear.saw) cover wrong
-width and empty storage respectively. The continuation proofs do not
-establish every successful cell conversion, execution of a nonempty
-clear, callback behavior, or network progress. Controls alter the
+width and empty storage respectively. They do not establish every
+successful cell conversion, callback behavior, or network progress. Controls alter the
 cursor boundary, accepted byte count, error payload and publication
 flags. [Wrapper tests](../../tools/llvm/continuation_bulk_tests.blood)
 also redirect the charge, send, cleanup and restore edges.
 
+### Clearing a reusable encoder
+
+The row writer also requires the
+[compiled nonempty clear](../../verification/continuation/tds.BulkEncoder.clear.cfg).
+For every physical capacity from 1 through 2^48 − 1 and every
+`0 < used ≤ accessible ≤ capacity` the
+[wipe region](../../verification/continuation/tds.BulkEncoder.clear.wipe.saw)
+checks each initialized byte becomes zero and the rest of the allocation
+plus eight guard bytes retain their original contents. The returned barrier
+operand is the exact original data pointer. A separate typed 64-byte
+check uses lengths 29, 32 and 56 and rejects the claim that clearing
+also overwrites the next three spare bytes.
+
+The [storage cut](../../tools/llvm/storage_retained.blood) preserves the
+volatile write and empty compiler barrier. Two unconditional branches
+isolate the barrier from the real functions on either side. Each cut
+must reverse exactly. LLVM must also emit identical canonical modules
+after rejoining. The outlined precondition for a non-null data pointer
+can disappear during block extraction. The runner checks its operand
+and source before extraction, and the proof supplies a distinct live
+allocation for this pointer. The two cold exits require inconsistent
+sizes or unowned backing storage, outside this domain.
+
+The [caller check](../../tools/llvm/continuation_clear.blood) requires the
+current logical length for the wipe, the returned pointer at the barrier
+and the original length address for the [reset](../../verification/continuation/tds.BulkEncoder.clear.reset.saw).
+Both branches clear the [plan count](../../verification/continuation/tds.BulkEncoder.clear.plans.saw).
+The two reset proofs take arbitrary 64-bit lengths and capacities,
+preserve all three typed addresses and all other descriptor fields,
+and reject a length of one. No cell or row payload is needed by these
+resets. The barrier stays in the checked owner and is outside the
+symbolic execution regions. This establishes effects on the modeled
+allocation, with disjoint borrowed and owned storage. It makes no
+claim about registers, deallocated copies, or hardware erasure.
 
 ## Bulk release and byte clearing
 
