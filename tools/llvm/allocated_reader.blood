@@ -1,6 +1,6 @@
 // A retained row starts with a fresh, aligned Value vector. Both real
-// allocator bodies return fully populated triples. The caller returns
-// through a result pointer and needs no seed substitution of its own.
+// allocator bodies return fully populated triples. The raw sink consumes
+// that vector and assembles its own triple without a new allocation.
 namespace checks
 
 priv const ALIGNED_REGROW: str = "blood$$std.rt.buf_regrow_u8_val_aligned$$014b191d00da245be1a860d2c1c6b99e"
@@ -30,22 +30,41 @@ priv fn checked_reader_allocation(ir: str) -> str from {} fails { Failure } {
     normalize_row_grant(aligned, REGROW_SLOW, " {")?
 }
 
+priv fn raw_owner_thread() -> ThreadBindings {
+    .{ runtime: 10, drop_queue: true }
+}
+
+priv fn reader_storage_scope(spec: Contract) -> bool {
+    if spec.name == "mssql.raw_fragment" || spec.name == RAW_CELL {
+        return allocation_scope(spec, .AllocatedReader, raw_owner_thread(), .Some(.Triple))
+    }
+    if spec.name == "tds.consume_row" {
+        return allocation_scope(spec, .AllocatedReader, consumed_row_thread())
+    }
+    (spec.name == "tds.ReplyStream.next" || spec.name == "tds.ReplyStream.next_batch") &&
+        allocation_scope(spec, .AllocatedReader, row_reader_thread())
+}
+
 priv fn require_reader_allocation(spec: Contract) fails { Failure } {
-    let approved = spec.name == "tds.consume_row" || spec.name == "tds.ReplyStream.next" ||
-        spec.name == "tds.ReplyStream.next_batch"
-    let slots = if spec.name == "tds.consume_row" { consumed_row_thread() } else { row_reader_thread() }
+    let .Some(slots) = spec.thread else { fail .Evidence("row owner needs thread bindings") }
     let law: Option<str> = if slots.drop_queue { .Some(GROWTH_LAW.clone()) } else { .None }
-    if !approved || !allocation_scope(spec, .AllocatedReader, slots) ||
-        spec.inlining != .Standard || spec.partition_law != law || spec.secondary_control.is_none() ||
+    if !reader_storage_scope(spec) || spec.inlining != .Standard ||
+        spec.partition_law != law || spec.secondary_control.is_none() ||
         spec.observes.is_some() || spec.specialization.is_some() || spec.visitor.is_some() || !spec.instructions.is_empty() {
         fail .Evidence("wrong retained row allocation scope")
     }
 }
 
-priv fn prepare_allocated_reader(dir: str, spec: Contract) needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+priv fn prepare_allocated_reader(dir: str, spec: Contract, symbol: str)
+    needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
     require_reader_allocation(spec)?
     let ir = verified_ir(dir, spec.name, .Aggregate)?
-    let grants = checked_reader_allocation(ir)?
-    let checked = if spec.name == "tds.consume_row" { checked_sized_release(checked_slab_range(grants)?)? } else { move grants }
+    let released = if spec.thread is .Some(slots) && slots.drop_queue {
+        checked_sized_release(checked_slab_range(ir)?)?
+    } else { move ir }
+    let checked = if spec.return_shape is .Some(shape) {
+        normalize_return(released, symbol, shape)?
+    } else { checked_reader_allocation(released)? }
     write_verified_ir(dir, spec.name, .Aggregate, checked)?
 }
