@@ -67,6 +67,22 @@ The masked cases satisfy the emitted defer-depth comparison against the interrup
 
 Each contract must reject its own modified postcondition. Separate [production edits](../../tools/proofs/pool_mutants.blood) exercise the ordinary executable through a named test and assertion.
 
+### Checkout after a returned effect
+
+The [checkout wrapper](../../verification/continuation/mssql.checkout.cfg) has seven separately verified continuations. A rejected reservation moves its 240-byte error into the failure result. On success the [owner selector](../../verification/continuation/mssql.checkout.choose.saw) preserves both ticket words and the actual issuer pointer, clears its staging slot and selects the idle probe exactly when the option contains an owner. The probe and open regions check the active 216-byte refusal, 240-byte open error or 1,016-byte connection. The [issue region](../../verification/continuation/mssql.checkout.issued.saw) publishes the ticket with the same issuer pointer and the resulting owner.
+
+[Independent edge checks](../../tools/llvm/continuation_pool_control.blood) trace the three reservation lanes and the selected connection through the caller. A failed open discards the ticket alone. A rejected idle probe refuses the same ticket with the probed owner. Both successful paths check cancellation before issue. Cancellation refuses the ticket with the current owner. The checks pin the result tags, operand order, branch targets, effect counts and transfer widths, including the distinction between the probe error and cancellation.
+
+These are continuation checks. Admission, the idle probe, open, cancellation and cleanup calls remain opaque at this boundary. Their separate direct checks apply only on the domains above. The byte transfers quantify over initialized words in disjoint storage. They do not prove pointer provenance inside opaque connections or error payloads, uniqueness of a runtime loan, or completion of any host call.
+
+### Release after reset
+
+The [publication wrapper](../../verification/continuation/mssql.publish_session.cfg) takes a clock sample, locates the mutex in the ticket issuer, and acquires it. The [lock checks](../../tools/llvm/continuation_pool_lock.blood) trace the original lock words and handle through unlock. They check separate defer shields around policy reinstallation and unlock. The [publication checks](../../tools/llvm/continuation_pool_publish.blood) pin the policy offsets, the order of the ticket and clock inputs, the changed counters and the two return arms.
+
+The [release decision](../../verification/continuation/mssql.publish_session.decide.saw) includes the emitted policy release and vector append. It uses a matching pool ID, a positive loan count and all 64-bit birth times, return times and lifetime limits. Each path removes one loan. A closed policy returns the connection. In an open policy, reaching a nonzero lifetime returns it and increments the expiration counter, which must have room. Both refusal paths leave the idle storage read-only. They allow an unallocated vector or any nonzero capacity whose byte extent fits a positive signed 64-bit length, with occupancy at most capacity. For a live loan the proof supplies two entries with zero or one in use. It checks every initialized word of the adjacent entry and every word appended, including the original birth time and current return time. A successful append that requires allocation or a larger vector remains open.
+
+The [ledger continuation](../../verification/continuation/mssql.publish_session.ledger.saw) reinstalls the full policy including the idle pointer, size and capacity. The surrounding configuration, mutex state, roots and semaphore remain unchanged. The [outcome](../../verification/continuation/mssql.publish_session.outcome.saw) either publishes Idle or selects the returned owner for shutdown with Expired after unlock. The clock read, lock runtime, shutdown and thread-local state remain external to these three regions. The checks do not model contention or the effects of acquiring a lock. Opaque connection fields use the same initialized-byte interpretation as checkout.
+
 ## Host and server evidence
 
 * The [compiler checks](../../tests/refusals/ownership.blood) reject abandoned, cloned, escaped, reopened or swapped owners, and access to private slots and channels.

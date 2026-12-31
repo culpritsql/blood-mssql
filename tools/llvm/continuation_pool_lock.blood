@@ -1,0 +1,64 @@
+// Admission and publication take one snapshot under the same policy
+// mutex. Both must restore that policy and release the original lock
+// under distinct defer shields before handing off an owner.
+namespace checks
+
+priv struct PolicyLock {
+    priv ledger: str,
+    priv clock: str,
+    priv words: str,
+    priv handle: str,
+}
+
+priv fn policy_addresses(lines: [str], issuer: str) -> (str, str) from {} fails { Failure } {
+    let field = "getelementptr inbounds nuw i8, ptr $issuer, i64"
+    let ledger = release_value(lines[0], "$field 240")?
+    let state = release_value(lines[1], "$field 408")?
+    let wait = release_value(lines[2], "$field 412")?
+    let owner = release_value(lines[3], "$field 400")?
+    let a = release_value(lines[4], "ptrtoint ptr $state to i64")?
+    let b = release_value(lines[5], "ptrtoint ptr $owner to i64")?
+    let c = release_value(lines[6], "ptrtoint ptr $wait to i64")?
+    (move ledger, "i64 $a, i64 $b, i64 $c")
+}
+
+priv fn require_unwind_storage(lines: [str], unwind: str) fails { Failure } {
+    if lines[0] != "  store i64 0, ptr $unwind, align 8" { fail .Evidence("wrong policy unwind slot") }
+    for i in 1..6 {
+        let field = "getelementptr inbounds nuw i8, ptr $unwind, i64 ${8 * i}"
+        let next = release_value(lines[2 * i - 1], field)?
+        if lines[2 * i] != "  store i64 0, ptr $next, align 8" { fail .Evidence("uncleared policy unwind data") }
+    }
+}
+
+priv fn policy_lock(lines: [str], issuer: str, unwind: str) -> PolicyLock from {} fails { Failure } {
+    if lines.len() != 24 { fail .Evidence("incomplete policy lock") }
+    let clock = release_value(lines[0], "call fastcc i64 @\"<std.sys.Clock.Live.effect>\"()")?
+    let (ledger, words) = policy_addresses(lines[1..8], issuer)?
+    require_unwind_storage(lines[8..19], unwind)?
+    let depth = release_value(lines[19], "call fastcc i64 @\"<std.sync.mutex_unwind_depth.effect>\"()")?
+    let empty = release_value(lines[20], "icmp eq i64 $depth, 0")?
+    let record = release_value(lines[21], "ptrtoint ptr $unwind to i64")?
+    let link = release_value(lines[22], "select i1 $empty, i64 0, i64 $record")?
+    let lock = "call fastcc i64 @\"<std.sync.mutex_lock_linked.effect>\""
+    let handle = release_value(lines[23], "$lock($words, i64 $link, i64 $depth)")?
+    .{ ledger, clock, words, handle }
+}
+
+priv fn require_policy_update(lines: [str], locked: PolicyLock, install: str) fails { Failure } {
+    if lines.len() != 36 { fail .Evidence("incomplete policy release") }
+    let updating = enter_shield(lines[..10])?
+    if lines[10] != install { fail .Evidence("policy fields changed before release") }
+    leave_shield(lines[11..18], updating)?
+    let releasing = enter_shield(lines[18..28])?
+    let unlock = "call fastcc i8 @\"<std.sync.mutex_unlock_linked.effect>\""
+    let _ = release_value(lines[28], "$unlock(${locked.words}, i64 ${locked.handle})")?
+    leave_shield(lines[29..], releasing)?
+}
+
+priv fn require_policy_reload(line: str, field: str, kind: str) fails { Failure } {
+    let alignment = if kind == "i8" { 1u64 } else { 8u64 }
+    if line != "  $field.reload = load $kind, ptr $field.loc, align $alignment" {
+        fail .Evidence("stale policy result")
+    }
+}

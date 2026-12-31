@@ -1,0 +1,119 @@
+// Expose the release policy inside publish_session, including both
+// decisions about lifetime and the actual write to the idle vector.
+namespace checks
+
+priv const POLICY_MUTEX_SETUP: str =
+    "--rfunc=^blood[$$]std[.]sync[.]mutex_(parts_addrs_952b6b71|unwind_blank[$$])"
+
+priv fn publication_decision() -> ContinuationProof {
+    .{
+        subject: "mssql.publish_session", boundary: .Publish,
+        helpers: ["--rfunc=^blood[$$]std[.]u64[.]saturating_sub[$$]"],
+        inline_selection: [
+            "--rfunc=^blood[$$]pool_pool[.](Pool[.]release_d83f091b|lease_ticket_unpack[$$]|check_(pool_match|nonzero_in_use)[$$]|is_lifetime_expired[$$])",
+            "--rfunc=^blood[$$]std[.]Vec[.]push_0b9cf74e",
+            POLICY_MUTEX_SETUP.clone(),
+        ],
+        regions: [
+            LoopRegion {
+                name: "decide", goals: 4,
+                blocks: "bb166;bb168;bb169;bb171;bb172;bb173;bb176;bb178;bb180;bb181;bb184;bb185;bb186;bb187;bb189;bb192;bb193;bb196;bb198;bb199;bb205;bb212",
+                transition: .{
+                    expected: "owner # [born, now]",
+                    incorrect: "owner # [now, born]",
+                },
+            },
+            LoopRegion {
+                name: "ledger", blocks: "bb136", goals: 2,
+                transition: .{
+                    expected: "retain_vector pool 35 36 37 entries used room",
+                    incorrect: "retain_vector pool 35 36 37 entries room used",
+                },
+            },
+            LoopRegion {
+                name: "outcome", blocks: "bb135;bb64;bb67;bb55;bb57;bb60;bb61;bb62;bb54", goals: 2,
+                transition: .{ expected: "[tag == 1]", incorrect: "[tag == 0]" },
+            },
+        ],
+    }
+}
+
+priv fn policy_boundary(boundary: ReturnBoundary) -> bool {
+    boundary == .Publish
+}
+
+priv struct PolicyEffect {
+    priv label: str,
+    priv symbol: str,
+    priv result: str,
+    priv arguments: str,
+    priv alignment: str = " align 64",
+}
+
+// These calls execute outside the regions. The returned clock sample
+// can be any u64. The lock result must be handed to the paired unlock.
+priv fn policy_runtime() -> Vec<PolicyEffect> {
+    let locks = "i64 noundef, i64 noundef, i64 noundef, i64 noundef"
+    [
+        PolicyEffect {
+            label: "std.sys.Clock.Live", result: "noundef i64", arguments: "",
+            symbol: "blood$$std.sys.Clock.Live_3fc526f6d4b91b1c43e4f9027074fa2996c555cc3d495$$402e1eb000bdb7ff4c6a9e034ee33a4a",
+        },
+        PolicyEffect {
+            label: "std.sync.mutex_unwind_depth", result: "noundef i64", arguments: "",
+            symbol: "blood$$std.sync.mutex_unwind_depth$$badd72ad15b087ee354e545207215a21",
+        },
+        PolicyEffect {
+            label: "std.sync.mutex_lock_linked", result: "noundef i64", arguments: "$locks, i64 noundef",
+            symbol: "blood$$std.sync.mutex_lock_linked$$2c12ea8f213b68538f2d3fb00a00d61b",
+        },
+        PolicyEffect {
+            label: "std.sync.mutex_unlock_linked", result: "i8", arguments: locks, alignment: "",
+            symbol: "blood$$std.sync.mutex_unlock_linked$$564d2592b31182da723f815aaf9bd33f",
+        },
+    ]
+}
+
+priv fn reported_policy_effects(spec: ContinuationProof) -> Vec<str> {
+    let effects = opaque_calls(spec)
+    for operation in policy_runtime() { effects.push(operation.label.clone()) }
+    move effects
+}
+
+priv fn require_policy_runtime(ir: str, owner: str, call: PolicyEffect) fails { Failure } {
+    let abi = "declare hidden fastcc ${call.result} @\"${call.symbol}\"(${call.arguments}) #"
+    require_declaration(ir, abi, call.alignment)?
+    require_opaque_call(ir, owner, call.symbol)?
+}
+
+priv fn require_publication_close(ir: str, symbol: str) fails { Failure } {
+    let output = "ptr noalias nonnull sret(%0) align 8 dereferenceable(496)"
+    let pool = "ptr nonnull align 8 dereferenceable(568)"
+    let slot = "ptr noalias nonnull align 8 dereferenceable"
+    let host = "ptr noalias nonnull readonly align 8 dereferenceable(8)"
+    let args = "$output, $pool, $slot(1016), $slot(216), $host"
+    require_declaration(ir, "declare hidden fastcc void @\"$symbol\"($args) #", "")?
+}
+
+priv fn bind_policy(
+    ir: str, reviewed: str, spec: ContinuationProof, owner: str, modules: Modules, checked: Map<str, bool>,
+) -> str from {} fails { Failure } {
+    require_continuation_sources(spec, checked)?
+    let thread = "@__blood_rt_tls = external hidden thread_local(initialexec) global [512 x i8], align 16"
+    let _ = replace_once(ir, "\n$thread\n", "")?
+    require_declaration(ir, "declare nonnull ptr @llvm.threadlocal.address.p0(ptr nonnull) #", "")?
+    let bound = reviewed.clone()
+    for operation in policy_runtime() {
+        require_policy_runtime(ir, owner, operation)?
+        bound = replace_once(bound, "<${operation.label}.effect>", operation.symbol)?
+    }
+    for name in opaque_calls(spec) {
+        let symbol = effect_symbol(ir, owner, name, modules)?
+        let .Ok(primary) = try modules.primary.get(name) else { fail .Evidence("unproved policy operation") }
+        if symbol != primary.symbol { fail .Evidence("wrong policy specialization") }
+        require_publication_close(ir, symbol)?
+        require_opaque_call(ir, owner, symbol)?
+        bound = replace_once(bound, "<$name.effect>", symbol)?
+    }
+    move bound
+}

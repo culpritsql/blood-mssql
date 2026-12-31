@@ -1,0 +1,86 @@
+// The publication policy reads fields into SSA values before the ledger
+// is cleared. Check those offsets as well as the post-policy transfers.
+namespace checks
+
+priv fn require_publication_edges(block: str) fails { Failure } {
+    let arms = block.split("\n\n")
+    if arms.len() != 3 { fail .Evidence("wrong publication outcomes") }
+    let entry = row_operations(arms[0])?
+    if entry.len() != 104 { fail .Evidence("wrong publication sequence") }
+    let call = "extractvalue $ROW_TUPLE %arg25"
+    let id = release_value(entry[0], "$call, 0")?
+    let birth = release_value(entry[1], "$call, 1")?
+    let address = release_value(entry[2], "$call, 2")?
+    let issuer = release_value(entry[3], "inttoptr i64 $address to ptr")?
+    let live = release_value(entry[4], "icmp ne i64 $address, 0")?
+    if entry[5] != "  call void @llvm.assume(i1 $live)" { fail .Evidence("missing publication issuer") }
+    let locked = policy_lock(entry[6..30], issuer, "%i30")?
+    require_publication_fields(entry[30..58], issuer, locked.ledger)?
+    require_publication_policy(entry[58..66], id, birth, locked.clock)?
+    let install = publication_update(issuer, locked.ledger)
+    require_policy_update(entry[66..102], locked, install)?
+    require_publication_result(block, entry[102..], issuer)?
+}
+
+priv fn require_publication_fields(lines: [str], issuer: str, ledger: str) fails { Failure } {
+    if lines[0] != pool_copy("memcpy", "%i31", ledger, 24) || lines[27] != row_clear(ledger, 160) {
+        fail .Evidence("publication must move its original policy")
+    }
+    let fields = [
+        (264u64, "%i92", "i64"), (272u64, "%i94", "i64"), (280u64, "%i96", "ptr"),
+        (288u64, "%i98", "i64"), (296u64, "%i100", "i64"), (304u64, "%i32", "24"),
+        (328u64, "%i103", "i64"), (336u64, "%i105", "i64"), (344u64, "%i33", "24"),
+        (368u64, "%i108", "i64"), (376u64, "%i34", "16"), (392u64, "%i111", "i8"),
+        (393u64, "%i35", "7"),
+    ]
+    for i in 0..fields.len() {
+        let (offset, register, kind) = fields[i]
+        let pointer = release_value(lines[2 * i + 1], "getelementptr inbounds nuw i8, ptr $issuer, i64 $offset")?
+        let expected = match kind {
+            "24" => pool_copy("memcpy", register, pointer, 24),
+            "16" => pool_copy("memcpy", register, pointer, 16),
+            "7" => pool_copy("memcpy", register, pointer, 7, 1),
+            _ => "  $register = load $kind, ptr $pointer, align 8",
+        }
+        if lines[2 * i + 2] != expected { fail .Evidence("wrong publication field at $offset") }
+    }
+}
+
+priv fn require_publication_policy(lines: [str], id: str, birth: str, now: str) fails { Failure } {
+    let inputs = "i64 $id, i64 %i103, i64 %i105, i8 %i111, ptr %i36, ptr %arg26, i64 %i92, i64 $now, i64 $birth"
+    let slots = "i64 %i108, i64 %i98, i64 %i100, ptr %i96"
+    let outputs = "ptr %i174.loc, ptr %i213.loc, ptr %i214.loc, ptr %i215.loc, ptr %i216.loc, ptr %i217.loc"
+    if lines[0] != "  call void @\"<decide.call>\"($inputs, $slots, $outputs)" ||
+        lines[7] != pool_copy("memcpy", "%i39", "%i36", 1023, 1)
+    { fail .Evidence("wrong publication owner or policy") }
+    let results = [
+        ("%i174", "i64"), ("%i213", "i8"), ("%i214", "ptr"),
+        ("%i215", "i64"), ("%i216", "i64"), ("%i217", "i64"),
+    ]
+    for i in 0..results.len() {
+        let (name, kind) = results[i]
+        require_policy_reload(lines[i + 1], name, kind)?
+    }
+}
+
+priv fn publication_update(issuer: str, ledger: str) -> str from {} {
+    let preserved = "ptr %i40, ptr %i31, ptr %i41, ptr %i32, ptr %i42, ptr %i33, ptr %i43, ptr %i34, ptr %i44, ptr %i35"
+    let fields = "i64 %i92, i64 %i94, ptr %i214.reload, i64 %i215.reload, i64 %i216.reload"
+    let counts = "i64 %i103, i64 %i174.reload, i64 %i217.reload, i8 %i111"
+    "  call void @\"<ledger.call>\"($preserved, ptr $ledger, ptr $issuer, $fields, $counts)"
+}
+
+priv fn require_publication_result(block: str, lines: [str], issuer: str) fails { Failure } {
+    let inputs = "ptr %i28, ptr %i39, ptr %i38, i8 %i213.reload, ptr %i29, ptr %arg"
+    let expired = release_value(lines[0], "call i1 @\"<outcome.call>\"($inputs)")?
+    let (close, idle) = status_edges(lines[1], expired, false)?
+    let release = "ptr sret(%0) align 8 %arg, ptr $issuer, ptr %i29, ptr %i37, ptr %arg27"
+    require_stream_arm(block, close, [
+        "call void @llvm.lifetime.start.p0(i64 216, ptr nonnull %i37)",
+        "store i8 0, ptr %i37, align 1",
+        "call fastcc void @\"<mssql.close_session.effect>\"($release)",
+        "call void @llvm.lifetime.end.p0(i64 216, ptr nonnull %i37)",
+        "br label %$idle",
+    ])?
+    require_stream_arm(block, idle, ["ret void"])?
+}
