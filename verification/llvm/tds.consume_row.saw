@@ -1,19 +1,9 @@
-// A suppressed fixed INT followed by an INTN(4). The ROW and NBCROW
+// A fixed INT followed by an INTN(4). The ROW and NBCROW
 // paths choose both nullability flags independently. The suppression
 // path validates both columns without allocating the result vector.
 set_path_sat_solver "z3";
 enable_what4_hash_consing;
 enable_what4_eval;
-
-let two_column_metadata first second = do {
-    let column = {{ \(nullable : [8]) (tag : [8]) ->
-        [0,0,0,0,4,(zero : [56]) # nullable,nullable # (3 : [24]) # (zero : [24]) # tag] }};
-    cols <- llvm_alloc_readonly (llvm_array 2 (llvm_array 7 (llvm_int 64)));
-    wires <- llvm_alloc_readonly (llvm_array 2 (llvm_array 2 (llvm_int 64)));
-    llvm_points_to cols (llvm_term {{ [column first 0x38, column second 0x26] }});
-    llvm_points_to wires (llvm_term {{ [[4,0x3800140000030000],[4,0x2600150000030000]] : [2][2][64] }});
-    return (cols, wires);
-};
 
 // Caller words outside the projection and counters are opaque. Preserve
 // them exactly, including padding in the row phase and decoder flags.
@@ -40,52 +30,6 @@ let row_owner cols wires = do {
     return (decoder, original, updated);
 };
 
-// A partial fixed value consumes no data. An INTN with a length byte
-// consumes that byte even when the size or body is invalid.
-let expected_cursor memory pos len compressed first second = do {
-    let nbc = {{ compressed == 1 }};
-    let mapReady = {{ nbc && (pos < len) }};
-    let omitted = {{ \(bit:[8]) -> mapReady && ((arrayLookup memory pos && bit) != 0) }};
-    let start = {{ if mapReady then pos + 1 else pos }};
-    let word = {{ ~(omitted 1) && (len - start >= 4) }};
-    let accepted = {{ word || (omitted 1 && (first == 1)) }};
-    let next = {{ if word then start + 4 else start }};
-    let size = {{ arrayLookup memory next }};
-    let prefix = {{ accepted && ~(omitted 2) && (next < len) }};
-    let payload = {{ if prefix then next + 1 else next }};
-    let complete = {{ prefix && (size == 4) && (len - payload >= 4) }};
-    let nullOK = {{ (second == 1) && (omitted 2 || (~nbc && prefix && (size == 0))) }};
-    let valid = {{ accepted && (complete || nullOK) }};
-    let end = {{ if complete then payload + 4 else payload }};
-    let stage = {{ (if valid then 0 else if accepted then 1 else 2) : [8] }};
-    return (stage,end,(word,start),(complete,payload));
-};
-
-// Compare just the active value bytes. INT and INTN preserve wire order;
-// an omitted or zero-width field carries the SQL Int type instead.
-let checked_int_cell cells index present memory start expected = do {
-    let kind = {{ if present then expected else (0 : [8]) }};
-    llvm_points_to_at_type (llvm_elem cells index) (llvm_int 8) (llvm_term kind);
-    let at = llvm_elem cells (eval_int {{ `index + 1 : [64] }});
-    llvm_conditional_points_to_at_type present at (llvm_array 4 (llvm_int 8))
-        (llvm_term {{ arrayRangeLookup memory start : [4][8] }});
-    llvm_conditional_points_to_at_type {{ ~present }} at (llvm_array 3 (llvm_int 8))
-        (llvm_term {{ [3,0,0] : [3][8] }});
-};
-
-// A fresh two-element vector needs 64 bytes and a separate guard word.
-let retained_pair result memory a b expected = do {
-    uncached_counters {{ 1 : [64] }} {{ 72 : [64] }};
-    cells <- llvm_alloc (llvm_array 9 (llvm_int 64));
-    let n = {{ 2 : [64] }};
-    retain_vector result 0 1 2 cells n n;
-    llvm_points_to (llvm_elem cells 8) (llvm_term {{ 0 : [64] }});
-    let (active,start) = a;
-    let (other,after) = b;
-    checked_int_cell cells 0 active memory start expected;
-    checked_int_cell cells 4 other memory after expected;
-};
-
 let consumed retain outcome expected = verify_reader (do {
     if retain then uncached_thread else return ();
     let keep = if retain then {{ 1 : [1] }} else {{ 0 : [1] }};
@@ -94,7 +38,7 @@ let consumed retain outcome expected = verify_reader (do {
     first <- llvm_fresh_var "first nullable" (llvm_int 8);
     second <- llvm_fresh_var "second nullable" (llvm_int 8);
     llvm_precond {{ (first <= 1) && (second <= 1) }};
-    (stage,end,a,b) <- expected_cursor memory pos len compressed first second;
+    (stage,end,a,b) <- int_row_cursor memory pos len compressed first second;
     llvm_precond {{ stage == (`outcome : [8]) }};
     (cols,wires) <- two_column_metadata first second;
     (decoder, original, updated) <- row_owner cols wires;

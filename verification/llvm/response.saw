@@ -1160,3 +1160,71 @@ let completed_set raw = do {
     };
     return (stream,reported,trailing,more,observe);
 };
+
+// A fixed INT followed by INTN(4) supplies the row decoder and both
+// streaming projections with the same physical metadata and value oracle.
+let two_column_metadata first second = do {
+    let column = {{ \(nullable : [8]) (tag : [8]) ->
+        [0,0,0,0,4,(zero : [56]) # nullable,nullable # (3 : [24]) # (zero : [24]) # tag] }};
+    cols <- llvm_alloc_readonly (llvm_array 2 (llvm_array 7 (llvm_int 64)));
+    wires <- llvm_alloc_readonly (llvm_array 2 (llvm_array 2 (llvm_int 64)));
+    llvm_points_to cols (llvm_term {{ [column first 0x38, column second 0x26] }});
+    llvm_points_to wires (llvm_term {{ [[4,0x3800140000030000],[4,0x2600150000030000]] : [2][2][64] }});
+    return (cols, wires);
+};
+
+// A partial fixed value consumes no data. An INTN with a length byte
+// consumes that byte even when the size or body is invalid.
+let int_row_cursor memory pos len compressed first second = do {
+    let nbc = {{ compressed == 1 }};
+    let mapReady = {{ nbc && (pos < len) }};
+    let omitted = {{ \(bit:[8]) -> mapReady && ((arrayLookup memory pos && bit) != 0) }};
+    let start = {{ if mapReady then pos + 1 else pos }};
+    let word = {{ ~(omitted 1) && (len - start >= 4) }};
+    let accepted = {{ word || (omitted 1 && (first == 1)) }};
+    let next = {{ if word then start + 4 else start }};
+    let size = {{ arrayLookup memory next }};
+    let prefix = {{ accepted && ~(omitted 2) && (next < len) }};
+    let payload = {{ if prefix then next + 1 else next }};
+    let complete = {{ prefix && (size == 4) && (len - payload >= 4) }};
+    let nullOK = {{ (second == 1) && (omitted 2 || (~nbc && prefix && (size == 0))) }};
+    let valid = {{ accepted && (complete || nullOK) }};
+    let end = {{ if complete then payload + 4 else payload }};
+    let stage = {{ (if valid then 0 else if accepted then 1 else 2) : [8] }};
+    return (stage,end,(word,start),(complete,payload));
+};
+
+// Compare just the active value bytes. INT and INTN preserve wire order;
+// an omitted or zero-width field carries the SQL Int type instead.
+let checked_int_cell cells index present memory start expected = do {
+    let kind = {{ if present then expected else (0 : [8]) }};
+    llvm_points_to_at_type (llvm_elem cells index) (llvm_int 8) (llvm_term kind);
+    let at = llvm_elem cells (eval_int {{ `index + 1 : [64] }});
+    llvm_conditional_points_to_at_type present at (llvm_array 4 (llvm_int 8))
+        (llvm_term {{ arrayRangeLookup memory start : [4][8] }});
+    llvm_conditional_points_to_at_type {{ ~present }} at (llvm_array 3 (llvm_int 8))
+        (llvm_term {{ [3,0,0] : [3][8] }});
+};
+
+// A complete row starts one byte into a queue. At least one arbitrary
+// byte follows it. A saved scan may be at either column or already know
+// the endpoint. Offsets in the scan are relative to the tag.
+let ready_row = do {
+    bytes <- llvm_fresh_var "queue" (llvm_array 13 (llvm_int 8));
+    first <- llvm_fresh_var "first nullable" (llvm_int 8);
+    second <- llvm_fresh_var "second nullable" (llvm_int 8);
+    llvm_precond {{ (first <= 1) && (second <= 1) && ((bytes@1 == 0xd1) || (bytes@1 == 0xd2)) }};
+    let compressed = {{ (if bytes@1 == 0xd2 then 1 else 0) : [1] }};
+    let memory = {{ arrayRangeUpdate (arrayConstant (0:[8])) 0 bytes : Array [64] [8] }};
+    (stage,end,a,b) <- int_row_cursor memory {{ 2 : [64] }} {{ 13 : [64] }} compressed first second;
+    llvm_precond {{ stage == 0 }};
+    let (active,start) = a;
+    let header = {{ start - 1 }};
+    let next = {{ header + (if active then 4 else 0) }};
+    saved <- llvm_fresh_var "cached boundary" (llvm_int 2);
+    let offset = {{ if saved == 0 then 0 else if saved == 1 then header else if saved == 2 then next else end - 1 }};
+    let col = {{ (if saved < 2 then 0 else if saved == 2 then 1 else 2) : [64] }};
+    let scan = {{ [0,0,0,col,offset] }};
+    (columns,wires) <- two_column_metadata first second;
+    return (columns,wires,bytes,memory,scan,end,a,b);
+};

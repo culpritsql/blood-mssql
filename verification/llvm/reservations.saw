@@ -175,6 +175,91 @@ let installed_stream stream box vectors policy kind = do {
     llvm_points_to_at_type (llvm_elem stream 57) (llvm_array 3 (llvm_int 64)) (llvm_term {{ zero : [3][64] }});
 };
 
+// A fresh two-element vector needs 64 bytes and a separate guard word.
+let retained_pair result memory a b expected = do {
+    uncached_counters {{ 1 : [64] }} {{ 72 : [64] }};
+    cells <- llvm_alloc (llvm_array 9 (llvm_int 64));
+    let n = {{ 2 : [64] }};
+    retain_vector result 0 1 2 cells n n;
+    llvm_points_to (llvm_elem cells 8) (llvm_term {{ 0 : [64] }});
+    let (active,start) = a;
+    let (other,after) = b;
+    checked_int_cell cells 0 active memory start expected;
+    checked_int_cell cells 4 other memory after expected;
+};
+
+let live_row_stream ordered = do {
+    (columns,wires,bytes,memory,scan,end,a,b) <- ready_row;
+    diagnostic <- llvm_fresh_var "prior error" (llvm_array 12 (llvm_int 64));
+    let failed = {{ drop (diagnostic@0) : [8] }};
+    llvm_precond {{ local_stream_message diagnostic && (ordered || (failed == 0)) }};
+    kind <- llvm_fresh_var "reply kind" (llvm_int 8);
+    phase <- llvm_fresh_var "reply phase" (llvm_int 8);
+    pending <- llvm_fresh_var "row phase" (llvm_int 8);
+    policy <- llvm_fresh_var "decoding" (llvm_array 4 (llvm_int 8));
+    llvm_precond {{ (kind == 1) || (~ordered && (kind == 2)) }};
+    llvm_precond {{ (phase <= 1) && (pending >= 1) && (pending <= 3) }};
+    llvm_precond {{ (policy@0 <= 1) && (policy@1 <= 1) && (policy@2 <= 2) && (policy@3 <= 1) }};
+    rows <- llvm_fresh_var "rows" (llvm_int 64);
+    cells <- llvm_fresh_var "cells" (llvm_int 64);
+    closed <- llvm_fresh_var "closed" (llvm_int 64);
+    received <- llvm_fresh_var "received" (llvm_int 64);
+    llvm_precond {{ (rows < 10000000) && (cells <= 100000000 - 2) && (closed < 256) }};
+    llvm_precond {{ (received >= 13) && (received <= 2^^30) }};
+    let word = llvm_int 64;
+    let vec = llvm_struct_type [llvm_pointer word,word,word];
+    let span data = llvm_struct_value [llvm_elem data 0,llvm_term {{2 : [64]}},llvm_term {{2 : [64]}}];
+    let queueType = llvm_struct_type [llvm_pointer (llvm_int 8),word,word,word];
+    stream <- llvm_alloc (llvm_struct_type [
+        llvm_array 26 word,vec,vec,llvm_array 2 word,vec,llvm_array 4 word,llvm_array 8 (llvm_int 8),
+        llvm_array 5 word,llvm_array 5 word,queueType,llvm_array 4 word
+    ]);
+    source <- llvm_alloc_readonly (llvm_array 13 (llvm_int 8));
+    llvm_points_to source (llvm_term bytes);
+    let capacity = llvm_term {{13 : [64]}};
+    let queue = llvm_struct_value [llvm_elem source 0,capacity,capacity,capacity];
+    spare <- llvm_alloc (llvm_array 3 word);
+    let row = llvm_struct_value [llvm_elem spare 0,llvm_term {{0 : [64]}},llvm_term {{1 : [64]}}];
+    let prior = {{ diagnostic # (zero : [13][64]) # [(zero : [40]) # failed # (zero : [16])] }};
+    let field i = llvm_elem stream i;
+    let status p r c position = do {
+        llvm_points_to (field 0) (llvm_term prior);
+        llvm_points_to (field 1) (span columns);
+        llvm_points_to (field 2) row;
+        llvm_points_to (field 3) (llvm_term {{ zero : [2][64] }});
+        llvm_points_to (field 4) (span wires);
+        llvm_points_to (field 5) (llvm_term {{ [(zero : [56]) # p,r,c,(zero:[56]) # failed] }});
+        llvm_points_to (field 6) (llvm_term {{ policy # [kind,phase,0,0] }});
+        llvm_points_to (field 8) (llvm_term {{ zero : [5][64] }});
+        llvm_points_to (field 9) queue;
+        llvm_points_to (field 10) (llvm_term {{ [0,position,received,closed] }});
+    };
+    status pending rows cells {{ 1 : [64] }};
+    llvm_points_to (field 7) (llvm_term scan);
+    let observe out tag = do {
+        result_tag out {{ 0 : [8] }};
+        let event n = llvm_elem (llvm_elem out 1) n;
+        llvm_points_to_at_type (event 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+        llvm_points_to_at_type (event 1) (llvm_int 8) (llvm_term tag);
+        let receipt = llvm_cast_pointer (event 2) (llvm_array 3 word);
+        retained_pair receipt memory a b {{ 4 : [8] }};
+        status {{ 3 : [8] }} {{ rows + 1 }} {{ cells + 2 }} end;
+        llvm_points_to_at_type (field 7) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+        llvm_points_to (llvm_elem (field 7) 3) (llvm_term {{ 0 : [64] }});
+        llvm_points_to (llvm_elem (field 7) 4) (llvm_term {{ 0 : [64] }});
+        llvm_points_to source (llvm_term bytes);
+    };
+    return (stream,observe);
+};
+
+let retained_event ordered tag = verify_reader (do {
+    uncached_thread;
+    (stream,observe) <- live_row_stream ordered;
+    out <- result_buffer 16;
+    llvm_execute_func [out,stream];
+    observe out tag;
+});
+
 // The selected record declares two string descriptors, each 24 bytes.
 // Its rounded class provides four slots and one trailing guard word.
 let record_name_block = do {
