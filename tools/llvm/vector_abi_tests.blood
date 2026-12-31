@@ -1,0 +1,130 @@
+namespace checks
+
+priv fn pairwise_sample() -> str {
+    let name = "@llvm.aarch64.neon.addp.v16i8"
+    let bytes = "<16 x i8>"
+    let sample = "declare $bytes ${name}($bytes, $bytes) #6\n"
+    sample.push("  %p = call $bytes ${name}($bytes %left, $bytes %right)\n")
+    sample.push("  %q = call $bytes ${name}($bytes %p, $bytes %p)\n")
+    sample.push("uselistorder ptr $name, { 1, 0 }\n")
+    sample.push("attributes #6 = { nocallback nofree nosync nounwind willreturn memory(none) }\n")
+    move sample
+}
+
+priv fn bind_pairwise_add(ir: str, expected: u64) -> str from {} fails { Failure } {
+    bind_vector_operations(ir, "mssql.item", [.{ operation: .PairwiseAdd, calls: expected }])?
+}
+
+test "pairwise lowering keeps operands, wrapping addition and the order of previous uses" {
+    let ir = pairwise_sample()
+    let mapped = bind_pairwise_add(ir, 2)?
+    assert !mapped.contains("llvm.aarch64.neon.addp")
+    let name = "@blood.neon.addp.v16i8.mssql.item"
+    assert mapped.contains("define internal <16 x i8> ${name}(<16 x i8> %lhs, <16 x i8> %rhs) #6 {")
+    assert mapped.contains("%p = call <16 x i8> ${name}(<16 x i8> %left, <16 x i8> %right)")
+    assert mapped.contains("%q = call <16 x i8> ${name}(<16 x i8> %p, <16 x i8> %p)")
+    assert mapped.contains("uselistorder ptr $name, { 1, 0 }")
+    assert mapped.split(name).len() == 5
+    assert mapped.contains("%sum = add <16 x i8> %even, %odd")
+    assert mapped.contains("<i32 0, i32 2, i32 4, i32 6, i32 8, i32 10, i32 12, i32 14, i32 16, i32 18, i32 20, i32 22, i32 24, i32 26, i32 28, i32 30>")
+    assert mapped.contains("<i32 1, i32 3, i32 5, i32 7, i32 9, i32 11, i32 13, i32 15, i32 17, i32 19, i32 21, i32 23, i32 25, i32 27, i32 29, i32 31>")
+}
+
+test "pairwise lowering refuses unrelated symbols, attributes, instructions and indirect calls" {
+    let ir = pairwise_sample()
+    for (before, after) in [
+        ("declare <16", "declare <8"),
+        (") #6", ") #16"),
+        ("nounwind", "noreturn"),
+        ("%p = call", "%p = tail call"),
+        ("%q = ", ""),
+        ("%left,", "null,"),
+        ("%right)", "%right), !dbg !1"),
+        ("%right)", "%right, <16 x i8> %extra)"),
+        ("{ 1, 0 }", "{ 0, 0 }"),
+        ("{ 1, 0 }", "{ 0 }"),
+        ("uselistorder ptr", "uselistorder i32"),
+    ] {
+        let changed = replace_once(ir, before, after)?
+        assert (try bind_pairwise_add(changed, 2)).is_err()
+    }
+    for suffix in [
+        "@blood.neon.other = global i32 0",
+        "@other = alias ptr, ptr @llvm.aarch64.neon.addp.v16i8",
+        "uselistorder ptr @llvm.aarch64.neon.addp.v16i8, { 1, 0 }",
+    ] {
+        assert (try bind_pairwise_add("$ir$suffix", 2)).is_err()
+    }
+    for n in [0u64, 1, 3] { assert (try bind_pairwise_add(ir, n)).is_err() }
+}
+
+test "pairwise verdicts belong only to opted in aggregate readers" {
+    let ordinary = contract("tds.field", .Reader, 1, "before", "after")
+    let probe = vector_reader([.{ operation: .PairwiseAdd, calls: 2 }], contract("mssql.item", .AggregateReader, 1, "before", "after"))
+    let evidence = instruction_evidence([ordinary.clone(), probe.clone()])?
+    assert evidence == "name\toperation\tcalls\tproved\tcounterexamples\tlog\nmssql.item\t@llvm.aarch64.neon.addp.v16i8\t2\t1\t2\tllvm/mssql.item.addp.log\n"
+    assert (try require_vector_profile(ordinary)).is_err()
+    assert (try require_vector_profile(vector_reader([.{ operation: .PairwiseAdd, calls: 2 }], move ordinary))).is_err()
+    probe.groups = [1]
+    assert (try instruction_evidence([move probe])).is_err()
+}
+
+test "both independent pairwise counterexamples have to change the instruction result" {
+    let order = "adjacent left # adjacent right"
+    let sum = "[x + y |"
+    let script = instruction_script(.PairwiseAdd, "$order $sum")?
+    assert script.contains("adjacent right # adjacent left [x + y |")
+    assert script.contains("adjacent left # adjacent right [x - y |")
+    assert script.contains("BLOOD_CONTROL_2")
+    for broken in [order.clone(), sum.clone(), "$order $order $sum", "$order $sum $sum"] {
+        assert (try instruction_script(.PairwiseAdd, broken)).is_err()
+    }
+}
+
+test "table calls can precede their declaration and preserve the signed byte literal" {
+    let literal = "<i8 -128, i8 1, i8 2, i8 3, i8 4, i8 5, i8 6, i8 7, i8 8, i8 9, i8 10, i8 11, i8 12, i8 13, i8 14, i8 127>"
+    let name = "@llvm.aarch64.neon.tbl1.v16i8"
+    let bytes = "<16 x i8>"
+    let ir = "  %p = call $bytes ${name}($bytes $literal, $bytes %indices)\n"
+    ir.push("  %q = call $bytes ${name}($bytes %table, $bytes %p)\n")
+    ir.push("declare $bytes ${name}($bytes, $bytes) #6\n")
+    ir.push("uselistorder ptr $name, { 1, 0 }\n")
+    ir.push("attributes #6 = { nocallback nofree nosync nounwind willreturn memory(none) }\n")
+    let binding = VectorBinding { operation: .TableLookup, calls: 2 }
+    let mapped = bind_vector_operations(ir, "mssql.item", [binding])?
+    let helper = "@blood.neon.tbl1.v16i8.mssql.item"
+    assert mapped.contains("%p = call $bytes ${helper}($bytes $literal, $bytes %indices)")
+    assert mapped.contains("%matches15 = icmp eq <16 x i8> %indices, splat (i8 15)")
+    assert mapped.contains("select <16 x i1> %matches0, <16 x i8> %column0, <16 x i8> zeroinitializer")
+    assert mapped.contains("ret <16 x i8> %answer15")
+    assert !mapped.contains(name) && mapped.contains("uselistorder ptr $helper, { 1, 0 }")
+    for (before, after) in [
+        ("i8 -128", "i8 -129"), ("i8 127", "i8 128"), ("i8 3, ", ""),
+        ("i8 7", "i8 07"), ("i8 11", "i8 undef"), ("%indices", "poison"),
+        ("i8 2,", "i16 2,"), ("%table", "zeroinitializer"),
+    ] {
+        let changed = replace_once(ir, before, after)?
+        assert (try bind_vector_operations(changed, "mssql.item", [binding])).is_err()
+    }
+    assert (try bind_vector_operations(ir, "mssql.item", [binding, binding])).is_err()
+    assert (try bind_vector_operations("${ir}@llvm.aarch64.neon.tbl2", "mssql.item", [binding])).is_err()
+}
+
+test "table and pairwise claims cannot share logs or pass with an unreviewed operand" {
+    let add = VectorBinding { operation: .PairwiseAdd, calls: 21 }
+    let table = VectorBinding { operation: .TableLookup, calls: 24 }
+    let profile = contract("mssql.text", .AggregateReader, 5, "ok", "wrong")
+    let registered = vector_reader([add, table], profile.clone())
+    let report = instruction_evidence([registered.clone()])?
+    assert report.contains("llvm/mssql.text.addp.log")
+    assert report.contains("llvm/mssql.text.tbl1.log")
+    assert vector_symbol("mssql.a", add.operation) != vector_symbol("mssql.b", add.operation)
+    assert (try require_vector_profile(vector_reader([add, add], profile.clone()))).is_err()
+    assert (try require_vector_profile(vector_reader([.{ operation: .TableLookup, calls: 0 }], move profile))).is_err()
+    assert vector_operands(.PairwiseAdd, "%p", "zeroinitializer")
+    assert !vector_operands(.PairwiseAdd, "%p", "undef")
+    let script = instruction_script(.TableLookup, "if i < 16 then bytes @ i else 0")?
+    assert script.contains("if i < 15 then bytes @ i else 0")
+    assert script.contains("if i < 16 then bytes @ i else 1")
+    assert (try instruction_script(.TableLookup, "i < 16")).is_err()
+}

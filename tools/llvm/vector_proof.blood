@@ -1,0 +1,83 @@
+/// Each operation has its own verdict and counterexamples in the owner's
+/// module. The verdicts remain separate from the direct caller's result.
+namespace checks
+
+priv const INSTRUCTION_GOALS: u64 = 1
+priv const INSTRUCTION_CONTROLS: u64 = 2
+
+priv fn vector_reader(move ops: Vec<VectorBinding>, move spec: Contract) -> Contract from {} {
+    spec.instructions = move ops
+    move spec
+}
+
+priv fn require_vector_profile(spec: Contract) fails { Failure } {
+    if spec.instructions.is_empty() || !spec.groups.is_empty() || spec.extraction != .AggregateReader ||
+        spec.thread.is_some() || spec.visitor.is_some() || spec.return_shape.is_some() ||
+        spec.specialization.is_some() || spec.observes.is_some()
+    {
+        fail .Evidence("wrong vector proof profile")
+    }
+    for i in 0..spec.instructions.len() {
+        let binding = spec.instructions[i]
+        if binding.calls == 0 { fail .Evidence("missing vector calls") }
+        for earlier in spec.instructions[..i] {
+            if binding.operation == earlier.operation { fail .Evidence("duplicate vector proof") }
+        }
+    }
+}
+
+priv fn prepare_vector_module(dir: str, spec: Contract)
+    needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    require_vector_profile(spec)?
+    let original = verified_ir(dir, spec.name, .Vector)?
+    let bound = bind_vector_operations(original, spec.name, spec.instructions)?
+    write_verified_ir(dir, spec.name, .Vector, bound)?
+}
+
+priv fn instruction_script(operation: ByteInstruction, source: str) -> str from {} fails { Failure } {
+    let controls = match operation {
+        .PairwiseAdd => [
+            replace_once(source, "adjacent left # adjacent right", "adjacent right # adjacent left")?,
+            replace_once(source, "[x + y |", "[x - y |")?,
+        ],
+        .TableLookup => [
+            replace_once(source, "i < 16", "i < 15")?,
+            replace_once(source, "else 0", "else 1")?,
+        ],
+    }
+    proof_script(source, controls)?
+}
+
+priv fn instruction_source(root: str, operation: ByteInstruction) -> str from {} needs { std.sys.Fs } fails { Failure } {
+    let file = "$root/verification/instructions/${opcode(operation)}.saw"
+    instruction_script(operation, read_text(file)?)?
+}
+
+priv fn verify_instruction(
+    batch: Batch, session: ProofRun, library: SawLibrary, owner: str, operation: ByteInstruction,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, ProofStopped } {
+    let script = instruction_source(session.root, operation)?
+    let shared = needed_helpers(library, script)
+    let symbol = vector_symbol(owner, operation)
+    let prefix = module_prefix(owner, symbol)
+    let name = "$owner.${opcode(operation)}"
+    require_comparison_free(session.directory, "$owner.bc", symbol)?
+    run_symbolic_file(batch, session, name, symbol, INSTRUCTION_GOALS, "$prefix$shared\n$script", INSTRUCTION_CONTROLS)?
+    say("$name verified all byte lanes and rejected both altered results")?
+}
+
+priv fn instruction_evidence(specs: [Contract]) -> str from {} fails { Failure } {
+    let report = "name\toperation\tcalls\tproved\tcounterexamples\tlog\n"
+    for spec in specs {
+        if spec.instructions.is_empty() { continue }
+        require_vector_profile(spec)?
+        for binding in spec.instructions {
+            append_cells(mut report, [
+                spec.name.clone(), intrinsic(binding.operation), "${binding.calls}",
+                "$INSTRUCTION_GOALS", "$INSTRUCTION_CONTROLS", "llvm/${spec.name}.${opcode(binding.operation)}.log",
+            ])?
+        }
+    }
+    move report
+}

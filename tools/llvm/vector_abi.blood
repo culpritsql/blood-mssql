@@ -1,0 +1,90 @@
+/// Bind just the reviewed intrinsics after LLVM has selected one owner.
+/// A call can occur before its declaration. No new use is introduced.
+namespace checks
+
+priv fn vector_definition(ir: str, line: str, symbol: str, operation: ByteInstruction) -> str from {} fails { Failure } {
+    let declaration = "declare $BYTE_VECTOR ${intrinsic(operation)}($BYTE_VECTOR, $BYTE_VECTOR) #"
+    if !line.starts_with(declaration) { fail .Evidence("wrong vector operation signature") }
+    let group = line[declaration.len()..]
+    if !decimal_id(group) { fail .Evidence("unexpected vector attribute group") }
+    let attributes = "\nattributes #$group = { nocallback nofree nosync nounwind willreturn memory(none) }\n"
+    if ir.split(attributes).len() != 2 { fail .Evidence("wrong vector operation attributes") }
+    match operation {
+        .PairwiseAdd => pairwise_definition(symbol, group),
+        .TableLookup => lookup_definition(symbol, group),
+    }
+}
+
+// LLVM prints a nonuniform byte literal in signed decimal form.
+priv fn literal_table(value: str) -> bool {
+    if !value.starts_with("<") || !value.ends_with(">") { return false }
+    let contents = value[1..value.len()-1].clone()
+    let cells = contents.split(", ")
+    if cells.len() != VECTOR_LANES { return false }
+    for cell in cells {
+        if !cell.starts_with("i8 ") { return false }
+        let parsed: Option<i64> = try std.num.parse_i64(cell[3..])
+        let .Some(byte) = parsed else { return false }
+        if byte < -128 || byte > 127 || cell != "i8 $byte" { return false }
+    }
+    true
+}
+
+priv fn vector_operands(operation: ByteInstruction, left: str, right: str) -> bool {
+    match operation {
+        .PairwiseAdd => local_value(left) && (local_value(right) || right == "zeroinitializer"),
+        .TableLookup => (local_value(left) || literal_table(left)) && local_value(right),
+    }
+}
+
+priv fn check_vector_call(line: str, operation: ByteInstruction) fails { Failure } {
+    let op = composition_operation(line)?
+    let prefix = "call $BYTE_VECTOR ${intrinsic(operation)}($BYTE_VECTOR "
+    if !line.starts_with("  %") || !op.starts_with(prefix) { fail .Evidence("indirect or altered vector operation") }
+    let args = strip_terminator(op[prefix.len()..], ")")?.split(", $BYTE_VECTOR ")
+    if args.len() != 2 || !vector_operands(operation, args[0], args[1]) {
+        fail .Evidence("malformed byte vector operands")
+    }
+}
+
+priv fn bind_instruction(ir: str, owner: str, binding: VectorBinding) -> str from {} fails { Failure } {
+    let operation = binding.operation
+    let original = intrinsic(operation)
+    let symbol = vector_symbol(owner, operation)
+    let lines = ir.split("\n")
+    let bound = false
+    let calls = 0u64
+    let ordered = false
+    let order = "uselistorder ptr $original, { "
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if !line.contains(original) { continue }
+        if ordered { fail .Evidence("late or duplicate vector reference") }
+        if line.starts_with("declare ") {
+            if bound { fail .Evidence("duplicate vector declaration") }
+            lines[i] = vector_definition(ir, line, symbol, operation)?
+            bound = true
+            continue
+        }
+        if line.starts_with(order) {
+            if !bound || checked_use_count(line, order)? != calls { fail .Evidence("wrong vector reference count") }
+            ordered = true
+        } else {
+            check_vector_call(line, operation)?
+            calls += 1
+        }
+        lines[i] = replace_once(line, original, "@$symbol")?
+    }
+    if !ordered || calls != binding.calls || calls == 0 { fail .Evidence("incomplete vector operation inventory") }
+    std.text.join(lines, "\n")
+}
+
+priv fn bind_vector_operations(ir: str, owner: str, bindings: [VectorBinding]) -> str from {} fails { Failure } {
+    if ir.contains("blood.neon.") || bindings.is_empty() || !local_value("%$owner") {
+        fail .Evidence("invalid vector proof scope")
+    }
+    let result = ir.clone()
+    for binding in bindings { result = bind_instruction(result, owner, binding)? }
+    if result.contains("llvm.aarch64.neon.") { fail .Evidence("unreviewed vector instruction") }
+    move result
+}
