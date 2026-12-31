@@ -1,0 +1,108 @@
+# Default diagnostic displays
+
+A SQL Server error can echo a bound value. A transport error can include
+an endpoint or a file name. The driver emits no automatic log event.
+Callers can inspect the original structured errors, including the complete
+server message. The default `std.Show` path has a narrower contract.
+
+## Visible fields
+
+| Input | Default display |
+| --- | --- |
+| [Value](../../tds/display.blood) | The outer tag alone, such as `Text`, `Decimal`, `Variant` or `Vector`. Every typed NULL displays as `Null`. |
+| [ProcedureParam](../../tds/display.blood) | `Input(Text)`, `Output(Null)` and similar combinations of direction and initial value tag. A table always displays as `Table`. |
+| [TDS error](../../tds/error.blood) | `Protocol`, `Unsupported`, `Limit` or `Value`. |
+| [ReplyFailure](../../tds/response/failure.blood) | A fixed phrase for the wire category and an optional server error number. |
+| [ErrorKind](../../mssql/error.blood) | A fixed category. A wire cause adds only the wire category, for example `Wire(Protocol)`. Transport errors retain `DNS`, `I/O`, `TLS` or `routing requested` without payloads. |
+| [Driver error](../../mssql/error.blood) | Operation stage, safe cause, optional server error number, outcome and a marker if cleanup failed. |
+| [Adapter error](../../mssql.sql/error.blood) | Portable code and, when available, driver stage, optional server error number and outcome. |
+
+The category tables use exhaustive matches. A new variant must be assigned
+a policy. Reading a value's outer tag requires no type conversion, nested
+variant traversal or metadata lookup. Even a value that the encoder would
+reject has a display. The adapter retains the rich driver failure.
+
+## Evidence
+
+[Parameter tests](../../tds/display_tests.blood) change the payload of each
+non-null tag and check all 27 logical typed NULLs. Additional cases include
+invalid precision and scale, nonfinite floats, impossible dates, malformed
+JSON, an empty vector and a nested variant. The same fixtures check input
+and output binding displays. A derived record containing vectors checks
+the public formatting path with private names, XML schema metadata and
+table rows. The parameter appender has a zero-allocation runtime budget
+when the caller reserves enough space first.
+
+[Wire](../../tds/response/failure_tests.blood) and
+[driver](../../mssql/display_tests.blood) tests compare complete strings for
+each category. They also compare the structured failures before and after
+display. The nested cases include TLS carrying an I/O failure, a routing
+destination, all four wire categories, an independent cleanup cause and
+server text containing application data. The [adapter matrix](adapter.md)
+checks 3,432 non-server combinations with exact retained errors.
+
+[External compiler checks](../../tests/refusals/ownership.blood) reject
+default display of a configuration, a raw or bound stream query, an update
+builder, a prepared statement, a procedure packet and a server diagnostic.
+The compiler checks run in a separate package so they exercise the public API.
+
+The two [source controls](../../tools/proofs/display_mutants.blood)
+replace the text category with the raw string and the TLS category with the
+underlying TLS error. Each change must fail its own assertion after the
+unmodified test passes.
+
+## Compiled checks
+
+The [independent tables and contracts](../../verification/llvm/display.saw)
+use the [pinned compiler, ABI and solver assumptions](../../verification/llvm/README.md).
+The aligned read-only input has its production size. Only the needed
+discriminants are initialized. No value data, SQL type, column, table,
+endpoint, transport error or diagnostic string is supplied.
+
+The selector checks use LLVM’s `instsimplify,dce` function passes. This
+folds the emitted literal constructors while preserving the complete
+three-word return. For every valid tag the result must have the expected
+length, zero capacity for static storage and the exact visible bytes.
+Partitioning by label length bounds reads from the returned pointer.
+The same list used to invoke SAW must cover every table entry. Vacuity
+checking rejects any partition with no matching tag.
+
+| Selector | Tags | Distinct lengths |
+| --- | ---: | ---: |
+| [Value](../../verification/llvm/tds.value_label.saw) | 28 | 10 |
+| [Wire category](../../verification/llvm/tds.wire_error_label.saw) | 4 | 3 |
+| [Driver category](../../verification/llvm/mssql.error_kind_label.saw) | 19 | 13 |
+
+Four additional contracts execute the compiled formatters themselves.
+The destination is a writable external string buffer of exactly 32 bytes.
+The initial bytes are arbitrary. A five-bit starting length covers every
+offset with room for the specific nonempty label. A second independent
+five-bit index selects any destination byte, including the old prefix
+and the unused tail. Each check requires unchanged owner and capacity,
+the exact final length and the specified byte at every index.
+
+* [Value](../../verification/llvm/tds.Show_for_Value.saw) and
+  [wire error](../../verification/llvm/tds.Show_for_Error.saw) each
+  quantify over every outer tag.
+* [ProcedureParam](../../verification/llvm/tds.Show_for_ProcedureParam.saw)
+  checks all 28 initial tags separately for each scalar direction. The
+  table case supplies only the table discriminator.
+* [ErrorKind](../../verification/llvm/mssql.Show_for_ErrorKind.saw)
+  checks all 18 non-wire categories with only their outer tag. The wire
+  case supplies the outer tag and each of the four wire categories.
+
+Each [registered target](../../tools/llvm/targets/display.blood) also has
+a same-length wrong postcondition. The seven targets cover 33 successful
+obligations and seven witnessed counterexamples.
+
+## Limits
+
+The selected categories intentionally disclose the NULL marker, value tag
+and parameter direction. Displaying a sequence also discloses its length.
+The number, stage and outcome can distinguish failures. The tests cover the
+enclosing driver, adapter and reply displays, derived records, fresh strings
+and collection formatting. Inline storage, growing a destination and other
+capacities are outside the compiled formatter proofs. The checks do not
+establish constant-time execution, memory erasure, application
+logging policy or protection after a caller extracts a string or displays
+metadata or a scalar field directly.

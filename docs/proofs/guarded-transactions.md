@@ -1,0 +1,50 @@
+# Transaction authority across a callback
+
+[Conn.tx](../../mssql/connection/tx.blood) begins a transaction, gives the callback a borrowed [Tx](../../mssql/connection/tx_scope.blood), and decides how to finish the original transaction. A successful body still needs a confirmed COMMIT. A body error or refused COMMIT can leave a descriptor that must be rolled back before the caller regains the connection.
+
+## Compiled request checks
+
+Four [SAW contracts](../../verification/llvm/README.md) execute functions from the emitted driver and codec. They quantify over canonical tags, leaving irrelevant operation fields uninitialized. This tests that the compiled guards can run without reading query text, parameter vectors, isolation or savepoint names.
+
+* [operation_command](../../verification/llvm/mssql.operation_command.saw) maps batch, parameterized RPC and procedure to Statement. For control it distinguishes BEGIN, COMMIT and full ROLLBACK. SAVE and ROLLBACK TO both map to Savepoint.
+* [prepare_request](../../verification/llvm/mssql.prepare_request.saw) covers every forbidden combination of seven phases, three transaction states and eight operations for every 64-bit deadline. Only 12 of 168 combinations are permitted. Idle permits the three statements and BEGIN, active permits everything except BEGIN, and rollback-only permits only full ROLLBACK. These permissions apply in Ready. For all 156 refusals the postcondition requires Bind, NotSent, absent server and cleanup diagnostics, and the correct outer cause. Retired yields Closed, other non-ready phases yield Wire, and a forbidden Ready command yields Transaction. The descriptor, decoding policy and rest of the connection are uninitialized. Execution must return before consulting the supplied deadline's clock.
+* [encode_operation](../../verification/llvm/mssql.encode_operation.saw) and [encode_transaction](../../verification/llvm/tds.encode_transaction.saw) independently reject a nonzero BEGIN descriptor or a zero descriptor on any of the four other controls. Both return the Value error tag over all 64 descriptor bits.
+
+Each check has an altered postcondition that must fail. These contracts cover dispatch and early refusals. Positive request construction, complete diagnostic payloads and physical transmission need separate evidence.
+
+## Compiled owner restoration
+
+The [pinning and rollback checks](opening-ownership.md) describe the retired placeholder and the branch that skips rollback. [restore_transaction](../../verification/llvm/mssql.restore_transaction.saw) starts from that placeholder and a quiescent, unlocked mutex holding an arbitrary 960-byte connection. The stored session must be Ready and idle or already Retired. The placeholder has no channel or error, the two session strings have zero capacity and its phase is Retired. Other placeholder fields are uninitialized. The services are unreadable. The runtime lock tracking word is arbitrary, and the mutex has no registered tracking ID.
+
+The compiled guard consumes the slot, skips implicit rollback, swaps the original connection back into the parent and closes the placeholder. The check compares all 960 returned bytes and the runtime word. An altered postcondition forcing retirement on a successful idle owner fails. This checks movement of an opaque object image. Live rollback I/O, pointer provenance, a registered lock and overlapping lock operations are outside the contract. In particular SAW 1.6 cannot directly execute the thread-local address intrinsic in the checkout and return paths.
+
+The [rollback diagnostic accessor](../../verification/llvm/mssql.Conn.scoped_rollback_error.saw) initializes only the stored optional error in a read-only connection. Its copy must reproduce all 216 bytes, including any server message and nested cleanup cause. The domain covers both option states and all eighteen outer error tags. Active strings use the non-allocating retain path. This excludes positive capacities and the borrowed-string tag that triggers a deep copy. The altered postcondition discards the cleanup cause. The [consuming close](../../verification/llvm/mssql.Conn.close_checked.saw) uses the [same error layout](../../verification/llvm/sessions.saw) with the distinct condition for non-allocating drops.
+
+## Induction over a scope
+
+The last ten groups in [session.smt2](../../verification/smt/session.smt2) use the [session transition](session-decisions.md) for wire effects. One arbitrary nonzero 64-bit value identifies the transaction captured at entry. The invariant relates its current state to three occupancy bits. The slot holds the owner while the body can initiate a call and while restoration awaits cleanup. A visitor, COMMIT or implicit ROLLBACK checks out that owner. Restoration returns it once to the caller. A retired connection remains an owned value. The retired placeholder installed in the parent never has the original channel.
+
+| Groups | Property checked |
+| --- | --- |
+| `capture`, `guard` | A timely, successful BEGIN with a live session establishes the invariant. An arbitrary admitted step preserves it and leaves exactly one holder. |
+| `reentry`, `dispatch`, `visitor` | A nested checkout cannot acquire a second copy or advance the exchange. A returned visitor has settled or retired. Permissions agree with operation dispatch. Statements, savepoints and attention cleanup retain the original descriptor on any live return. A rollback-only pin cannot become committable again. |
+| `confirmation`, `unwind` | COMMIT requires a committable pin. Success requires a clean, timely acknowledgment for the exact saved descriptor. A proper peer close can retire the connection after acknowledgment without changing that result. A body error bypasses COMMIT. The guard attempts rollback precisely when a live pin remains, including a rollback-only pin or a local COMMIT refusal. |
+| `diagnostics`, `publication` | Primary error identity survives a secondary rollback failure. That failure retires the session. A result becomes visible once, at restoration after a confirmed COMMIT. |
+| `settlement` | From body exit, at most eight non-paused transitions remain. An admitted pause preserves rank, every other step decreases it and restoration reaches zero. |
+
+Each group checks that its domain is satisfiable, that a violation is impossible and that a deliberately altered rule admits a counterexample. Examples include losing a descriptor after ATTENTION, skipping rollback on a poisoned pin and mistaking a successful rollback for a successful body.
+
+This is a handwritten induction. It assumes the scope guard runs, take and swap are exclusive, a visitor returns only after [exchange settlement](../../mssql/connection/exchange.blood), and the callback has relinquished its borrow on exit. Error identities are opaque nonzero labels. The progress bound excludes callback execution, transport retries and blocking services. The solver does not execute mutex internals, allocator code or arbitrary callbacks.
+
+## Executable evidence
+
+The [reentry replay](../../mssql/fault/tx_reentry_tests.blood) checks both automatic COMMIT and callback failure followed by ROLLBACK over simulated TLS. Each of three stream events attempts both a nested query and a rollback to a marker. Every attempt must return Transaction and NotSent. The peer must observe the original statement, a subsequent savepoint and exactly one final control on the original descriptor, with no extra traffic. Both schedules execute another statement after restoration.
+
+[Compiler refusals](../../tests/refusals/ownership.blood) include returning the borrow, reading the private slot, replacing the parent and moving the borrow into a worker. [Fault tests](../../mssql/fault/scope_outcomes_tests.blood) exercise primary and rollback diagnostics separately. A [source mutation](../../tools/proofs/auth_mutants.blood) checks that reporting a busy owner as Closed fails the replay.
+
+Run the scope tests with Blood 0.0.28 and a private compiler database. The [solver runner](../../verification/smt/README.md) checks the ordered proof transcript.
+
+```text
+blood test mssql/fault/tx_reentry_tests.blood --engine native --guard --frozen --db "$SESSION_DB"
+z3 -smt2 -t:3000 -T:30 verification/smt/session.smt2
+```

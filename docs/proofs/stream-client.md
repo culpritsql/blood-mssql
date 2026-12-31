@@ -1,0 +1,32 @@
+# Streaming a SQL Server response
+
+## Contract and owner
+
+For a query that must survive a function return, [`Conn.query_stream`](owned-stream.md) transfers the connection into an owned reader. Both interfaces use the same request preparation, cursor, validation and recovery code.
+
+A call to `Conn.stream` takes an exclusive borrow from bind through finalization. A scoped transaction takes the same borrow out of its private slot. A callback sees one owned metadata, row or end-of-set event at a time and may retain it. It cannot issue another statement on the borrowed connection. No I/O or callbacks run while a transaction-slot lock is held. Metadata, rows and end markers are provisional. Only a successful terminal return confirms the entire exchange.
+
+The caller selects a trusted batch or a parameterized RPC explicitly. Both share permission checks, preparation, packetization and send ownership with buffered queries. The return value has counts, return status and diagnostics. Streamed rows do not accumulate in it.
+
+The decoder waits for consumer demand before decoding another event or reading another packet. Each read checks the monotonic deadline. A callback runs on the calling task and must return cooperatively. Time spent in it counts toward the request budget. `Continue` requests another event. `Drain` calls [discard_events](../../tds/response/stream/reply.blood) once. The decoder stops emitting metadata, rows and end markers. It validates every remaining token, including late server errors, without allocating a row vector for each discarded row. The same deadline remains in effect as the cursor drains queued bytes and reads further packets. There is no separate per-row callback or clock sample during that drain. `Cancel` requests interruption. A user error propagates unchanged and retires the unfinished connection. An active transaction cannot be reused after that exit.
+
+## Boundary and recovery
+
+The packet reader pins the negotiated size and the selected mode at the first unread byte, including an incomplete header. Reads may change modes only between messages. A complete packet is removed exactly once. Buffered reads enforce the message cap before waiting for a declared packet body. Packet-at-a-time reads must use a separate bounded consumer. The SQL driver uses `tds.ReplyStream` with its independent message, token, row, cell and queue limits.
+
+Once a request has been flushed, an interrupted read before EOM keeps both the partial packet and the incremental decoder. Cleanup sends ATTENTION once, finishes that decoder in cancellation mode and accepts at most one racing ordinary completion before an acknowledgement. Once EOM is in hand, cleanup can finish the terminal grammar locally without sending ATTENTION. No callback runs during cleanup. Recovery has its own bounded budget and requires a clean channel boundary. Timeouts, malformed input, missing acknowledgement, fatal server errors and extra buffered bytes during recovery retire the session. A transaction whose statement was interrupted can only roll back.
+
+## A visitor that holds the connection
+
+[Four live schedules](../../tests/live/stream_scheduling_tests.blood) exercise the point at which the callback gives control back to the reader. A sibling can cancel the surrounding task while the callback is active. The callback can also take longer than the request deadline. The local test host cannot interrupt arbitrary application code. The driver must check cancellation and time again before delivering another event or beginning a drain.
+
+The [independent observer](../../tests/sql/observer.sql) identifies an executing WAITFOR by its full request identity for L60 and L61. A second connection waits for that evidence before the visitor resumes. In L62 the short INSERT OUTPUT has reached the final packet. The client must withhold subsequent events, drain the buffered completion and preserve the committed effect. An application exception in L63 instead abandons the exchange, so there is no opportunity to reuse its transaction. The original error carries the server-returned key and [independent readback](../../tests/sql/readback.sql) rejects a surviving write.
+
+These are four concrete schedules. The proof still needs every relative order of deadline, cancellation, callback completion, packet arrival and release failure.
+
+## Evidence required
+
+- Compare packet and buffered output under all splits, coalescing, partial headers and alternating modes at boundaries. Check rejected mode changes leave the original reader usable.
+- Deliver a row while the peer is withholding the next packet. Check callback stop, cancellation, failure, fragmented acknowledgement, racing DONE and a server error after visible rows. Count releases on both peers.
+- Exercise both query forms, many result sets, a reply exceeding the buffered message limit, late errors, scoped transactions and same-session reuse against SQL Server.
+- Check compiled size and mode guards with symbolic inputs. Check the recovery state machine over abstract schedules and match concrete traces against it. These obligations remain open wherever only examples have run.

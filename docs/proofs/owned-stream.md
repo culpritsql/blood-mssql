@@ -1,0 +1,215 @@
+# Owned query streams
+
+## Contract
+
+A function can construct a query with local text and parameters, then return a live reader. The caller can stop reading and still recover or close the connection without leaving an outstanding transaction.
+
+The callback API remains the interface to a scoped transaction, a
+prepared statement, raw data or procedure outputs. The pull API covers
+the two forms of `StreamQuery` already supported by `Conn.stream`. Its
+result owns the entire connection. It borrows no argument and starts no
+producer task.
+
+| Operation | Consumes | Produces |
+| --- | --- | --- |
+| `Conn.query_stream` | One connection | Either an open `QueryStream` or the connection and the bind or send error |
+| `QueryStream.next` | An exclusive borrow | One owned `tds.ReplyEvent`, or `None` when delivery stops |
+| `QueryStream.finish` | One stream | The connection and the result of draining and validating every remaining token |
+| `QueryStream.cancel` | One stream | The connection and the cancellation outcome, including any cleanup failure |
+| `QueryStream.close_checked` | One stream | A shutdown error if present. No connection is returned. |
+
+The start result inherits the obligation to consume its linear payload.
+An open stream owns exactly one exchange. A call to `next` never takes
+the owner away. It yields at most one event. Receiving `None` means that
+no more events will be delivered. Call `finish` to distinguish success
+from a transport, decoding or server error. The type checker requires
+each branch to finish, cancel or close the stream. Keeping an event
+does not extend the borrow. It stays valid after the next step and after
+connection closure.
+
+## Ownership and dependencies
+
+The client owns request encoding, the socket, deadlines, session state and
+result publication. The TDS layer owns the incremental grammar and
+returns owned metadata, rows and set boundaries. Neither the TDS package
+nor the SQL adapter imports a task scheduler for this feature.
+
+1. Prepare using the current connection settings and one absolute request
+   deadline. Validate arguments and create the decoder before taking the
+   channel. On any failure return the connection and the original error,
+   including its submission outcome. Release the request bytes on every
+   path. After a successful flush keep only the response contract.
+2. While streaming, the connection slot is empty. The exchange owns its
+   channel, packet reader and incremental cursor. The only paths back to
+   the connection are controlled completion, checked interruption or
+   retirement. There is no shared session lock, pool checkout or queue of
+   rows. The caller chooses when to request the next event.
+3. Pull one event with the existing stream cursor. Consume buffered events
+   before another read. Charge row, cell, partial-token and byte budgets
+   on both delivery and discard. Keep the original deadline between
+   calls. Time spent holding an event therefore counts against the
+   request. A suspended stream cannot notice cancellation until the
+   owner resumes or consumes it.
+   When a read fails, remember its first failure and stop delivering.
+   After a read failure or exhaustion, repeated calls yield `None` without
+   polling, reading or changing the deadline.
+4. Share terminal validation, session updates and transport release with
+   callback delivery. Discarding unread events still requires a valid EOM,
+   final DONE, transaction state and clean channel boundary. On failure
+   preserve the first error and any independently observed cleanup error.
+   Both `cancel` and `finish` handle a remembered read failure before
+   considering a new cancellation or checking for a successful reply.
+5. On cancellation after a complete packet sequence, validate the ordinary
+   response without sending a second request. Before EOM use the existing
+   bounded ATTENTION procedure, including the racing reply and split
+   token paths. A missing or malformed acknowledgement retires the
+   connection. Never issue an automatic retry.
+6. Explicit abandonment consumes the entire owner and closes the
+   unsynchronized channel without sending another request. A successful
+   close says nothing about whether SQL Server ran the statement.
+
+## Review and verification plan
+
+A borrowed result would tie the stream to the query builder's stack.
+A producer channel can read far past a caller that has already stopped.
+An early design moved the exchange with each event. On Blood 0.0.27,
+destructuring a multi-field enum in that design could copy the channel's
+buffers on every read. With a single 2,048-row packet the initial design
+allocated 63,912,508 bytes cumulatively. Keeping the reader in place
+brought that to 194,593 bytes. The callback path allocated the same
+amount. Qualify narrow and wide rows on both paths in the same process.
+
+A suspended exchange has no child task. Recovery starts on the consuming
+call, which may be later than the failed read. A caller that wants the
+connection back promptly must call `finish` or `cancel` promptly. Explicit
+abandonment via `close_checked` forgoes the query outcome, including a
+pending error, and returns only the shutdown status.
+
+* Compile a consumer that returns the stream after local SQL and values
+  have been destroyed. Require separate compiler refusals for dropping a
+  stream after a read, using a moved connection and reading after a
+  terminal operation. Cover private state and reuse after completion.
+* Refine a finite transition model with both delivery directions, early
+  completion and failing recovery. Model the owner count, request
+  submission, at-most-once ATTENTION and the condition for returning a
+  reusable connection. Give each property a reachable guard and a
+  counterexample to a deliberately wrong decision. Inspect the compiled
+  handoffs separately.
+* Use paired TLS transcripts for bind rejection, failure during submission,
+  fragmented packets, metadata and row retention, empty and multiple
+  results, malformed tails, ordinary server errors, early finish, cancel
+  on either side of EOM, ignored ATTENTION, shutdown failure and task
+  cancellation. Observe an empty socket and poller inventory after close.
+  A mutation must fail on the intended ownership or protocol assertion.
+* Exercise both query forms on the live encrypted SQL Server connection.
+  Read past multiple result sets, drain an early stop, observe a late
+  error and reuse the same SPID after a complete handoff. Cancel a request
+  withheld by the server, check its effects independently and account for
+  every live session at teardown. Compare retained bytes, terminal counts
+  and status with the callback API.
+* Record what is proved and which compiler paths, input lengths and
+  schedules remain open. No finite replay proves all failure timings.
+
+## Evidence and limits
+
+* The [pull model](../../verification/smt/pull.smt2) checks the finite
+  ownership and delivery decisions. Each property has a satisfiable
+  guard, a proof by contradiction and a reachable incorrect decision.
+  These obligations assume a single owner, event suppression during drain
+  and the stated host outcomes. A terminal reply, accepted session changes,
+  a known statement outcome and a reusable channel are distinct. A confirmed
+  automatic rollback on finish can retire a channel and still report a
+  completed failure. A clean peer close can also follow a successful query.
+* The [compiled reader](../../verification/llvm/mssql.QueryStream.next.saw)
+  checks both stopped states with no other input data initialized. The
+  [control graph](../../verification/continuation/mssql.QueryStream.next.cfg)
+  binds the call to the existing cursor. Its three regions prove the
+  call decision, event transfer, end and error transitions. Extra goals
+  follow the actual row, metadata and diagnostic pointers. The returned
+  buffers have independent, unreadable contents. This checks which
+  pointer crosses the boundary. The proof assumes a returned cursor
+  operation, separate input and output slots and the pinned ABI.
+* The public `cancel` entry forwards its result slot, stream and host
+  unchanged. The [interruption proof](../../verification/continuation/mssql.interrupt_query.cfg)
+  verifies the [move](../../verification/continuation/mssql.interrupt_query.unpack.saw)
+  of all 2,392 owner bytes into five disjoint slots and the clearing of
+  local staging storage. Its [decision](../../verification/continuation/mssql.interrupt_query.choose.saw)
+  reads no error payload in Reading or End. Failed preserves the original
+  error. After cleanup the [return](../../verification/continuation/mssql.interrupt_query.publish.saw)
+  pairs the connection from release with the error from the stop handler.
+  Each step has a separate pointer check for a heap diagnostic. This
+  proof assumes the calls return. It does not execute the request
+  destructor, TLS stack or runtime cancellation machinery.
+* The [shield model](../../verification/smt/shield.smt2) quantifies the
+  control word before and after the effect. Entry increments the low
+  32 bits with saturation. Exit restores the saved depth and preserves
+  the current high bits, including nested cleanup. The
+  [wrapper checks](../../tools/llvm/continuation_shield.blood) independently
+  check the exact field offsets, operands and ordering in this caller.
+  The runtime's interpretation of that control word remains an assumption.
+* [Exchange contracts](symbolic-exchanges.md) cover rejection of an
+  invalid terminal reply and transport of the original failure outside
+  recovery. They leave the full recovery path and general heap lifetimes
+  open. In particular, proving the cursor can return an event does not
+  establish that an arbitrary network schedule eventually produces one.
+* [Scripted exchanges](../../mssql/fault/query_stream_tests.blood)
+  check row and metadata lifetime, late errors, multi-set publication
+  and failed starts. [Interruption tests](../../mssql/fault/query_interrupt_tests.blood)
+  check sticky failure, pauses, double timeout, cancel races, retirement
+  and checked shutdown. The [allocation comparison](../../mssql/fault/query_storage_tests.blood)
+  checks the same payloads through both delivery APIs. The
+  [retention tests](../../mssql/fault/query_heap_tests.blood) read
+  heap-backed metadata and values after ATTENTION, reuse and close,
+  plus a long diagnostic after failures in recovery and shutdown.
+  [Terminal tests](../../mssql/fault/query_terminal_tests.blood)
+  check the final DONE, rollback descriptor, TLS close and late cleanup
+  on both finish and cancellation. The tests inspect the order and
+  number of releases while cancellation remains pending.
+* [SQL Server tests](../../tests/live/owned_stream_tests.blood) exercise
+  encrypted batch and parameter traffic, retained events, early drain,
+  a late error and cancellation of a suspended command. A separate
+  observer checks the cancellation and the absence of the delayed write.
+  These tests cover the selected server version and transcripts. They
+  cannot establish behavior for every legal TDS byte stream.
+
+## Refinement through an encrypted peer
+
+A linear stream cannot be copied to explore another branch. Capture one
+ordinary observation per edge, release every live resource, then let
+[`verify`](../../mssql/fault/query_probe_tests.blood) explore the finite
+graph using those observations. Build each edge from a fresh TLS pair by replaying the prefix from the opening send.
+Share only immutable trust and identity configuration. A probe snapshot
+contains only a control position. A missing or duplicate sample fails.
+
+The [state machine](../../mssql/fault/query_model_tests.blood),
+[replay](../../mssql/fault/query_replay_tests.blood) and
+[expected results](../../mssql/fault/query_oracle_tests.blood)
+use three independent single-packet fixtures. One contains metadata,
+one INT row and DONE_COUNT. One has the same provisional events and a
+duplicate-key error after DONE_MORE. One ends in an unsupported token
+after the row. At each reachable position exercise `next`, `finish`,
+`cancel` and `close_checked`. The two complete messages have five
+positions each. The malformed message has four, including sticky failure.
+This gives 56 measured edges. Exhaustion and failure permit repeated
+`next` calls. An owner returned or closed has no further stream calls.
+
+Compare every provisional value and full final result. For failures
+compare cause, stage, outcome, cleanup and server diagnostic. A cancel
+before the first read sends ATTENTION and can race the ordinary reply.
+Once the packet is buffered it must be validated without another send.
+A read failure precedes a later cancel. Independently parse the bytes
+on the peer, test the next operation on every returned connection and
+count socket and poller ownership at each boundary. An already retired
+connection must reject work locally.
+
+Assume fair choice of an enabled finish, cancel or close. Under that
+assumption every open state must eventually release the stream. Check
+that retaining the owner on every exit invalidates the liveness claim.
+Substitute an early count, suppress a diagnostic and restore a damaged
+connection to check the output and state oracles independently.
+
+This graph starts after a successful send. It covers the chosen reply
+shapes, including every public action at each defined position. The
+measured self-loops rely on the compiled stopped-state proof for repeated
+reads. Arbitrary network timing, memory allocation failure and unbounded
+payloads remain outside this finite comparison.

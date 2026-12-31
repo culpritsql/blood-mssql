@@ -1,0 +1,84 @@
+# Bulk copy driver and ownership
+
+[Wire values](bulk-format.md) · [MS-TDS 2.2.5.3](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/e17e54ae-0fac-48b7-b8a8-c267be297923) · [MS-TDS 2.2.6.1 and 4.12](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/)
+
+The [compiled column selection](../../verification/llvm/mssql.use_column.saw) checks every 16-bit flag word independently of the catalog's generated and identity flags and the caller's identity option. Any generated or computed signal wins. Either identity signal requires the opt-in. A control that reverses the computed bit yields a counterexample. Catalog lookup, projection order, and ownership of the resulting column list are separate obligations.
+
+## Public contract
+
+`BulkTarget` carries unquoted database, schema, table and optional column names as separate identifiers. The empty projection selects writable columns in table order. An explicit projection defines the application order exactly. A missing, duplicate or non-writable requested column is a binding error. Computed, rowversion, generated and hidden fields are excluded. Supplying an identity requires `keep_identity`. There is no raw SQL or raw options escape hatch. The connection must have permission to read the selected schema and bulk-insert into the target.
+
+`Conn.bulk_copy` and `Tx.bulk_copy` request one row at a time from a callback, passing the selected columns by immutable borrow. Some supplies an owned row. None ends the message, including an empty load. `bulk_insert` is the convenience entry point for an owned vector of rows. It takes ownership, reverses once and pops rows in their original order without copying the values. A result distinguishes the number of submitted rows from server-reported counts and messages. A SQL trigger, IGNORE_DUP_KEY or NOCOUNT may affect those counts. The caller can own a transaction around the entire operation for atomic publication. In autocommit mode a lost result must never cause an automatic retry.
+
+## Catalog collation tokens
+
+A collation appears unquoted after `COLLATE`. The [catalog reader](../../mssql/bulk/catalog.blood) distinguishes SQL NULL of the expected type, a text name, and a wrong shape. The [compiled shape contract](../../verification/llvm/mssql.catalog_collation.saw) checks all nontext value tags, all typed nulls, invalid initial bytes and excessive lengths. The rejected text cases supply only the first byte. They require no access to the rest of the name. The successful clone is outside this contract.
+
+The [token contract](../../verification/llvm/mssql.valid_collation_name.saw) covers actual calls through four bytes and every overlong external name. The [entry proof](../../verification/loops/mssql.valid_collation_name.entry.saw) checks the first letter and the 1–128 byte limit for both string layouts. The [step](../../verification/loops/mssql.valid_collation_name.step.saw) checks every suffix byte at every remaining index. The [compiled wrapper](../../verification/loops/mssql.valid_collation_name.cfg) starts at one, returns false on code zero, uses the next cursor only on code one and returns true on code two. The remaining length decreases by exactly one on the only backedge. Together these steps give a manual induction over the checked byte rules.
+
+[Catalog tests](../../mssql/bulk/collation_tests.blood) exercise all ASCII bytes at the start and after a letter, typed absence, the maximum length and the first excessive length. These are lexical constraints. Availability of a collation on a particular server remains a server decision.
+
+## Wire contract and review
+
+1. Validate identifiers by UTF-16 length. Quote each component with brackets and double every closing bracket. Reject NUL, empty names, excess components and inconsistent temporary table qualification before sending. Bound projection and hint widths before allocating. Validate every direction and option by construction.
+2. Select the zero-row projection and read the matching catalog on the same connection. Bind the object name as data for OBJECT_ID. Handle local temporary tables in tempdb. Match every returned name uniquely, retaining the physical tag, size, flags, collation, precision and scale. Never splice a server-supplied collation into SQL without validating its token. Build and validate the COLMETADATA header before issuing INSERT BULK.
+3. Issue a SQL batch with the active transaction descriptor. Only the matching success authorizes bulk data. A successful setup does not release the session to application code. The exclusive owner remains held even between the two messages. Any ambiguity after setup retires the channel.
+4. Send packet type 0x07 with no ALL_HEADERS, one COLMETADATA, zero or more ROWs and one DONE. Validate the entire next row before accepting any of its bytes. Bound the total stream, each value, row, count and packet. Keep the final full packet until another byte arrives. Only the final packet has EOM. Packet numbers wrap modulo 256. Time includes catalog lookup, setup, callback and network backpressure. A producer must cooperate with its deadline.
+5. The common response decoder owns terminal validation, session changes, server diagnostics and post-flush cancellation. Never send ATTENTION into a partially written message. On a producer error propagate that error, wipe staging buffers and retire the incomplete channel. A caller-owned transaction cannot subsequently commit on that handle. A confirmed terminal failure on a synchronized connection follows ordinary rollback-only rules.
+
+## Verification obligations
+
+The [bulk identifier contract](../../verification/llvm/mssql.check_identifier.saw) checks both limits used by the catalog, 116 and 128 UTF-16 units. It rejects external strings longer than three bytes per permitted unit before reading the backing allocation. In either storage form it checks blank names and embedded NULs for every ASCII string through four bytes, and accepts any one valid multibyte scalar. Longer mixed names and the full UTF-16 count still need an inductive proof.
+
+The packetizer must agree byte for byte with standard framing under every token partition, including zero and exact-packet remainders. Test wraparound, budget limits, producer failure and short writes. Check projection ordering, identity, all options, arbitrary closing brackets, malformed catalog rows and duplicate or unexpected names. Exercise both success and errors with an encrypted peer, verify the descriptor on the first two messages and its absence on the third, and account for every handle. Exercise multi-packet copy, committed and rolled-back rows, empty input, key failure, default and null handling, order hints, Unicode, nondefault VARCHAR collations, large values and incomplete-message retirement against SQL Server. Use an independent SQL session to validate the durable result. Maintain separate evidence for arithmetic, state-machine proofs and direct observations.
+
+## Packet ownership and live rejection checks
+
+The packetizer reserves one allocation per transfer. A full nonfinal packet is a read-only borrow. While it is live, Blood must reject the next append and any attempt to consume the encoder. On the next call after that borrow ends, `advance` truncates to the header and increments the packet number once. A partially filled buffer and an exact final fit retain their number. `finish` transfers the allocation to a linear last packet. The sender must release that packet after the write on every outcome. An aborted writer discards the encoder. Both paths wipe the entire allocation. Reuse must never expose an old payload beyond the initialized length.
+
+Test three distinct server decisions. A failed CHECK in autocommit must leave no earlier row of the message visible. A duplicate key in an explicit transaction must preclude commit of both earlier writes and the partially accepted load. On success with an AFTER INSERT trigger, compare the number submitted with each count actually reported, then check durable data and the trigger side effect independently. Keep the error number and outcome in the public result. A connection is eligible for reuse only after a synchronized nonfatal response and confirmed transaction cleanup.
+
+## Admission and release in the compiled client
+
+The [projection contract](../../verification/llvm/tds.BulkLayout.new.saw) supplies no readable column data. It checks the empty projection and every count above 4,096 that fits a 64-bit signed allocation of 56-byte columns. The [row contract](../../verification/llvm/tds.BulkLayout.row.saw) exposes only the layout's field count and no readable values. Every mismatched width fails with a value error. The layout has between one and 4,096 fields. The driver applies its own 1,024-column limit. The driver also uses a [reusable row encoder](bulk-format.md#row-storage-and-lifetime).
+
+The [wrong-width contract](../../verification/llvm/tds.BulkEncoder.row.saw)
+and [clear contract](../../verification/llvm/tds.BulkEncoder.clear.saw)
+start with zero initialized bytes. They allow every plan count through
+the projection width and both fresh and retained allocations. They check
+that no plans survive and the byte capacity and contents are unchanged.
+The [planner](../../verification/llvm/tds.plan_bulk_row.saw) rejects a
+NULL in the first required field without reading later fields or values.
+
+The [emitter](../../verification/llvm/tds.push_bulk_row.saw) receives
+one binary column and a plan. The six successful domains cross short
+and MAX storage with NULL, empty and nonempty values, up to 16,777,199
+payload bytes in the MAX case. It checks the complete ROW, any PLP
+markers and terminator, the published length and every untouched byte.
+An inconsistent plan for an empty MAX column must fail after emitting
+the true length. [Rollback tests](../../tds/requests/bulk_encoder_tests.blood)
+exercise the public wrapper on partial output and final-column failure.
+
+The [capacity calculation](../../verification/composition/tds.reserve_bulk_row.capacity.saw)
+checks every 64-bit request against an empty or retained allocation.
+The [growth path](../../verification/composition/tds.reserve_bulk_row.cfg)
+must release old storage before requesting the new size. The
+[release contract](../../verification/composition/tds.BulkEncoder.release.transfer.saw)
+checks the exact buffer transfer into cleanup. The checker inspects the
+[compiled caller](../../verification/composition/tds.BulkEncoder.release.cfg)
+for the conditional plan deallocation, byte wipe and destructor calls.
+SAW 1.6 cannot execute the inline assembly barrier in the volatile wipe.
+The checks leave physical erasure, allocator behavior, general multi-column
+composition and arbitrary producer behavior open. The
+[fault tests](../../mssql/fault/bulk_encoder_tests.blood) exercise budget
+rejection, transport failure and a row spanning two packets.
+
+The [packet constructor](../../tds/framing/bulk.blood) has three checks.
+
+1. The [direct contract](../../verification/llvm/tds.BulkPackets.new.saw) covers every invalid 16-bit packet size. Neither the allocator nor the header writer is available to this execution.
+2. The [admission region](../../verification/composition/tds.BulkPackets.new.admit.saw) checks all 65,536 sizes. It returns code 1 and requests exactly the supplied size for 512 through 32,767. Every other size returns code 2 with a value error. The [reviewed caller](../../verification/composition/tds.BulkPackets.new.cfg) tests the return code before using the requested size. LLVM may reload the temporary on the error edge, where the value has no consumer. The compiler's zero-length allocation bypass disappears after propagating the region's result range.
+3. Given a fresh successful reservation, the [completion region](../../verification/composition/tds.BulkPackets.new.finish.saw) publishes the returned pointer, extent and capacity. The visible length is eight, the packet number is one and no packet is outstanding. The first check starts with uninitialized memory and requires the exact nonfinal bulk header. The second checks an arbitrary byte after the header against its prior contents. Neither check allows access to any capacity beyond the requested extent.
+
+The [release](../../verification/composition/tds.BulkPacket.release.cfg) and [discard](../../verification/composition/tds.BulkPackets.discard.cfg) callers use the [same transfer contract](../../verification/llvm/framing.saw). It checks every valid backing length, visible length and allocator capacity on this target. It requires the complete descriptor in the cleanup slot and clears the moved descriptor in the local staging area. Arbitrary packetizer state, including the issued flag, cannot alter the transfer. No payload byte is available to the proof.
+
+The [control checker](../../tools/llvm/composition_cleanup.blood) verifies the slot passed to the wipe, the subsequent destructor call and the final return. It also checks the exact 32-byte descriptor copy and lifetime for the inlined release on discard. [ABI checks](../../tools/llvm/composition_runtime.blood) pin both callees. The runtime still owns allocation, physical erasure and deallocation. These proofs establish the handoff under successful allocation and normal runtime returns. They do not prove resource availability, physical zeroization or that every higher-level error and cancellation reaches one of these callers.

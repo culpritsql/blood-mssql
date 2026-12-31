@@ -1,0 +1,109 @@
+# Selecting and scheduling compiled proofs
+
+The full command still checks all registered contracts. A focused command
+selects one or more qualified subjects for a development iteration. Both start
+with the same inventory, pinned toolchain, reviewed functions and compiled
+workspace. Both reject unknown subjects, undeclared dependencies, duplicate
+registrations, invalid selectors, stale wrappers and unrelated failures.
+Each selected property and negative control runs from scratch.
+
+## Selection
+
+A subject identifies a production function. An observer name resolves to
+its declared production subject. Repeat `--subject` to check related changes
+in one build. Resolve every name, then start with the distinct production
+subjects in the request. Follow
+the registered calls, required continuation contracts, prior handoffs and
+prior release transfers. Include the contracts and regions for every
+reached subject. Follow each subject once, even when two callers depend on
+it. This closure concerns **registered proof obligations**. A function
+may still have unmodeled dependencies or callers outside the selection.
+
+A repeated argument with the same spelling is an error. A caller and its
+observer may both be selected. They contribute the same obligations once,
+in registry order, regardless of command-line order.
+
+A focused result records its selection and the actual contracts and
+regions exercised. Only full runs write the workspace proof status and
+the `complete` success marker. A focused run writes `focused-complete`
+after rechecking the source tree and closing the private workspace. That
+marker cannot qualify the entire checkout.
+
+## Execution
+
+1. Validate the complete registries, typecheck shared declarations and
+   emit and link the selected workspace once. Each solver gets only the
+   transitive dependencies of its script, in declaration order.
+2. Build the [proof plan](../../tools/llvm/proof_plan.blood). Reject
+   missing, duplicate, self-referential or forward prerequisites. Several
+   groups may share one extracted LLVM module. Their positive goal counts
+   must sum to the original contract count. The first group checks the
+   altered expectation. A separately scoped control tests progress in
+   each repeated region.
+3. The [queue](../../tools/llvm/proof_queue.blood) dispatches ready loop
+   inspections first. Within each tier the longest remaining chain of
+   obligations has priority. Each `inspect.` job extracts a module once,
+   binds emitted names and checks its reviewed control flow. This can
+   catch compiler changes early. It supplies no proof evidence. The
+   matching `outline.` job rechecks the wrapper against proved callees.
+   A preparation must finish before any group can read its module. An
+   outlined caller waits for every group and observation of every
+   prerequisite, including prior loops, releases and handoffs. Unrelated
+   proofs can still be running.
+4. Only state transitions hold the queue lock. One worker owns a proof's
+   files and all its solver calls. The worker checks each symbol, reviewed
+   wrapper, declared boundary, exact goal count and counterexample. A
+   successful job releases only its own dependents. Cancellation or
+   failure stops new work and withholds success.
+5. Join workers, check every job identity and completion, then publish
+   reports in registry order. The `proof-jobs.tsv` report measures
+   elapsed nanoseconds from the start of the worker pool. It includes
+   extraction and solver startup. Overlapping durations cannot be added
+   to obtain wall time. Time the entire `symbolic` command separately
+   through source revalidation, cleanup and completion reporting.
+
+Some individual proof groups use a symbolic selector for several wire layouts. Each such group must also prove a separate law over the selectors it actually used. This law checks the stated coverage, exclusivity and mapping of the layouts. The runner requires the exact profile identifier and a valid verdict in the transcript. `proof-jobs.tsv` names the law for each job or records `-` when none was requested. `symbolic.tsv` counts them separately from LLVM goals and negative controls. A lower number of direct goals is acceptable only if the new quantified domain still covers the previous cases.
+
+## Timing target
+
+Aim for ten minutes on the 14-core Apple silicon development host for
+the entire uncached compiled suite. Include every negative control and
+hold the source, compiler, solver versions and proof inventory fixed for
+comparisons. Record the command, worker count and machine load. The
+offline `verify` command has its own [measurements](../offline-performance.md).
+
+### Development measurements
+
+These complete uncached `blood run --frozen -- symbolic` runs on the same
+14-core Mac include every registered positive and negative check. They
+are historical measurements on different source trees. Host load varied.
+The earlier timing uses the internal clock, which ends before publication.
+The external clock includes startup and publication.
+
+| Source tree | Workers | Direct contracts | All positive goals | Counterexamples | Internal | External |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `89220f1` | 4 | 440 | 2,472 | 726 | 95m56.64s | Unmeasured |
+| `20f23b6` (revision `5263917`) | 10 | 507 | 2,767 | 818 | 20m53.56s | 20m54.80s |
+
+The first run started 1,403 SAW processes. The second started 834.
+Running a changed expectation in an isolated scope inside the same
+process as its positive proof reduced setup work. Partitioning some
+large obligations, changing solver choices and scheduling independent
+work also affected the total. The timings cannot isolate the speedup
+from any one change.
+
+The newer run proved 2,310 direct goals, 351 loop goals, 29 continuation
+goals and 77 composition goals. A direct contract can target an observer
+of an existing subject. Of 716 reviewed subjects, 480 had direct
+contracts, leaving 236 without one. A passing inventory and full
+protocol coverage are separate claims.
+
+## Acceptance
+
+Check the closure on real loop, release, observation and continuation
+registrations. Reject missing or reordered dependencies, duplicate names,
+empty filters and invented subjects. Compare the union and order of all
+reported regions with the registry. Run independent and dependent groups
+against real LLVM and SAW. Inspect the positive goal counts and the
+counterexamples. Exercise interruption, incomplete results and cleanup
+failures. Measure the complete run separately from focused checks.

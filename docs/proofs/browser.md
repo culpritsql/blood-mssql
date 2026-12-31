@@ -1,0 +1,55 @@
+# Named instance resolution
+
+The driver implements the single-instance unicast exchange in Microsoft's [SQL Server Resolution Protocol, MC-SQLR revision 20.0](https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-sqlr/1ea6e25f-bff9-4364-ba21-5dc449a601b7). [SQL Browser](https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/sql-server-browser-service-database-engine-and-ssas) can supply the TCP port of a configured named instance. An explicit port avoids the UDP dependency and keeps the instance name inside the verified TLS session.
+
+| Input | Connection behavior |
+| --- | --- |
+| Host alone | TCP 1433 |
+| Host and positive port | Use the supplied port, including 1433 |
+| Named instance and positive port | Use the supplied port and include the instance in PRELOGIN |
+| Named instance without a port in a [connection string](connection-strings.md) | Resolve its TCP port with SQL Browser before TLS |
+| [Typed Config](../../mssql/config.blood) with `port: mssql.DISCOVER_INSTANCE_PORT` | Require a valid named instance and use SQL Browser |
+| Explicit zero in text or discovery with [MultiSubnetFailover](parallel-dial.md) | Reject during configuration |
+
+Typed configuration retains its existing default of 1433. The named constant reserves zero for explicit programmatic discovery. [Microsoft JDBC](https://learn.microsoft.com/en-us/sql/connect/jdbc/building-the-connection-url) likewise prioritizes a supplied port. This driver also keeps the instance name for PRELOGIN on the direct path.
+
+## Address selection and trust
+
+The [resolver](../../mssql/browser/resolve.blood) uses one DNS result for the configured host, or the supplied IP literal. It removes duplicate socket addresses and preserves order. All candidates must pass address validation before the first datagram. IPv4 accepts first octets 1 through 223. IPv6 excludes the unspecified address and multicast, and applies the IPv4 rule to mapped destinations. Native datagram sockets retain their default disabled broadcast setting. Filtering subnet-directed broadcasts also depends on the network service and operating system, because an address alone carries no subnet mask.
+
+The [exchange](../../mssql/browser/exchange.blood) uses a fresh nonblocking UDP socket with an ephemeral local port and one poller per attempted address. It sends a [single-instance request](https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-sqlr/c97b04b5-d80f-4d3e-9195-83bbfe246639) to [UDP 1434](https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-sqlr/f5d99036-b1b6-4b84-90a1-933aafac5a1c). There is no enumeration, broadcast, multicast or administrator request. The datagram reveals the instance name in plaintext. It contains no credentials, TDS login or user commands.
+
+The driver ignores responses from other endpoints. A matching source address and port filter unrelated traffic but cannot authenticate a datagram. A forged matching reply could influence the TCP port. The driver uses that port only with the exact queried address. It ignores the returned server name, performs no second DNS lookup and keeps the configured TLS identity. The [opening result](../../mssql/connection/connect.blood) carries the actual TCP port to the [integrated provider](../../mssql/connection/integrated.blood). Only a verified TLS connection can proceed to PRELOGIN or authentication. A trust or login failure ends the attempt.
+
+The [response timer](https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-sqlr/eb2f6036-e02b-4df5-9c04-e7bd64ecba15) starts after a complete send and expires after one second or at the original opening deadline, whichever comes first. Poll waits are capped at 50 ms. Interruptions and foreign replies never restart the budget. Cancellation is cooperative. Blocking DNS or a delayed host call can delay its observation.
+
+Silence, an unreachable address, an unsupported address family, refusal, or a valid reply without TCP can advance to the next address. The [server selects ports by family](https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-sqlr/4eea5b65-a848-4deb-99ca-280ebd4e3dc8), so even a TCP refusal requires a fresh lookup at the next address. A malformed matching reply is terminal, following the [Native Client behavior](https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-sqlr/f2640a2d-3beb-464b-a443-f635842ebc3e). Discovery never falls back to TCP 1433. Both the poller and UDP socket must close successfully before dialing or trying another address. Errors preserve the primary cause and first cleanup failure at `.Resolve`. TCP failures report `.Dial`. Neither stage sends a user command.
+
+## Wire checks
+
+The [request and reply codec](../../mssql/browser/protocol.blood) uses [little-endian fields and case-insensitive strings](https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-sqlr/def8dec4-5c2b-4bfd-9531-655de3f74954). A request consists of byte 4, a portable instance name and a NUL. The driver limits names to 16 ASCII characters within the 32-byte protocol limit. Response keys and the matching instance compare by ASCII case folding. Ignored server names and metadata remain opaque bytes in the server's code page.
+
+A [response](https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-sqlr/2e1560c9-5097-4023-9f5e-72b9ff1ec3b1) requires byte 5 and a two-byte size equal to the exact data length, up to 1,024 data bytes. The entire datagram must contain one double-semicolon-terminated record. Ordered fields identify server, instance, clustering and version. Empty fields, control bytes and DEL fail. Version allows digits and dots in at most 16 bytes.
+
+[Transport blocks](../../mssql/browser/transports.blood) may appear in any order and at most once per protocol. TCP needs a positive decimal port through 65,535. The parser bounds [protocol parameters](https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-sqlr/e1cd15ea-429e-4004-8d6d-61a0aaea6de7) to 255 bytes and VIA information to 128 bytes. It consumes the compound Banyan VINES fields by position. Unknown protocols are refused. No non-TCP transport is used and no pipe name, device or service is looked up.
+
+## Evidence
+
+* The [envelope contract](../../verification/llvm/mssql.browser_envelope.saw) covers every representable slice length from zero through 2⁶³ − 1 and every three-byte header. It checks the response tag, length equality and size limit. Empty data can have a valid envelope and still fail record parsing.
+* The [malformed response constructor](../../verification/llvm/mssql.invalid_browser_reply.saw) returns the invalid-I/O discriminator, the static storage word, length and all 27 message bytes. The [IPv4 helper](../../verification/llvm/mssql.unicast_v4.saw) selects exactly first octets 1 through 223 over the entire 32-bit input space.
+* The [address contract](../../verification/llvm/mssql.browser_unicast.saw) covers every IPv4 and IPv6 value under both canonical type tags with arbitrary padding. Its oracle compares numeric ranges, including the IPv4-mapped prefix.
+* The [port contract](../../verification/llvm/mssql.browser_tcp_port.saw) checks all byte strings of lengths zero through five within a readable five-byte allocation. It compares exact results and invalid I/O tags against positional decimal arithmetic. This includes every shortest valid decimal spelling. Longer leading-zero fields have finite test coverage.
+* The three negative postconditions produced concrete counterexamples at the exact 1,024-byte data limit, mapped IPv4 multicast `::ffff:224.0.0.1` and port 65,535. The [LLVM proof boundary](../../verification/llvm/README.md) applies to each. These contracts do not establish the entire parser, network state machine or runtime.
+* [Port tests](../../mssql/browser/port_tests.blood) exercise all 65,535 valid ports and all 1,280 single-byte substitutions in `65535`. [Protocol tests](../../mssql/browser/protocol_tests.blood) exercise every truncation of one valid record, rotated protocol orders, duplicate blocks, field bounds and mixed case.
+* [Simulated datagrams](../../mssql/fault/browser_tests.blood), [deadlines](../../mssql/fault/browser_budget_tests.blood) and [ownership faults](../../mssql/fault/browser_cleanup_tests.blood) exercise both address families, false sources, unavailable endpoints, interrupted and blocked I/O, cancellation and simultaneous release failures. The [encrypted peer](../../mssql/fault/browser_open_tests.blood) checks discovery and an explicit port through integrated login and the first query. Its DNS alias, advertised server name and verified identity differ. The provider checks the selected port and original deadline.
+
+Nine temporary source changes failed their targeted tests. Six failed assertions after changing the discovery default, request terminator, instance comparison, duplicate check, response deadline or socket release handling. Removing either part of the source comparison caused unexpected connection errors. Passing the unresolved port to the integrated provider caused the scripted peer to report an incomplete exchange. These manual controls are separate from the shared mutation inventory.
+
+The network evidence uses simulated host services and a local scripted peer. It does not claim interoperability with a live SQL Browser, availability group, platform credential provider or real SQL Server.
+
+Use Blood 0.0.28 with a private compiler store in `BROWSER_DB`.
+
+```text
+blood test mssql/browser mssql/configuration --engine vm --db "$BROWSER_DB" --frozen
+blood test mssql/browser mssql/configuration mssql/fault/browser*_tests.blood --engine native --guard --db "$BROWSER_DB" --frozen
+```

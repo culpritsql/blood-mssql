@@ -1,0 +1,68 @@
+# DNS candidates, ownership and routing
+
+A DNS answer selects possible network destinations. The configured TLS name and trust roots remain fixed. A [Browser lookup](browser.md) can supply only a port for the queried address. After a successful TCP handoff, the [opening code](../../mssql/connection/connect.blood) never resumes address selection. A verified [routing response](../../mssql/connection/login.blood) ends the current login with a destination for the caller to consider. Following it requires a new decision about identity, credentials and trust.
+
+## Induction over candidate identities
+
+[endpoint.smt2](../../verification/smt/endpoint.smt2) follows an arbitrary original target through [parallel selection](../../mssql/transport/parallel.blood), even when its DNS row, launch position, poll token and cleanup position differ. The [parallel model](../../verification/smt/parallel.smt2) separately checks mask arithmetic, removal, aggregate release counts and the diagnostic slots. The [compiled claim](../../verification/llvm/mssql.claim_attempt.saw) decides whether a readiness event consumes a pending bit.
+
+Z3 checks 13 satisfiable domains, 13 unsatisfiable counterexample queries and 13 satisfiable counterexamples to altered rules. Every free input may take any value satisfying that group's preconditions. Induction uses the properties for every index and every canonical address, including indices other than the one being changed. A concrete descriptor number can be reused after release. Each successful acquisition still has its own identity in the model.
+
+| Group | Property for the original rule | Altered rule |
+| --- | --- | --- |
+| `membership` | Each retained address has exactly one position, recoverable from a one-based inverse map. Zero means absent. | Skip the most recent entry during duplicate detection |
+| `order` | An append keeps all earlier positions and the increasing order of their first source rows | Replace a first occurrence with its duplicate's ordinal |
+| `capacity` | Parallel launch accepts duplicates even at 64 distinct targets. Discovery requires unicast on every row. | Charge repeated DNS rows against the cap |
+| `launch` | Failed starts create no owners. A synchronous success is a separate winner. An in-progress start receives the next dense slot. | Assign the launch index to the next registered socket |
+| `registration` | A failed registration stops launch with its new descriptor still held for cleanup | Transfer the owner only after registration |
+| `completion` | Each slot permits at most one completion. Checkpoint failure can spend a claim with no completion. Failed deregistration stops selection. | Leave a refused socket eligible |
+| `selection` | Removing a winner preserves every other owner's identity at its final cleanup position | Drop the tail without filling the selected position |
+| `drain` | Job zero closes the poller. Every later job consumes exactly its designated loser, even after errors. | Treat a failed close as retaining the owner |
+| `terminal` | Each acquired owner is either spent once or transferred once. Only a selected, timely winner with healthy cleanup can transfer. | Forget a winner whose final deadline check fails |
+| `binding` | Each TCP offer retains its queried address and configured identity | Trust the advertised server name |
+| `retry` | Moving to another address discards the old offer. Malformed replies and release failures stop discovery. | Carry the old TCP port through a refusal |
+| `progress` | Every completed, nonterminal discovery operation reduces the remaining number of lookup and dial opportunities | Repeat the same unavailable endpoint |
+| `diagnostics` | Preserve the first two failures in exchange, poller, socket order | Discard an earlier poll failure in favor of a later socket failure |
+
+The initial map is empty. The model adds the first occurrence of each already parsed address in resolver order. The inverse map records what membership means for the vector or set used by the implementation. Launch and cleanup use mathematical counts between zero and 64 for sockets, plus one cleanup job for the poller. A successful registration is required to make an appended socket eligible for readiness. Selection never removes a slot and then consumes another event. These invariants apply to every finite prefix, including arbitrarily many duplicate or stale events. The [retry model](transport-schedule.md) treats clock progress separately.
+
+The [discovery loop](../../mssql/browser/resolve.blood) can try another address after a recoverable lookup failure or a refused TCP connection. Its measure is twice the remaining address count minus one for a current offer. An [unrelated datagram](../../mssql/browser/exchange.blood) leaves that measure unchanged. The model assumes an authenticated TLS channel is still required after selection. The Browser source check alone cannot establish server identity.
+
+The model starts after conversion of complete DNS answers into canonical addresses. It assumes correct standard-library equality, collection operations and resource contracts. In particular, host acquisition failures leave no unreported owner, and each close consumes its argument even when reporting failure. The labels for checkpoint admission, protocol acceptance, error classification and host results summarize calls. The model does not verify the resolver, operating system, TLS implementation or all effectful control flow against LLVM.
+
+## Compiled decisions
+
+These seven [SAW targets](../../verification/llvm/README.md) add nine positive cases and seven negative controls. Each control must fail on a concrete counterexample to its altered postcondition. The proofs use the compiler's little-endian 64-bit ABI. Byte slices have their exact symbolic lengths in the range from zero to 2⁶³−1. A reader cursor may be anywhere from zero through the length. Storage for a read-only input is disjoint from the output.
+
+| Compiled function | Checked domain and observation | Negative control |
+| --- | --- | --- |
+| [portable_instance](../../verification/llvm/mssql.portable_instance.saw) | Inline lengths 0–23 and external lengths through 2⁶³−1 with a nonnegative signed capacity tag. Accept 1–16 ASCII bytes beginning with a letter, followed by letters, digits, dollar signs or internal underscores. | Allow a trailing underscore |
+| [browser_matches](../../verification/llvm/mssql.browser_matches.saw) | Every reported field and every expected name of length 0–16 in either storage form. Compare equal-length inputs modulo ASCII letter case, including the 16-byte vector path. | Also fold a punctuation pair |
+| [browser_protocol](../../verification/llvm/mssql.browser_protocol.saw) | Every byte field maps to the correct protocol tag for `np`, `tcp`, `via`, `rpc`, `spx`, `adsp` or `bv`, ignoring ASCII case. Every other name gives `Io.Invalid`. | Exchange the final letters of `tcp` |
+| [browser_reply](../../verification/llvm/mssql.browser_reply.saw) | A wrong reply code, inconsistent or empty payload, payload over 1,024 bytes or absent final delimiter yields `Io.Invalid`. No requested-instance storage is initialized. | Classify a malformed reply as retryable `NoAddress` |
+| [browser_unavailable](../../verification/llvm/mssql.browser_unavailable.saw) | All 18 error kinds, all 13 I/O tags and all 32-bit codes. Only `Timeout`, `NoAddress` or an `Io.Other` with one of four native codes permit fallback. | Retry every `Io.Other` |
+| [routing_token](../../verification/llvm/tds.routing_token.saw) | Recognize a four-byte prefix beginning with `E3` and ending in `14` hex. Preserve the cursor and input. The two length bytes may contain anything. | Match a different ENVCHANGE subtype |
+| [read_route](../../verification/llvm/tds.read_route.saw) | Before decoding the host, reject every invalid prefix described below with `Protocol` and the precise outer cursor. | Consume one byte of a complete length when the body is truncated |
+
+The [native runner](../../tools/llvm/platform.blood) supplies the host's values of `ENETUNREACH`, `EHOSTUNREACH`, `ECONNREFUSED` and `EAFNOSUPPORT` from Blood's standard library. The operating system in the LLVM target must match the runner. This checks which errors the driver treats as unavailable. The platform definitions and the mapping of system failures to those errors remain host contracts.
+
+The route reader starts immediately after the token byte. A complete prefix needs an outer length that fits the remaining input, subtype 20, and a new-value length fitting inside the outer body after its first three bytes. The new value must hold a TCP protocol byte equal to zero, a nonzero port, a nonzero UTF-16 unit count and enough space for twice that count after the five-byte header. When any condition fails, the cursor advances by zero if the length is incomplete, by two if the outer body is truncated, or by the entire outer envelope otherwise. The proof makes no claim about the suffix once those gates pass. Host decoding, old-value checks and duplicate routing tokens have [separate tests](../../tds/response/login_extensions_tests.blood). The Browser contracts likewise leave parsing of a well-framed full record to [protocol tests](browser.md).
+
+## Native checks
+
+The [DNS test](../../mssql/fault/resolution_tests.blood) places one malformed IPv4 string at each of 66 positions among 65 distinct valid answers. Serial selection, parallel selection and discovery must all fail at resolution with `NoAddress` and no handles. Across these 198 calls a malformed last answer takes precedence even over the parallel cap. Using only the first answer fails an assertion.
+
+[One native test](../../mssql/fault/routing_tests.blood) exercises three independent simulated networks. It parses a JDBC string, uses a dedicated trust anchor and drives Blood TLS, PRELOGIN and integrated authentication through `connect_integrated_with_roots`. The resolver returns six rows including a repeated IPv4 address and two equivalent spellings of IPv6 loopback. The four first occurrences produce a synchronous failure, a pending refusal, another synchronous failure and a pending success.
+
+The test observes actual simulated descriptor identities. Only the two pending launches receive tokens 0 and 1. Duplicate and out-of-range events cannot finish another socket. The refused descriptor is deregistered and closed. The selected peer receives a login for the original alias. The replies exercise a valid destination, an invalid TLS name and a valid destination when the local provider is incomplete. Only the first reports `Routed`. All three end at login with no published session, one DNS request, one provider start and release, two closed pollers and no remaining client sockets. A serial retry is trapped.
+
+In separate scratch runs, each of four production edits failed by assertion. The edits admitted duplicate IPv4 targets, skipped the local proof for a routing reply, accepted an invalid name or discarded the valid destination.
+
+Run the model and both tests from the workspace root with a private compiler database.
+
+```text
+z3 -smt2 -t:3000 -T:30 verification/smt/endpoint.smt2
+blood test mssql/fault/resolution_tests.blood mssql/fault/routing_tests.blood --engine native --guard --db "$ENDPOINT_DB" --frozen
+```
+
+These fixtures use an isolated test certificate, a simulated network and a test security provider. They cannot establish production DNS availability, physical descriptor reclamation, actual identity-provider behavior or agreement with a live SQL Server.

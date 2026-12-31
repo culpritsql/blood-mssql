@@ -1,0 +1,213 @@
+# One-shot SQL Server query notifications
+
+SQL Server registers interest in the
+result of an eligible query. It reports invalidation once. The caller
+must read the result again and request another notification to continue
+watching. Invalidation can also mean timeout, permission failure,
+unsupported query or a schema change.
+
+## Responsibilities
+
+* The application provisions a dedicated queue and service, grants
+  permissions, chooses an eligible query and SET options, and generates
+  a distinct correlation string per active request. The service must
+  only accept query notifications. Ending one conversation removes its
+  remaining messages. This API cannot serve as a general broker listener.
+  One application may dispatch several registrations on the same queue. The driver
+  never drops or drains that queue implicitly.
+* `tds` owns the request header. A borrowed notification value supplies
+  the correlation text, deployment options and an optional timeout. A
+  private plan checks those fields, header and message budgets and the
+  negotiated packet bound. Only a successful plan may write a batch or
+  sp_executesql payload. Reuse normal binding and validation.
+* `mssql` submits the request through the normal statement lifecycle.
+  Preserve the session descriptor, encoding options, deadline, error
+  classification, ATTENTION behavior and shutdown owner. Neither
+  transaction management nor unrelated statements inherit a subscription.
+  A completed query alone does not confirm registration.
+* Use any idle connection to the service database for a receive. To run
+  other SQL concurrently, dedicate a separate connection to the receiver.
+  Use a short server wait under one absolute deadline
+  for BEGIN, RECEIVE, END and COMMIT. Rollback uses its own shielded
+  cleanup allowance. Return one message or an empty result. Finite waits allow
+  cancellation without background polling, shared tasks or a hidden
+  socket. Quoting each of the queue's schema and name as one identifier
+  keeps dots and closing brackets inside that component. Bind timeout
+  as a parameter.
+* Read and settle one conversation under one owned transaction. Transfer
+  the conversation identifier, message type and body into the result
+  before ending that conversation. Commit after both operations succeed.
+  Interpret server-side query invalidations, errors and system messages
+  as deliveries. An SQL command error or invalid row is different. Roll
+  back after one such failure and surface it. Never replay a destructive
+  read. A [repeated receive rollback](https://learn.microsoft.com/en-us/sql/database-engine/service-broker/removing-poison-messages)
+  can disable a queue. Investigate deterministic failures before retrying.
+
+## Using a subscription
+
+The [live example](../../tests/live/notification_tests.blood) shows the required
+SET options, the bound variant of the query and the error paths. Given
+an eligible query, an idle connection to the service database and the
+[fixture's queue and service](../../tests/sql/setup.sql), a registration
+and one bounded receive look like this.
+
+```blood
+let registration = tds.QueryNotification {
+    user_data: "line-17-revision-8",
+    options: "service=BloodNotifications;local database=blood_lab",
+    timeout_seconds: .Some(60),
+}
+let current = c.query_with_notification(
+    "SELECT id, revision FROM dbo.notify_target WHERE id = @P1",
+    registration, .Some([.Int(1)]),
+)?
+let queue = mssql.NotificationQueue { schema: "dbo", name: "notify_inbox" }
+let delivery = c.receive_notification(queue, 1_000)?
+```
+
+Omit the third argument for a SQL batch. Supplying an argument list,
+including an empty one, selects the parameterized RPC path. The current
+results are independent of any later broker message. An empty wait can
+return `.None` with the subscription still active. The caller must handle
+both `mssql.Error` and `mssql.NotificationReadError`.
+
+| Receive result | Meaning for the application |
+| --- | --- |
+| Success | COMMIT was acknowledged. A present message now belongs to the caller. |
+| `.BeforeCommit(cause)` | No COMMIT was sent by this operation. Inspect the error, connection state and any separate rollback failure. |
+| `.CommittedLate { cause, message }` | The server confirmed COMMIT before the final cancellation or deadline check. Preserve the message. |
+| `.CommitUnconfirmed { cause, provisional }` | COMMIT may have taken effect. Reconcile this delivery with application state before deciding what to do next. |
+
+The queue should be dedicated to this consumer or managed by an
+application dispatcher. Correlation values may have meaning to other
+readers. The SQL Server lab grants the application permission to
+subscribe, send to this service and receive from the inbox and
+`dbo.QueryNotificationErrorsQueue` in its disposable database.
+Review access to the shared error queue separately in a production
+database. No administrative monitoring permission is needed by the client.
+
+## Request framing
+
+[MS-TDS §2.2.5.3](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/e17e54ae-0fac-48b7-b8a8-c267be297923)
+permits type 1 on SQLBatch and RPCRequest only. Preserve exactly one
+type 2 descriptor including outstanding count 1. Count the four-byte
+total, the 18-byte descriptor and exactly one type 1 header. Require
+all headers in the first packet, allowing eight bytes for framing.
+The caller uses the same negotiated size for encoding and framing. The SQL text or RPC
+body can continue across packets. All lengths are little-endian.
+
+[The notification header](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/e168d373-a7b7-41aa-b6ca-25985466a7e0)
+contains its own four-byte length and two-byte type. Both Unicode
+fields carry their byte lengths in two bytes. Count UTF-16 code units,
+including surrogate pairs, before multiplication. Reject empty fields,
+embedded NUL, an oversized correlation string, overflowing deployment
+text and a zero explicit timeout before exposing a frame. Omission
+selects the server default. Do not retain or print the raw fields in
+diagnostics.
+
+The wire specification describes milliseconds, while the
+[client contract](https://learn.microsoft.com/en-us/sql/relational-databases/native-client/features/working-with-query-notifications)
+and [server view](https://learn.microsoft.com/en-us/sql/relational-databases/system-dynamic-management-views/query-notifications-sys-dm-qn-subscriptions?view=sql-server-ver17)
+describe seconds. `timeout_seconds` follows SQL Server. In the live
+fixture, the server independently reported the encoded values 61 and 4
+as seconds. A four-second registration can still take tens of seconds
+to deliver its timeout event. The separate `wait_ms` on a receive
+controls the broker wait in milliseconds. Allow additional time for
+network, transaction and cleanup work.
+
+## Lifetime and failure
+
+A request borrows text and arguments until binding. The session owns its
+outbound bytes and all later reads. A successfully installed subscription
+belongs to SQL Server and may outlive either connection. Cancelling a
+local receive cannot cancel a server subscription. Driver shutdown has
+no authority to kill subscriptions. The service must account for
+outstanding registrations until they expire or fire. The listener
+returns the next message even if its correlation belongs to a different
+request. Never silently consume an unmatched message in a filtering loop.
+Registration can survive a transaction rollback. Resubmitting an
+identical request can renew an existing subscription.
+
+Use [RECEIVE](https://learn.microsoft.com/en-us/sql/t-sql/statements/receive-transact-sql?view=sql-server-ver17)
+and [END CONVERSATION](https://learn.microsoft.com/en-us/sql/t-sql/statements/end-conversation-transact-sql?view=sql-server-ver17).
+Use an ordinary END, never administrative cleanup. Preserve broker
+errors and unexpected message types for the application. Do not rely on
+a client-side XML parser with network or file access.
+
+## Review decisions
+
+* Keep the ordinary batch and RPC entry points. Bind optional notification
+  data to a single operation. In particular keep the legacy RPC planner,
+  add the notification size to its result once and share the argument
+  writer. No second 16 MiB buffer or payload rewrite is needed.
+* Both lengths count UTF-16 bytes. The fixed sizes are 22 ordinary bytes,
+  10 additional bytes before the two fields and four optional bytes.
+  Use a combined 237 units with no timeout at packet sizes 514 and 513.
+  The latter is a legal packet size that misses the boundary by one.
+* Validate identifiers and the wait interval before BEGIN. Require
+  a single result set with exactly the expected GUID, text and binary
+  columns. A wait with no rows succeeds. Preserve an empty body and a
+  NULL body separately. Bind the received handle as a GUID to END.
+* The ordinary transaction callback releases its return value if COMMIT
+  signals an error. A late cancellation after a verified COMMIT would
+  then lose a consumed message. Keep the delivery beside the commit
+  decision. On a confirmed late completion transfer the message with the
+  warning. On unconfirmed COMMIT preserve the provisional message and
+  distinguish it from a confirmed settlement or a precommit failure.
+  Before COMMIT, any reported outcome is for the failed command only.
+  Retain secondary rollback and shutdown diagnostics on the connection.
+  Never display a message body or raw notification options by default.
+
+## Evidence and remaining work
+
+* [Wire fixtures](../../tds/requests/notification_tests.blood) include
+  fixed bytes for batch and RPC, a nonzero transaction descriptor,
+  absent and explicit timeout, surrogate pairs, a full minimum packet,
+  one byte too few and ordinary statement suffixes across packets.
+  [Large cases](../../tds/requests/notification_limit_tests.blood) exercise
+  exact and overflowing 16 MiB requests. The [layout proof](../../verification/smt/notifications.smt2)
+  covers the byte budgets, timeout, first-packet test and continuation
+  arithmetic. It models the protocol arithmetic independently of execution.
+* The compiled [field counter](../../verification/llvm/tds.notification_field_bytes.saw)
+  checks all 16-bit budgets, empty and over-limit descriptors, canonical
+  single scalars, ASCII prefixes through 23 bytes inline or 31 externally,
+  and selected mixed-width boundaries. The [header size](../../verification/llvm/tds.notification_header_bytes.saw)
+  checks both length words, packet sizes, and the optional timeout.
+  [Batch](../../verification/llvm/tds.encode_notified_batch.saw) and
+  [RPC](../../verification/llvm/tds.encode_notified_rpc.saw) contracts
+  cover early refusals with unreadable later inputs. The vector scan at
+  32 bytes and above and arbitrary mixed Unicode still need direct proof.
+* The [plan](../../verification/llvm/tds.plan_notification.saw) and
+  [writer](../../verification/llvm/tds.push_notification_headers.saw)
+  take two independently chosen nonzero Unicode scalars, each inline
+  or externally borrowed. For a matching plan and sufficient initialized
+  storage through 16 MiB, the writer checks the cursor, backing pointer,
+  capacity and an arbitrary byte chosen before the call. This covers
+  the prefix, both headers and all unused storage. Allocation, growth,
+  arbitrary-length field contents and the end-to-end success path from
+  public request to packet stream remain open.
+* The [receipt model](../../verification/smt/receipt.smt2) checks shape,
+  settlement, deadlines, ownership and cleanup decisions. The compiled
+  [column check](../../verification/llvm/mssql.notification_columns.saw)
+  and [settlement classifier](../../verification/llvm/mssql.notification_commit_error.saw)
+  include receipt errors and the transfer of a provisional or confirmed
+  message. The latter covers an unsent COMMIT with no message and
+  the two sent outcomes with arbitrary message bytes. Releasing a present
+  delivery after an unsent COMMIT still needs a compiled ownership proof.
+* The encrypted peer checks [submission](../../mssql/fault/notification_submission_tests.blood),
+  [delivery](../../mssql/fault/notification_read_tests.blood) and
+  [cancellation](../../mssql/fault/notification_interrupt_tests.blood).
+  It checks the exact commands and handle releases when cancellation
+  interrupts BEGIN, RECEIVE, END, or COMMIT. It distinguishes a
+  rejection before COMMIT from an interrupted send and a lost reply.
+  Responses remain readable after closing the connection and peer.
+* [Live cases L88–L90](../../tests/live/notification_tests.blood)
+  check registration surviving rollback, an update on another
+  connection, re-registration and expiry, an empty wait, denied
+  permission and cancellation. The update and timeout messages carried
+  `change/data/update` and `change/timeout/none` respectively, with
+  their distinct correlation strings. An independent SQL client checks
+  [subscription observations and final state](../../tests/sql/readback.sql).
+  These observations cover the configured SQL Server 2025 lab. Server
+  durability, asynchronous broker scheduling, distributed queues and
+  general exactly-once processing remain outside the proof.
