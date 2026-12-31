@@ -42,14 +42,17 @@ priv fn read_utf16(mut r: std.bytes.Reader, units: u64) -> str from {} fails { E
 // conversion of short text may also fit in Blood's inline string.
 priv const LOCAL_UTF16_UNITS: u64 = 128
 priv const INLINE_UTF8_BYTES: u64 = 23
+// Four full blocks amortize the cost of constructing a shared order.
+priv const MIN_REPEATED_BLOCKS: u64 = 4
 
 priv fn decode_utf16(bytes: [u8], invalid: InvalidText = .Reject) -> str from {} fails { Error } {
     if bytes.len() % 2 != 0 { fail .Protocol("odd UTF-16 byte length") }
     if bytes.len() > MAX_MESSAGE_BYTES { fail .Limit("UTF-16 field") }
     let count = bytes.len() / 2
-    if count > INLINE_UTF8_BYTES && can_pack_utf16(bytes) {
+    let packing = if count > INLINE_UTF8_BYTES { classify_utf16(bytes) } else { Utf16Layout.Standard }
+    if !(packing is .Standard) {
         let dst = Vec.filled<u8>(bytes.len(), 0)
-        let used = write_narrow_utf16(bytes, mut dst)
+        let used = write_narrow_utf16(bytes, mut dst, packing is .Repeated)
         dst.truncate(used)
         try { return dst.into_str()? } catch {
             std.Malformed { .. } => fail Error.Protocol("invalid UTF-16 conversion")
@@ -91,21 +94,39 @@ priv fn stage_local_utf16(bytes: [u8], mut units: [u16]) -> u64 {
     count
 }
 
-// When the first block is ASCII the standard converter is already fast.
-// Otherwise check every unit before allocating. Values below U+0800
-// need at most two UTF-8 bytes and cannot include a surrogate.
-priv fn can_pack_utf16(bytes: [u8]) -> bool {
+@derive(Copy)
+priv enum Utf16Layout { Standard, Variable, Repeated }
+
+// The first complete block must benefit from packing. Reject any word
+// wider than two UTF-8 bytes as soon as its block arrives. Equal bits
+// 7..15 imply equal output widths in each lane. The scalar tail does
+// not participate in the comparison.
+priv fn classify_utf16(bytes: [u8]) -> Utf16Layout {
     let first = std.simd.u16x16.load(bytes, 0)
-    if !(first >= std.simd.u16x16.splat(128)).any() { return false }
+    let upper = std.simd.u16x16.splat(128)
     let wide = std.simd.u16x16.splat(0x0800)
-    if (first >= wide).any() { return false }
-    let last = bytes.len() / 2 - UTF16_LANES
+    if !(first >= upper).any() || (first >= wide).any() { return .Standard }
+    let count = bytes.len() / 2
+    let last = count - UTF16_LANES
     let at = UTF16_LANES
-    while at < last {
-        if (std.simd.u16x16.load(bytes, at * 2) >= wide).any() { return false }
+    let changes = std.simd.u16x16.splat(0)
+    while at <= last {
+        let words = std.simd.u16x16.load(bytes, at * 2)
+        if (words >= wide).any() { return .Standard }
+        changes = changes | (first ^ words)
         at += UTF16_LANES
     }
-    !(std.simd.u16x16.load(bytes, last * 2) >= wide).any()
+    if at < count && (std.simd.u16x16.load(bytes, last * 2) >= wide).any() { return .Standard }
+    if count < MIN_REPEATED_BLOCKS * UTF16_LANES || (changes >= upper).any() { return .Variable }
+    .Repeated
+}
+
+@inline(always)
+priv fn utf8_pairs(words: simd<u16, 16>, wide: simd<bool, 16>) -> simd<u16, 16> {
+    let pairs = std.simd.u16x16.splat(0x80c0)
+        | (words >> std.simd.u16x16.splat(6))
+        | ((words & std.simd.u16x16.splat(63)) << std.simd.u16x16.splat(8))
+    std.simd.u16x16.select(wide, pairs, words)
 }
 
 // Store one candidate pair per input unit in little-endian byte order.
@@ -115,10 +136,7 @@ priv fn can_pack_utf16(bytes: [u8]) -> bool {
 priv fn pack_utf16_block(bytes: [u8], start: u64, mut dst: [u8], at: u64) -> u64 {
     let words = std.simd.u16x16.load(bytes, start)
     let wide = words >= std.simd.u16x16.splat(128)
-    let pairs = std.simd.u16x16.splat(0x80c0)
-        | (words >> std.simd.u16x16.splat(6))
-        | ((words & std.simd.u16x16.splat(63)) << std.simd.u16x16.splat(8))
-    let selected = std.simd.u16x16.select(wide, pairs, words)
+    let selected = utf8_pairs(words, wide)
     let one = std.simd.u16x16.splat(1)
     let tmp = [0u8; 32]
     std.simd.u16x16.store(selected, mut tmp, 0)
@@ -130,14 +148,62 @@ priv fn pack_utf16_block(bytes: [u8], start: u64, mut dst: [u8], at: u64) -> u64
     std.simd.u16x16.reduce_add(widths).to_u64()
 }
 
+// Each full block uses the same widths. Compact byte indices once,
+// then reuse that order on each new set of candidate pairs. Zero
+// in the low byte of a pair is data, never a padding indicator.
+@inline
+priv fn utf16_order(bytes: [u8], mut order: [u8]) -> u64 {
+    let wide = std.simd.u16x16.load(bytes, 0) >= std.simd.u16x16.splat(128)
+    let one = std.simd.u16x16.splat(1)
+    let both = std.simd.u16x16.splat(0x101)
+    let tmp = [0u8; 32]
+    std.simd.u16x16.store(std.simd.u16x16.select(wide, both, one), mut tmp, 0)
+    let keep = std.simd.u8x32.load(tmp, 0) != std.simd.u8x32.splat(0)
+    let indices = std.simd.u8x32.from_array([
+         0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,
+        16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,
+    ])
+    std.simd.u8x32.store(std.simd.u8x32.compress(indices, keep), mut order, 0)
+    let widths = std.simd.u16x16.select(wide, std.simd.u16x16.splat(2), one)
+    std.simd.u16x16.reduce_add(widths).to_u64()
+}
+
+// Swizzles select within each half. Rebase indices for the upper
+// half. Exactly one swizzle has an in-range index at each position.
+@inline
+priv fn pack_ordered_utf16(bytes: [u8], start: u64, mut dst: [u8], at: u64, order: [u8]) {
+    let words = std.simd.u16x16.load(bytes, start)
+    let wide = words >= std.simd.u16x16.splat(128)
+    let tmp = [0u8; 32]
+    std.simd.u16x16.store(utf8_pairs(words, wide), mut tmp, 0)
+    let octets = std.simd.u8x32.load(tmp, 0)
+    let swap = std.simd.u8x32.alignr(octets, octets, 16)
+    let halves = std.simd.u8x32.from_array([
+         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,16,
+    ])
+    let direct = std.simd.u8x32.load(order, 0) ^ halves
+    let other = direct ^ std.simd.u8x32.splat(16)
+    let packed = std.simd.u8x32.swizzle(octets, direct) | std.simd.u8x32.swizzle(swap, other)
+    std.simd.u8x32.store(packed, mut dst, at)
+}
+
 // Each block has at least its input width available. The next store
 // may overwrite padding but never the preceding initialized prefix.
-priv fn write_narrow_utf16(bytes: [u8], mut dst: [u8]) -> u64 {
+priv fn write_narrow_utf16(bytes: [u8], mut dst: [u8], repeated: bool) -> u64 {
+    let order = [0u8; 32]
+    let width = if repeated { utf16_order(bytes, mut order) } else { 0 }
     let count = bytes.len() / 2
     let full = count / UTF16_LANES
     let used = 0u64
     for block in 0..full {
-        used += pack_utf16_block(bytes, block * (2 * UTF16_LANES), mut dst, used)
+        let start = block * (2 * UTF16_LANES)
+        if repeated {
+            pack_ordered_utf16(bytes, start, mut dst, used, order)
+            used += width
+        } else {
+            used += pack_utf16_block(bytes, start, mut dst, used)
+        }
     }
     for i in full * UTF16_LANES..count {
         let unit = std.bytes.load_u16_le(bytes, i * 2)

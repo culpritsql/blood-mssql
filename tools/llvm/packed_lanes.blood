@@ -5,18 +5,33 @@
 namespace checks
 
 priv const UTF16_PACKER: str = "tds.pack_utf16_block"
+priv const UTF16_ORDER: str = "tds.utf16_order"
+priv const PAIR_SELECTOR: str = "--rfunc=^blood[$$]tds_tds[.]utf8_pairs[$$]"
 priv const PACK_PADDING_LAW: str = "tds.utf16_padding"
 priv const PACK_LUT: str = "@__blood_simd_compress8_lut"
 priv const PACK_TABLE_SELECTOR: str = "--rglob=^__blood_simd_compress8_lut$$"
 priv const PACK_GROUPS: u64 = 4
 priv const PACK_ROW_BYTES: u64 = 8
 
-priv fn require_pack_profile(spec: Contract) fails { Failure } {
-    if spec.name != UTF16_PACKER || spec.partition_law != .Some(PACK_PADDING_LAW) ||
-        spec.helpers != [PACK_TABLE_SELECTOR] || spec.instructions.len() != 1 ||
+@derive(Copy, Eq)
+priv enum PackingSource { EncodedPairs, Indices }
+
+priv fn compression_site(input: PackingSource) -> u64 {
+    match input { .EncodedPairs => 29, .Indices => 58 }
+}
+
+priv fn require_pack_profile(spec: Contract) -> PackingSource fails { Failure } {
+    let source = if spec.name == UTF16_PACKER { PackingSource.EncodedPairs }
+        else if spec.name == UTF16_ORDER { PackingSource.Indices }
+        else { fail .Evidence("wrong UTF-16 packing owner") }
+    let helpers: Vec<str> = [PACK_TABLE_SELECTOR.clone()]
+    if source == .EncodedPairs { helpers.push(PAIR_SELECTOR.clone()) }
+    if spec.partition_law != .Some(PACK_PADDING_LAW) ||
+        spec.helpers != helpers || spec.instructions.len() != 1 ||
         spec.instructions[0].operation != .TableLookup || spec.instructions[0].calls != PACK_GROUPS {
         fail .Evidence("wrong UTF-16 packing proof profile")
     }
+    source
 }
 
 // NEON TBL returns zero for indices >= 16. Every selector that will
@@ -37,15 +52,24 @@ priv fn compress_table() -> str from {} {
     move literal
 }
 
-priv fn pack_entry() -> str from {} {
-    let owner = "blood$$tds_tds.pack_utf16_block$$7f555e287a00657f14c84db6724e4b15"
+priv fn pack_entry(input: PackingSource) -> str from {} {
     let bytes = "ptr noalias readonly align 1 captures(none) %arg_0_ptr, i64 noundef %arg_0_len"
-    let view = "ptr noalias nonnull align 8 captures(none) dereferenceable(16) %arg_2"
-    "define hidden fastcc noundef i64 @\"$owner\"($bytes, i64 noundef %arg_1, $view, i64 noundef %arg_3) #"
+    let view = "ptr noalias nonnull align 8 captures(none) dereferenceable(16)"
+    let start = "define hidden fastcc noundef i64"
+    match input {
+        .EncodedPairs => {
+            let owner = "blood$$tds_tds.pack_utf16_block$$7f555e287a00657f14c84db6724e4b15"
+            "$start @\"$owner\"($bytes, i64 noundef %arg_1, $view %arg_2, i64 noundef %arg_3) #"
+        },
+        .Indices => {
+            let owner = "blood$$tds_tds.utf16_order$$196f8dfa3f19e79aef35e55e10a02c53"
+            "$start @\"$owner\"($bytes, $view %arg_1) #"
+        },
+    }
 }
 
-priv fn check_compress_module(ir: str) fails { Failure } {
-    let header = pack_entry()
+priv fn check_compress_module(ir: str, input: PackingSource) fails { Failure } {
+    let header = pack_entry(input)
     if ir.split("\ndefine ").len() != 2 || !ir.contains("\n$header") ||
         !ir.contains("\ntarget triple = \"aarch64-apple-darwin\"\n") ||
         ir.split(PACK_LUT).len() != PACK_GROUPS + 2 || !ir.contains("\n${compress_table()}\n") {
@@ -53,13 +77,13 @@ priv fn check_compress_module(ir: str) fails { Failure } {
     }
 }
 
-priv fn select_indices(group: u64) -> str from {} {
-    let suffix = "52_$group"
+priv fn select_indices(group: u64, site: u64) -> str from {} {
+    let suffix = "${site}_$group"
     let shift = "%lcmp_ms_$suffix"
-    let word = "%lcmp_m64_52"
+    let word = "%lcmp_m64_$site"
     let result = ""
     if group == 0 {
-        result.push("  $word = zext i32 %lcmp_mb_52 to i64\n")
+        result.push("  $word = zext i32 %lcmp_mb_$site to i64\n")
     } else {
         result.push("  $shift = lshr i64 $word, ${group * PACK_ROW_BYTES}\n")
         word = shift.clone()
@@ -79,8 +103,18 @@ priv fn first_octet(group: u64) -> str from {} {
     std.text.join(lanes, ", ")
 }
 
-priv fn pack_lookup(group: u64, fill: bool) -> str from {} {
-    let suffix = "52_$group"
+// Position vectors lower to eight constant ordinals plus undef.
+// Table indices 0..7 and 128 cannot observe the trailing lanes.
+priv fn index_table(group: u64, fill: bool) -> str from {} {
+    let lanes: Vec<str> = []
+    for i in 0..PACK_ROW_BYTES { lanes.push("i8 ${group * PACK_ROW_BYTES + i}") }
+    for _ in 0..PACK_ROW_BYTES { lanes.push(if fill { "i8 0" } else { "i8 undef" }) }
+    "<${std.text.join(lanes, ", ")}>"
+}
+
+priv fn pack_lookup(input: PackingSource, group: u64, fill: bool) -> str from {} {
+    let site = compression_site(input)
+    let suffix = "${site}_$group"
     let indices = "%lcmp_li_$suffix"
     let table = "%lcmp_vi_$suffix"
     let answer = "%lcmp_sr_$suffix"
@@ -90,29 +124,34 @@ priv fn pack_lookup(group: u64, fill: bool) -> str from {} {
     let zeros = std.text.join(Vec.filled<str>(PACK_ROW_BYTES - 1, "i8 $pad"), ", ")
     let redundant = if fill { "zeroinitializer" } else { "<i8 0, $zeros>" }
     let upper = std.text.join(Vec.filled<str>(PACK_ROW_BYTES, "i32 8"), ", ")
-    let result = select_indices(group)
+    let result = select_indices(group, site)
     result.push("  $indices = shufflevector <8 x i8> %lcmp_lv_$suffix, <8 x i8> $redundant, <16 x i32> <${first_octet(0)}, $upper>\n")
-    result.push("  $table = shufflevector <32 x i8> %lld_v_37.cast, <32 x i8> $missing, <16 x i32> <${first_octet(group)}, $unused>\n")
+    if input == .EncodedPairs {
+        result.push("  $table = shufflevector <32 x i8> %lld_v_14.cast, <32 x i8> $missing, <16 x i32> <${first_octet(group)}, $unused>\n")
+    } else { table = index_table(group, fill) }
     result.push("  $answer = call $BYTE_VECTOR ${intrinsic(.TableLookup)}($BYTE_VECTOR $table, $BYTE_VECTOR $indices)\n")
     result.push("  %lcmp_so_$suffix = shufflevector $BYTE_VECTOR $answer, $BYTE_VECTOR $missing, <8 x i32> <${first_octet(0)}>")
     move result
 }
 
 priv fn checked_pack_input(ir: str, spec: Contract) -> str from {} fails { Failure } {
-    require_pack_profile(spec)?
-    check_compress_module(ir)?
+    let input = require_pack_profile(spec)?
+    check_compress_module(ir, input)?
+    let site = compression_site(input)
     let result = ir.clone()
     for part in 0..PACK_GROUPS {
         // Definition and sole use in the same contiguous instruction chain.
-        for value in ["li", "vi", "sr"] {
-            if ir.split("%lcmp_${value}_52_$part").len() != 3 {
+        let values: Vec<str> = ["li", "sr"]
+        if input == .EncodedPairs { values.push("vi") }
+        for value in values {
+            if ir.split("%lcmp_${value}_${site}_$part").len() != 3 {
                 fail .Evidence("unreviewed SIMD lookup use")
             }
         }
-        let source = pack_lookup(part, false)
-        let replacement = pack_lookup(part, true)
+        let source = pack_lookup(input, part, false)
+        let replacement = pack_lookup(input, part, true)
         result = replace_once(result, "\n$source\n", "\n$replacement\n")?
     }
-    if result.contains("poison") { fail .Evidence("unexpected packing poison") }
+    if result.contains("poison") || result.contains(" undef") { fail .Evidence("unexpected packing poison") }
     move result
 }
