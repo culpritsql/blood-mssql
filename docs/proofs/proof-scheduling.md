@@ -102,6 +102,7 @@ The external clock includes startup and publication.
 | `8a46537` (revision `59b5ac3`) | 10 | 635 | 3,312 | 1,027 | 23m05.63s | 23m09.49s |
 | `42d1620` (revision `73f86c6`) | 10 | 677 | 3,562 | 1,161 | 45m09.89s | 45m21.77s |
 | `bcfc6b0` (revision `1c00e4c`) | 10 | 698 | 3,807 | 1,254 | 32m00.80s | 32m05.30s |
+| `fb2e7b7` (revision `d817f7b`) | 10 | 703 | 3,895 | 1,284 | 34m44.70s | 34m48.93s |
 
 The first run started 1,403 SAW processes. The second started 834.
 Running a changed expectation in an isolated scope inside the same
@@ -174,8 +175,8 @@ of the proof cannot be inferred from these elapsed times alone.
 The eighth run checked 2,896 direct, 376 loop, 117 composition, 409
 continuation, five allocation and four [vector instruction](vector-instructions.md)
 goals. It also checked 67 partition laws. Twenty more existing client
-subjects gained a first direct contract. All [144 remaining gaps](contract-backlog.md)
-are in the client. The external clock exceeded the target by 22m05s.
+subjects gained a first direct contract. All 144 remaining gaps
+were in the client. The external clock exceeded the target by 22m05s.
 Reported CPU time fell by 40.02 seconds to 6,048.11 seconds, while the
 ratio of reported CPU time to elapsed time rose to 3.14.
 
@@ -183,6 +184,18 @@ Three command contracts in that run provided only 40 bytes for an input
 whose compiler interface requires 48. A passing transcript cannot validate
 that assumption. Revision `7f073a1` corrected the allocation and the three
 contracts passed focused replay. The eighth timing predates that correction.
+
+The ninth run included the corrected command inputs. It checked 2,917
+direct, 376 loop, 119 composition, 474 continuation, five allocation and
+four vector instruction goals, plus 68 partition laws. It retained every
+previously checked subject and added five client subjects. The [139 open
+subjects](contract-backlog.md) are all in the client.
+
+The external clock exceeded the target by 24m49s. Reported CPU time fell
+to 6,018.79 seconds. The `tds.scan_output` job took 15m54s. A separate
+timed replay of the preceding revision spent 15m27s on just one of its
+six positive cases, resuming a large object. Timings depend on the machine
+load and the solver, including work in subprocesses.
 
 ## Acceptance
 

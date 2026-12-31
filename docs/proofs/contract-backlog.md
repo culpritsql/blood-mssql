@@ -2,20 +2,20 @@
 
 [Proof scope](index.md) · [Verification plan](roadmap.md) · [Run the checks](../verification.md)
 
-This **31 December 2026** inventory lists the source functions and trait implementations without their own compiled contract. It compares the production sources at `1c00e4c` with the contracts registered for Blood 0.0.28. The complete compiled check passed on this revision and its results match the table. To check a different build, compare the generated `proof-status.tsv` with its own source inventory.
+This **31 December 2026** inventory lists the source functions and trait implementations without their own compiled contract. It compares the production sources at `d817f7b` with the contracts registered for Blood 0.0.28. The complete compiled check passed on this revision and its results match the table. To check a different build, compare the generated `proof-status.tsv` with its own source inventory.
 
 | Package | Registered | Reviewed | Open |
 | --- | ---: | ---: | ---: |
 | `tds` | 408 | 408 | 0 |
-| `mssql` | 228 | 372 | 144 |
+| `mssql` | 233 | 372 | 139 |
 | `mssql.sql` | 27 | 27 | 0 |
-| **Total** | **663** | **807** | **144** |
+| **Total** | **668** | **807** | **139** |
 
-The 698 contracts include 27 observers outside the source inventory. Several compiled bodies can represent the same source function. The table counts each source once, so 8 additional specializations contribute evidence without increasing the number of sources covered. A direct contract can cover a single input partition or observable field. Compositions, loop proofs and tests may already exercise a function listed here. For example, the bulk release paths have separate composition checks.
+The 703 contracts include 27 observers outside the source inventory. Several compiled bodies can represent the same source function. The table counts each source once, so 8 additional specializations contribute evidence without increasing the number of sources covered. A direct contract can cover a single input partition or observable field. Compositions, loop proofs and tests may already exercise a function listed here. For example, the bulk release paths have separate composition checks.
 
 **How to read the list.** Each row links to the owning file. Names omit the package prefix. Review the [requirements by function](../../verification/obligations.json) and each caller before choosing an input domain. A new helper, specialization or moved symbol requires a fresh comparison.
 
-## Native connection and transactions (88)
+## Native connection and transactions (85)
 
 | Source | Functions and trait implementations |
 | --- | --- |
@@ -26,7 +26,7 @@ The 698 contracts include 27 observers outside the source inventory. Several com
 | [channel.blood](../../mssql/connection/channel.blood) | `collect_bytes`, `read_message`, `read_packet`, `receive_available`, `release_channel`, `relieve_backpressure`, `send_all`, `supply_input` |
 | [conn.blood](../../mssql/connection/conn.blood) | `Conn.exec`, `Conn.query`, `Conn.query_with_notification`, `Conn.simple_query`, `discard_channel` |
 | [connect.blood](../../mssql/connection/connect.blood) | `close_opening`, `connect`, `connect_with_roots`, `dial_endpoint`, `establish`, `finish_open`, `open_endpoint`, `secure_endpoint`, `system_roots` |
-| [exchange.blood](../../mssql/connection/exchange.blood) | `execute_request`, `prepare_statement`, `read_reply`, `receive_response`, `run_statement`, `send_request` |
+| [exchange.blood](../../mssql/connection/exchange.blood) | `prepare_statement`, `read_reply`, `receive_response`, `run_statement`, `send_request` |
 | [health.blood](../../mssql/connection/health.blood) | `Conn.ping` |
 | [integrated.blood](../../mssql/connection/integrated.blood) | `connect_integrated`, `connect_integrated_with_roots`, `establish_integrated`, `integrated_login`, `process_challenge`, `send_initial` |
 | [login.blood](../../mssql/connection/login.blood) | `check_login_budget`, `login`, `login_message`, `prelogin`, `send_login`, `send_secret` |
@@ -37,8 +37,8 @@ The 698 contracts include 27 observers outside the source inventory. Several com
 | [procedure.blood](../../mssql/connection/procedure.blood) | `Conn.call`, `Conn.stream_call` |
 | [query_stream.blood](../../mssql/connection/query_stream.blood) | `Conn.query_stream`, `QueryStream.cancel`, `QueryStream.close_checked`, `QueryStream.finish`, `interrupt_query` |
 | [raw.blood](../../mssql/connection/raw.blood) | `Conn.stream_raw` |
-| [reset.blood](../../mssql/connection/reset.blood) | `prepare_reset`, `read_reset` |
-| [stream.blood](../../mssql/connection/stream.blood) | `Conn.stream`, `prepare_stream`, `start_delivery`, `stream_delivery`, `stream_request` |
+| [reset.blood](../../mssql/connection/reset.blood) | `read_reset` |
+| [stream.blood](../../mssql/connection/stream.blood) | `Conn.stream`, `prepare_stream`, `stream_delivery`, `stream_request` |
 | [stream_cursor.blood](../../mssql/connection/stream_cursor.blood) | `check_cursor`, `next_event`, `next_item` |
 | [supplied.blood](../../mssql/connection/supplied.blood) | `connect_integrated_with_stream`, `connect_integrated_with_stream_roots`, `connect_with_stream`, `connect_with_stream_roots`, `open_supplied`, `supplied_target` |
 | [tx.blood](../../mssql/connection/tx.blood) | `Conn.begin`, `Conn.commit`, `Conn.rollback`, `Conn.rollback_to`, `Conn.save`, `Conn.tx` |
@@ -62,12 +62,12 @@ The 698 contracts include 27 observers outside the source inventory. Several com
 | [exchange.blood](../../mssql/browser/exchange.blood) | `browser_watch`, `close_browser`, `query_browser`, `receive_browser_reply`, `retry_datagram`, `send_browser_request` |
 | [resolve.blood](../../mssql/browser/resolve.blood) | `browser_targets`, `open_named_socket` |
 
-## Bulk operations (5)
+## Bulk operations (3)
 
 | Source | Functions and trait implementations |
 | --- | --- |
 | [plan.blood](../../mssql/bulk/plan.blood) | `insert_bulk`, `order_sql` |
-| [target.blood](../../mssql/bulk/target.blood) | `append_identifier`, `metadata_query`, `projected_query` |
+| [target.blood](../../mssql/bulk/target.blood) | `metadata_query` |
 
 ## Connection settings (2)
 
