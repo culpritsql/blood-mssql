@@ -1,10 +1,28 @@
-// Identify both concrete calls before splitting. The entry and exit
-// markers protect only the pure decision between those effects.
+// Identify both concrete calls before splitting. An output
+// destructor is a third effect when the command executes a request.
 namespace checks
 
 priv struct ReplyCalls {
     priv produce: str,
     priv consume: str,
+}
+
+priv fn output_handoff(ir: str, lines: [str], execute: u64) -> str from {} fails { Failure } {
+    let dispose = result_site(lines, "  call void @$DROP_OUTPUTS(ptr nonnull %i21)")?
+    if execute + 1 >= dispose || lines[dispose - 1] != "  %i21 = getelementptr inbounds nuw i8, ptr %i5, i64 80" {
+        fail .Evidence("wrong response disposal site")
+    }
+    let split = split_after(ir, lines[execute], .AfterExecution)?
+    split = split_after(split, lines[dispose - 1], .BeforeOutputs)?
+    split_after(split, lines[dispose], .PublishResult)?
+}
+
+priv fn command_transfer(lines: [str], position: u64, size: u64) -> u64 fails { Failure } {
+    if position < 2 || lines[position - 1] != "  call void @llvm.lifetime.end.p0(i64 216, ptr nonnull %i6)" ||
+        lines[position - 2] != pool_copy("memcpy", "%i", "%i12", size) {
+        fail .Evidence("missing command payload transfer")
+    }
+    position - 2
 }
 
 priv fn mark_reply_entries(ir: str, owner: str, calls: ReplyCalls, use: ReplyUse) -> str from {} fails { Failure } {
@@ -14,6 +32,11 @@ priv fn mark_reply_entries(ir: str, owner: str, calls: ReplyCalls, use: ReplyUse
             let result = "ptr sret(%4) align 8 %i12, ptr %arg, ptr %arg7"
             let retire = "  %i57 = call fastcc i8 @\"${calls.consume}\"(ptr %arg, ptr %arg7)"
             (result, move retire, .AfterRollback, .BeforeAbandon)
+        },
+        .Run => {
+            let inputs = "ptr sret(%0) align 8 %i7, ptr %arg2, ptr %i, ptr %arg4"
+            let execute = "  call fastcc void @\"${calls.consume}\"($inputs)"
+            ("ptr sret(%0) align 8 %i6, ptr %arg2, ptr %arg3", move execute, .AfterPreparation, .BeforeExecution)
         },
         .Counts => {
             let args = "ptr %arg1, ptr %arg2, ptr %arg3, i64 %arg4, ptr %arg5"
@@ -31,16 +54,18 @@ priv fn mark_reply_entries(ir: str, owner: str, calls: ReplyCalls, use: ReplyUse
             }
             transfer - 1
         },
-        .Counts => {
-            if lines[transfer - 1] != "  call void @llvm.lifetime.end.p0(i64 216, ptr nonnull %i6)" ||
-                !lines[transfer - 2].starts_with("  call void @llvm.memcpy.p0.p0.i64(") {
-                fail .Evidence("missing query result transfer")
+        .Counts => command_transfer(lines, transfer, 80)?,
+        .Run => {
+            if lines[transfer - 1] != "  call void @llvm.lifetime.start.p0(i64 216, ptr nonnull %i7)" {
+                fail .Evidence("missing response slot")
             }
-            transfer - 2
+            command_transfer(lines, transfer - 1, 96)?
         },
     }
     let received = split_after(ir, lines[operation], first)?
-    split_after(received, lines[boundary], last)?
+    let marked = split_after(received, lines[boundary], last)?
+    if use == .Run { return output_handoff(marked, lines, transfer)? }
+    move marked
 }
 
 priv fn split_reply_owner(dir: str, path: str, symbol: str, modules: Modules, use: ReplyUse)
@@ -50,6 +75,6 @@ priv fn split_reply_owner(dir: str, path: str, symbol: str, modules: Modules, us
     let .Ok(first) = try modules.primary.get(effects[0]) else { fail .Evidence("missing reply producer") }
     let .Ok(last) = try modules.primary.get(effects[1]) else { fail .Evidence("missing reply consumer") }
     let calls = ReplyCalls { produce: first.symbol.clone(), consume: last.symbol.clone() }
-    let original = straight_owner(dir, path, before_extraction(use == .Counts)?)?
+    let original = straight_owner(dir, path, before_extraction(use != .Rollback)?)?
     verified_outline(dir, path, mark_reply_entries(original, symbol, calls, use)?)?
 }

@@ -42,6 +42,23 @@ Two checks cover arbitrary initialized byte images. The other two retain typed p
 
 These are continuation checks. The runner requires the direct count contract and the disposal regions, verifies the query's exact declaration and call site, and checks the success-only handoff. It assumes the query returns a valid owned result or error under that ABI. It does not execute the query, traverse result data or prove the origin of heap allocations.
 
+## Statement request and response
+
+The [statement wrapper](../../verification/continuation/mssql.run_statement.cfg) has four returning regions and eleven checks. Its preflight requires [ordinary preparation](deadlines.md#statement-preparation). The caller check pins both callees, operation and connection borrows, result slots, service argument and success branches. The runner verifies the original graph and the reversible splits around both calls and the destructor.
+
+1. [Preparation](../../verification/continuation/mssql.run_statement.prepare.saw) moves all 96 request bytes on success. A typed case also preserves the frame pointer and the optional output declarations, with independent vector strides of one and 64 bytes. Preparation failure publishes the complete 208-byte diagnostic and returns without execution.
+2. [Response dispatch](../../verification/continuation/mssql.run_statement.response.saw) checks that the success tag alone suffices to continue. Failure publishes the diagnostic and skips projection. Both failure paths include a separate typed diagnostic with a retained static pointer.
+3. [Projection](../../verification/continuation/mssql.run_statement.project.saw) transfers all 104 bytes. The two saved addresses must designate the result payload and the final 24 bytes of the transferred response. In addition to an arbitrary raw image, a second case checks the three query vector addresses and the output vector address at stride 96.
+4. [Publication](../../verification/continuation/mssql.run_statement.result.saw) starts after output disposal. The query image or its typed owners must survive. The old output descriptor is uninitialized. The caller publishes exactly the first 80 bytes under a success tag and clears all 104 bytes of the local response.
+
+The typed cases use the vector bounds described above. Their backings carry no initialized data. The independent raw cases quantify every bit, including padding. Altered assertions erase the request, change the failure tag, erase the projected response or leave the former owner nonzero.
+
+These checks assume that preparation and execution return valid results under their declared ABI. The exact destructor site must retire only the output vector and preserve the query owners. The checks cover that call, its address and its position. The destructor body, allocator, network progress and server behavior remain outside these regions.
+
+~~~text
+blood run --frozen -- symbolic --jobs 1 --subject mssql.run_statement
+~~~
+
 ## Reproduce the checks
 
 Run from the tools directory.
