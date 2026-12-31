@@ -245,3 +245,114 @@
 (assert (not (storage-bound bytes (+ requested bytes))))
 (check-sat)
 (pop 1)
+
+; The producer owner is checked against mssql.write_bulk_rows.cfg.
+; Service outcomes and callback bits are independent inputs. This is
+; one transition, from entry or any live iteration, through a backedge
+; or a terminal return. No fairness assumption is needed for safety.
+(declare-const created Bool)
+(declare-const header-sent Bool)
+(declare-const checkpoint-ok Bool)
+(declare-const encoded Bool)
+(declare-const space Bool)
+(declare-const row-sent Bool)
+(declare-const done-sent Bool)
+(declare-const capacity-word Int)
+(define-fun mod64 () Int 18446744073709551616)
+(assert (<= 0 capacity-word (- mod64 1)))
+(define-fun live () Bool (and created header-sent))
+(define-fun called () Bool (and live checkpoint-ok))
+(define-fun rejected-by-producer () Bool (= capacity-word (- mod64 2)))
+(define-fun empty-batch () Bool (= capacity-word (- mod64 1)))
+(define-fun offer () Bool (and called (not rejected-by-producer)))
+(define-fun has-row () Bool (and offer (not empty-batch)))
+(define-fun writes-done () Bool (and offer empty-batch))
+(define-fun increment () Bool (and has-row encoded space (< rows maxrows)))
+(define-fun next-rows () Int (ite increment (+ rows 1) rows))
+
+; The two sentinel tests and the independent final capacity reread.
+(define-fun stop-index () Int (- mod64 capacity-word))
+(define-fun code () Int
+  (ite (not created) 0
+  (ite (not header-sent) 1
+  (ite (not checkpoint-ok) 2
+  (ite rejected-by-producer 3
+  (ite empty-batch (ite done-sent 6 5)
+    (ite (and increment row-sent) 7 4)))))))
+(define-fun exits ((a Int) (b Int)) Bool (or (= code a) (= code b)))
+(echo "bulk.producer")
+(check-sat)
+(push 1)
+(assert (not (and
+    (= (<= 3 code 7) called)
+    (= (= code 3) (and called (= stop-index 2)))
+    (= (exits 5 6) (and called (= stop-index 1)))
+    (= (exits 4 7) (and called (> stop-index 2)))
+    (= writes-done (exits 5 6))
+    (=> (exits 5 6) (= capacity-word 18446744073709551615))
+    (=> (= code 6) (and done-sent (= next-rows rows))))))
+(check-sat)
+(pop 1)
+; Treating callback failure as exhaustion permits an erroneous DONE.
+(push 1)
+(assert (and (= code 3) done-sent
+             (not (= writes-done (and called (<= 1 stop-index 2))))))
+(check-sat)
+(pop 1)
+
+; Each successful writer call consumes one unit of the row quota.
+; 'encoded' includes the row writer's own checkpoint. 'space' abstracts
+; both remaining cell and byte quotas. Even a failed send after a charge
+; has no successor iteration and cannot publish a submitted count.
+(define-fun remaining-rows ((count Int)) Int (- maxrows count))
+(echo "bulk.row_rank")
+(check-sat)
+(push 1)
+(assert (not (and
+    (= (remaining-rows 0) 10000000)
+    (<= 0 (remaining-rows next-rows) (remaining-rows rows) maxrows)
+    (= (= code 7) (and called (> stop-index 2) encoded space row-sent (< rows maxrows)))
+    (=> (= code 7)
+        (and (= (remaining-rows next-rows) (- (remaining-rows rows) 1))
+             (> (remaining-rows rows) 0)))
+    (=> (= rows maxrows) (not (= code 7)))
+    (=> (and increment (not row-sent)) (= code 4))
+    (=> (and (= rows maxrows) writes-done done-sent) (= code 6)))))
+(check-sat)
+(pop 1)
+; Omitting the charge on the final allowed row repeats the old rank.
+(push 1)
+(define-fun skipped () Int (ite (= rows (- maxrows 1)) rows next-rows))
+(assert (and (= code 7) (= rows (- maxrows 1))
+             (not (< (remaining-rows skipped) (remaining-rows rows)))))
+(check-sat)
+(pop 1)
+
+; Release calls are listed by physical exit. The reference counts
+; acquisitions independently from entry, header and callback outcomes.
+; Each resource must have exactly one sink or one live backedge owner.
+(define-fun unit ((b Bool)) Int (ite b 1 0))
+(define-fun discard-count () Int (unit (<= 1 code 5)))
+(define-fun release-count () Int (unit (<= 2 code 6)))
+(define-fun drop-count () Int (unit (exits 4 7)))
+(define-fun retained-count () Int (unit (= code 7)))
+(define-fun tail-count () Int (unit (= code 6)))
+(echo "bulk.row_ownership")
+(check-sat)
+(push 1)
+(assert (not (and
+    (= (unit created) (+ discard-count retained-count tail-count))
+    (= (unit live) (+ release-count retained-count))
+    (= (unit has-row) drop-count)
+    (= tail-count (unit (and writes-done done-sent)))
+    (=> (and live (not checkpoint-ok)) (= 2 (+ discard-count release-count)))
+    (=> (= code 3) (= 2 (+ discard-count release-count)))
+    (=> (and increment (not row-sent)) (= 3 (+ drop-count discard-count release-count))))))
+(check-sat)
+(pop 1)
+; Skipping the release on a cancelled checkpoint leaks one encoder.
+(push 1)
+(assert (and live (not checkpoint-ok)
+             (not (= (unit live) (+ (unit (<= 3 code 6)) retained-count)))))
+(check-sat)
+(pop 1)

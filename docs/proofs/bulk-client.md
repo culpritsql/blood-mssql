@@ -313,6 +313,35 @@ delivery, physical erasure or termination of an external call. The
 also reject swapped sentinels, a skipped checkpoint, repeated or
 misbound callbacks and incorrect transfer or release sites.
 
+### Row loop rank and stop conditions
+
+The supplementary [row induction](../../verification/smt/bulk.smt2)
+uses the exit order checked by the
+[compiled caller](../../verification/continuation/mssql.write_bulk_rows.cfg).
+It relates the actual capacity tests to an independent distance from
+2⁶⁴ for every possible 64-bit word. Only distance one emits DONE.
+Distance two returns the producer error. Larger distances select the
+row branch without claiming that every such word represents a legal
+vector. The callback is unreachable after a failed checkpoint.
+
+The inductive state is any active iteration with a submitted count
+between zero and ten million. Encoding, available space, writer and
+DONE outcomes are independent inputs. The
+[compiled charge](../../verification/llvm/mssql.charge_row.saw)
+bounds row, cell and byte totals. The separate rank argument needs
+only its row condition, so it admits either value of the remaining
+quota check. Every backedge lowers the remaining row count by one.
+A failed send after a charge can neither loop nor publish a tail.
+
+For each exit, the equations count packet, encoder and present-row
+acquisition independently of the exit's discard, release, transfer
+and retention sites. They check conservation up to the next iteration
+or return. The three altered rules admit a DONE after producer failure,
+skip the final increment and leak the encoder on cancellation. These
+are mathematical checks of the transition rules. They assume the
+listed operations return and leave actual destruction and callbacks
+outside the arithmetic argument.
+
 ### Sending the final packet
 
 The [finish path](../../verification/continuation/mssql.finish_bulk.cfg)
