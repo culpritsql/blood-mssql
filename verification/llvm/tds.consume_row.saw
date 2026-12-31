@@ -30,8 +30,27 @@ let row_owner cols wires = do {
     return (decoder, original, updated);
 };
 
-let consumed retain outcome expected = verify_reader (do {
+// A failed second cell leaves one active value for the disposer.
+let rejected_row queued = do {
+    let active = if queued then {{ 1 : [1] }} else {{ 0 : [1] }};
+    (clean,pending) <- row_disposal active;
+    let check memory a = do {
+        if queued then do {
+            cells <- llvm_alloc (llvm_array 9 (llvm_int 64));
+            pending cells {{ 1 : [64] }} {{ 2 : [64] }};
+            llvm_points_to (llvm_elem cells 8) (llvm_term {{ 0 : [64] }});
+            let (present,start) = a;
+            checked_int_cell cells 0 present memory start {{ 4 : [8] }};
+        } else clean;
+    };
+    return check;
+};
+
+let reading queued retain outcome expected = verify_reader (do {
     if retain then uncached_thread else return ();
+    let success = eval_bool {{ (`outcome : [8]) == 0 }};
+    let unchanged memory a = return ();
+    observe <- if success then return unchanged else if retain then rejected_row queued else return unchanged;
     let keep = if retain then {{ 1 : [1] }} else {{ 0 : [1] }};
     (reader, source, len, pos, memory) <- new_reader;
     compressed <- llvm_fresh_var "compressed" (llvm_int 1);
@@ -44,21 +63,30 @@ let consumed retain outcome expected = verify_reader (do {
     (decoder, original, updated) <- row_owner cols wires;
     out <- result_buffer 4;
     llvm_execute_func [out,decoder,reader,llvm_term compressed,llvm_term keep];
-    let success = eval_bool {{ (`outcome : [8]) == 0 }};
     if success then do {
         reader_progress reader source len end;
         result_tag out {{ 0 : [8] }};
         if retain then retained_pair (llvm_elem out 1) memory a b expected
         else llvm_points_to_at_type (llvm_elem out 1) (llvm_array 3 (llvm_int 64))
             (llvm_term {{ zero : [3][64] }});
-    } else reader_outcome reader source len end out {{ False }};
+    } else do {
+        reader_outcome reader source len end out {{ False }};
+        // A truncated bitmap fails before the row reserve.
+        let charge = {{ (if (compressed == 1) && (pos == len) then 0 else 1) : [64] }};
+        if retain then uncached_counters charge {{ charge * 72 }} else return ();
+    };
+    observe memory a;
     llvm_points_to decoder (if success then updated else original);
     llvm_points_to_array_prefix source memory len;
 });
+let consumed = reading false;
 committed <- consumed false 0 {{ 4 : [8] }};
 retained <- consumed true 0 {{ 4 : [8] }};
 late <- consumed false 1 {{ 4 : [8] }};
 early <- consumed false 2 {{ 4 : [8] }};
+retainedLate <- consumed true 1 {{ 4 : [8] }};
+retainedEarly <- consumed true 2 {{ 4 : [8] }};
+queuedLate <- reading true true 1 {{ 4 : [8] }};
 
 // A truncated bitmap must leave the entire caller state untouched.
 // No row metadata or bitmap contents need to be readable here.
@@ -81,3 +109,5 @@ partial <- verify_reader (do {
     reader_outcome reader source len pos out {{ False }};
     llvm_points_to decoder (llvm_term state);
 });
+
+growth_arithmetic;

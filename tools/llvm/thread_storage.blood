@@ -10,6 +10,7 @@ priv struct ThreadBindings {
     priv bytes: u64 = 0,
     priv deadline: u64 = 0,
     priv identity: u64 = 0,
+    priv drop_queue: bool = false,
 }
 
 priv fn on_calling_thread(bindings: ThreadBindings, move proof: Contract) -> Contract from {} {
@@ -31,14 +32,28 @@ priv struct ThreadSlot {
     priv calls: u64,
 }
 
-priv fn thread_slots(binding: ThreadBindings) -> Vec<ThreadSlot> from {} {
+// Inventory in schedule_drop and dead_drain. The worklist is local to
+// this thread even when all of the calls take the immediate drain path.
+priv fn drop_slots() -> Vec<ThreadSlot> from {} {
     [
+        .{ name: "__blood_draining", initial: "i1 false", alignment: 1, calls: 2 },
+        .{ name: "__blood_dead_len", initial: "i64 0", calls: 2 },
+        .{ name: "__blood_dead_cap", initial: "i64 0", calls: 1 },
+        .{ name: "__blood_dead_head", initial: "ptr null", calls: 1 },
+        .{ name: "__blood_dead_inline", initial: "[64 x { ptr, i64, i64, ptr }] zeroinitializer", calls: 2 },
+    ]
+}
+
+priv fn thread_slots(binding: ThreadBindings) -> Vec<ThreadSlot> from {} {
+    let slots: Vec<ThreadSlot> = [
         .{ name: "__blood_rt_tls", initial: "[512 x i8] zeroinitializer", alignment: 16, calls: binding.runtime },
         .{ name: "__blood_tls_tid", initial: "[1 x i8] zeroinitializer", alignment: 16, calls: binding.identity },
         .{ name: "__blood_heap_allocs", initial: "i64 0", calls: binding.allocations },
         .{ name: "__blood_heap_bytes", initial: "i64 0", calls: binding.bytes },
         .{ name: "__blood_heap_deadline", initial: "i64 -1", calls: binding.deadline },
     ]
+    if binding.drop_queue { slots.append_move(drop_slots()) }
+    move slots
 }
 
 priv fn export_thread_slots(mut exports: str, binding: ThreadBindings) {
@@ -52,6 +67,7 @@ priv fn thread_extraction(spec: Contract) -> str from {} {
     if spec.thread is .Some(b) {
         mode.push("@thread(rt=${b.runtime},allocs=${b.allocations},bytes=${b.bytes},deadline=${b.deadline}")
         if b.identity > 0 { mode.push(",tid=${b.identity}") }
+        if b.drop_queue { mode.push(",drop") }
         mode.push(")")
     }
     move mode
@@ -74,7 +90,8 @@ priv fn require_thread_permutation(line: str, prefix: str, calls: u64) fails { F
 priv fn thread_instruction(assignment: str, slot: ThreadSlot, reverse: bool) -> str from {} fails { Failure } {
     let .Ok(pair) = try std.text.split_once(assignment, " = ") else { fail .Evidence("missing thread address result") }
     let prefix = pair.before
-    let required = "call align ${slot.alignment} ptr $THREAD_ADDRESS(ptr @${slot.name})"
+    let align = if slot.alignment == 1 { "" } else { " align ${slot.alignment}" }
+    let required = "call$align ptr $THREAD_ADDRESS(ptr @${slot.name})"
     let lowered = "getelementptr i8, ptr @${slot.name}, i64 0"
     let input = if reverse { lowered.clone() } else { required.clone() }
     if !prefix.starts_with("  %") || !local_value(prefix[2..]) || pair.after != input {

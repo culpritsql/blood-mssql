@@ -103,6 +103,24 @@ and the 72-byte charge. Both successful paths check the same reader
 position and decoder state. A second control changes the retained INT
 tag while leaving the test for the row and cell counts intact.
 
+Three more goals enable retention during rejection. The first two
+reuse all malformed inputs in the first and second columns and start
+with an empty, inactive disposal queue. The scheduler calls the
+disposer in the same execution. The thread must finish idle with the
+same empty worklist and an unchanged runtime root. Only a short NBC
+bitmap can reject before the 72-byte reserve. The allocation counters
+are cumulative charges, so they survive a release.
+
+The last goal starts with an active disposer and an empty pending
+queue. Every malformed second column must enqueue exactly one owner
+of the successfully read first cell. It checks the allocated pointer,
+length one, capacity two, guard word, active payload or typed NULL
+and the address of the real Value-vector disposal function. The
+scheduler is observed before it drains this new entry. This separate
+initial state checks that an owner reaches the queue even though an
+immediate release leaves the queue empty. It does not assert that a
+particular application enters the decoder recursively.
+
 The [reader profile](../../tools/llvm/allocated_reader.blood) names
 both internal allocator functions and checks their full argument lists.
 The existing [return check](../../tools/llvm/return_shape.blood) allows
@@ -110,8 +128,15 @@ a defined seed only when every lane is replaced before any observation.
 The same [thread check](../../tools/llvm/thread_storage.blood) pins
 the optimized address uses and the initialized globals. The argument
 assumes a non-migrating thread and successful host allocation under
-SAW's memory model. It excludes cache reuse, rejected rows after
-allocation, wider retained rows and external storage reclamation.
+SAW's memory model. The drop profile also pins two uses of the busy
+flag, length and inline storage, one use of the capacity and one of the
+head. LLVM promotes the stack temporaries and simplifies the branches
+without speculative block execution. The [growth law](../../verification/llvm/growth.saw)
+is a mandatory prerequisite for the [empty slab comparison](../../tools/llvm/vector_growth.blood).
+A [checked aligned load](../../tools/llvm/release_alignment.blood)
+at the trailing guard also requires the guard to equal zero. The
+proofs exclude cache reuse, nonempty pending work at entry, worklist
+spill, wider rows, nested cell allocations and host memory reclamation.
 
 The [success arm](../../verification/composition/tds.consume_row.commit.saw) starts from any width 1 through 4,096 and any live set phase. The row and cell counters must have room for one more row and its width. The reader supplies either the null, zero-capacity descriptor for a suppressed row or a full-width descriptor with sufficient capacity. The result preserves pointer, length and capacity. The only decoder changes are one additional row, the full width in additional cells and the phase `Rows`. The control charges one cell regardless of width.
 
