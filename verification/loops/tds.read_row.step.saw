@@ -1,11 +1,11 @@
 // Check integer and money columns with either row encoding. Separate
 // partitions check type-preserving omissions and one-byte NULL prefixes.
 // Successful columns preserve the row descriptor.
-// Error paths start with the empty vector of a suppressed row.
+// Error paths receive the empty vector of a suppressed row.
 set_path_sat_solver "yices";
 enable_what4_hash_consing;
 enable_what4_eval;
-let verify_column keep nulls = verify_yices (do {
+let verify_column nulls empty = verify_yices (do {
     (reader, source, len, pos, memory) <- new_reader;
     width <- llvm_fresh_var "width" (llvm_int 64);
     col <- llvm_fresh_var "column" (llvm_int 64);
@@ -69,13 +69,17 @@ let verify_column keep nulls = verify_yices (do {
     llvm_points_to (llvm_elem pending 5) (llvm_term width);
     decoding <- llvm_alloc_readonly (llvm_int 16);
     llvm_points_to decoding (llvm_term options);
-    storage <- llvm_fresh_pointer (llvm_int 8);
-    count <- llvm_fresh_var "count" (llvm_int 64);
-    capacity <- llvm_fresh_var "capacity" (llvm_int 64);
+    (storage, room) <- if empty then return (llvm_null, {{ 0 : [64] }}) else do {
+        address <- llvm_fresh_pointer (llvm_int 8);
+        capacity <- llvm_fresh_var "capacity" (llvm_int 64);
+        return (address, capacity);
+    };
     row <- llvm_alloc (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64]);
-    let descriptor = if keep then llvm_struct_value [storage,llvm_term count,llvm_term capacity]
-                        else llvm_struct_value [llvm_null,llvm_term {{ 0 : [64] }},llvm_term {{ 0 : [64] }}];
-    if keep then llvm_precond {{ valid && (count == col) && (capacity >= width) }} else return ();
+    // Capacity zero always covers the suppressed descriptor. Its base
+    // includes null. A successful retained row has room for every cell.
+    let layout = {{ \capacity -> if valid && (capacity >= width) then (col,capacity) else (0,0) }};
+    let descriptor = llvm_struct_value
+        [storage, llvm_term {{ (layout room).0 }}, llvm_term {{ (layout room).1 }}];
     llvm_points_to row descriptor;
     scratch <- result_buffer 4;
     prefix <- llvm_alloc (llvm_array 10 (llvm_int 8));
@@ -87,14 +91,13 @@ let verify_column keep nulls = verify_yices (do {
                        out,row,value,llvm_term nbc,llvm_elem out 1,saved];
     llvm_return (llvm_term {{ [~valid] }});
     llvm_points_to saved (llvm_term next);
-    if keep then return () else do {
-        llvm_conditional_points_to {{ ~valid }} (llvm_elem out 0) (llvm_term {{ 1 : [8] }});
-        llvm_conditional_points_to_at_type {{ ~valid }} (llvm_elem out 1) (llvm_int 8)
-            (llvm_term {{ 0 : [8] }});
-    };
+    llvm_conditional_points_to {{ ~valid }} (llvm_elem out 0) (llvm_term {{ 1 : [8] }});
+    llvm_conditional_points_to_at_type {{ ~valid }} (llvm_elem out 1) (llvm_int 8)
+        (llvm_term {{ 0 : [8] }});
     reader_progress reader source len cursor;
     llvm_points_to_array_prefix source memory len;
     llvm_conditional_points_to valid row descriptor;
+    llvm_postcond {{ (layout 0 == (0,0)) && (~valid || (room < width) || (layout room == (col,room))) }};
     let data = llvm_elem value 1;
     let octets = {{ arrayRangeLookup memory start : [8][8] }};
     llvm_conditional_points_to_at_type valid value (llvm_int 8)
@@ -115,9 +118,8 @@ let verify_column keep nulls = verify_yices (do {
     llvm_postcond {{ (cursor >= pos) && invariant next cursor }};
     llvm_postcond {{ ~valid || ((width - next + 1 == width - col) && (width - next < width - col)) }};
 });
-// The NULL cases expose both a forbidden explicit NBC value and a
-// successful next column. Run those cheaper witnesses first on replays.
-null_suppressed <- verify_column false true;
-null_retained <- verify_column true true;
-suppressed <- verify_column false false;
-retained <- verify_column true false;
+// Check the literal null base first. The NBC legality control must
+// reject the return status even when no storage can be released.
+empty_nulls <- verify_column true true;
+all_nulls <- verify_column true false;
+all_scalars <- verify_column false false;

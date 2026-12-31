@@ -12,7 +12,7 @@ A contract over a few input lengths cannot justify an arbitrary-length loop. The
 4. Read each `.saw` region. The proof starts with arbitrary inputs satisfying its preconditions. On a backedge it must re-establish the invariant and decrease a nonnegative measure. An exit needs the specified success, partial-input or error result. Only the repeated step needs a rank check.
 5. Check the recorded tree, `loops.tsv` and individual transcripts. A changed result must have a counterexample for each region. A different change to the progress condition must also fail for the repeated step. A timeout, parser refusal or unsupported instruction earns no credit.
 
-The [loop registry](../../tools/llvm/iterations) records the domain-specific regions separately from the extraction code. Equality checks use the reviewed control-flow listing and the compiled owner. They leave the bitcode passed to SAW unchanged.
+The [loop registry](../../tools/llvm/iterations) records the domain-specific regions separately from the extraction code. Equality checks use the reviewed control-flow listing and the compiled owner. The structural check uses the complete module before [pruning individual regions](../../tools/llvm/fragment_closure.blood). LLVM retains the selected function, the two runtime roots and all definitions reachable from them. The runner rejects aliases and indirect functions, compares the entry signature, attributes and direct references before and after dead code elimination, and checks the resulting call graph. Storage and allocation checks still receive the complete module.
 
 ## Checking linked wrappers
 

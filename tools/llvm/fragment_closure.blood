@@ -1,0 +1,128 @@
+// The wrapper audit uses the complete module. Once it passes, each
+// outlined function can be verified without initializing every unrelated
+// table or helper. Keep the whole-function storage and creator modules
+// unchanged because their allocation checks pin the complete definition.
+namespace checks
+
+priv const COMPILED_FRAGMENT: str = "blood$$"
+priv const BEFORE_PRUNING: str = "; *** IR Dump Before GlobalDCEPass on [module] ***\n"
+priv const AFTER_PRUNING: str = "; *** IR Dump After GlobalDCEPass on [module] ***\n"
+
+// llvm-extract can turn aliases into external declarations. Only
+// inspect the initializer header in opt's verified, single-line globals.
+// A quoted identifier, string payload or trailing comment may say alias.
+priv fn require_fragment_global(line: str) fails { Failure } {
+    if !line.contains("alias") && !line.contains("ifunc") { return }
+    let parts = line.split("\"")
+    let header = if line.starts_with("@\"") { 2u64 } else { 0u64 }
+    if header >= parts.len() { fail .Evidence("malformed fragment global") }
+    let .Ok(value) = try std.text.split_once(parts[header], "=") else { fail .Evidence("missing global definition") }
+    for word in std.text.replace(value.after, "\t", " ").split(" ") {
+        if word == "constant" || word == "global" { return }
+        if word == "alias" || word == "ifunc" { fail .Evidence("unsupported alias in fragment module") }
+    }
+    fail .Evidence("unrecognized fragment global")
+}
+
+priv fn fragment_symbol_byte(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == '$'
+}
+
+priv fn promote_fragment(source: str, symbol: str, output: str) -> Vec<str> from {} fails { Failure } {
+    if !symbol.starts_with(COMPILED_FRAGMENT) || symbol.len() <= COMPILED_FRAGMENT.len() {
+        fail .Evidence("invalid fragment name")
+    }
+    for i in 0..symbol.len() {
+        let c = symbol.byte(i)
+        if !fragment_symbol_byte(c) { fail .Evidence("invalid fragment selector") }
+    }
+    // Promote the internal root and preserve even indirect callees and
+    // mutable initializers for LLVM's reachability analysis.
+    ["llvm-extract", "--func=$symbol", "--rfunc=^.*", "--rglob=^.*", source.clone(), "-o", output.clone()]
+}
+
+priv fn prune_fragment(source: str, symbol: str, output: str) -> Vec<str> from {} {
+    [
+        "opt", "-passes=internalize,globaldce,verify,print-callgraph",
+        "-internalize-public-api-list=${proof_exports(symbol)}",
+        "-filter-print-funcs=$symbol", "-print-before=globaldce", "-print-after=globaldce",
+        source.clone(), "-o", output.clone(),
+    ]
+}
+
+@derive(Eq)
+priv struct FragmentInterface {
+    priv attributes: str,
+    priv signature: str,
+    priv references: Vec<str>,
+}
+
+// Preserve the order and multiplicity of directly referenced callees
+// and globals. Transitive liveness is computed by LLVM over the full IR.
+priv fn fragment_references(body: str) -> Vec<str> from {} fails { Failure } {
+    let names: Vec<str> = []
+    let fields = body.split("@")
+    for i in 1..fields.len() {
+        let field = fields[i]
+        let end = 0u64
+        while end < field.len() && (fragment_symbol_byte(field.byte(end)) || field.byte(end) == '"') { end += 1 }
+        if end == 0 { fail .Evidence("malformed fragment reference") }
+        names.push(field[..end].clone())
+    }
+    move names
+}
+
+// Compare the effective function attributes and the complete printed
+// signature. LLVM can renumber the trailing attribute group during DCE.
+priv fn fragment_interface(dump: str, symbol: str) -> FragmentInterface from {} fails { Failure } {
+    let .Ok(attrs) = try std.text.split_once(dump, "\n") else { fail .Evidence("missing fragment attributes") }
+    let .Ok(body) = try std.text.split_once(attrs.after, "\n") else { fail .Evidence("missing fragment body") }
+    let .Ok(group) = try std.text.split_once(body.before, " #") else { fail .Evidence("missing fragment signature") }
+    if !attrs.before.starts_with("; Function Attrs: ") ||
+        !group.before.starts_with("define hidden ") || !group.before.contains("@\"$symbol\"(") ||
+        !group.before.ends_with(")") || !group.after.ends_with(" {") ||
+        !decimal_id(group.after[..group.after.len() - 2]) {
+        fail .Evidence("unexpected fragment ABI for $symbol")
+    }
+    let .Ok(end) = try std.text.split_once(body.after, "\n}\n") else { fail .Evidence("unterminated fragment") }
+    if !end.after.is_empty() || end.before.is_empty() || end.before.contains("define ") ||
+        end.before.contains("; *** IR Dump") {
+        fail .Evidence("incomplete or duplicate fragment definition")
+    }
+    .{
+        attributes: move attrs.before,
+        signature: move group.before,
+        references: fragment_references(end.before)?,
+    }
+}
+
+priv fn fragment_graph(text: str, symbol: str) -> str from {} fails { Failure } {
+    let .Ok(phase) = try std.text.split_once(text, AFTER_PRUNING) else { fail .Evidence("missing pruned fragment") }
+    let .Ok(graph) = try std.text.split_once(phase.after, GRAPH_HEADER) else { fail .Evidence("missing fragment graph") }
+    if !phase.before.starts_with(BEFORE_PRUNING) || graph.after.contains(GRAPH_HEADER) ||
+        graph.after.contains("; *** IR Dump") {
+        fail .Evidence("unexpected fragment inspection")
+    }
+    let original = fragment_interface(phase.before[BEFORE_PRUNING.len()..], symbol)?
+    if original != fragment_interface(graph.before, symbol)? {
+        fail .Evidence("changed fragment signature or references for $symbol")
+    }
+    "$GRAPH_HEADER${graph.after}"
+}
+
+priv fn fragment_module(
+    dir: str, source: str, symbol: str, mode: CompositionModule,
+) -> str from {} needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    if mode != .Transfer {
+        require_comparison_free(dir, source, symbol)?
+        return source.clone()
+    }
+    let roots = "$symbol.roots.bc"
+    let output = "$symbol.calls.bc"
+    let _ = run(dir, promote_fragment(source, symbol, roots)?)?
+    let result = execute(command(dir, prune_fragment(roots, symbol, output))?)?
+    result.stderr = fragment_graph(result.stderr, symbol)?
+    check_comparison_graph(result, symbol)?
+    try { std.sys.Fs.remove("$dir/$roots")? } catch { _ => fail .Action("could not remove temporary roots for $symbol") }
+    move output
+}

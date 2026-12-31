@@ -1,0 +1,82 @@
+namespace checks
+
+priv const SAMPLE_FRAGMENT: str = "blood$$module.test$$123.bb31"
+priv const SAMPLE_CALLEE: str = "@\"blood$$helper$$456\""
+
+priv fn printed_fragment(group: u64) -> str from {} {
+    let attrs = "; Function Attrs: nounwind\n"
+    let definition = "define hidden i64 @\"$SAMPLE_FRAGMENT\"(ptr %arg) #$group {\n"
+    "$attrs${definition}root:\n  %x = call i64 $SAMPLE_CALLEE(ptr @literal)\n  ret i64 %x\n}\n"
+}
+
+priv fn fragment_inspection(before: str, after: str) -> str from {} {
+    "$BEFORE_PRUNING$before$AFTER_PRUNING$after$GRAPH_ROOT$GRAPH_ENTRY'$SAMPLE_FRAGMENT'<<0x02>>  #uses=1\n"
+}
+
+test "outlined closure preserves helper bodies, data initializers and both named runtime globals" {
+    let name = SAMPLE_FRAGMENT
+    assert promote_fragment("complete.bc", name, "roots.bc")? == [
+        "llvm-extract", "--func=$name", "--rfunc=^.*", "--rglob=^.*", "complete.bc", "-o", "roots.bc",
+    ]
+    assert prune_fragment("roots.bc", name, "checked.bc") == [
+        "opt", "-passes=internalize,globaldce,verify,print-callgraph",
+        "-internalize-public-api-list=$name,__blood_buf_empty,__blood_rt_root",
+        "-filter-print-funcs=$name", "-print-before=globaldce", "-print-after=globaldce",
+        "roots.bc", "-o", "checked.bc",
+    ]
+    for bad in ["", "other", "blood$$", "$name*", "$name,other", "$name\n", "$name/child"] {
+        assert (try promote_fragment("input", bad, "output")).is_err()
+    }
+}
+
+test "outlined closure checks both definition signatures and dependencies before call graph acceptance" {
+    let first = printed_fragment(10)
+    let last = printed_fragment(2)
+    let complete = fragment_inspection(first, last)
+    let graph = fragment_graph(complete, SAMPLE_FRAGMENT)?
+    check_comparison_graph(graph_sample(graph), SAMPLE_FRAGMENT)?
+    assert (try fragment_graph(complete, "$SAMPLE_FRAGMENT.1")).is_err()
+    for changed in [
+        "", "$last$last", std.text.replace(last, "#2", "#bad"),
+        std.text.replace(last, "nounwind", "noreturn"),
+        std.text.replace(last, "define hidden", "declare hidden"),
+        std.text.replace(last, "i64 @", "i32 @"),
+        std.text.replace(last, "ptr %arg", "i64 %arg"),
+        std.text.replace(last, SAMPLE_CALLEE, "@other"),
+        std.text.replace(last, "@literal", "@literal.1"),
+    ] {
+        assert changed != last
+        assert (try fragment_graph(fragment_inspection(changed, last), SAMPLE_FRAGMENT)).is_err()
+        assert (try fragment_graph(fragment_inspection(first, changed), SAMPLE_FRAGMENT)).is_err()
+    }
+    for altered in ["warning\n$complete", "$complete$GRAPH_ROOT", "$complete$AFTER_PRUNING"] {
+        assert (try fragment_graph(altered, SAMPLE_FRAGMENT)).is_err()
+    }
+    let comparison = fragment_graph("$complete$GRAPH_ENTRY'memcmp'<<0x03>>\n", SAMPLE_FRAGMENT)?
+    assert (try check_comparison_graph(graph_sample(comparison), SAMPLE_FRAGMENT)).is_err()
+}
+
+test "outlined closure rejects aliases and indirect functions but permits quoted names and literal text" {
+    let name = SAMPLE_FRAGMENT
+    let wrapper = sample_control(LOOP_OWNER, name, name)
+    let names: Vec<str> = [name]
+    let expected = observed_loop(wrapper, LOOP_OWNER, names)?
+    for legal in [
+        "@alias = hidden global i8 1",
+        "@\"a = alias b\" = internal constant i32 1",
+        "@text = private unnamed_addr constant [11 x i8] c\"alias ifunc\"",
+        "@v = internal global ptr @alias ; ifunc",
+        "; @x = weak alias i32, ptr @v",
+    ] {
+        assert observed_loop("$legal\n$wrapper", LOOP_OWNER, names)? == expected
+    }
+    for bad in [
+        "@x = alias i32, ptr @v",
+        "@x = weak hidden unnamed_addr alias void (), ptr @f",
+        "@outer = hidden alias i64, ptr @inner\n@inner = alias i64, ptr @v",
+        "@\"global = constant\" = linkonce_odr hidden alias i64, ptr @v",
+        "@dispatch = internal\tifunc void (), ptr @resolver",
+    ] {
+        assert (try observed_loop("$bad\n$wrapper", LOOP_OWNER, names)).is_err()
+    }
+}
