@@ -67,16 +67,19 @@ The mutex operations reuse the [pool checks](pool.md) for a single calling threa
 
 These checks observe transferred word values and the identity of the returned borrow. Pointee validity inside the opaque connection, heap reclamation, contended locks, scheduling and callback effects remain outside these contracts.
 
-### Busy transactions and pooled sessions
+### Busy transactions, statements and pooled sessions
 
 The [direct refusal checks](../../tools/llvm/targets/pins.blood) apply the empty-slot case to the emitted wrappers. They require the correct issuer-specific error, preserve the two mutex words and both runtime slots, and leave the connection absent. Borrowed arguments, service tables and closure records have no readable contents. Attempting to inspect them or dispatch through an unresolved routine fails verification.
 
 | Issuer | Methods |
 | --- | --- |
+| [Prepared](../../mssql/connection/prepared.blood) | [query](../../verification/llvm/mssql.Prepared.query.saw), [exec](../../verification/llvm/mssql.Prepared.exec.saw) |
 | [PooledSession](../../mssql/connection/pooled_session.blood) | `simple_query`, `query`, `exec`, `tx`, `prepare` |
 | [Tx](../../mssql/connection/tx_scope.blood) | `simple_query`, `query`, `exec`, `call`, `prepare`, `rollback_to`, `save`, `ping`, `check_idle`, `update`, `column_metadata`, `bulk_insert` |
 
 The [argument checks](../../verification/llvm/pins.saw) give each slice a symbolic count with a non-overflowing extent at its compiled stride. They also cover the null pointer with count zero. The strides are 32 bytes per value, 128 per procedure parameter and three per prepared type. The nested transaction check covers all six isolation levels. [Bulk insertion](../../verification/llvm/mssql.Tx.bulk_insert.saw) consumes a zero-length, zero-capacity vector with an arbitrary first word. Its drop path must avoid scheduling heap disposal. These are refusal contracts. They leave accepted commands, invoked callbacks and cleanup of allocated row vectors to separate checks.
+
+The prepared entry points preserve all four statement words, including the complete signature vector descriptor. The [release check](../../verification/llvm/mssql.release_statement.saw) covers both an empty pin and a retired owner in a quiescent pin. It uses a zero-length, zero-capacity signature and an arbitrary statement handle. A present owner must replace the retired parent exactly. Otherwise the parent remains intact. Both paths must report success before reaching the clock or an UNPREPARE operation. Server-side release of an active statement and heap disposal require separate evidence.
 
 ### Streaming and bulk callbacks
 

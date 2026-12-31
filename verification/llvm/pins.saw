@@ -40,18 +40,31 @@ let pin_claim out slot owner = do {
     llvm_points_to_at_type (llvm_elem out 2) connection_layout (llvm_term owner);
 };
 
+// A busy prepared execution must preserve the complete statement
+// descriptor even though it cannot acquire the connection.
+let command_pin prepared = do {
+    slot <- llvm_alloc (if prepared then prepared_layout else pin_layout);
+    info <- llvm_fresh_var "statement" signature_layout;
+    let check_tail = if prepared then llvm_points_to_at_type (llvm_elem slot 130) signature_layout (llvm_term info)
+                     else return ();
+    check_tail;
+    return (slot,check_tail);
+};
+
 // A wrapper may neither dispatch nor acquire resources after an empty
 // slot. Leave service storage uninitialized so that even a read fails.
-let busy_command arguments transaction expected = verify_reader (do {
+let busy_pin prepared arguments transaction expected = verify_reader (do {
     out <- llvm_alloc (llvm_array 27 (llvm_int 64));
-    slot <- llvm_alloc pin_layout;
+    (slot,check_tail) <- command_pin prepared;
     (_,mask,marker) <- pin_input slot false;
     services <- llvm_alloc_readonly (llvm_int 64);
     extra <- arguments;
     llvm_execute_func (concat [out,slot] (concat extra [services]));
     pin_output slot {{ 0 : [8] }} mask marker;
+    check_tail;
     pin_rejected out transaction expected;
 });
+let busy_command = busy_pin false;
 
 // A rejected command leaves its borrowed inputs and closure environment
 // untouched. The ABI permits a null pointer for an empty slice.
@@ -66,26 +79,32 @@ let pin_opaque = do {
     opaque <- llvm_symbolic_alloc true 8 size;
     return [opaque];
 };
-let pin_parameters stride alignment empty = do {
-    text <- pin_borrow 3;
-    if empty then return [text,llvm_null,llvm_term {{ 0 : [64] }}]
+let pin_slice stride alignment empty = do {
+    if empty then return [llvm_null,llvm_term {{ 0 : [64] }}]
     else do {
         count <- llvm_fresh_var "count" (llvm_int 64);
         llvm_precond {{ count <= (~zero / `stride : [64]) }};
         values <- llvm_symbolic_alloc true alignment {{ count * `stride }};
-        return [text,values,llvm_term count];
+        return [values,llvm_term count];
     };
+};
+let pin_parameters stride alignment empty = do {
+    text <- pin_borrow 3;
+    values <- pin_slice stride alignment empty;
+    return (concat [text] values);
 };
 let pin_callback parameters = do {
     prior <- parameters;
     callback <- pin_borrow 2;
     return (concat prior [callback]);
 };
-let busy_parameters arguments transaction kind = do {
-    represented <- busy_command (arguments false) transaction kind;
-    empty <- busy_command (arguments true) transaction kind;
+let busy_calls command arguments transaction kind = do {
+    represented <- command (arguments false) transaction kind;
+    empty <- command (arguments true) transaction kind;
     return ();
 };
+let busy_parameters = busy_calls busy_command;
+let busy_statement = busy_calls (busy_pin true) (pin_slice 32 8) false;
 let pin_statement empty = pin_callback (pin_parameters 3 1 empty);
 
 // A concrete, noncapturing visitor from the reachability program. The
