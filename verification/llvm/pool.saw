@@ -1,7 +1,9 @@
-let pool_defer_state = do {
+// Single-thread transition. The caller chooses the execution profile for
+// the lock tracker. Both halves of the defer word remain arbitrary.
+let pool_runtime tracking = do {
     llvm_alloc_global "__blood_rt_tls";
     depth <- llvm_fresh_var "mask" (llvm_array 8 (llvm_int 8));
-    let state = {{ (zero : [280][8]) # depth # (zero : [224][8]) }};
+    let state = {{ (zero : [240][8]) # [tracking] # (zero : [39][8]) # depth # (zero : [224][8]) }};
     llvm_points_to (llvm_global "__blood_rt_tls") (llvm_term state);
     return state;
 };
@@ -12,24 +14,33 @@ let pool_semaphore count wake =
 // A consumed connection can carry two independent failures. The rollback
 // report is retained by close_session and dropped during the actual close.
 let pool_droppable cap = {{ (cap == 0) || cap@0 }};
-let pool_retired_connection storage = do {
+let pool_retired_fields storage = do {
     prior <- llvm_fresh_var "connection" connection_layout;
     llvm_precond {{ drop `{56} (prior@0) == 0 }};
     let rollback = {{ take `{27} (drop `{73} prior) }};
     local_diagnostic storage rollback;
     local_connection_strings pool_droppable prior;
+    return (prior, rollback, {{ take `{7} (drop `{117} prior) }});
+};
+let pool_retired_connection storage = do {
+    (prior, rollback, stored) <- pool_retired_fields storage;
     c <- llvm_alloc connection_layout;
     llvm_points_to c (llvm_term prior);
-    return (c, rollback, {{ take `{7} (drop `{117} prior) }});
+    return (c, rollback, stored);
 };
 
 // One owner is still live. The semaphore has no waiters or active locks.
-let pool_release_input permits = do {
-    mask <- pool_defer_state;
+let pool_permits p = llvm_cast_pointer (llvm_elem p 67) (llvm_array 4 (llvm_int 64));
+let pool_held_permit permits = do {
     count <- llvm_fresh_var "permits" (llvm_int 64);
     wake <- llvm_fresh_var "wake" (llvm_int 32);
     llvm_precond {{ count != ~zero }};
     llvm_points_to permits (pool_semaphore count wake);
+    return (count, wake);
+};
+let pool_release_input permits = do {
+    mask <- pool_runtime {{ 0 : [8] }};
+    (count, wake) <- pool_held_permit permits;
     return (mask, count, wake);
 };
 let pool_release_output permits mask count wake = do {
@@ -41,4 +52,99 @@ let pool_failure result tag = do {
     llvm_points_to_at_type (llvm_elem result 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
     llvm_points_to_at_type (llvm_elem result 1) (llvm_int 8) (llvm_term tag);
     request_empty_vector result 28;
+};
+
+// A free mutex, a fixed calling thread and lock tracking disabled.
+// Byte 240 of its runtime block selects the untracked path.
+let pool_lock_ready = do {
+    llvm_alloc_global "__blood_tls_tid";
+    let marker = llvm_term {{ [0] : [1][8] }};
+    llvm_points_to (llvm_global "__blood_tls_tid") marker;
+    mask <- pool_runtime {{ 1 : [8] }};
+    return (mask, marker);
+};
+let pool_unlock mask marker = do {
+    llvm_points_to (llvm_global "__blood_tls_tid") marker;
+    llvm_points_to (llvm_global "__blood_rt_tls") (llvm_term mask);
+};
+// Policy starts after 240 bytes of configuration. The 160-byte ledger is
+// followed by the two mutex words. The 120-byte root store follows them.
+let pool_policy p = llvm_cast_pointer (llvm_elem p 30) (llvm_array 22 (llvm_int 64));
+
+// Reservation lowers to a three-word aggregate. Preserve the actual
+// issuer pointer in its third lane, preceded by pool ID and birth time.
+let issued_ticket = do {
+    p <- llvm_alloc (llvm_array 71 (llvm_int 64));
+    ledger <- llvm_fresh_var "ledger" (llvm_array 20 (llvm_int 64));
+    llvm_precond {{ (ledger@12 > 0) && (ledger@17 != ~zero) }};
+    let state = pool_policy p;
+    llvm_points_to state (llvm_term {{ ledger # [0,0] }});
+    created <- llvm_fresh_var "created at" (llvm_int 64);
+    let slot = llvm_struct_value [llvm_term {{ ledger@11 }}, llvm_term created, p];
+    return (p, state, ledger, slot);
+};
+let ticket_final state ledger = do {
+    let count = {{ ledger@12 - 1 }};
+    let invalidated = {{ ledger@17 + 1 }};
+    let next = {{ take `{12} ledger # [count] # take `{4} (drop `{13} ledger) #
+                  [invalidated,ledger@18,ledger@19,0,0] }};
+    llvm_points_to state (llvm_term next);
+};
+
+// The runtime masks cancellation only while defer depth exceeds its
+// interruptible floor. The high bit is independent of that comparison.
+let pool_masked caller = do {
+    let word = {{ join (reverse (take `{8} (drop `{280} caller))) }};
+    llvm_precond {{ (drop `{32} word) > (take `{32} word && 0x7fffffff) }};
+};
+
+let pool_retirement_input = do {
+    (c, rollback, stored) <- pool_retired_connection copyable_session_string;
+    reason <- llvm_fresh_var "reason" (llvm_array 27 (llvm_int 64));
+    retirement <- llvm_alloc (llvm_array 27 (llvm_int 64));
+    llvm_points_to retirement (llvm_term reason);
+    services <- llvm_alloc_readonly (llvm_int 64);
+    out <- llvm_alloc (llvm_array 62 (llvm_int 64));
+    return (out, c, retirement, services, reason, rollback, stored);
+};
+let pool_closed out fields = do {
+    llvm_points_to_at_type (llvm_elem out 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+    llvm_points_to_at_type (llvm_elem out 1) (llvm_array 61 (llvm_int 64)) (llvm_term fields);
+};
+
+// Sql consumes two strings, AccessToken one and Integrated none.
+// The remaining fields include an optional certificate name. Only
+// non-owning and inline storage can be dropped without entering free.
+let pool_disposable_config config = do {
+    let account = {{ drop `{56} (config@0) }};
+    llvm_precond {{ account < 3 }};
+    llvm_precond (pool_droppable {{ if account == 2 then 0 else config@3 }});
+    llvm_precond (pool_droppable {{ if account == 0 then config@6 else 0 }});
+    llvm_precond (pool_droppable {{ config@9 }});
+    llvm_precond (pool_droppable {{ config@12 }});
+    llvm_precond (pool_droppable {{ config@15 }});
+    llvm_precond (pool_droppable {{ config@18 }});
+    llvm_precond (pool_droppable {{ config@21 }});
+    llvm_precond (pool_droppable {{ config@24 }});
+};
+
+let pool_drop_input = do {
+    config <- llvm_fresh_var "configuration" (llvm_array 30 (llvm_int 64));
+    pool_disposable_config config;
+    p <- llvm_alloc (llvm_array 30 (llvm_int 64));
+    llvm_points_to p (llvm_term config);
+    return p;
+};
+
+let pool_empty_roots = do {
+    roots <- llvm_alloc (llvm_array 15 (llvm_int 64));
+    request_empty_vector roots 0;
+    request_empty_vector roots 3;
+    return roots;
+};
+
+let pool_zero_request = do {
+    limits <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    llvm_points_to (llvm_elem limits 0) (llvm_term {{ 0 : [64] }});
+    return limits;
 };

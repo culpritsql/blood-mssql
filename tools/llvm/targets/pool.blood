@@ -4,13 +4,90 @@ priv const CHECKOUT_FAILURE: str = "--rfunc=^blood[$$]mssql_mssql[.]checkout_err
 priv const PERMIT_CHECKS: str =
     "--rfunc=^blood[$$]std[.]sync[.](sem_check_unpoisoned|mutex_is_poisoned_state|mutex_trap_unrecoverable)[$$]"
 
+// Every disposal and policy mutex executes the release build's own
+// unwind bookkeeping on the initialized calling-thread slots.
+priv const LOCK_RUNTIME: str =
+    "--rfunc=^blood[$$]std[.](rt[.](mutex_unwind_leave|tls_get|tls_set)|sync[.]mutex_unwind_(blank|depth))[$$]"
+priv const REUSE_POLICY: str =
+    "--rfunc=^blood[$$](mssql_mssql[.]((Conn[.]tx_status|status_of|retirement_reason)[$$]|Eq_for_(Phase|TxStatus)_)|std[.]Option[.]is_some_23a9f79b)"
+
+priv fn select_policy_lock(mut helpers: Vec<str>) {
+    helpers.push("--rfunc=^blood[$$]std[.]sync[.]mutex_(parts_addrs_952b6b71|(unwind_link_slot|(un)?lock_(linked|impl)|unlock_notify|self_tid)[$$])")
+    helpers.push("--rfunc=^blood[$$]std[.]rt[.]lockdep_(active_tls|maybe_on)[$$]")
+}
+
+priv fn select_discard(mut helpers: Vec<str>) {
+    select_policy_lock(mut helpers)
+    helpers.push("--rfunc=^blood[$$]pool_pool[.](Pool[.]discard_|(lease_ticket_unpack|check_(pool_match|nonzero_in_use))[$$])")
+}
+
+priv fn select_mask_check(mut helpers: Vec<str>) {
+    helpers.push("--rfunc=^blood[$$]std[.]tasks[.]scope_cancelled[$$]")
+    helpers.push("--rfunc=^blood[$$]std[.]rt[.](cancel_scope_state|interrupt_masked)[$$]")
+}
+
+priv fn stats_helpers() -> Vec<str> {
+    let helpers: Vec<str> = [LOCK_RUNTIME.clone(), "--rfunc=^blood[$$]pool_pool[.]Pool[.]stats_"]
+    select_policy_lock(mut helpers)
+    move helpers
+}
+
+priv fn discard_helpers() -> Vec<str> {
+    let helpers: Vec<str> = [LOCK_RUNTIME.clone()]
+    select_discard(mut helpers)
+    move helpers
+}
+
+priv fn refusal_helpers() -> Vec<str> {
+    let helpers = disposal_helpers()
+    select_discard(mut helpers)
+    helpers.push("--rfunc=^blood[$$]mssql_mssql[.](discard_reservation[$$]|dispose_connection_)")
+    helpers.push("--rfunc=^__blood_drop_t_4065c58b")
+    move helpers
+}
+
+priv fn retirement_helpers() -> Vec<str> {
+    let helpers = close_session_helpers()
+    select_discard(mut helpers)
+    helpers.push("--rfunc=^blood[$$]mssql_mssql[.](close_session_|discard_reservation[$$])")
+    move helpers
+}
+
+priv fn settlement_helpers() -> Vec<str> {
+    let helpers = retirement_helpers()
+    select_mask_check(mut helpers)
+    helpers.push(REUSE_POLICY.clone())
+    helpers.push("--rfunc=^blood[$$]mssql_mssql[.](check_reuse[$$]|retire_session_)")
+    move helpers
+}
+
+priv fn idle_probe_helpers() -> Vec<str> {
+    let helpers: Vec<str> = [
+        "--rfunc=^blood[$$]mssql_mssql[.](Conn[.]check_idle_|require_ready[$$]|Eq_for_Phase_|rejected[$$]|allow_command[$$]|Eq_for_Command_|Eq_for_IdleInput_)",
+        "--rfunc=^blood[$$]std[.]Option[.]take_7925685a",
+        "--rfunc=^blood[$$]std[.](mem[.]replace_b20336cd|rt[.]mem_replace_daa6e4c6)",
+        "--rfunc=^__blood_drop_t_d8059028",
+    ]
+    select_mask_check(mut helpers)
+    move helpers
+}
+
+priv fn acquisition_helpers() -> Vec<str> {
+    [
+        "--rfunc=^blood[$$]pool_pool[.](Pool[.](acquire|drain_retired)_|lease_ticket_new|pop_fresh_stack|take_vec)",
+        "--rfunc=^blood[$$]pool_pool[.]is_(lifetime|idle)_expired[$$]",
+        "--rfunc=^blood[$$]std[.]u64[.]saturating_sub[$$]",
+        "--rfunc=^blood[$$]std[.]Vec[.](new_|push_e67512b8|try_pop_cf5fdd70)",
+    ]
+}
+
 priv fn disposal_helpers() -> Vec<str> {
     [
         "--rfunc=^blood[$$]mssql_mssql[.]Conn[.]close_checked_",
         CONNECTION_DROPS.clone(),
         PERMIT_CHECKS.clone(),
-        "--rfunc=^blood[$$]std[.]sync[.](Semaphore[.]release|mutex_unwind_blank|mutex_unwind_depth|sem_check_no_overflow|sem_wake)[$$]",
-        "--rfunc=^blood[$$]std[.]rt[.](mutex_unwind_leave|tls_get|tls_set)[$$]",
+        "--rfunc=^blood[$$]std[.]sync[.](Semaphore[.]release|sem_check_no_overflow|sem_wake)[$$]",
+        LOCK_RUNTIME.clone(),
     ]
 }
 
@@ -24,13 +101,16 @@ priv fn close_session_helpers() -> Vec<str> {
 priv fn pool_contracts() -> Vec<Contract> {
     [
         // mssql/pool/policy.blood
-        contract("mssql.check_reuse", .Packet, 1, "(phase == 1) && (channel == 1)", "phase == 1", [
-            "--rfunc=^blood[$$](mssql_mssql[.]((Conn[.]tx_status|status_of|retirement_reason)[$$]|Eq_for_(Phase|TxStatus)_)|std[.]Option[.]is_some_23a9f79b)",
-        ]),
+        contract("mssql.check_reuse", .Packet, 1, "(phase == 1) && (channel == 1)", "phase == 1", [REUSE_POLICY.clone()]),
         contract("mssql.admission_error", .Packet, 1, "if tag == 0", "if tag == 1", [CHECKOUT_FAILURE.clone()]),
         contract("mssql.checkout_error", .Packet, 1, "(llvm_array 27 (llvm_int 64)) (llvm_term reason)", "(llvm_array 27 (llvm_int 64)) (llvm_term {{ reverse reason }})"),
         contract("mssql.retirement_reason", .Packet, 1, "idle == 0 then 3", "idle == 0 then 1"),
 
+        contract("mssql.Pool.open", .AggregateReader, 1, "pool_failure out {{ 0", "pool_failure out {{ 1", pool_open_helpers()),
+        contract("mssql.Pool.open_with_roots", .AggregateReader, 1, "pool_failure out {{ 0", "pool_failure out {{ 1", pool_open_helpers()),
+        contract("mssql.create_pool", .AggregateReader, 2, "== ~zero then 1", "== ~zero then 0", pool_creation_helpers()),
+        assembled_return(.Triple, contract("mssql.close_connections", .AggregateReader, 1,
+            "llvm_return (llvm_struct_value [z,z,z])", "llvm_return (llvm_struct_value [z,z,llvm_term {{ 1 : [64] }}])", [ENTRY_DROPS.clone()])),
         contract("mssql.checked_limits", .Packet, 1, "pool_failure out {{ 0", "pool_failure out {{ 1", [CHECKOUT_FAILURE.clone()]),
         contract("mssql.open_reserved", .AggregateReader, 1, "pool_failure out {{ 1", "pool_failure out {{ 2", [
             "--rfunc=^blood[$$]std[.]sync[.](Semaphore[.]try_acquire(_one)?|sem_try_acquire_guarded)[$$]",
@@ -40,5 +120,21 @@ priv fn pool_contracts() -> Vec<Contract> {
         on_calling_thread(.{ runtime: 7 }, contract("mssql.dispose_connection", .LoopReader, 1, "count + 1", "count", disposal_helpers())),
         on_calling_thread(.{ runtime: 7 }, contract("mssql.close_session", .LoopReader, 1,
             "reason # rollback # stored", "rollback # reason # stored", close_session_helpers())),
+
+        // The policy operates on its own ledger before physical ownership changes.
+        contract("mssql.reserve_slot", .AggregateReader, 4,
+            "[state@11, now]", "[now, state@11]", acquisition_helpers()),
+        on_calling_thread(.{ runtime: 9, identity: 2 }, contract("mssql.Pool.stats", .LoopReader, 1,
+            "policy@6,policy@12", "policy@12,policy@6", stats_helpers())),
+        on_calling_thread(.{ runtime: 9, identity: 2 }, contract("mssql.discard_reservation", .LoopReader, 1,
+            "ticket_final state ledger;", "llvm_points_to state (llvm_term {{ ledger # [0,0] }});", discard_helpers())),
+        on_calling_thread(.{ runtime: 5 }, contract("mssql.idle_failure", .LoopReader, 2,
+            "if phase == 6 then 17", "if phase == 6 then 15", idle_probe_helpers())),
+        on_calling_thread(.{ runtime: 16, identity: 2 }, contract("mssql.refuse_slot", .LoopReader, 2,
+            "(used == 1) then body", "(used == 0) then body", refusal_helpers())),
+        on_calling_thread(.{ runtime: 16, identity: 2 }, contract("mssql.retire_session", .LoopReader, 1,
+            "count + 1", "count", retirement_helpers())),
+        on_calling_thread(.{ runtime: 50, identity: 6 }, contract("mssql.settle_session", .LoopReader, 1,
+            "2 : [8]", "1 : [8]", settlement_helpers())),
     ]
 }

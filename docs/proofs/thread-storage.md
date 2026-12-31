@@ -21,12 +21,20 @@ This correspondence between the running thread and the verifier’s
 objects is a trust boundary. No theorem about loader behavior, thread
 creation, migration or synchronization follows.
 
+An optional `tid=N` in the extraction identifies the exact number of
+references to `__blood_tls_tid`. This separate one-byte runtime object
+is aligned to 16 bytes. The fast mutex path takes its address as the
+calling thread's owner token. The check keeps the address distinct from
+the runtime block and the mutex, without inventing a numeric thread ID.
+The caller starts with an uncontended lock and tracking disabled. Claims
+about mutual exclusion across different threads require a separate proof.
+
 ## What the runner checks
 
 The [binding checks](../../tools/llvm/thread_storage.blood) select the
-runtime block, allocated-block count, charged-byte count and allocation
-deadline separately. The extraction keeps each selected definition
-visible. Each call must use that global directly with the reviewed
+runtime block, mutex owner identity, allocated-block count, charged-byte
+count and allocation deadline separately. The extraction keeps each
+selected definition visible. Each call must use that global directly with the reviewed
 alignment, intrinsic declaration, SSA destination and use count.
 An alias, cast operand, different address space, unknown intrinsic
 use or uninitialized external declaration fails the check. The
