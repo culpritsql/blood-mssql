@@ -1,0 +1,55 @@
+// Identify both concrete calls before splitting. The entry and exit
+// markers protect only the pure decision between those effects.
+namespace checks
+
+priv struct ReplyCalls {
+    priv produce: str,
+    priv consume: str,
+}
+
+priv fn mark_reply_entries(ir: str, owner: str, calls: ReplyCalls, use: ReplyUse) -> str from {} fails { Failure } {
+    let lines = outline_body(ir, owner)?.split("\n")
+    let (receive, handoff, first, last): (str, str, OutlineEntry, OutlineEntry) = match use {
+        .Rollback => {
+            let result = "ptr sret(%4) align 8 %i12, ptr %arg, ptr %arg7"
+            let retire = "  %i57 = call fastcc i8 @\"${calls.consume}\"(ptr %arg, ptr %arg7)"
+            (result, move retire, .AfterRollback, .BeforeAbandon)
+        },
+        .Counts => {
+            let args = "ptr %arg1, ptr %arg2, ptr %arg3, i64 %arg4, ptr %arg5"
+            let extract = "  call fastcc void @\"${calls.consume}\"(ptr sret(%0) align 8 %arg, ptr %i)"
+            ("ptr sret(%0) align 8 %i6, $args", move extract, .AfterQuery, .BeforeCounts)
+        },
+    }
+    let operation = result_site(lines, "  call fastcc void @\"${calls.produce}\"($receive)")?
+    let transfer = result_site(lines, handoff)?
+    if operation + 2 >= transfer { fail .Evidence("reversed command effects") }
+    let boundary = match use {
+        .Rollback => {
+            if lines[transfer - 1] != "  call void @llvm.lifetime.end.p0(i64 215, ptr nonnull %i11)" {
+                fail .Evidence("missing rollback diagnostic handoff")
+            }
+            transfer - 1
+        },
+        .Counts => {
+            if lines[transfer - 1] != "  call void @llvm.lifetime.end.p0(i64 216, ptr nonnull %i6)" ||
+                !lines[transfer - 2].starts_with("  call void @llvm.memcpy.p0.p0.i64(") {
+                fail .Evidence("missing query result transfer")
+            }
+            transfer - 2
+        },
+    }
+    let received = split_after(ir, lines[operation], first)?
+    split_after(received, lines[boundary], last)?
+}
+
+priv fn split_reply_owner(dir: str, path: str, symbol: str, modules: Modules, use: ReplyUse)
+    -> str from {} needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    let effects = reply_effects(use)
+    let .Ok(first) = try modules.primary.get(effects[0]) else { fail .Evidence("missing reply producer") }
+    let .Ok(last) = try modules.primary.get(effects[1]) else { fail .Evidence("missing reply consumer") }
+    let calls = ReplyCalls { produce: first.symbol.clone(), consume: last.symbol.clone() }
+    let original = straight_owner(dir, path, before_extraction(use == .Counts)?)?
+    verified_outline(dir, path, mark_reply_entries(original, symbol, calls, use)?)?
+}

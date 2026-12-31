@@ -1,0 +1,96 @@
+namespace checks
+
+@tag("host")
+test "implicit rollback rejects changed admission, owner forwarding and status routing" {
+    provide { std.sys.Host } {
+        reject_channel_edits(rollback_cleanup(), [
+            ("<admit.call>\"(ptr %arg)", "<admit.call>\"(ptr %arg7)"),
+            ("label %bb35, label %common.ret", "label %common.ret, label %bb35"),
+            ("start.p0(i64 216, ptr nonnull %i12)", "start.p0(i64 208, ptr nonnull %i12)"),
+            ("%i12, ptr %arg, ptr %arg7", "%i12, ptr %arg7, ptr %arg"),
+            ("ptr %i9, ptr %i10, ptr %i8", "ptr %i9, ptr %i8, ptr %i10"),
+            ("label %codeRepl6, label %codeRepl3", "label %codeRepl3, label %codeRepl6"),
+            ("<settled.call>\"(ptr %i10)", "<settled.call>\"(ptr %i12)"),
+            ("label %bb64, label %bb65", "label %bb65, label %bb64"),
+            ("@$DROP_ROLLBACK_RESULT(ptr nonnull %i10)", "@$DROP_ROLLBACK_RESULT(ptr nonnull %i8)"),
+            ("end.p0(i64 216, ptr nonnull %i10)", "end.p0(i64 216, ptr nonnull %i12)"),
+        ])?
+    }
+}
+
+@tag("host")
+test "failed implicit rollback disposes only the old error and publishes the new one before retirement" {
+    provide { std.sys.Host } {
+        reject_channel_edits(rollback_cleanup(), [
+            ("ptr %i11, ptr %i8", "ptr %i8, ptr %i11"),
+            ("load ptr, ptr %i50.loc", "load ptr, ptr %arg"),
+            ("end.p0(i64 -1, ptr %i50.loc)", "end.p0(i64 -1, ptr %i11)"),
+            ("label %bb54, label %codeRepl5", "label %codeRepl5, label %bb54"),
+            ("ptr nonnull %i50.reload", "ptr nonnull %i8"),
+            ("br label %codeRepl5", "br label %common.ret"),
+            ("ptr %i50.reload, ptr %arg", "ptr %i50.loc, ptr %arg"),
+            ("ptr %arg, ptr %i11", "ptr %arg, ptr %i9"),
+            ("<mssql.abandon.effect>\"(ptr %arg,", "<mssql.abandon.effect>\"(ptr %arg7,"),
+        ])?
+    }
+}
+
+@tag("host")
+test "execution forwards the original input and calls the count extractor only with moved success data" {
+    provide { std.sys.Host } {
+        reject_channel_edits(exec_handoff(), [
+            ("sgt i64 %arg4, -1", "sgt i64 %arg4, 0"),
+            ("ptr %arg1, ptr %arg2", "ptr %arg2, ptr %arg1"),
+            ("ptr %arg3, i64 %arg4", "ptr %arg3, i64 0"),
+            ("ptr %i6, ptr %i, ptr %arg", "ptr %i6, ptr %arg, ptr %i"),
+            ("label %verified.counts, label %UnifiedReturnBlock", "label %UnifiedReturnBlock, label %verified.counts"),
+            ("end.p0(i64 216, ptr nonnull %i6)", "end.p0(i64 216, ptr nonnull %i)"),
+            ("sret(%0) align 8 %arg, ptr %i", "sret(%0) align 8 %arg, ptr %i6"),
+        ])?
+    }
+}
+
+test "command handoffs reject missing cleanup proofs and unverified result extraction" {
+    let checked = Map.new<str, bool>()
+    let rollback = rollback_cleanup()
+    let exec = exec_handoff()
+    assert (try require_continuation_sources(rollback, checked)).is_err()
+    assert (try require_continuation_sources(exec, checked)).is_err()
+    checked.insert(ROLLBACK_CLEANUP.clone(), true)
+    assert (try require_continuation_sources(rollback, checked)).is_err()
+    checked.insert("mssql.abandon", true)
+    require_continuation_sources(rollback, checked)?
+    checked.insert(COUNT_RESULT.clone(), true)
+    require_continuation_sources(exec, checked)?
+    assert (try require_prior_continuations(exec, [transaction_owner(.Rollback)])).is_err()
+    assert (try require_prior_continuations(rollback, [COUNT_RESULT.clone()])).is_err()
+    require_prior_continuations(exec, [COUNT_RESULT.clone()])?
+    require_prior_continuations(rollback, [transaction_owner(.Rollback)])?
+}
+
+test "both concrete calls must be available to identify command result boundaries" {
+    for spec in [rollback_cleanup(), exec_handoff()] {
+        let wanted = RequestedModules {}
+        request_continuation(mut wanted, spec)?
+        assert wanted.bodies.contains(spec.subject)
+        let effects = opaque_calls(spec)
+        assert effects.len() == 2
+        for effect in effects { assert wanted.bodies.contains(effect) }
+    }
+}
+
+test "wrong reply widths cannot satisfy the command effect ABI" {
+    let owner = "ptr noalias nonnull align 8 dereferenceable(1016)"
+    let host = "ptr noalias nonnull readonly align 8 dereferenceable(8)"
+    let output = "ptr noalias nonnull sret(%4) align 8 dereferenceable(216)"
+    let ir = "declare hidden fastcc void @\"effect\"($output, $owner, $host) #1"
+    let rollback = transaction_owner(.Rollback)
+    let target = "@\"effect\""
+    require_reply_abi(ir, rollback, target)?
+    for (before, after) in [("%4", "%0"), ("1016", "1008"), ("216", "208"), ("readonly ", "")] {
+        let changed = replace_once(ir, before, after)?
+        assert (try require_reply_abi(changed, rollback, target)).is_err()
+    }
+    assert (try require_reply_abi(ir, COUNT_RESULT, target)).is_err()
+    assert (try require_reply_abi(ir, "mssql.Conn.query", target)).is_err()
+}

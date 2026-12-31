@@ -1,0 +1,116 @@
+// Check control and data flow independently of the reviewed graph.
+// A successful command skips both diagnostic publication and retirement.
+namespace checks
+
+priv fn require_exec_reply(block: str) fails { Failure } {
+    let parts = block.split("\n\n")
+    if parts.len() != 3 { fail .Evidence("unexpected execution paths") }
+    let entry = parts[0].split("\n")
+    if entry.len() != 8 { fail .Evidence("unexpected execution setup") }
+    let counts = release_value(entry[0], "alloca %1, align 8")?
+    let reply = release_value(entry[1], "alloca %0, align 8")?
+    let bounded = release_value(entry[2], "icmp sgt i64 %arg4, -1")?
+    let args = "ptr %arg1, ptr %arg2, ptr %arg3, i64 %arg4, ptr %arg5"
+    let receive = "call fastcc void @\"<mssql.Conn.query.effect>\"(ptr sret(%0) align 8 $reply, $args)"
+    if entry[3] != "  call void @llvm.assume(i1 $bounded)" ||
+        entry[4] != "  call void @llvm.lifetime.start.p0(i64 216, ptr nonnull $reply)" ||
+        entry[5] != "  $receive" {
+        fail .Evidence("incorrect execution inputs")
+    }
+    let ok = release_value(entry[6], "call i1 @\"<forward.call>\"(ptr $reply, ptr $counts, ptr %arg)")?
+    let (extract, done) = status_edges(entry[7], ok, false)?
+    require_stream_arm(block, extract, [
+        "call void @llvm.lifetime.end.p0(i64 216, ptr nonnull $reply)",
+        "call fastcc void @\"<${COUNT_RESULT}.effect>\"(ptr sret(%0) align 8 %arg, ptr $counts)",
+        "br label %$done",
+    ])?
+    require_stream_arm(block, done, ["ret void"])?
+}
+
+priv struct RollbackFrame {
+    priv prior: str,
+    priv temporary: str,
+    priv pending: str,
+    priv carried: str,
+    priv outcome: str,
+    priv staged: str,
+    priv reply: str,
+}
+
+priv fn rollback_frame(entry: [str]) -> RollbackFrame from {} fails { Failure } {
+    if entry.len() != 9 { fail .Evidence("unexpected rollback setup") }
+    .{
+        prior: release_value(entry[0], "alloca ptr, align 8")?,
+        temporary: release_value(entry[1], "alloca %0, align 8")?,
+        pending: release_value(entry[2], "alloca %0, align 8")?,
+        carried: release_value(entry[3], "alloca [215 x i8], align 1")?,
+        outcome: release_value(entry[4], "alloca %4, align 8")?,
+        staged: release_value(entry[5], "alloca [215 x i8], align 1")?,
+        reply: release_value(entry[6], "alloca %4, align 8")?,
+    }
+}
+
+priv fn rollback_arms(block: str, label: str, frame: RollbackFrame) -> (str, str) from {} fails { Failure } {
+    let lines = continuation_arm(block, label)?.split("\n")
+    let output = "ptr sret(%4) align 8 ${frame.reply}, ptr %arg, ptr %arg7"
+    if lines.len() != 5 ||
+        lines[0] != "  call void @llvm.lifetime.start.p0(i64 216, ptr nonnull ${frame.reply})" ||
+        lines[1] != "  call fastcc void @\"<mssql.Conn.rollback.effect>\"($output)" {
+        fail .Evidence("wrong rollback call")
+    }
+    check_projection_lifetime(lines[2..3], "start", [frame.outcome.clone()])?
+    let input = "ptr ${frame.reply}, ptr ${frame.temporary}, ptr ${frame.carried}"
+    let results = "ptr ${frame.outcome}, ptr ${frame.pending}"
+    let ok = release_value(lines[3], "call i1 @\"<outcome.call>\"($input, $results)")?
+    status_edges(lines[4], ok, false)?
+}
+
+priv fn require_rollback_success(block: str, label: str, frame: RollbackFrame, done: str) fails { Failure } {
+    let outcome = frame.outcome
+    let lines = continuation_arm(block, label)?.split("\n")
+    if lines.len() != 2 { fail .Evidence("unexpected rollback success path") }
+    let live = release_value(lines[0], "call i1 @\"<settled.call>\"(ptr $outcome)")?
+    let (drop, finish) = status_edges(lines[1], live, false)?
+    require_stream_arm(block, drop, [
+        "call void @$DROP_ROLLBACK_RESULT(ptr nonnull $outcome)",
+        "br label %$finish",
+    ])?
+    require_stream_arm(block, finish, [
+        "call void @llvm.lifetime.end.p0(i64 216, ptr nonnull $outcome)",
+        "br label %$done",
+    ])?
+}
+
+priv fn require_rollback_failure(block: str, label: str, frame: RollbackFrame, done: str) fails { Failure } {
+    let lines = continuation_arm(block, label)?.split("\n")
+    if lines.len() != 6 { fail .Evidence("unexpected rollback failure path") }
+    check_projection_lifetime(lines[..2], "start", [frame.prior.clone(), frame.staged.clone()])?
+    let args = "ptr ${frame.staged}, ptr ${frame.pending}, ptr %arg, ptr ${frame.prior}"
+    let live = release_value(lines[2], "call i1 @\"<prior.call>\"($args)")?
+    let slot = release_value(lines[3], "load ptr, ptr ${frame.prior}, align 8")?
+    check_projection_lifetime(lines[4..5], "end", [frame.prior.clone()])?
+    let (drop, replace) = status_edges(lines[5], live, false)?
+    require_stream_arm(block, drop, [
+        "call void @$DROP_ROLLBACK_ERROR(ptr nonnull $slot)",
+        "br label %$replace",
+    ])?
+    let store = continuation_arm(block, replace)?.split("\n")
+    if store.len() != 3 || store[0] != "  call void @\"<retain.call>\"(ptr $slot, ptr %arg, ptr ${frame.staged})" ||
+        store[2] != "  br label %$done" {
+        fail .Evidence("missing rollback diagnostic")
+    }
+    let _ = release_value(store[1], "call fastcc i8 @\"<mssql.abandon.effect>\"(ptr %arg, ptr %arg7)")?
+}
+
+priv fn require_rollback_reply(block: str) fails { Failure } {
+    let parts = block.split("\n\n")
+    if parts.len() != 9 { fail .Evidence("unexpected rollback branches") }
+    let entry = parts[0].split("\n")
+    let frame = rollback_frame(entry)?
+    let active = release_value(entry[7], "call i1 @\"<admit.call>\"(ptr %arg)")?
+    let (invoke, done) = status_edges(entry[8], active, false)?
+    require_stream_arm(block, done, ["ret i8 0"])?
+    let (ok, failed) = rollback_arms(block, invoke, frame)?
+    require_rollback_success(block, ok, frame, done)?
+    require_rollback_failure(block, failed, frame, done)?
+}

@@ -34,10 +34,18 @@ Each descriptor region accepts an arbitrary ten-word input image subject only to
 
 These obligations remain assumptions about the allocator, provenance and destructor bodies. The component checks establish call placement and the transitions around those calls. Only the direct check follows a typed count pointer through the entire function.
 
-## Reproduce both checks
+## Execution caller
+
+The [execution caller](../../verification/continuation/mssql.Conn.exec.cfg) passes its original connection, SQL text, parameter slice and services to the query. A single compiled region has four goals over that call's two possible outcomes. The success arm transfers all 80 bytes of the query result to a distinct slot. It calls the count extractor with that moved slot and the caller's result address. The failure arm transfers all 208 bytes of the error and bypasses the extractor.
+
+Two checks cover arbitrary initialized byte images. The other two retain typed pointers. A successful descriptor contains three independent read-only allocations at element widths 64, 8 and 88 bytes for sets, counts and messages. Each capacity is positive and below 2⁴⁸, with its length anywhere from zero through that capacity. Backing payloads remain uninitialized. The failed case carries the [transaction diagnostic](guarded-transactions.md) with its static string pointer. A control replaces the moved result with zeroes.
+
+These are continuation checks. The runner requires the direct count contract and the disposal regions, verifies the query's exact declaration and call site, and checks the success-only handoff. It assumes the query returns a valid owned result or error under that ABI. It does not execute the query, traverse result data or prove the origin of heap allocations.
+
+## Reproduce the checks
 
 Run from the tools directory.
 
 ~~~text
-blood run --frozen -- symbolic --jobs 1 --subject mssql.statement_counts
+blood run --frozen -- symbolic --jobs 1 --subject mssql.Conn.exec --subject mssql.statement_counts
 ~~~

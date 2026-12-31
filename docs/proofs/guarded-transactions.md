@@ -21,6 +21,23 @@ The compiled guard consumes the slot, skips implicit rollback, swaps the origina
 
 The [rollback diagnostic accessor](../../verification/llvm/mssql.Conn.scoped_rollback_error.saw) initializes only the stored optional error in a read-only connection. Its copy must reproduce all 216 bytes, including any server message and nested cleanup cause. The domain covers both option states and the nineteen outer error tags with no grouped cleanup vector. Active strings use the non-allocating retain path. This excludes positive capacities and the borrowed-string tag that triggers a deep copy. The altered postcondition discards the cleanup cause. The [consuming close](../../verification/llvm/mssql.Conn.close_checked.saw) uses the [same error layout](../../verification/llvm/sessions.saw) with the distinct condition for non-allocating drops.
 
+## Automatic rollback after owner restoration
+
+The [rollback caller](../../verification/continuation/mssql.rollback_uncommitted.cfg) has five additional compiled regions with nine goals and five counterexamples. These checks cover what happens before and after the synchronous rollback call. They require the direct skip and [vacant-channel abandonment](../../verification/llvm/mssql.abandon.saw) contracts and the [explicit rollback handoff](deadlines.md).
+
+* Admission reads only the phase and transaction tags. All seven phases and all three transaction states participate. Retired suppresses the call even for arbitrary stale transaction bytes. In any other phase, Active and RollbackOnly select the same owner and service arguments for rollback.
+* Both reply tags determine the exact intermediate status and next branch. The success case supplies no initialized payload. Its zero status also rules out running the temporary error destructor. The guard is checked over both legal tags.
+* On failure the previous diagnostic tag alone chooses whether to drop that value. The checked slot address is byte 584 of the original connection. Both branches first stage the new failure. They converge on publication, then call abandonment on that same connection.
+* Publication sets the option tag and transfers the complete active error, preserving all connection words outside the 216-byte option. The seven padding bytes after its tag are unspecified.
+
+All three error transfers cover every initialized 208-byte image. They also carry a Transaction diagnostic with a distinct typed string address, length 32 and zero capacity, with inactive fields and message contents left uninitialized. This additional check follows the pointer through the intermediate unaligned copies. It checks address identity without assuming any loaded text. The counterexamples omit RollbackOnly, clear the failure status, invert the prior drop guard, erase the stored diagnostic and invert the final temporary drop guard.
+
+The runner checks both destructor sites and both service calls against the emitted caller, including arguments, branch polarity and lifetimes. It assumes rollback returns a well-formed result, a live prior diagnostic can be dropped without touching the staged failure or other state, and the connection remains valid for abandonment. The checks end at that call. Retirement with a live channel, heap reclamation and a service that does not return remain outside this composition.
+
+~~~text
+blood run --frozen -- symbolic --jobs 1 --subject mssql.rollback_uncommitted
+~~~
+
 ## Induction over a scope
 
 The last ten groups in [session.smt2](../../verification/smt/session.smt2) use the [session transition](session-decisions.md) for wire effects. One arbitrary nonzero 64-bit value identifies the transaction captured at entry. The invariant relates its current state to three occupancy bits. The slot holds the owner while the body can initiate a call and while restoration awaits cleanup. A visitor, COMMIT or implicit ROLLBACK checks out that owner. Restoration returns it once to the caller. A retired connection remains an owned value. The retired placeholder installed in the parent never has the original channel.
