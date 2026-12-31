@@ -11,7 +11,7 @@
 
 **Native TDS 8.0 in pure Blood.** Stream rows, call stored procedures and bulk-load data. The connection has one owner, even when a query is cancelled.
 
-**Install `mssql`** in a new Blood 0.0.28 app. [Already using TLS?](docs/getting-started.md#install)
+**Install `mssql`** in a new Blood app. [Setup and compatibility](docs/getting-started.md#install)
 
 ```sh
 blood pkg add tls --caps Fs
@@ -42,7 +42,7 @@ let result = c.query(
 | [`mssql`](mssql) | **Start here.** Connect to SQL Server, run queries and manage transactions. |
 | [`mssql.sql`](mssql.sql) | Use Blood’s `sql.Val`, typed rows and `?` placeholders on an existing connection. |
 
-The [`sql.Db` provider](upstream/README.md) needs a SQL Server dialect patch. All three packages work with stock Blood 0.0.28.
+All three packages work with stock Blood. The optional [`sql.Db` provider](upstream/README.md) needs a [SQL Server dialect patch](https://github.com/culpritsql/blood-mssql/issues/1).
 
 ## Features
 
@@ -67,8 +67,8 @@ The proofs cover [specific properties](docs/proofs/index.md). [Full end-to-end v
 
 ## Compatibility
 
-**Preview** · Blood 0.0.28 · TDS 8.0 · TLS 1.3 · Tested with SQL Server 2025 Developer
+**Preview** · TDS 8.0 · TLS 1.3 · [Tested environment](docs/testing.md)
 
-Use the driver for development and evaluation. Blood’s [TLS implementation](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/tls/README.md) is pre-alpha and unaudited. The driver verifies the server certificate and hostname.
+Use the driver for development and evaluation. Blood’s [TLS implementation](https://github.com/anomalyco/blood/blob/c3b7430d145ebedb7248e0b92a86780d14c8c211/pkg/tls/README.md) is pre-alpha and unaudited. The driver verifies the server certificate and hostname.
 
 [Architecture](docs/architecture.md) · [Run the checks](docs/testing.md) · [Benchmarks](docs/performance.md) · [Protocol coverage](docs/conformance.md) · [MIT license](LICENSE)
