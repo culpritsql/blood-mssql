@@ -47,3 +47,22 @@ blood test mssql/fault/scope*_tests.blood --engine native --dev --frozen
 blood test mssql/fault/scope*_tests.blood --engine native --guard --frozen
 blood lint mssql/fault/scope*_tests.blood --frozen
 ```
+
+## Compiled connection pin checks
+
+The [scope implementation](../../mssql/connection/tx_scope.blood) lends a connection to one active command at a time. Its 1,040-byte pin holds an optional 1,016-byte connection and two mutex words. The [pin contracts](../../verification/llvm/pins.saw) start with a free, unpoisoned mutex. A present owner has 127 arbitrary initialized 64-bit words. The empty case leaves the inactive payload and tag padding uninitialized.
+
+| Compiled operation | Checked result |
+| --- | --- |
+| [take_pinned](../../verification/llvm/mssql.take_pinned.saw) | A present connection moves intact. An empty pin returns absence. Both leave the pin empty. |
+| [take_transaction](../../verification/llvm/mssql.take_transaction.saw), [claim_statement](../../verification/llvm/mssql.claim_statement.saw) | The available transaction returns its owner. A statement returns the owner and a borrow of the same pin. Empty slots give the owner-specific rejection. |
+| [claim_command](../../verification/llvm/mssql.claim_command.saw) | All three issuer tags with both slot states. A successful claim returns the original pin address and all connection words, and empties the pin. The four words of prepared-statement metadata stay unchanged. |
+| [return_pinned](../../verification/llvm/mssql.return_pinned.saw) | An empty slot accepts every incoming owner. A second check displaces a spent owner with no channel, locally droppable strings and optional rollback and shutdown diagnostics. This profile excludes grouped cleanup vectors. |
+| [commit_pinned](../../verification/llvm/mssql.commit_pinned.saw) | A busy transaction rejects before COMMIT or a service access. |
+| [end_session](../../verification/llvm/mssql.end_session.saw) | The [pooled wrapper](../../mssql/connection/pooled_session.blood) restores the pinned owner over a retired parent with no resources, or preserves the parent if empty. It uses the same restoration check as [release_pin](../../verification/llvm/mssql.release_pin.saw). |
+
+The transaction rejection carries the exact static text `transaction is busy` at stage `Transaction`. Both other issuers report `StatementBusy` at stage `Bind`. Both forms report `NotSent`, no server diagnostic and no cleanup failure.
+
+The mutex operations reuse the [pool checks](pool.md) for a single calling thread with lock tracking disabled. They check both lock words and restoration of the runtime and identity slots, including an arbitrary initial interrupt mask. Parent restoration instead consumes the quiescent mutex and preserves the runtime mode. The [registered controls](../../tools/llvm/targets/pins.blood) change result tags, diagnostic kinds, pin presence or the choice of parent owner.
+
+These checks observe transferred word values and the identity of the returned borrow. Pointee validity inside the opaque connection, heap reclamation, contended locks, scheduling and callback effects remain outside these contracts.
