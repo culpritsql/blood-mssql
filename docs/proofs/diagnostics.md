@@ -172,8 +172,10 @@ is at most 42 and fits a single four-digit limb. Each number checks
 that exactly the widths up to eight digits fit one group. For failure
 messages, the heading length determines the byte offset of the number.
 SAW uses Z3 for this digit comparison at a symbolic offset and Yices
-for the other LLVM obligations. The descriptor uses Yices throughout
-its LLVM checks. A shifted parsing claim must be rejected by the
+for the other LLVM obligations. The descriptor uses Z3 for all thirteen
+LLVM proofs and the altered alphabet. With the Linux x86-64 verifier,
+the bundled Yices process exited during this check. The same field
+profiles, width assertions and control run on both hosts. A shifted parsing claim must be rejected by the
 arithmetic checks. Only then can the
 partition proof report that each 32-bit value has exactly one width.
 The failure and descriptor contracts each emit one partition receipt.
