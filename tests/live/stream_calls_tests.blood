@@ -1,0 +1,90 @@
+namespace mssql.sql
+
+priv fn streamed_arguments() -> Vec<tds.ProcedureParam> {
+    let table = tds.TableParameter {
+        schema: "dbo", type_name: "sample_rows",
+        columns: [
+            .{ name: "n", sql_type: .Int, nullable: false },
+            .{ name: "label", sql_type: .Text, nullable: true },
+        ],
+        rows: [[.Int(2), .Null(.Text)], [.Int(1), .Text("λ😀")]],
+    }
+    [
+        .Table { name: "@items", table: move table },
+        .Output { column: .{
+            name: "@payload", sql_type: .Binary, nullable: true, descriptor: .{ tag: 0xa5, max_bytes: 65535 },
+        }, initial: .Null(.Binary) },
+        .Output { column: .{ name: "@count", sql_type: .Int, nullable: false }, initial: .Int(0) },
+    ]
+}
+
+priv fn check_final_outputs(done: tds.ProcedureResult) needs { std.test.Asserts } {
+    assert done.result.sets.is_empty() && done.result.return_status == .Some(32)
+    assert done.outputs.len() == 2 && done.outputs[0].ordinal == 1 && done.outputs[1].ordinal == 2
+    assert done.outputs[0].value == .Binary(Vec.filled<u8>(12000, 0x70))
+    assert done.outputs[1].value == .Int(2)
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L32 streaming a TVP procedure validates late MAX and scalar outputs even after drain" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let args = streamed_arguments()
+        let name = "dbo.stream_fixture"
+        let events = Vec.new<tds.ReplyEvent>()
+        let done = c.tx<tds.ProcedureResult>(|tx: mssql.Tx| -> tds.ProcedureResult {
+            tx.stream_call(name, args, |move event: tds.ReplyEvent| -> mssql.StreamAction {
+                events.push(move event)
+                .Continue
+            })?
+        })?
+        assert events.len() == 7
+        assert events[0] is .Metadata(columns) && columns.len() == 2
+        assert events[1] == .Row([.Int(1), .Text("λ😀")]) && events[2] == .Row([.Int(2), .Null(.Text)])
+        assert events[3] is .EndSet(_) && events[4] is .Metadata(_)
+        assert events[5] == .Row([.Int(2)]) && events[6] is .EndSet(_)
+        check_final_outputs(done)
+        let delivered = 0u64
+        let drained = c.stream_call(name, args, |move event: tds.ReplyEvent| -> mssql.StreamAction {
+            delivered += 1
+            if event is .Row(_) { .Drain } else { .Continue }
+        })?
+        assert delivered == 2
+        check_final_outputs(drained)
+        assert_clean(mut c, id)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L33 cancellation interrupts an observed procedure and withholds its outputs" {
+    provide { LiveHost } {
+        let config = fixture_config()?
+        config.application_name = "blood-e2e-call"
+        let c = mssql.connect_with_roots(config, fixture_roots()?)?
+        defer c.close()
+        let id = spid(mut c)?
+        let observer = open_live()?
+        defer observer.close()
+        let rows = 0u64
+        let args: Vec<tds.ProcedureParam> = [
+            .Output { column: .{ name: "@count", sql_type: .Int, nullable: false }, initial: .Int(17) },
+        ]
+        let attempt = try {
+            c.stream_call("dbo.interrupt_fixture", args, |move event: tds.ReplyEvent| -> mssql.StreamAction {
+                if event is .Row(_) {
+                    rows += 1
+                    let _ = observer.exec("EXEC dbo.await_stream_observation @P1", [.Int(id)])?
+                    return .Cancel
+                }
+                .Continue
+            })?
+        }
+        let assert .Err(error) = attempt
+        assert rows == 1 && error.kind == .Cancelled && error.outcome == .Unknown && error.cleanup.is_none()
+        assert_clean(mut c, id)?
+    }
+}

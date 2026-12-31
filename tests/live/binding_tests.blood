@@ -1,0 +1,112 @@
+namespace mssql.sql
+
+priv fn verify_parameter_ceiling(mut c: mssql.Conn)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.test.Asserts }
+    fails { FixtureFailure, mssql.Error }
+{
+    let parameters = Vec.with_capacity<tds.Value>(2099)
+    for i in 1u64..=2098 { parameters.push(.Int(i.to_i32())) }
+    let reply = c.query("SELECT @P2098, @P1, @P2098", parameters.view_of())?
+    assert reply.return_status == .Some(0)
+    let bound = only_row(move reply)?
+    assert bound == [tds.Value.Int(2098), .Int(1), .Int(2098)]
+    parameters.push(.Int(2099))
+    let error = expected_failure(try c.query("SELECT @P1", parameters.view_of()))?
+    assert error.stage == .Bind && error.kind is .Wire(.Limit(_)) && error.outcome == .NotSent
+}
+
+// The adapter must keep parameters in argument order even when all positions
+// occur in reverse. Narrow the projection so the wide row stays below 8 KiB.
+priv fn verify_indexed_projection(mut c: mssql.Conn)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.test.Asserts }
+    fails { Error }
+{
+    let statement = "SELECT "
+    let params: Vec<sql.Val> = []
+    for ordinal in 1u64..=2098 {
+        params.push(.Int(ordinal.to_i64() - 1050))
+        let index = 2099 - ordinal
+        statement.push("CAST(?$index AS smallint) AS c$index, ")
+    }
+    statement.push("?1 AS first_again, ?2098 AS last_again")
+    let rows = query(mut c, statement, params.view_of())?
+    assert rows.columns.len() == 2100 && rows.items.len() == 1
+    let values = rows.items[0].vals
+    assert values.len() == 2100
+    for i in 0u64..2098 {
+        let ordinal = 2098 - i
+        assert rows.columns[i] == "c$ordinal" && values[i] == params[ordinal - 1]
+    }
+    assert values[2098] == params[0] && values[2099] == params[2097]
+    statement.push(", ?2099")
+    params.push(.Int(1049))
+    let oversized = try query(mut c, statement, params.view_of())
+    assert oversized is .Err(Error { code: .Usage, driver: .None })
+}
+
+// DATALENGTH returns INT for short declarations and BIGINT for MAX. This
+// distinguishes an oversized declaration from a correctly sized payload.
+priv fn verify_declared_widths(mut c: mssql.Conn)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.test.Asserts }
+    fails { FixtureFailure, mssql.Error }
+{
+    let text = std.text.repeat("Ω", 3998)
+    text.push("😀")
+    let args: Vec<tds.Value> = [
+        .Text(text.clone()), .Text("$text\0"),
+        .Binary(Vec.filled<u8>(8000, 0x80)), .Binary(Vec.filled<u8>(8001, 0x80)),
+    ]
+    let lengths = "SELECT DATALENGTH(@P1), DATALENGTH(@P2), DATALENGTH(@P3), DATALENGTH(@P4)"
+    let row = only_row(c.query(lengths, args.view_of())?)?
+    assert row == [tds.Value.Int(8000), .BigInt(8002), .Int(8000), .BigInt(8001)]
+}
+
+priv fn verify_adapter_batch(mut c: mssql.Conn)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.test.Asserts }
+    fails { Error }
+{
+    let first = 9_007_199_254_740_993i64
+    let value = "O'Brien ?2 @P1\0😀"
+    let statement = "DECLARE @P1suffix bigint = ?2; "
+    statement.push("SELECT ?3 AS [a]]?0], @P1suffix - ?1 AS \"b\"\"?8\", ")
+    statement.push("N'it''s ?7 @P1 /* literal */' AS txt, /* outer ?0 /* ? */ @P1 */ ")
+    statement.push("?1 AS repeated, -- ?4 @P3\r\n ?2 AS reused, CAST(NULL AS decimal(38,0)) AS exact_null")
+    let args: Vec<sql.Val> = [.Int(first), .Int(first + 7), .Text(value.clone())]
+    let rows = query(mut c, statement, args.view_of())?
+    assert rows.columns == ["a]?0", "b\"?8", "txt", "repeated", "reused", "exact_null"]
+    assert rows.items.len() == 1
+    assert rows.items[0].vals == [
+        sql.Val.Text(value), .Int(7), .Text("it's ?7 @P1 /* literal */"), .Int(first), .Int(first + 7), .Null,
+    ]
+
+    // Even an empty second set changes the shape. A non-NULL decimal has no
+    // lossless portable representation. Both errors follow full consumption.
+    for source in ["SELECT ?1 AS v; SELECT ?1 AS v WHERE 1=0", "SELECT CAST(?1 AS decimal(38,0))"] {
+        let rejected = try query(mut c, source, [.Int(first)])
+        assert rejected is .Err(Error { code: .Decode, driver: .None })
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L03 RPC binds typed values separately from text at the SQL Server limit" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let literal = "D'Angelo • București 😀\0? @P2"
+        let row = only_row(c.query(
+            "SELECT @P2, @P1, @P2, @P3, @P4, @P5, @P6, @P7, DATALENGTH(@P1)",
+            [.Text(literal.clone()), .Int(-9), .Text(""), .Binary([]), .Binary([0, 0xff]), .Null(.Text), .Null(.Binary)],
+        )?)?
+        assert row == [
+            tds.Value.Int(-9), .Text(literal.clone()), .Int(-9), .Text(""), .Binary([]), .Binary([0, 0xff]),
+            .Null(.Text), .Null(.Binary), .Int((std.utf16.utf8_to_utf16(literal).len() * 2).to_i32()),
+        ]
+        verify_parameter_ceiling(mut c)?
+        verify_indexed_projection(mut c)?
+        verify_declared_widths(mut c)?
+        verify_adapter_batch(mut c)?
+        assert_clean(mut c, id)?
+    }
+}

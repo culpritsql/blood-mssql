@@ -1,0 +1,93 @@
+namespace mssql.sql
+
+@tag("live")
+@timeout(ms: 180000)
+test "L21 streaming consumes an ordered 18 MB reply without materializing the result" {
+    provide { LiveHost } {
+        let config = fixture_config()?
+        config.request_timeout_ms = 120_000
+        let c = mssql.connect_with_roots(config, fixture_roots()?)?
+        defer c.close()
+        let id = spid(mut c)?
+        let rows = 0u64
+        let sets = 0u64
+        let bytes = 0u64
+        let text = "SELECT value, REPLICATE(CAST(N'x' AS nvarchar(max)),3500) AS v FROM GENERATE_SERIES(1,2600) ORDER BY value"
+        let result = c.stream(.Batch(text), |move event: tds.ReplyEvent| -> mssql.StreamAction {
+            match event {
+                .Metadata(cols) => { assert cols.len() == 2 && cols[1].name == "v" },
+                .Row(fields) => {
+                    rows += 1
+                    assert fields.len() == 2 && fields[0] == .Int(rows.to_i32())
+                    let assert .Text(body) = fields[1]
+                    assert body.len() == 3500 && body.byte(3499) == 'x'
+                    bytes += 2 * body.len()
+                }
+                .EndSet(count) => {
+                    assert count == .Some(2600)
+                    sets += 1
+                }
+            }
+            .Continue
+        })?
+        assert rows == 2600 && sets == 1 && bytes == 18_200_000
+        assert bytes > tds.MAX_MESSAGE_BYTES && result.sets.is_empty()
+        assert_clean(mut c, id)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L22 provisional RPC rows, multiple sets, early drain and a late error" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let events = Vec.new<tds.ReplyEvent>()
+        let result = c.tx<tds.QueryResult>(|tx: mssql.Tx| -> tds.QueryResult {
+            tx.stream(.Rpc { text: "SELECT @P1 AS a; SELECT @P2 AS b", params: [.Int(1), .Text("λ😀")] },
+                |move event: tds.ReplyEvent| -> mssql.StreamAction {
+                    events.push(move event)
+                    .Continue
+                })?
+        })?
+        assert result.sets.is_empty() && result.return_status == .Some(0)
+        assert events.len() == 6 && events[1] == .Row([.Int(1)]) && events[4] == .Row([.Text("λ😀")])
+        assert events[2] == .EndSet(.Some(1)) && events[5] == .EndSet(.Some(1))
+        let rows = 0u64
+        let batch = "SELECT 12; SELECT 13; THROW 51001, 'late failure', 1"
+        let error = expected_failure(try c.stream(.Batch(batch), |move event: tds.ReplyEvent| -> mssql.StreamAction {
+            if event is .Row(_) { rows += 1; return .Drain }
+            .Continue
+        }))?
+        assert rows == 1 && error.kind == .Server && error.outcome == .Completed
+        assert error.server is .Some(message) && message.number == 51001
+        assert_clean(mut c, id)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L23 cancellation from a live stream callback interrupts a running statement" {
+    provide { LiveHost } {
+        let config = fixture_config()?
+        config.application_name = "blood-e2e-stream"
+        let c = mssql.connect_with_roots(config, fixture_roots()?)?
+        defer c.close()
+        let id = spid(mut c)?
+        let observer = open_live()?
+        defer observer.close()
+        let rows = 0u64
+        let batch = "SELECT value, REPLICATE(N'x', 3000) FROM GENERATE_SERIES(1, 4); WAITFOR DELAY '00:00:20'; SELECT 2"
+        let error = expected_failure(try c.stream(.Batch(batch), |move event: tds.ReplyEvent| -> mssql.StreamAction {
+            if event is .Row(_) {
+                rows += 1
+                let _ = observer.exec("EXEC dbo.await_stream_observation @P1", [.Int(id)])?
+                return .Cancel
+            }
+            .Continue
+        }))?
+        assert rows == 1 && error.kind == .Cancelled && error.outcome == .Unknown && error.cleanup.is_none()
+        assert_clean(mut c, id)?
+    }
+}

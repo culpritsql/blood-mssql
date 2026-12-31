@@ -1,0 +1,133 @@
+namespace mssql.sql
+
+@derive(Copy, Eq)
+priv enum Submission { Batch, Rpc }
+
+@derive(Copy, Eq)
+priv enum Interruption { Deadline, PinnedDeadline, Task }
+
+// Leave sampling time under contention while still requiring interruption
+// within seven seconds of sending a twenty-second WAITFOR.
+priv const INTERRUPT_AFTER_MS: u64 = 3_000
+
+priv fn observer_name(submission: Submission, cause: Interruption) -> str {
+    let protocol = if submission == .Rpc { "rpc" } else { "batch" }
+    let scenario = match cause { .Deadline => "limit", .PinnedDeadline => "tx", .Task => "scope" }
+    "blood-e2e-$protocol-$scenario"
+}
+
+priv fn blocked_query(mut c: mssql.Conn, submission: Submission) -> tds.QueryResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { mssql.Error }
+{
+    match submission {
+        .Batch => c.simple_query("SELECT 12; WAITFOR DELAY '00:00:20'; SELECT 13")?,
+        .Rpc => c.query("SELECT @P1; WAITFOR DELAY '00:00:20'; SELECT @P2", [.Int(12), .Int(13)])?,
+    }
+}
+
+// The independent SQL observer must see a suspended request before the
+// client interrupts it. Failure to observe that state fails the test.
+priv fn cancel_observed_request(token: std.tasks.CancelToken) needs { std.sys.Clock, std.tasks.Tasks } {
+    std.sys.Clock.sleep(std.time.millis(INTERRUPT_AFTER_MS.to_i64()))
+    token.cancel()
+}
+
+priv fn interrupted_by_task(mut c: mssql.Conn, submission: Submission) -> Result<tds.QueryResult, mssql.Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, tls.Tls }
+{
+    scope {
+        let token = std.tasks.scope_token()
+        let interrupt = fork { cancel_observed_request(token) }
+        let outcome: Result<tds.QueryResult, mssql.Error> = try blocked_query(mut c, submission)
+        interrupt.join_ok()
+        outcome
+    }
+}
+
+priv fn interrupt_live(submission: Submission, cause: Interruption)
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock,
+        std.sys.Random, std.tasks.Tasks, tls.Tls, std.test.Asserts
+    } fails { MissingFixtureSetting, FixtureFailure, mssql.Error }
+{
+    let cfg = fixture_config()?
+    cfg.application_name = observer_name(submission, cause)
+    if cause != .Task { cfg.request_timeout_ms = INTERRUPT_AFTER_MS }
+    let c = mssql.connect_with_roots(cfg, fixture_roots()?)?
+    defer c.close()
+    let id = spid(mut c)?
+    if cause == .PinnedDeadline {
+        c.begin()?
+        let key = if submission == .Batch { 90i32 } else { 91i32 }
+        assert c.exec("INSERT dbo.effects VALUES (@P1)", [.Int(key)])? == [1u64]
+    }
+    let before = std.sys.Clock.now()
+    let result: Result<tds.QueryResult, mssql.Error> = if cause == .Task {
+        interrupted_by_task(mut c, submission)
+    } else {
+        try blocked_query(mut c, submission)
+    }
+    let elapsed = std.sys.Clock.now() - before
+    let error = expected_failure(move result)?
+    assert elapsed >= INTERRUPT_AFTER_MS * 1_000_000 && elapsed < 7_000_000_000
+    if cause == .Task { assert error.kind == .Cancelled } else { assert error.kind == .Timeout }
+    assert error.stage == .Receive && error.outcome == .Unknown
+    // This server cooperates with ATTENTION. Retirement on recovery failure
+    // is a separate fault test and cannot pass this end-to-end check.
+    assert error.cleanup.is_none() && !c.is_closed()
+    if cause == .PinnedDeadline {
+        assert c.tx_status() == .RollbackOnly
+        c.rollback()?
+    }
+    assert_clean(mut c, id)?
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L09 running WAITFOR is interrupted after a partial result and inside a transaction" {
+    provide { LiveHost, std.tasks.PoolTasks } {
+        for cause in [Interruption.Deadline, .PinnedDeadline, .Task] { interrupt_live(.Batch, cause)? }
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L13 parameterized WAITFOR accepts attention and reuses the synchronized RPC session" {
+    provide { LiveHost, std.tasks.PoolTasks } {
+        for cause in [Interruption.Deadline, .PinnedDeadline, .Task] { interrupt_live(.Rpc, cause)? }
+    }
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L10 loss after a write never triggers automatic replay" {
+    provide { LiveHost } {
+        let cfg = fixture_config()?
+        cfg.application_name = "blood-e2e-kill"
+        let c = mssql.connect_with_roots(cfg, fixture_roots()?)?
+        defer c.close()
+        let result = try c.simple_query("INSERT dbo.effects VALUES (100); WAITFOR DELAY '00:00:20'; SELECT 11")
+        let error = expected_failure(move result)?
+        assert c.is_closed() && error.outcome == .Unknown && error.stage == .Receive
+        assert (try { let _ = c.simple_query("SELECT 1")?; false } catch { e => e.kind == .Closed })
+        let observer = open_live()?
+        defer observer.close()
+        assert scalar_int(mut observer, "SELECT COUNT(*) FROM dbo.effects WHERE id=100")? == 1
+    }
+}
+
+@tag("live")
+@timeout(ms: 180000)
+test "L12 repeated opens, rejected logins and consuming closes release server sessions" {
+    provide { LiveHost } {
+        let cfg = fixture_config()?
+        cfg.auth = .Sql { user: "blood_app", password: std.Redacted.new<str>("incorrect disposable fixture password") }
+        for _ in 0..12 {
+            let c = open_live()?
+            defer c.close()
+            let id = spid(mut c)?
+            assert_clean(mut c, id)?
+            assert refused_login(cfg, fixture_roots()?)?.stage == .Login
+        }
+    }
+}

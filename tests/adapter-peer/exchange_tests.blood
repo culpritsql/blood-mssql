@@ -1,0 +1,133 @@
+/// A01, A02. Staged as a driver test so the public adapter runs against the
+/// same deterministic TLS fixture without a production dependency cycle.
+namespace mssql
+
+@derive(Copy, sql.Row)
+priv struct AdapterRecord {
+    pub i: i64,
+}
+
+priv fn check_rows(rows: sql.Rows) needs { std.test.Asserts } {
+    assert rows.columns == ["i"]
+    assert rows.items.len() == 1 && rows.items[0].vals == [sql.int(42)]
+}
+
+priv fn run_adapter_surface(mut c: Conn)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts } fails { mssql.sql.Error }
+{
+    let rows = mssql.sql.query(mut c, "SELECT ? AS i", [sql.int(42)])?
+    let records = mssql.sql.query_as<AdapterRecord>(mut c, "SELECT ?1 AS i", [sql.int(42)])?
+    let changed = mssql.sql.exec(mut c, "UPDATE t SET i=?", [sql.int(42)])?
+    let returning = mssql.sql.run(mut c, .Returning, "DELETE FROM t OUTPUT DELETED.i", [])?
+    let batch = mssql.sql.run_batch(mut c, [
+        .{ kind: .Exec, sql: "UPDATE t SET i=?", params: [sql.int(42)] },
+        .{ kind: .Query, sql: "SELECT i FROM t", params: [] },
+    ])?
+    // Earlier results remain independently owned after every later call.
+    check_rows(rows)
+    assert records.len() == 1 && records[0].i == 42 && changed == 1
+    let assert .Rows { rows: deleted } = returning
+    check_rows(deleted)
+    assert batch.len() == 2 && batch[0] == .Exec { changes: 1 }
+    let assert .Rows { rows: queried } = batch[1]
+    check_rows(queried)
+}
+
+@tag("fault")
+test "public adapter operations preserve a real transaction descriptor and issue ordered RPCs" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        expect_active_begin(mut c, mut peer)?
+        let sizes = queue_replies(c, mut peer, [RPC_ROW, RPC_ROW, RPC_CHANGED, RPC_ROW, RPC_CHANGED, RPC_ROW])?
+        provide { ScriptedDelivery(move sizes) } { run_adapter_surface(mut c)? }
+        for text in [
+            "SELECT @P1 AS i", "SELECT @P1 AS i", "UPDATE t SET i=@P1",
+            "DELETE FROM t OUTPUT DELETED.i", "UPDATE t SET i=@P1", "SELECT i FROM t",
+        ] { expect_rpc_text(mut peer, text, PEER_DESCRIPTOR)? }
+        assert peer.inbox.is_empty() && queued_ciphertext(peer)? == 0
+        finish_active(mut c, mut peer, false)?
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@derive(Copy, Eq)
+priv enum AdapterFailure { Bind, Empty, Shape, Duplicate, Timeout, Broken }
+
+priv fn adapter_schedule(failure: AdapterFailure) -> Vec<str> {
+    match failure {
+        .Bind => [],
+        .Empty => ["7900000000fe0000e0000000000000000000"],
+        .Shape => [RPC_ROW],
+        .Duplicate => [RPC_CHANGED, DUPLICATE],
+        .Timeout => ["", ATTN_ACK],
+        .Broken => ["00"],
+    }
+}
+
+priv fn adapter_failure(mut c: Conn, failure: AdapterFailure) -> mssql.sql.Error
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts }
+{
+    if failure == .Duplicate {
+        let assert .Err(e) = try mssql.sql.run_batch(mut c, [
+            .{ kind: .Exec, sql: "INSERT t VALUES (1)", params: [] },
+            .{ kind: .Exec, sql: "INSERT t VALUES (1)", params: [] },
+            .{ kind: .Exec, sql: "NEVER SENT", params: [] },
+        ])
+        return e
+    }
+    let sql_text = if failure == .Bind { "SELECT ?1" } else { "UPDATE t SET i=0" }
+    let assert .Err(e) = try mssql.sql.exec(mut c, sql_text, [])
+    e
+}
+
+priv fn check_adapter_error(failure: AdapterFailure, error: mssql.sql.Error) needs { std.test.Asserts } {
+    match failure {
+        .Bind => assert error.code == .Usage && error.driver == .None,
+        .Empty => assert error.code == .Decode && error.driver == .None,
+        .Shape => assert error.code == .Decode && error.driver is .Some(d) && d.outcome == .Completed,
+        .Duplicate => {
+            assert error.code == .UniqueViolation
+            let assert .Some(driver) = error.driver
+            assert driver.outcome == .Completed && driver.server is .Some(msg) && msg.number == 2627
+        }
+        .Timeout => {
+            assert error.code == .Timeout
+            let assert .Some(driver) = error.driver
+            assert driver.kind == .Timeout && driver.outcome == .Unknown && driver.cleanup == .None
+        }
+        .Broken => assert error.code == .Connection && error.driver is .Some(d) && d.outcome == .Unknown,
+    }
+}
+
+@tag("fault")
+test "batch and adapter errors stop at the right operation and retain submission uncertainty" {
+    for failure in [AdapterFailure.Bind, .Empty, .Shape, .Duplicate, .Timeout, .Broken] {
+        provide { SimulatedNetwork, tls.Unaudited } {
+            let (transport, peer) = connected_pair()?
+            let c = ready_connection(move transport)
+            errdefer c.close()
+            errdefer close_peer(move peer)
+            let plan = adapter_schedule(failure)
+            let sizes = queue_replies(c, mut peer, plan.view_of())?
+            let error = provide { ScriptedDelivery(move sizes) } { adapter_failure(mut c, failure) }
+            check_adapter_error(failure, error)
+            if failure == .Duplicate {
+                expect_rpc_text(mut peer, "INSERT t VALUES (1)", 0)?
+                expect_rpc_text(mut peer, "INSERT t VALUES (1)", 0)?
+            } else if failure != .Bind {
+                expect_rpc_text(mut peer, "UPDATE t SET i=0", 0)?
+                if failure == .Timeout { expect_attention(mut peer)? }
+            }
+            assert peer.inbox.is_empty() && queued_ciphertext(peer)? == 0
+            if failure == .Broken { check_retired(mut c) } else { drive_exchange(mut c, mut peer, .Batch, true, 0)? }
+            c.close()
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}

@@ -1,0 +1,231 @@
+/// A03 applies the model actions to the production slot, mutex, pin transition
+/// and release policy. A small status value stands in for the linear connection.
+/// The real TLS transport and concurrent handoff are tested in provider-peer.
+namespace mssql.sql
+
+@derive(Copy, Eq)
+priv struct ScopeSnapshot {
+    priv pin: TransactionPin = .{},
+    priv pending: Option<ProviderCall> = .None,
+    priv health: Option<mssql.TxStatus> = .Some(.Idle),
+    priv disposals: u8 = 0,
+    priv exited: bool = false,
+}
+
+@derive(Copy)
+priv enum LeaseFault {
+    None, AcceptStale, ReuseCandidate, IgnoreRollbackOnly, DropConfirmed, PublishLostPin,
+    MisreportBusy, OmitRollback, DuplicateClose,
+}
+
+priv struct ScopeProbe {
+    priv state: ScopeSnapshot = .{},
+    priv event: Observation = .NoHandle,
+    priv fault: LeaseFault = .None,
+}
+
+// Each replay reconstructs the mutex from the concrete owner and the outstanding
+// borrower. Mutex internals and the previous output have no logical identity.
+priv fn materialize(s: ScopeSnapshot) -> Provider<mssql.TxStatus> {
+    let slot: ProviderSlot<mssql.TxStatus> = if s.pending is .Some(_) {
+        .Busy
+    } else if s.health is .Some(status) {
+        .Available(Lease { conn: status, pin: s.pin })
+    } else {
+        .Retired
+    }
+    .{ slot: std.sync.Mutex.new(move slot) }
+}
+
+priv fn take_probe(mut p: ScopeProbe, owner: Provider<mssql.TxStatus>, op: ProviderCall) {
+    let request: ProviderCall = match (p.fault, op) {
+        (.AcceptStale, .Request(.In(id))) if id == FIRST_CANDIDATE && p.state.pin.last_id == SECOND_CANDIDATE => {
+            .Request(.In(SECOND_CANDIDATE))
+        },
+        (.ReuseCandidate, .Begin(.Deferred, id)) if id == SECOND_CANDIDATE => .Begin(.Deferred, FIRST_CANDIDATE),
+        (.IgnoreRollbackOnly, .Request(.In(id))) if p.state.pin.status == .RollbackOnly => .Rollback(id),
+        _ => op,
+    }
+    let attempt = try acquire(owner, request)
+    match move attempt {
+        .Ok(lease) => {
+            let Lease { conn, pin } = move lease
+            p.state.pending = .Some(request)
+            p.state.pin = pin
+            p.state.health = .Some(conn)
+            p.event = .Acquired
+        },
+        .Err(reason) => {
+            p.event = if p.fault is .MisreportBusy && reason == .Busy { .Denied(.Transaction) } else { .Denied(reason) }
+        },
+    }
+}
+
+priv fn observed_reply(reply: DriverReply) -> (bool, Option<mssql.TxStatus>) {
+    match reply {
+        .Lost => (false, .None),
+        .OkClosed => (true, .None),
+        .OkIdle => (true, .Some(.Idle)),
+        .OkActive => (true, .Some(.Active)),
+        .OkDoomed => (true, .Some(.RollbackOnly)),
+        .FailedIdle => (false, .Some(.Idle)),
+        .FailedActive => (false, .Some(.Active)),
+        .FailedDoomed => (false, .Some(.RollbackOnly)),
+    }
+}
+
+// A distinct simulated error checks that retirement cannot overwrite
+// the driver's failure. A nonzero payload checks actual result publication.
+priv fn observe_release(
+    slot: ProviderSlot<mssql.TxStatus>, ok: bool, decision: LeaseDecision,
+) -> Observation {
+    let input: Result<u64, sql.Error> = if ok { .Ok(42) } else { .Err(.Timeout) }
+    let output = try release_result(move input, decision)
+    if !ok && output != .Err(.Timeout) { return .Invalid }
+    match slot {
+        .Available(lease) => {
+            if ok && output != .Ok(42) { return .Invalid }
+            .Restored(lease.pin.last_id)
+        },
+        .Retired => {
+            if !ok || output == .Err(.Connection) { return .Discarded }
+            if output == .Ok(42) { .Completed } else { .Invalid }
+        },
+        .Busy => .Invalid,
+    }
+}
+
+priv fn finish_probe(mut p: ScopeProbe, owner: Provider<mssql.TxStatus>, reply: DriverReply) {
+    let .Some(op) = p.state.pending.take() else { return }
+    let (ok, status) = observed_reply(reply)
+    let lease = Lease { conn: status ?? .Idle, pin: p.state.pin }
+    let decision = decide_lease(lease.pin, op, ok, status)
+    if p.fault is .DropConfirmed && decision == .CompleteClosed { decision = .Discard }
+    if p.fault is .PublishLostPin && reply == .OkClosed && op is .Request(.In(_)) {
+        decision = .CompleteClosed
+    }
+    let (next, disposed) = next_slot(move lease, decision)
+    let observation = observe_release(next, ok, decision)
+    if disposed is .Some(_) { p.state.disposals += if p.fault is .DuplicateClose { 2 } else { 1 } }
+    match move publish(owner, move next) {
+        .Busy => p.event = observation,
+        .Retired => p.event = .Invalid,
+        .Available(rejected) => {
+            let Lease { .. } = move rejected
+            p.event = .Invalid
+        },
+    }
+}
+
+priv fn capture_owner(mut p: ScopeProbe, move owner: Provider<mssql.TxStatus>, exiting: bool) {
+    match move drain(move owner) {
+        .Busy => if p.state.pending is .None || exiting { p.event = .Invalid },
+        .Retired => {
+            p.state.pin = .{}
+            p.state.health = .None
+            if exiting { p.event = .NoHandle }
+        },
+        .Available(lease) => {
+            let Lease { conn, pin } = move lease
+            if exiting {
+                p.state.disposals += 1
+                p.state.pin = .{}
+                p.state.health = .None
+                let rollback = cleanup_requires_rollback(.Some(conn))
+                p.event = .Released(rollback && !(p.fault is .OmitRollback))
+            } else {
+                p.state.pin = pin
+                p.state.health = .Some(conn)
+            }
+            if p.state.pending is .Some(_) { p.event = .Invalid }
+        },
+    }
+    p.state.exited = exiting
+}
+
+priv fn observed_phase(s: ScopeSnapshot) -> Ownership {
+    if s.exited { return .Exited }
+    if s.health is .None { return .Retired }
+    let .Some(call) = s.pending else { return .Available }
+    .Borrowed(match call {
+        .Request(.Auto) => .Auto,
+        .Request(.In(_)) => .Pinned,
+        .Begin(_, id) => .Begin(id),
+        .Commit(_) => .Commit,
+        .Rollback(_) => .Rollback,
+    })
+}
+
+impl verify.Sut<ProviderView, ScopeAction> for ScopeProbe {
+    fn reset(mut p: Self) { p = .{ fault: p.fault } }
+
+    fn apply(mut p: Self, action: ScopeAction) fails { verify.Refused } {
+        p.event = .Invalid
+        if action == .Quiet {
+            if !p.state.exited { fail verify.Refused {} }
+            p.event = .NoHandle
+            return
+        }
+        let owner = materialize(p.state)
+        match action {
+            .Take(op) => take_probe(mut p, owner, op),
+            .Finish(reply) => finish_probe(mut p, owner, reply),
+            .Exit | .Quiet => (),
+        }
+        capture_owner(mut p, move owner, action == .Exit)
+    }
+
+    fn observe(p: Self) -> ProviderView {
+        let permission: Permission = match p.state.pin.status {
+            .Idle => .Unpinned,
+            .Active => .ReadWrite,
+            .RollbackOnly => .RollbackOnly,
+        }
+        .{ phase: observed_phase(p.state), reserved: p.state.pin.last_id, permission }
+    }
+}
+
+impl verify.Snapshot<ScopeSnapshot> for ScopeProbe {
+    fn save(p: Self) -> ScopeSnapshot { p.state }
+    fn restore(mut p: Self, move snap: ScopeSnapshot) {
+        p.state = move snap
+        p.event = .Invalid
+    }
+}
+
+priv fn matching_outcome(before: ProviderView, action: ScopeAction, p: ScopeProbe) -> bool {
+    if p.state.health is .Some(status) && p.state.pin.status != status { return false }
+    let (after, expected) = expected_action(before, action)
+    let disposed: u8 = if after.phase == .Retired || after.phase == .Exited { 1 } else { 0 }
+    p.state.disposals == disposed && p.event == expected
+}
+
+test "A03 mutex handoff, terminal cleanup and contender output refine the lease model" {
+    let spec = verify.spec<LeaseModel, ProviderView, ScopeAction>(LeaseModel {})
+    let graph = spec.try_explore(.{ name: "A03", deadlock: true })
+    graph.verdict.assert_proved()
+    let probe = ScopeProbe {}
+    spec.try_conform(graph.space, mut probe, .{ name: "A03" }).assert_proved()
+    let proof = spec.try_refine_out(
+        graph.space, mut probe, .{ name: "A03" },
+        { view: ProviderView => view }, matching_outcome,
+    )
+    proof.assert_proved()
+    assert proof is .Proved { stats: .Graph { states: 23, edges: 539, depth: 5, .. } }
+    for fault in [
+        LeaseFault.AcceptStale, .ReuseCandidate, .IgnoreRollbackOnly, .DropConfirmed,
+        .PublishLostPin, .MisreportBusy, .OmitRollback, .DuplicateClose,
+    ] {
+        probe.fault = fault
+        let mutant = spec.try_refine_out(
+            graph.space, mut probe, .{ name: "A03 mutation" },
+            { view: ProviderView => view }, matching_outcome,
+        )
+        let kind: verify.FailureKind = if fault is .AcceptStale | .ReuseCandidate | .IgnoreRollbackOnly {
+            .ConformDrift
+        } else {
+            .ConformOutput
+        }
+        verify.breaks("lease lifecycle", mutant, kind: .Some(kind)).assert_caught()
+    }
+}

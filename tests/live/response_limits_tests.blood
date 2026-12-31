@@ -1,0 +1,153 @@
+/// The first batch lands exactly on a reply budget. The second crosses
+/// only that budget. A truncated batch cannot become a successful reply.
+namespace mssql.sql
+
+priv fn require_response_limit(mut c: mssql.Conn, text: str, reason: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.test.Asserts }
+    fails { FixtureFailure }
+{
+    let error = expected_failure(try c.simple_query(text))?
+    assert error.stage == .Receive && error.outcome == .Unknown
+    assert error.kind == .Wire(.Limit(reason.clone()))
+    assert c.is_closed()
+}
+
+priv fn repeat_effect(effect: str, count: u64) -> str from {} {
+    "DECLARE @i int = 0; WHILE @i < $count BEGIN $effect; SET @i += 1; END"
+}
+
+// SQL Server also sends counts for DECLARE with an initializer and for
+// each SET. Expose only the UPDATE, including every explicit zero.
+priv fn alternating_updates(count: u64) -> str from {} {
+    let repeat = repeat_effect("SET NOCOUNT OFF; UPDATE @t SET n = @i WHERE @i % 2 = 0; SET NOCOUNT ON", count)
+    "SET NOCOUNT ON; DECLARE @t TABLE(n int); INSERT @t VALUES (0); $repeat; SET NOCOUNT OFF"
+}
+
+@tag("live")
+@timeout(ms: 180000)
+test "L54 exact count budget preserves each explicit zero before rejecting another count" {
+    provide { LiveHost } {
+        let c = open_large_response()?
+        defer c.close()
+        let id = spid(mut c)?
+        let control = repeat_effect("UPDATE @t SET n = @i WHERE @i % 2 = 0", 4)
+        let batch = "SET NOCOUNT ON; DECLARE @t TABLE(n int); INSERT @t VALUES (0); SET NOCOUNT OFF; $control"
+        assert c.simple_query(batch)?.counts == [1u64, 1, 1, 0, 1, 1, 1, 0, 1]
+        let result = c.simple_query(alternating_updates(4096))?
+        assert result.sets.is_empty() && result.counts.len() == 4096
+        for i in 0u64..4096 { assert result.counts[i] == 1 - (i % 2) }
+        assert tds.total_affected(result.counts)? == 2048
+        assert_clean(mut c, id)?
+        require_response_limit(mut c, alternating_updates(4097), "statement counts")?
+    }
+}
+
+@tag("live")
+@timeout(ms: 180000)
+test "L55 result set budget preserves every set boundary and retires on an extra set" {
+    provide { LiveHost } {
+        let c = open_large_response()?
+        defer c.close()
+        let id = spid(mut c)?
+        let effect = "SELECT @i AS ordinal"
+        let result = c.simple_query(repeat_effect(effect, 256))?
+        assert result.sets.len() == 256
+        for i in 0u64..256 {
+            let group = result.sets[i]
+            assert group.columns.len() == 1 && group.columns[0].name == "ordinal"
+            assert group.rows == [[tds.Value.Int(i.to_i32())]]
+        }
+        assert_clean(mut c, id)?
+        require_response_limit(mut c, repeat_effect(effect, 257), "result sets")?
+    }
+}
+
+@tag("live")
+@timeout(ms: 180000)
+test "L56 diagnostic budget preserves every message and retires on an extra message" {
+    provide { LiveHost } {
+        let c = open_large_response()?
+        defer c.close()
+        let id = spid(mut c)?
+        let effect = "PRINT CONVERT(varchar(12), @i)"
+        let result = c.simple_query(repeat_effect(effect, 256))?
+        assert result.messages.len() == 256
+        for i in 0u64..256 { assert result.messages[i].message == "$i" }
+        assert_clean(mut c, id)?
+        require_response_limit(mut c, repeat_effect(effect, 257), "server diagnostics")?
+    }
+}
+
+@tag("live")
+@timeout(ms: 180000)
+test "L57 buffered row limit permits exactly one hundred thousand ordered integers" {
+    provide { LiveHost } {
+        let c = open_large_response()?
+        defer c.close()
+        let id = spid(mut c)?
+        let result = c.simple_query("SELECT value FROM GENERATE_SERIES(1,100000) ORDER BY value")?
+        assert result.sets.len() == 1 && result.sets[0].rows.len() == 100000
+        for i in 0u64..100000 {
+            let row = result.sets[0].rows[i]
+            assert row.len() == 1 && row[0] == .Int(i.to_i32() + 1)
+        }
+        assert_clean(mut c, id)?
+        require_response_limit(mut c, "SELECT value FROM GENERATE_SERIES(1,100001)", "result rows")?
+    }
+}
+
+// One hundred columns keep each row small. The extra result set has
+// just one cell, so this also distinguishes per-set and per-reply limits.
+priv fn verify_cell_ceiling(mut c: mssql.Conn, text: str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.test.Asserts }
+    fails { mssql.Error }
+{
+    let result = c.simple_query(text)?
+    assert result.sets.len() == 1 && result.sets[0].columns.len() == 100
+    assert result.sets[0].rows.len() == 10000
+    for i in 0u64..10000 {
+        let row = result.sets[0].rows[i]
+        assert row.len() == 100
+        let expected = ((i + 1) % 251).to_u8()
+        for cell in row { if cell != .TinyInt(expected) { assert false } }
+    }
+}
+
+@tag("live")
+@timeout(ms: 180000)
+test "L58 buffered cell budget spans result sets and accepts exactly one million cells" {
+    provide { LiveHost } {
+        let c = open_large_response()?
+        defer c.close()
+        let id = spid(mut c)?
+        let text = "SELECT CONVERT(tinyint, value % 251)"
+        for _ in 1u64..100 { text.push(", CONVERT(tinyint, value % 251)") }
+        text.push(" FROM GENERATE_SERIES(1,10000) ORDER BY value")
+        verify_cell_ceiling(mut c, text)?
+        assert_clean(mut c, id)?
+        require_response_limit(mut c, "$text; SELECT 1", "result cells")?
+    }
+}
+
+@tag("live")
+@timeout(ms: 180000)
+test "L59 maximum column width preserves each name and value through the last ordinal" {
+    provide { LiveHost } {
+        let c = open_large_response()?
+        defer c.close()
+        let id = spid(mut c)?
+        let text = "SELECT "
+        for i in 0u64..4096 {
+            if i != 0 { text.push(",") }
+            text.push("CONVERT(tinyint,${i % 251}) AS [v$i]")
+        }
+        let result = c.simple_query(text)?
+        assert result.sets.len() == 1 && result.sets[0].columns.len() == 4096
+        assert result.sets[0].rows.len() == 1 && result.sets[0].rows[0].len() == 4096
+        for i in 0u64..4096 {
+            assert result.sets[0].columns[i].name == "v$i"
+            assert result.sets[0].rows[0][i] == .TinyInt((i % 251).to_u8())
+        }
+        assert_clean(mut c, id)?
+    }
+}

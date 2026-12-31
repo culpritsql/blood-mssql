@@ -1,0 +1,93 @@
+namespace mssql.sql
+
+priv fn text_connection(decoding: tds.TextDecoding) -> mssql.Conn needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll,
+    std.sys.Clock, std.sys.Random, tls.Tls
+} fails { MissingFixtureSetting, FixtureFailure, mssql.Error } {
+    let config = fixture_config()?
+    config.decoding = decoding
+    mssql.connect_with_roots(config, fixture_roots()?)?
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L42 UTF-16 replacement preserves the next column and the original server bytes" {
+    provide { LiveHost } {
+        let c = text_connection(.{ utf16: .Replace })?
+        defer c.close()
+        let id = spid(mut c)?
+        let row = only_row(c.query(
+            "SELECT u,CONVERT(varbinary(max),u),id FROM dbo.text_quality WHERE id=@P1", [.Int(1)],
+        )?)?
+        assert row == [tds.Value.Text("A�B"), .Binary([0x41,0,0,0xd8,0x42,0]), .Int(1)]
+        assert_clean(mut c, id)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L43 code-page replacement recovers one invalid prefix in Chinese and UTF-8 data" {
+    provide { LiveHost } {
+        let c = text_connection(.{ code_page: .Replace })?
+        defer c.close()
+        let id = spid(mut c)?
+        let row = only_row(c.simple_query(
+            "SELECT v,utf8,CONVERT(varbinary(max),v),CONVERT(varbinary(max),utf8),id FROM dbo.text_quality",
+        )?)?
+        assert row == [
+            tds.Value.Text("a� b"), .Text("a�b"), .Binary([0x61,0x81,0x20,0x62]), .Binary([0x61,0xe2,0x82,0x62]), .Int(1),
+        ]
+        assert_clean(mut c, id)?
+    }
+}
+
+priv fn reject_text(decoding: tds.TextDecoding, query_text: str) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll,
+    std.sys.Clock, std.sys.Random, tls.Tls, std.test.Asserts
+} fails { MissingFixtureSetting, FixtureFailure, mssql.Error } {
+    let c = text_connection(decoding)?
+    defer c.close()
+    let error = expected_failure(try c.simple_query(query_text))?
+    assert error.stage == .Receive && error.kind is .Wire(.Protocol(_))
+    assert error.outcome == .Unknown && c.is_closed()
+}
+
+@tag("live")
+@timeout(ms: 120000)
+test "L44 malformed text retires a strict connection and the two policies are independent" {
+    provide { LiveHost } {
+        let unicode = "SELECT u FROM dbo.text_quality"
+        let legacy = "SELECT v FROM dbo.text_quality"
+        reject_text(.{}, unicode)?
+        reject_text(.{}, legacy)?
+        reject_text(.{ code_page: .Replace }, unicode)?
+        reject_text(.{ utf16: .Replace }, legacy)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L45 scoped procedure streams preserve text policy for rows and final outputs" {
+    provide { LiveHost } {
+        let c = text_connection(.{ utf16: .Replace, code_page: .Replace })?
+        defer c.close()
+        let id = spid(mut c)?
+        let args: Vec<tds.ProcedureParam> = [
+            .Output { column: .{ name: "@label", sql_type: .Text, nullable: true }, initial: .Null(.Text) },
+        ]
+        let calls = 0u64
+        let result = c.tx<tds.ProcedureResult>(|tx: mssql.Tx| -> tds.ProcedureResult {
+            tx.stream_call("dbo.text_quality_output", args.view_of(), |move event: tds.ReplyEvent| -> mssql.StreamAction {
+                if event is .Row(row) {
+                    assert row == [tds.Value.Text("a� b"), .Text("a�b"), .Int(1)]
+                    calls += 1
+                }
+                .Continue
+            })?
+        })?
+        assert result.result.return_status == .Some(19) && calls == 1
+        let assert .Some(label) = result.output("@label")
+        assert label.value == .Text("A�B")
+        assert_clean(mut c, id)?
+    }
+}

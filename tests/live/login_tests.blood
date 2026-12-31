@@ -1,0 +1,61 @@
+namespace mssql.sql
+
+@tag("live")
+@timeout(ms: 60000)
+test "L01 trusted login preserves the session and database identity" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        assert id > 0
+        assert c.database() == "blood_lab" && c.packet_size() >= 512
+        let identity = only_row(c.simple_query(
+            "SELECT DB_NAME(), ORIGINAL_LOGIN(), APP_NAME(), CAST(SERVERPROPERTY('ProductMajorVersion') AS int), CAST(CONNECTIONPROPERTY('net_transport') AS nvarchar(32))",
+        )?)?
+        assert identity == [
+            tds.Value.Text("blood_lab"), .Text("blood_app"), .Text("blood-e2e"), .Int(17), .Text("TCP"),
+        ]
+        assert_clean(mut c, id)?
+    }
+}
+
+priv fn refused_login(
+    cfg: mssql.Config, move roots: tls.TrustStore,
+) -> mssql.Error needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls
+} fails { FixtureFailure } {
+    let result: Result<mssql.Conn, mssql.Error> = try mssql.connect_with_roots(cfg, move roots)
+    match move result {
+        .Err(reason) => reason,
+        .Ok(c) => { c.close(); fail FixtureFailure.Shape }
+    }
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L02 trust, name, login and database failures precede publication" {
+    provide { LiveHost } {
+        let cfg = fixture_config()?
+        assert refused_login(cfg, tls.TrustStore.new())?.stage == .Trust
+        let wrong = refused_login(cfg, read_roots("BLOOD_TEST_OTHER_ROOT")?)?
+        assert wrong.stage == .Handshake && wrong.kind is .Tls(.Cert { .. })
+        provide { std.sys.Dns.Memory } {
+            cfg.host = "wrong.test"
+            std.sys.DnsTable.set("wrong.test", ["127.0.0.1"])
+            let mismatch = refused_login(cfg, fixture_roots()?)?
+            assert mismatch.kind is .Tls(.Cert { fault: .NameMismatch, .. })
+        }
+        cfg = fixture_config()?
+        cfg.auth = .Sql { user: "blood_app", password: std.Redacted.new<str>("deliberately incorrect fixture password") }
+        let denied = refused_login(cfg, fixture_roots()?)?
+        assert denied.stage == .Login && denied.kind == .Server
+        let assert .Some(auth) = denied.server
+        assert auth.number == 18456
+        cfg = fixture_config()?
+        cfg.database = "blood_absent_database"
+        let missing = refused_login(cfg, fixture_roots()?)?
+        assert missing.stage == .Login && missing.kind == .Server
+        let assert .Some(db) = missing.server
+        assert db.number == 4060 || db.number == 18456
+    }
+}

@@ -1,0 +1,136 @@
+// Bind by name, out of declaration order. The first and third arguments
+// are outputs. Neither inner values nor a late error may publish them.
+namespace mssql.sql
+
+priv const NESTED_FIXTURE: str = "dbo.nested_fixture"
+
+priv fn nested_arguments(reject: bool) -> Vec<tds.ProcedureParam> {
+    let table = tds.TableParameter {
+        schema: "dbo", type_name: "sample_rows",
+        columns: [
+            .{ name: "n", sql_type: .Int, nullable: false },
+            .{ name: "label", sql_type: .Text, nullable: true },
+        ],
+    }
+    let text = std.text.repeat("λ😀x", 17)
+    for i in 0u64..257 {
+        let n = 257 - i.to_i32()
+        let label: tds.Value = match n {
+            1 => .Null(.Text),
+            2 => .Text(""),
+            _ => .Text(text.clone()),
+        }
+        table.rows.push([.Int(n), move label])
+    }
+    [
+        .Output { column: .{ name: "@label", sql_type: .Text, nullable: true }, initial: .Null(.Text) },
+        .Table { name: "@items", table: move table },
+        .Output { column: .{ name: "@amount", sql_type: .Int, nullable: false }, initial: .Int(2) },
+        .Input { name: "@reject", value: .Bit(reject) },
+    ]
+}
+
+priv fn check_nested_outputs(done: tds.ProcedureResult) needs { std.test.Asserts } {
+    assert done.result.return_status == .Some(64)
+    assert done.outputs.len() == 2
+    assert done.outputs[0].ordinal == 0 && done.outputs[0].column.name == "@label"
+    assert done.outputs[0].value == .Text("Unicode 😀 outer")
+    assert done.outputs[1].ordinal == 2 && done.outputs[1].column.name == "@amount"
+    assert done.outputs[1].value == .Int(1259)
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L64 nested RPC binds reordered outputs after a multipacket table argument" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let args = nested_arguments(false)
+        let done = c.call(NESTED_FIXTURE, args)?
+        check_nested_outputs(done)
+        assert done.result.sets.len() == 2
+        let first = done.result.sets[0]
+        let summary = done.result.sets[1]
+        assert first.columns.len() == 2 && first.columns[0].name == "input_value"
+        assert first.rows.len() == 1 && first.rows[0] == [tds.Value.Int(257), .Int(2)]
+        assert summary.columns.len() == 5 && summary.columns[0].name == "inner_status"
+        // 255 nonempty labels, 17 repetitions of four UTF-16 units each.
+        assert summary.rows.len() == 1
+        assert summary.rows[0] == [tds.Value.Int(17), .Int(259), .Int(256), .Int(34680), .Int(33153)]
+        assert_clean(mut c, id)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L65 draining the inner row withholds subsequent events and preserves the outer outputs" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let args = nested_arguments(false)
+        let events: Vec<tds.ReplyEvent> = []
+        let done = c.stream_call(NESTED_FIXTURE, args, |move event: tds.ReplyEvent| -> mssql.StreamAction {
+            let row = event is .Row(_)
+            events.push(move event)
+            if row { .Drain } else { .Continue }
+        })?
+        assert events.len() == 2 && events[0] is .Metadata(_)
+        assert events[1] == .Row([.Int(257), .Int(2)])
+        assert done.result.sets.is_empty()
+        check_nested_outputs(done)
+        assert_clean(mut c, id)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L66 nested failure after drain preserves the server error and rolls back a prior write" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let observer = open_live()?
+        defer observer.close()
+        let id = spid(mut c)?
+        assert id != spid(mut observer)?
+        let args = nested_arguments(true)
+        let delivered = 0u64
+        let attempt = try c.tx<tds.ProcedureResult>(|tx: mssql.Tx| -> tds.ProcedureResult {
+            let _ = tx.exec("INSERT dbo.effects VALUES (@P1)", [.Int(124)])?
+            tx.stream_call(NESTED_FIXTURE, args, |move event: tds.ReplyEvent| -> mssql.StreamAction {
+                delivered += 1
+                if event is .Row(_) { .Drain } else { .Continue }
+            })?
+        })
+        let .Err(error) = attempt else { fail FixtureFailure.Shape }
+        assert delivered == 2
+        assert error.kind == .Server && error.outcome == .Completed
+        let assert .Some(message) = error.server
+        assert message.number == 51064 && message.severity == 16
+        assert_clean(mut c, id)?
+        assert scalar_int(mut observer, "SELECT COUNT(*) FROM dbo.effects WHERE id=124")? == 0
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L67 a batch exposes inner and outer statuses alongside the final output variables" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let batch = std.text.join([
+            "DECLARE @items dbo.sample_rows, @amount int=2, @label nvarchar(4000), @status int; ",
+            "INSERT @items VALUES (3,N'λ'+CONVERT(nvarchar(2),0x3DD800DE)+N'x'),(2,N''),(1,NULL); ",
+            "EXEC @status=dbo.nested_fixture @items=@items,@label=@label OUTPUT,@amount=@amount OUTPUT; ",
+            "SELECT @amount AS final_amount,@label AS final_label,@status AS outer_status;",
+        ], "")
+        let reply = c.simple_query(batch)?
+        assert reply.sets.len() == 3
+        assert reply.sets[0].rows == [[tds.Value.Int(3), .Int(2)]]
+        assert reply.sets[1].rows == [[tds.Value.Int(17), .Int(5), .Int(2), .Int(8), .Int(6)]]
+        assert reply.sets[2].rows == [[tds.Value.Int(1005), .Text("Unicode 😀 outer"), .Int(64)]]
+        assert_clean(mut c, id)?
+    }
+}

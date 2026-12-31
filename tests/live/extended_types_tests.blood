@@ -1,0 +1,96 @@
+namespace mssql.sql
+
+@tag("live")
+@timeout(ms: 90000)
+test "L15 XML input, output, typed NULL and malformed document handling" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let xml = "<root><n>42</n><s>λ😀</s></root>"
+        let output = c.query(
+            "SELECT @P1, @P2, @P1.value('(/root/n/text())[1]', 'int')",
+            [.Xml(xml.clone()), .Null(.Xml)],
+        )?
+        let row = only_row(move output)?
+        assert row == [tds.Value.Xml(xml), .Null(.Xml), .Int(42)]
+        let error = expected_failure(try c.query("SELECT @P1", [.Xml("<x>")]))?
+        assert error.kind == .Server && error.server.is_some()
+        assert_clean(mut c, id)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L16 legacy LOBs and CLR UDT metadata preserve values and nullness" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let _ = c.simple_query("CREATE TABLE #legacy (id int, t text, n ntext, i image)")?
+        let _ = c.simple_query("INSERT #legacy VALUES (1, 'sample', N'λ😀', 0x00FF), (2, NULL, NULL, NULL), (3, '', N'', 0x)")?
+        let single = c.simple_query("SELECT i FROM #legacy ORDER BY id, DATALENGTH(n), DATALENGTH(t)")?
+        assert single.sets.len() == 1 && single.sets[0].rows.len() == 3
+        assert single.sets[0].rows[0][0] == .Image([0, 0xff])
+        assert single.sets[0].rows[1][0] == .Null(.Image)
+        let legacy = c.simple_query("SELECT t,n,i FROM #legacy ORDER BY id")?
+        assert legacy.sets.len() == 1 && legacy.sets[0].rows.len() == 3
+        assert legacy.sets[0].rows[0] == [tds.Value.LegacyText("sample"), .NText("λ😀"), .Image([0, 0xff])]
+        assert legacy.sets[0].rows[1] == [tds.Value.Null(.LegacyText), .Null(.NText), .Null(.Image)]
+        assert legacy.sets[0].rows[2] == [tds.Value.LegacyText(""), .NText(""), .Image([])]
+        for col in legacy.sets[0].columns { assert col.extra.is_some() }
+        let paths = c.simple_query("DECLARE @h hierarchyid = hierarchyid::Parse('/1/2/'); SELECT @h, CAST(@h AS varbinary(892)), CAST(NULL AS hierarchyid)")?
+        assert paths.sets.len() == 1 && paths.sets[0].columns.len() == 3
+        assert paths.sets[0].columns[0].extra.is_some()
+        let row = only_row(move paths)?
+        let assert .Udt(bytes) = row[0]
+        assert !bytes.is_empty() && row[1] == .Binary(bytes.clone()) && row[2] == .Null(.Udt)
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L17 sql_variant preserves the base type through RPC, metadata and NULL" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let number = tds.Value.Variant { base: std.Box.new(tds.Value.Int(-42)), tag: 0x38, max_bytes: 0, collation: .None }
+        let stored = only_row(c.simple_query("SELECT CONVERT(sql_variant,-42), CONVERT(sql_variant,N'λ'), CAST(NULL AS sql_variant)")?)?
+        assert stored.len() == 3 && stored[0] == number && stored[2] == .Null(.Variant)
+        let assert .Variant { base, tag, collation, .. } = stored[1]
+        assert tag == 0xe7 && collation.is_some() && base.view_of()[0] == .Text("λ")
+        let echoed = only_row(c.query(
+            "SELECT @P1, @P2, @P3, CONVERT(nvarchar(32), SQL_VARIANT_PROPERTY(@P1,'BaseType'))",
+            [number.clone(), .Null(.Variant), stored[1].clone()],
+        )?)?
+        assert echoed == [move number, tds.Value.Null(.Variant), stored[1].clone(), .Text("int")]
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L18 negotiated UTF8, single and double byte collations decode server-provided bytes" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        assert c.utf8_enabled()
+        let selected = c.simple_query(
+            "SELECT CONVERT(varchar(32),N'λ😀' COLLATE Latin1_General_100_CI_AS_SC_UTF8), CONVERT(varchar(8),N'Ł' COLLATE Polish_CI_AS), CONVERT(varchar(8),N'Я' COLLATE Cyrillic_General_CI_AS), CONVERT(varchar(8),N'€' COLLATE Latin1_General_CI_AS), CONVERT(varchar(8),N'Ω' COLLATE Greek_CI_AS), CONVERT(varchar(8),N'ğ' COLLATE Turkish_CI_AS), CONVERT(varchar(8),N'א' COLLATE Hebrew_CI_AS), CONVERT(varchar(8),N'ش' COLLATE Arabic_CI_AS), CONVERT(varchar(8),N'Ė' COLLATE Lithuanian_CI_AS), CONVERT(varchar(8),N'Đ' COLLATE Vietnamese_CI_AS), CONVERT(varchar(8),N'ก' COLLATE Thai_CI_AS)"
+        )?
+        assert selected.sets.len() == 1 && selected.sets[0].columns.len() == 11
+        for col in selected.sets[0].columns {
+            assert col.descriptor.tag == 0xa7 && col.descriptor.collation.is_some()
+        }
+        let row = only_row(move selected)?
+        assert row == [
+            tds.Value.Text("λ😀"), .Text("Ł"), .Text("Я"), .Text("€"), .Text("Ω"), .Text("ğ"),
+            .Text("א"), .Text("ش"), .Text("Ė"), .Text("Đ"), .Text("ก"),
+        ]
+        let additional = c.simple_query(
+            "SELECT CONVERT(varchar(8),N'日本' COLLATE Japanese_CI_AS), CONVERT(varchar(8),N'中国' COLLATE Chinese_PRC_CI_AS), CONVERT(varchar(8),N'한가' COLLATE Korean_Wansung_CI_AS), CONVERT(varchar(8),N'中國' COLLATE Chinese_Taiwan_Stroke_CI_AS), CONVERT(varchar(8),N'é' COLLATE SQL_Latin1_General_CP437_CI_AS), CONVERT(varchar(8),N'ø' COLLATE SQL_Latin1_General_CP850_CI_AS)"
+        )?
+        let decoded = only_row(move additional)?
+        assert decoded == [
+            tds.Value.Text("日本"), .Text("中国"), .Text("한가"), .Text("中國"), .Text("é"), .Text("ø"),
+        ]
+    }
+}

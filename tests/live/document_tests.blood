@@ -1,0 +1,105 @@
+/// SQL Server splits large FOR JSON and FOR XML results at 2,033 UTF-16
+/// code units, even when the last unit is a leading surrogate.
+namespace mssql.sql
+
+priv struct DocumentCapture {
+    priv content: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv rows: u64 = 0,
+    priv first_length: u64 = 0,
+}
+
+priv fn DocumentCapture.accept(mut d: DocumentCapture, fragment: [u8]) -> mssql.StreamAction {
+    if d.rows == 0 { d.first_length = fragment.len() }
+    d.content.push_bytes(fragment)
+    d.rows += 1
+    .Continue
+}
+
+// Independent fixture bytes. The expected high and low surrogates for
+// U+1F981 are D83E DD81. No production Unicode codec participates.
+priv fn check_document(
+    result: DocumentCapture, count: u64, prefix: str, suffix: str,
+) needs { std.test.Asserts } {
+    let expected = std.bytes.Bytes.new()
+    for i in 0..prefix.len() { expected.push_u16_le(prefix.byte(i).to_u16()) }
+    for _i in prefix.len()..2032 { expected.push_u16_le(0x70) }
+    for _i in 0u64..6 { expected.push_bytes([0x3e,0xd8,0x81,0xdd]) }
+    for i in 0..suffix.len() { expected.push_u16_le(suffix.byte(i).to_u16()) }
+    assert result.rows == 2 && result.first_length == 4066
+    assert count == expected.len() && result.content.view_of() == expected.view_of()
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L68 raw SQLBatch JSON and transactional RPC XML preserve split surrogate pairs" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let json = DocumentCapture {}
+        let json_sql = "SELECT REPLICATE(CONVERT(nvarchar(max), N'p'), 2026)+REPLICATE(CONVERT(nvarchar(max), N'🦁'), 6) AS j FOR JSON PATH, WITHOUT_ARRAY_WRAPPER"
+        let bytes = c.stream_raw(.Batch(json_sql), |move part: Vec<u8>| -> mssql.StreamAction {
+            json.accept(part.view_of())
+        })?
+        check_document(json, bytes, "{\"j\":\"", "\"}")
+        let xml = DocumentCapture {}
+        let xml_sql = "SELECT REPLICATE(CONVERT(nvarchar(max), N'p'), @P1)+REPLICATE(CONVERT(nvarchar(max), N'🦁'), 6) AS x FOR XML PATH('doc')"
+        let received = c.tx<u64>(|tx: mssql.Tx| -> u64 {
+            tx.stream_raw(.Rpc { text: xml_sql, params: [.Int(2024)] },
+                |move part: Vec<u8>| -> mssql.StreamAction { xml.accept(part.view_of()) })?
+        })?
+        check_document(xml, received, "<doc><x>", "</x></doc>")
+        assert_clean(mut c, id)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L69 a truncated diagnostic preserves error 245 and a truncated PRINT preserves the following row" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let sql = "DECLARE @source nvarchar(4000)=N'Z'+REPLICATE(N'🦁',1999); SELECT CONVERT(int,@source)"
+        let error = expected_failure(try c.simple_query(sql))?
+        assert error.kind == .Server && error.outcome == .Completed
+        let assert .Some(message) = error.server
+        assert message.number == 245 && message.severity == 16 && message.line == 1
+        assert message.message.contains("Z🦁") && message.message.contains("�")
+        let result = c.simple_query("DECLARE @source nvarchar(max)=N'Q'+REPLICATE(CONVERT(nvarchar(max),N'🦁'),3000); PRINT @source; SELECT 89 AS intact")?
+        assert result.messages.len() == 1 && result.messages[0].number == 0
+        let lions = std.text.repeat("🦁", 1999)
+        assert result.messages[0].message == "Q$lions�"
+        assert only_row(move result)? == [tds.Value.Int(89)]
+        assert_clean(mut c, id)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L78 native JSON raw RPC retains the response encoding negotiated at login" {
+    provide { LiveHost } {
+        for utf8 in [false, true] {
+            let c = open_native(.{ json: true }, utf8)?
+            defer c.close()
+            let id = spid(mut c)?
+            assert c.native_types() == tds.NativeTypes { json: true } && c.utf8_enabled() == utf8
+            let doc = "{\"s\":\"Ł 🦁\"}"
+            let args: Vec<tds.Value> = [.Json(doc.clone())]
+            let text = "SELECT @P1 AS j OPTION (RECOMPILE)"
+            let capture = DocumentCapture {}
+            let n = c.stream_raw(.Rpc { text, params: args }, |move part: Vec<u8>| -> mssql.StreamAction {
+                capture.accept(part.view_of())
+            })?
+            let raw = std.enc.hex_str(capture.content.view_of())
+            assert capture.rows == 1 && n == capture.content.len()
+            if utf8 {
+                assert raw == "7b2273223a22c58120f09fa681227d"
+            } else {
+                assert raw == "7b002200730022003a002200410120003ed881dd22007d00"
+            }
+            assert only_row(c.query(text, args)?)? == [tds.Value.Json(doc)]
+            assert_clean(mut c, id)?
+        }
+    }
+}

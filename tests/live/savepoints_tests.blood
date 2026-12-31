@@ -1,0 +1,45 @@
+namespace mssql.sql
+
+priv const ACTIVE_ISOLATION: str = "SELECT CONVERT(int, transaction_isolation_level) FROM sys.dm_exec_sessions WHERE session_id = @@SPID"
+
+@tag("live")
+@timeout(ms: 90000)
+test "L14 transaction manager levels, savepoint rollback and descriptor lifetime" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let levels: [tds.IsolationLevel; 5] = [
+            .ReadUncommitted, .ReadCommitted, .RepeatableRead, .Serializable, .Snapshot,
+        ]
+        for i in 0..levels.len() {
+            c.begin(levels[i])?
+            assert scalar_int(mut c, ACTIVE_ISOLATION)? == (i + 1).to_i32()
+            c.rollback()?
+            assert_clean(mut c, id)?
+        }
+        let _ = c.simple_query("CREATE TABLE #markers (n int NOT NULL)")?
+        c.begin(.ReadCommitted)?
+        let _ = c.simple_query("INSERT #markers VALUES (1)")?
+        c.save("s🙂")?
+        let _ = c.simple_query("INSERT #markers VALUES (2)")?
+        c.save("s🙂")?
+        let _ = c.simple_query("INSERT #markers VALUES (4)")?
+        c.rollback_to("s🙂")?
+        assert scalar_int(mut c, "SELECT SUM(n) FROM #markers")? == 3
+        assert scalar_int(mut c, "SELECT @@TRANCOUNT")? == 1
+        assert c.tx_status() == .Active
+        c.commit()?
+        assert_clean(mut c, id)?
+        let result = c.tx<tds.QueryResult>(|tx: mssql.Tx| -> tds.QueryResult {
+            tx.save("outer")?
+            let _ = tx.exec("INSERT #markers VALUES (@P1)", [.Int(8)])?
+            tx.rollback_to("outer")?
+            tx.simple_query(ACTIVE_ISOLATION)?
+        }, .Serializable)?
+        let row = only_row(move result)?
+        assert row == [tds.Value.Int(4)]
+        assert scalar_int(mut c, "SELECT SUM(n) FROM #markers")? == 3
+        assert_clean(mut c, id)?
+    }
+}

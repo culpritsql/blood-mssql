@@ -1,0 +1,215 @@
+/// A03. Two nonconsecutive runtime candidates model skipped IDs. A third
+/// belongs to another provider. Every in-flight call admits a contender and
+/// every driver outcome, including a confirmed result on a closed connection.
+/// Scope exit requires the joined borrowers guaranteed by structured concurrency.
+namespace mssql.sql
+
+priv const FIRST_CANDIDATE: u64 = 17
+priv const SECOND_CANDIDATE: u64 = 8193
+priv const OTHER_PROVIDER_ID: u64 = 777
+
+@derive(Copy, Eq, Hash)
+priv enum Flight { Auto, Pinned, Begin(u64), Commit, Rollback }
+
+@derive(Copy, Eq, Hash)
+priv enum Ownership { Available, Borrowed(Flight), Retired, Exited }
+
+@derive(Copy, Eq, Hash)
+priv enum Permission { Unpinned, ReadWrite, RollbackOnly }
+
+@derive(Copy, Eq, Hash)
+priv struct ProviderView {
+    priv phase: Ownership = .Available,
+    priv reserved: u64 = 0,
+    priv permission: Permission = .Unpinned,
+}
+
+@derive(Copy, Eq, Show)
+priv enum DriverReply {
+    Lost, OkClosed, OkIdle, OkActive, OkDoomed, FailedIdle, FailedActive, FailedDoomed,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ScopeAction { Take(ProviderCall), Finish(DriverReply), Exit, Quiet }
+
+@derive(Copy, Eq)
+priv enum Observation {
+    Denied(sql.Error), Acquired, Restored(u64), Completed, Discarded, Released(bool), NoHandle, Invalid,
+}
+
+@derive(Copy)
+priv struct LeaseModel {}
+
+priv fn denied(s: ProviderView, reason: sql.Error) -> (ProviderView, Observation) {
+    (s, .Denied(reason))
+}
+
+// Enumerate the legal draws in this finite domain. Zero, reuse and
+// moving back to the first ID are all denied.
+priv fn expected_candidate(previous: u64, candidate: u64) -> bool {
+    if previous == 0 { return candidate == FIRST_CANDIDATE || candidate == SECOND_CANDIDATE }
+    previous == FIRST_CANDIDATE && candidate == SECOND_CANDIDATE
+}
+
+priv fn expected_take(s: ProviderView, op: ProviderCall) -> (ProviderView, Observation) {
+    if s.phase == .Retired { return denied(s, .Connection) }
+    if s.phase is .Borrowed(_) { return denied(s, .Busy) }
+    let flight: Flight = match op {
+        .Begin(mode, _) if mode != .Deferred => return denied(s, .Usage),
+        .Begin(_, id) if s.permission == .Unpinned && expected_candidate(s.reserved, id) => .Begin(id),
+        .Request(.Auto) if s.permission == .Unpinned => .Auto,
+        .Request(.In(id)) if s.permission == .ReadWrite && id == s.reserved => .Pinned,
+        .Commit(id) if s.permission == .ReadWrite && id == s.reserved => .Commit,
+        .Rollback(id) if s.permission != .Unpinned && id == s.reserved => .Rollback,
+        _ => return denied(s, .Transaction),
+    }
+    (.{ phase: .Borrowed(flight), ..s }, .Acquired)
+}
+
+// Independent transition table. A failed operation may retain full access
+// or narrow it to rollback, according to the final driver observation.
+priv fn expected_finish(s: ProviderView, reply: DriverReply) -> (ProviderView, Observation) {
+    let .Borrowed(flight) = s.phase else { return (s, .Invalid) }
+    let next = ProviderView { phase: .Available, ..s }
+    match (flight, reply) {
+        (.Auto, .OkClosed) | (.Commit, .OkClosed) | (.Rollback, .OkClosed) => {
+            return (.{ phase: .Retired }, .Completed)
+        },
+        (.Auto, .OkIdle) | (.Auto, .FailedIdle) => (),
+        (.Pinned, .OkActive) | (.Pinned, .FailedActive) | (.Commit, .FailedActive) => (),
+        (.Pinned, .FailedDoomed) | (.Commit, .FailedDoomed) => next.permission = .RollbackOnly,
+        (.Commit, .OkIdle) | (.Rollback, .OkIdle) => next.permission = .Unpinned,
+        (.Begin(id), .OkActive) | (.Begin(id), .FailedIdle) => {
+            next.reserved = id
+            if reply == .OkActive { next.permission = .ReadWrite }
+        },
+        _ => return (.{ phase: .Retired }, .Discarded),
+    }
+    (next, .Restored(next.reserved))
+}
+
+priv fn expected_action(s: ProviderView, action: ScopeAction) -> (ProviderView, Observation) {
+    match action {
+        .Take(call) => expected_take(s, call),
+        .Finish(reply) => expected_finish(s, reply),
+        .Exit => (.{ phase: .Exited }, if s.phase == .Retired { .NoHandle } else { .Released(s.permission != .Unpinned) }),
+        .Quiet => (s, .NoHandle),
+    }
+}
+
+impl verify.Model<ProviderView, ScopeAction> for LeaseModel {
+    fn init(_model: Self, mut out: Vec<ProviderView>) { out.push(.{}) }
+
+    fn actions(_model: Self, s: ProviderView, mut out: Vec<ScopeAction>) {
+        if s.phase == .Exited { out.push(.Quiet); return }
+        out.push(.Take(.Request(.Auto)))
+        for id in [0u64, FIRST_CANDIDATE, SECOND_CANDIDATE, OTHER_PROVIDER_ID] {
+            out.push(.Take(.Request(.In(id))))
+            out.push(.Take(.Commit(id)))
+            out.push(.Take(.Rollback(id)))
+        }
+        for id in [0u64, FIRST_CANDIDATE, SECOND_CANDIDATE] { out.push(.Take(.Begin(.Deferred, id))) }
+        for mode in [sql.TxMode.Immediate, .Exclusive, .ReadOnly] {
+            out.push(.Take(.Begin(mode, SECOND_CANDIDATE)))
+        }
+        if s.phase is .Borrowed(_) {
+            for reply in [
+                DriverReply.Lost, .OkClosed, .OkIdle, .OkActive, .OkDoomed, .FailedIdle, .FailedActive, .FailedDoomed,
+            ] {
+                out.push(.Finish(reply))
+            }
+        } else {
+            out.push(.Exit)
+        }
+    }
+
+    fn step(_model: Self, s: ProviderView, action: ScopeAction) -> Option<ProviderView> {
+        .Some(expected_action(s, action).0)
+    }
+
+    fn check(_model: Self, s: ProviderView, mut broken: Vec<verify.FailureId>) {
+        let known = s.reserved == FIRST_CANDIDATE || s.reserved == SECOND_CANDIDATE
+        if !known && (s.reserved != 0 || s.permission != .Unpinned) {
+            broken.push(verify.FailureId.invariant("generation", .Custom("invalid transaction ID")))
+        }
+        if s.phase is .Borrowed(flight) {
+            if s.permission == .RollbackOnly && flight != .Rollback {
+                broken.push(verify.FailureId.invariant("rollback", .Custom("rollback-only request admitted")))
+            }
+            let requires_pin = flight is .Pinned | .Commit | .Rollback
+            if requires_pin != (s.permission != .Unpinned) {
+                broken.push(verify.FailureId.invariant("pin", .Custom("misrouted checkout")))
+            }
+        }
+        if s.permission != .Unpinned && (s.phase == .Retired || s.phase == .Exited) {
+            broken.push(verify.FailureId.invariant("release", .Custom("live pin after teardown")))
+        }
+    }
+}
+
+impl verify.Named<ScopeAction> for LeaseModel {
+    fn action_name(_model: Self, action: ScopeAction) -> str { std.text.show(action) }
+}
+
+@derive(Copy, Eq)
+priv enum BorrowPredicate { Busy, Settled }
+
+@derive(Copy, Eq)
+priv enum BorrowLaw { DriverCompletes }
+
+impl verify.Temporal<ProviderView, ScopeAction, BorrowPredicate, BorrowLaw> for LeaseModel {
+    fn holds(_model: Self, pred: BorrowPredicate, s: ProviderView) -> bool {
+        (s.phase is .Borrowed(_)) == (pred == .Busy)
+    }
+
+    fn law(_model: Self, action: ScopeAction) -> Option<BorrowLaw> {
+        if action is .Finish(_) { .Some(.DriverCompletes) } else { .None }
+    }
+
+    fn properties(
+        _model: Self, mut props: Vec<verify.Property<BorrowPredicate>>, mut fair: Vec<verify.Fairness<BorrowLaw>>,
+    ) {
+        props.push(.LeadsTo { trigger: .Busy, response: .Settled })
+        fair.push(.Weak { law: .DriverCompletes })
+    }
+}
+
+test "A03 exact lease, pin, transaction ID and scope-exit model with fair completion" {
+    let spec = verify.spec<LeaseModel, ProviderView, ScopeAction>(LeaseModel {})
+    let graph = spec.try_explore(.{ name: "A03", deadlock: true })
+    graph.verdict.assert_proved()
+    assert graph.space.is_exhausted()
+    assert graph.verdict is .Proved { stats: .Graph { states: 23, edges: 539, depth: 6, .. } }
+    let second_pin = false
+    let restricted_rollback = false
+    let retired = false
+    let exited = false
+    for i in 0..graph.space.states_len() {
+        let .Some(s) = graph.space.get_cloned(i) else { continue }
+        if s.phase == .Borrowed(.Pinned) && s.reserved == SECOND_CANDIDATE { second_pin = true }
+        if s.phase == .Borrowed(.Rollback) && s.permission == .RollbackOnly { restricted_rollback = true }
+        if s.phase == .Retired { retired = true }
+        if s.phase == .Exited { exited = true }
+    }
+    assert second_pin && restricted_rollback && retired && exited
+    spec.try_liveness(graph.space, .{ name: "A03" }).assert_proved()
+}
+
+test "A03 a failed BEGIN consumes its candidate and local transaction IDs cannot wrap" {
+    let candidate = ProviderCall.Begin(.Deferred, std.u64.MAX)
+    let before = TransactionPin { last_id: std.u64.MAX - 1 }
+    authorize(before, candidate)?
+    let assert .Restore(failed) = decide_lease(before, candidate, false, .Some(.Idle))
+    assert failed.last_id == std.u64.MAX && failed.status == .Idle
+    assert (try authorize(failed, candidate)).err() == .Some(.Transaction)
+    assert (try authorize(failed, .Request(.In(std.u64.MAX)))).err() == .Some(.Transaction)
+    let assert .Restore(last) = decide_lease(before, candidate, true, .Some(.Active))
+    assert last.last_id == std.u64.MAX && last.status == .Active
+    authorize(last, .Request(.In(std.u64.MAX)))?
+    let assert .Restore(idle) = decide_lease(last, .Commit(std.u64.MAX), true, .Some(.Idle))
+    for id in [0u64, 1, std.u64.MAX - 1, std.u64.MAX] {
+        assert (try authorize(idle, .Begin(.Deferred, id))).err() == .Some(.Transaction)
+        assert (try authorize(idle, .Request(.In(id)))).err() == .Some(.Transaction)
+    }
+    authorize(idle, .Request(.Auto))?
+}

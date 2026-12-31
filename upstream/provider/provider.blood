@@ -1,0 +1,76 @@
+/// Optional sql.Db integration. Requires sql.Dialect.Mssql in the sql package.
+namespace mssql.sql
+
+priv fn portable_result<T>(move result: Result<T, Error>) -> Result<T, sql.Error> {
+    match move result {
+        .Ok(value) => .Ok(move value),
+        .Err(error) => .Err(error.code),
+    }
+}
+
+priv fn command_result<T>(move result: Result<T, mssql.Error>) -> Result<(), sql.Error> {
+    match move result {
+        .Ok(_) => .Ok(()),
+        .Err(error) => .Err(map_error(error)),
+    }
+}
+
+/// Transfer one open, idle SQL Server connection into a sql.Db provider.
+/// Scope exit rolls back any remaining transaction and consumes the connection.
+/// Statement cache IDs are hints and do not change execution. Scripts are sent
+/// as a single trusted T-SQL batch without client-side GO handling.
+pub layer Open(move conn: mssql.Conn): sql.Db needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls,
+} fails { sql.Error } {
+    let owner: Provider<mssql.Conn> = open_provider(move conn)?
+    // A provider defer cannot replace a caller's result with a shutdown failure.
+    defer close_provider(move owner)
+
+    fn dialect() -> sql.Dialect { .Mssql }
+
+    fn run(
+        tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64,
+    ) -> sql.BatchOut fails { sql.Error } {
+        with_lease(owner, .Request(tx), |mut c| {
+            portable_result(try mssql.sql.run(mut c, kind, s, params))
+        })?
+    }
+
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        with_lease(owner, .Request(tx), |mut c| {
+            portable_result(try mssql.sql.run_batch(mut c, ops))
+        })?
+    }
+
+    fn exec_script(s: str) fails { sql.Error } {
+        with_lease(owner, .Request(.Auto), |mut c| {
+            command_result(try c.simple_query(s))
+        })?
+    }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        // Reserve before sending BEGIN. The runtime counter is shared by
+        // independent provider scopes. Authorization checks its high-water mark.
+        let id = std.sync.next_unique_id()
+        with_lease(owner, .Begin(mode, id), |mut c| {
+            command_result(try c.begin())
+        })?
+        id
+    }
+
+    fn commit(tx_id: u64) fails { sql.Error } {
+        with_lease(owner, .Commit(tx_id), |mut c| {
+            command_result(try c.commit())
+        })?
+    }
+
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        with_lease(owner, .Rollback(tx_id), |mut c| {
+            command_result(try c.rollback())
+        })?
+    }
+
+    fn run_savepoint(_tx_id: u64, _op: sql.SavepointOp, _seq: u64) fails { sql.Error } {
+        fail .Usage
+    }
+}

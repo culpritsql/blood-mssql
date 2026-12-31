@@ -1,0 +1,135 @@
+/// Return a stream from a local query builder. The independent SQL observer
+/// checks the protocol and server-side request lifetime of the last case.
+namespace mssql.sql
+
+priv fn identified_session(program: str = "blood-e2e") -> (mssql.Conn, i32) from {}
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll,
+        std.sys.Clock, std.sys.Random, tls.Tls,
+    }
+    fails { MissingFixtureSetting, FixtureFailure, mssql.Error }
+{
+    let config = fixture_config()?
+    config.application_name = program.clone()
+    let c = mssql.connect_with_roots(config, fixture_roots()?)?
+    errdefer c.close()
+    let id = spid(mut c)?
+    (move c, id)
+}
+
+priv fn checked_stream(move c: mssql.Conn, query: mssql.StreamQuery) -> mssql.QueryStream from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { mssql.Error }
+{
+    match move c.query_stream(query) {
+        .Opened(stream) => move stream,
+        .Failed { conn, error } => { conn.close(); fail move error },
+    }
+}
+
+priv fn repository_rows(move c: mssql.Conn, name: str) -> mssql.QueryStream from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { mssql.Error }
+{
+    let sql = "SELECT @P1 AS a; SELECT @P2 AS $name"
+    let params: Vec<tds.Value> = [.Int(1), .Text("λ😀")]
+    checked_stream(move c, .Rpc { text: sql, params: params.view_of() })?
+}
+
+priv fn pull_all(move stream: mssql.QueryStream, mut events: Vec<tds.ReplyEvent>)
+    -> (mssql.Conn, tds.QueryResult) from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { mssql.Error }
+{
+    while stream.next() is .Some(event) { events.push(move event) }
+    let (conn, result) = stream.finish()
+    match move result {
+        .Ok(summary) => (move conn, move summary),
+        .Err(error) => { conn.close(); fail move error },
+    }
+}
+
+priv fn pull_first_row(move stream: mssql.QueryStream) -> (mssql.QueryStream, Vec<tds.Value>) from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { mssql.Error, FixtureFailure }
+{
+    while stream.next() is .Some(event) {
+        if move event is .Row(values) { return (move stream, move values) }
+    }
+    let (conn, result) = stream.finish()
+    conn.close()
+    if move result is .Err(error) { fail move error }
+    fail FixtureFailure.Shape
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L85 pulled RPC events outlive local arguments and match callback delivery on the same connection" {
+    provide { LiveHost } {
+        let (c, id) = identified_session()?
+        let stream = repository_rows(move c, "b")?
+        let pulled = Vec.new<tds.ReplyEvent>()
+        let (conn, summary) = pull_all(move stream, mut pulled)?
+        errdefer conn.close()
+        assert_clean(mut conn, id)?
+        let callback = Vec.new<tds.ReplyEvent>()
+        let query = mssql.StreamQuery.Rpc { text: "SELECT @P1 AS a; SELECT @P2 AS b", params: [.Int(1), .Text("λ😀")] }
+        let expected = conn.stream(query, |move event: tds.ReplyEvent| -> mssql.StreamAction {
+            callback.push(move event)
+            .Continue
+        })?
+        assert_clean(mut conn, id)?
+        conn.close()
+        assert summary == expected && summary.sets.is_empty() && summary.return_status == .Some(0)
+        assert pulled == callback && pulled.len() == 6
+        assert pulled[1] == .Row([.Int(1)]) && pulled[4] == .Row([.Text("λ😀")])
+        assert pulled[2] == .EndSet(.Some(1)) && pulled[5] == .EndSet(.Some(1))
+    }
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L86 finishing after one pulled row drains every later set and reports a late SQL error" {
+    provide { LiveHost } {
+        for late in [false, true] {
+            let (c, id) = identified_session()?
+            let sql = if late { "SELECT 12; SELECT 13; THROW 51001, 'late failure', 1" }
+                      else { "SELECT 12; SELECT 13" }
+            let stream = checked_stream(move c, .Batch(sql))?
+            let (pending, first) = pull_first_row(move stream)?
+            let (conn, result) = pending.finish()
+            defer conn.close()
+            assert first == [tds.Value.Int(12)]
+            if late {
+                let error = expected_failure(move result)?
+                assert error.kind == .Server && error.outcome == .Completed
+                assert error.server is .Some(message) && message.number == 51001
+            } else {
+                let assert .Ok(summary) = result
+                assert summary.sets.is_empty() && summary.counts == [1, 1]
+            }
+            assert_clean(mut conn, id)?
+        }
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L87 explicit cancellation of a suspended stream interrupts observed server work before an insert" {
+    provide { LiveHost } {
+        let observer = open_live()?
+        defer observer.close()
+        let (c, id) = identified_session("blood-e2e-pull")?
+        let sql = "SELECT value, REPLICATE(N'x', 3000) FROM GENERATE_SERIES(1, 4) ORDER BY value; WAITFOR DELAY '00:00:20'; INSERT dbo.effects VALUES (94)"
+        let stream = checked_stream(move c, .Batch(sql))?
+        let (pending, first) = pull_first_row(move stream)?
+        assert first.len() == 2 && first[0] == .Int(1)
+        try {
+            let _ = observer.exec("EXEC dbo.await_stream_observation @P1", [.Int(id)])?
+        } catch { failure => { let _ = pending.close_checked(); fail failure } }
+        let before = std.sys.Clock.now()
+        let (conn, error) = pending.cancel()
+        defer conn.close()
+        assert std.sys.Clock.now() - before < 7_000_000_000
+        assert error.kind == .Cancelled && error.stage == .Receive && error.outcome == .Unknown
+        assert error.server.is_none() && error.cleanup.is_none()
+        assert_clean(mut conn, id)?
+        assert scalar_int(mut observer, "SELECT COUNT(*) FROM dbo.effects WHERE id = 94")? == 0
+    }
+}

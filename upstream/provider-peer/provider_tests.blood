@@ -1,0 +1,230 @@
+namespace mssql.provider_peer
+
+priv fn provider_sentinel() needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    assert sql.scalar<i64>("SELECT 42 AS i", [])? == 42
+}
+
+priv fn provider_batch() needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    assert sql.Db.dialect() == .Mssql
+    sql.exec_script("SET NOCOUNT OFF")?
+    let value = 42i64
+    assert sql"SELECT $value AS ${sql.ident("i")}".scalar<i64>()? == 42
+    let ops: Vec<sql.BatchOp> = [
+        .{ kind: .Exec, sql: "UPDATE [t] SET [i] = ?", params: [sql.int(2)], stmt_id: 42 },
+        .{ kind: .Returning, sql: "DELETE FROM [t] OUTPUT DELETED.i", params: [], stmt_id: 42 },
+    ]
+    let out = sql.Db.run_batch(.Auto, ops.view_of())?
+    assert out.len() == 2 && out[0] is .Exec { changes: 1 }
+    assert out[1] is .Rows { rows } && rows.items[0].vals == [sql.int(42)]
+    let stopped = try sql.Db.run_batch(.Auto, [
+        .{ kind: .Exec, sql: "INSERT INTO [t] VALUES (1)", params: [] },
+        .{ kind: .Exec, sql: "DELETE FROM [t]", params: [] },
+    ])
+    assert stopped.err() == .Some(.UniqueViolation)
+    provider_sentinel()?
+}
+
+priv fn reject_tx_id(id: u64) needs { sql.Db, std.test.Asserts } {
+    assert (try sql.Db.run(.In(id), .Exec, "unexpected", [], 0)).err() == .Some(.Transaction)
+    assert (try sql.Db.run_batch(.In(id), [])).err() == .Some(.Transaction)
+    assert (try sql.Db.commit(id)).err() == .Some(.Transaction)
+    assert (try sql.Db.rollback(id)).err() == .Some(.Transaction)
+}
+
+priv fn provider_pins() needs { sql.Db, std.test.Asserts, std.tasks.Tasks } fails { sql.Error } {
+    reject_tx_id(0)
+    for mode in [sql.TxMode.Immediate, .Exclusive, .ReadOnly] {
+        assert (try sql.Db.begin(mode)).err() == .Some(.Usage)
+    }
+    let cancelled = scope {
+        std.tasks.scope_token().cancel()
+        try sql.Db.begin(.Deferred)
+    }
+    assert cancelled.err() == .Some(.Timeout)
+    let first = sql.Db.begin(.Deferred)?
+    assert first != 0
+    assert (try sql.Db.begin(.Deferred)).err() == .Some(.Transaction)
+    assert (try sql.Db.run(.Auto, .Exec, "unexpected", [], 0)).err() == .Some(.Transaction)
+    assert (try sql.Db.run_batch(.Auto, [])).err() == .Some(.Transaction)
+    assert (try sql.exec_script("unexpected")).err() == .Some(.Transaction)
+    assert (try sql.Db.run_savepoint(first, .Save, 1)).err() == .Some(.Usage)
+    reject_tx_id(std.sync.next_unique_id())
+    // An ordinary bind refusal before I/O leaves the transaction usable.
+    assert (try sql.Db.run(.In(first), .Query, "SELECT ?", [], 0)).err() == .Some(.Usage)
+    assert sql.Db.run_batch(.In(first), [])?.is_empty()
+    let output = sql.Db.run(.In(first), .Query, "SELECT 42 AS i", [], 1)?
+    assert output is .Rows { rows } && rows.items[0].vals == [sql.int(42)]
+    sql.Db.commit(first)?
+    reject_tx_id(first)
+    let second = sql.Db.begin(.Deferred)?
+    assert second > first
+    reject_tx_id(first)
+    sql.Db.rollback(second)?
+    reject_tx_id(second)
+    provider_sentinel()?
+}
+
+priv fn provider_contention(
+    started: std.sync.WaitFlag, resume: std.sync.WaitFlag,
+) needs { sql.Db, std.tasks.Tasks, std.test.Asserts } fails { sql.Error } {
+    scope {
+        let batch = fork {
+            sql.Db.run_batch(.Auto, [
+                .{ kind: .Query, sql: "SELECT 1", params: [] },
+                .{ kind: .Query, sql: "SELECT 2", params: [] },
+            ])?
+        }
+        assert started.wait_timeout(2_000_000_000)
+        // The peer cannot reply until this competing checkout has returned.
+        let competing = try sql.Db.run(.Auto, .Exec, "unexpected", [], 0)
+        resume.notify_all()
+        assert competing.err() == .Some(.Busy)
+        assert batch.join()?.len() == 2
+    }
+    provider_sentinel()?
+}
+
+priv fn require_rollback(id: u64) needs { sql.Db, std.test.Asserts } {
+    // All entry points must agree before the adapter sees an empty batch
+    // or an invalid binding. The next wire request must be ROLLBACK.
+    assert (try sql.Db.run_batch(.In(id), [])).err() == .Some(.Transaction)
+    assert (try sql.Db.run(.In(id), .Query, "SELECT ?", [], 0)).err() == .Some(.Transaction)
+    let batch = try sql.Db.run_batch(.In(id), [
+        .{ kind: .Exec, sql: "unexpected", params: [] },
+    ])
+    assert batch.err() == .Some(.Transaction)
+    assert (try sql.Db.commit(id)).err() == .Some(.Transaction)
+    reject_tx_id(std.sync.next_unique_id())
+}
+
+priv fn provider_transaction(example: mssql.ProviderCase) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let id = sql.Db.begin(.Deferred)?
+    if example == .LostCommit {
+        assert (try sql.Db.commit(id)).err() == .Some(.Connection)
+        assert (try sql.Db.rollback(id)).err() == .Some(.Connection)
+        assert (try sql.Db.run_batch(.Auto, [])).err() == .Some(.Connection)
+        return
+    }
+    let written = try sql.Db.run(.In(id), .Exec, "INSERT INTO [t] VALUES (1)", [], 0)
+    assert written.err() == .Some(.UniqueViolation)
+    require_rollback(id)
+    if example == .RollbackCleanup { return }
+    sql.Db.rollback(id)?
+    reject_tx_id(id)
+    provider_sentinel()?
+}
+
+priv fn cancel_provider_operation(
+    started: std.sync.WaitFlag, lose_ack: bool,
+) needs { sql.Db, std.tasks.Tasks, std.test.Asserts } fails { sql.Error } {
+    let before_send = scope {
+        std.tasks.scope_token().cancel()
+        try sql.Db.run(.Auto, .Query, "unexpected", [], 0)
+    }
+    assert before_send.err() == .Some(.Timeout)
+    let id = sql.Db.begin(.Deferred)?
+    let interrupted = scope {
+        let token = std.tasks.scope_token()
+        let gate = fork {
+            let sent = started.wait_timeout(2_000_000_000)
+            if sent { token.cancel() }
+            sent
+        }
+        let result = try sql.Db.run(.In(id), .Exec, "WAITFOR DELAY '00:01:00'", [], 0)
+        assert gate.join_ok()
+        result
+    }
+    assert interrupted.err() == .Some(.Timeout)
+    if lose_ack {
+        assert (try sql.Db.rollback(id)).err() == .Some(.Connection)
+        assert (try sql.Db.run_batch(.Auto, [])).err() == .Some(.Connection)
+        return
+    }
+    require_rollback(id)
+    sql.Db.rollback(id)?
+    reject_tx_id(id)
+    provider_sentinel()?
+}
+
+priv fn leave_open(
+    move client: mssql.Conn,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    provide { mssql.sql.Open(move client) } {
+        let _ = sql.Db.begin(.Deferred)?
+        fail sql.Error.NotFound
+    }
+}
+
+pub fn check_client(
+    move client: mssql.Conn, example: mssql.ProviderCase, started: std.sync.WaitFlag, resume: std.sync.WaitFlag,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts, std.tasks.Tasks } fails { sql.Error } {
+    if example == .AlreadyActive {
+        let begin = try client.begin()
+        if begin is .Err(reason) { client.close(); fail mssql.sql.map_error(reason) }
+        assert (try leave_open(move client)).err() == .Some(.Transaction)
+        return
+    }
+    if example is .Cleanup | .LostCleanup {
+        assert (try leave_open(move client)).err() == .Some(.NotFound)
+        return
+    }
+    provide { mssql.sql.Open(move client) } {
+        match example {
+            .Batch => provider_batch()?,
+            .Pinned => provider_pins()?,
+            .Busy => provider_contention(started, resume)?,
+            .Cancel | .LostAttention => cancel_provider_operation(started, example == .LostAttention)?,
+            .RollbackOnly | .RollbackCleanup | .LostCommit => provider_transaction(example)?,
+            .Cleanup | .LostCleanup | .AlreadyActive => fail sql.Error.Internal,
+        }
+    }
+}
+
+namespace mssql
+
+@tag("peer")
+@timeout(ms: 15000)
+test "A03 scoped Db routes scripts, typed SQL, OUTPUT and ordered batches" {
+    provide { PeerHost } { run_provider_case(.Batch)? }
+}
+
+@tag("peer")
+@timeout(ms: 15000)
+test "A03 pinned transactions reject auto, nested, stale and wrong requests before I/O" {
+    provide { PeerHost } { run_provider_case(.Pinned)? }
+}
+
+@tag("peer")
+@timeout(ms: 20000)
+test "A03 refused commits keep the rollback pin and lost commits permanently retire it" {
+    provide { PeerHost } {
+        run_provider_case(.RollbackOnly)?
+        run_provider_case(.RollbackCleanup)?
+        run_provider_case(.LostCommit)?
+    }
+}
+
+@tag("peer")
+@timeout(ms: 25000)
+test "A03 provider releases a connection on body or setup failure and preserves the primary error" {
+    provide { PeerHost } {
+        run_provider_case(.Cleanup)?
+        run_provider_case(.LostCleanup)?
+        run_provider_case(.AlreadyActive)?
+    }
+}
+
+@tag("peer")
+@timeout(ms: 15000)
+test "A03 a second borrower receives Busy while the peer blocks a batch" {
+    provide { PeerHost } { run_provider_case(.Busy)? }
+}
+
+@tag("peer")
+@timeout(ms: 20000)
+test "A03 cancellation releases the lease and requires rollback or retirement" {
+    provide { PeerHost } {
+        run_provider_case(.Cancel)?
+        run_provider_case(.LostAttention)?
+    }
+}

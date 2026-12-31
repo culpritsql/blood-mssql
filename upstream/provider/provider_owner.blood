@@ -1,0 +1,108 @@
+/// The mutex guards only the ownership transfer. No borrower holds the lock
+/// while performing I/O, encoding a request, decoding rows or closing a handle.
+namespace mssql.sql
+
+priv struct Provider<C> {
+    priv slot: std.sync.Mutex<ProviderSlot<C>>,
+}
+
+priv fn new_provider<C: ?Discard + std.Portable>(move conn: C) -> Provider<C> {
+    let lease = Lease { conn: move conn, pin: .{} }
+    .{ slot: std.sync.Mutex.new<ProviderSlot<C>>(.Available(move lease)) }
+}
+
+priv fn acquire<C: ?Discard + std.Portable + std.Storable>(
+    scope: Provider<C>, call: ProviderCall,
+) -> Lease<C> fails { sql.Error } {
+    scope.slot.with(|mut current: ProviderSlot<C>| -> Result<Lease<C>, sql.Error> {
+        try checkout(mut current, call)
+    })?
+}
+
+/// Atomically replace the busy marker. The caller must handle the displaced value.
+priv fn publish<C: ?Discard + std.Portable + std.Storable>(
+    scope: Provider<C>, move next: ProviderSlot<C>,
+) -> ProviderSlot<C> {
+    scope.slot.with(|mut current: ProviderSlot<C>| {
+        if current is .Busy { std.mem.swap(mut current, mut next) }
+    })
+    move next
+}
+
+priv fn drain<C: ?Discard + std.Portable>(move scope: Provider<C>) -> ProviderSlot<C> {
+    let Provider { slot } = move scope
+    std.sync.Mutex.into_inner(move slot)
+}
+
+priv fn session_health(conn: mssql.Conn) -> Option<mssql.TxStatus> {
+    if conn.is_closed() { .None } else { .Some(conn.tx_status()) }
+}
+
+priv fn release_conn(
+    move conn: mssql.Conn,
+) -> Option<sql.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    // The driver applies its cleanup deadline. Always consume the transport, even
+    // when the rollback reply is lost. No control operation is replayed.
+    let rollback: Option<mssql.Error> = if cleanup_requires_rollback(session_health(conn)) {
+        (try conn.rollback()).err()
+    } else {
+        .None
+    }
+    let shutdown = conn.close_checked()
+    if rollback is .Some(error) { return .Some(map_error(error)) }
+    if shutdown is .Some(_) { return .Some(.Connection) }
+    .None
+}
+
+priv fn open_provider(
+    move conn: mssql.Conn,
+) -> Provider<mssql.Conn> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { sql.Error } {
+    if conn.is_closed() || conn.tx_status() != .Idle {
+        let error: sql.Error = if conn.is_closed() { .Connection } else { .Transaction }
+        let _ = release_conn(move conn)
+        fail error
+    }
+    new_provider(move conn)
+}
+
+priv fn close_provider(
+    move scope: Provider<mssql.Conn>,
+) -> Option<sql.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    match move drain(move scope) {
+        .Available(lease) => {
+            let Lease { conn, .. } = move lease
+            release_conn(move conn)
+        },
+        .Busy => .Some(.Busy),
+        .Retired => .None,
+    }
+}
+
+/// Consume a retired handle before publishing its disposition.
+priv fn restore(
+    scope: Provider<mssql.Conn>, move lease: Lease<mssql.Conn>, call: ProviderCall, success: bool,
+) -> LeaseDecision needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let decision = decide_lease(lease.pin, call, success, session_health(lease.conn))
+    let (next, discard) = next_slot(move lease, decision)
+    if move discard is .Some(conn) { conn.close() }
+    match move publish(scope, move next) {
+        .Busy => decision,
+        .Retired => .Discard,
+        .Available(other) => {
+            let Lease { conn: extra, .. } = move other
+            extra.close()
+            .Discard
+        },
+    }
+}
+
+@inline
+priv fn with_lease<T>(
+    scope: Provider<mssql.Conn>, call: ProviderCall,
+    body: |mut mssql.Conn| -> Result<T, sql.Error> from { body },
+) -> T needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { sql.Error } {
+    let lease = acquire(scope, call)?
+    let result: Result<T, sql.Error> = body(mut lease.conn)
+    let decision = restore(scope, move lease, call, result is .Ok(_))
+    release_result(move result, decision)?
+}

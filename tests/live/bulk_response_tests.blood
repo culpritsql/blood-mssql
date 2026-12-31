@@ -1,0 +1,88 @@
+namespace mssql.sql
+
+priv fn guarded_target() -> mssql.BulkTarget { .{ schema: "dbo", table: "bulk_guarded" } }
+
+priv fn assert_bulk_failure(
+    move attempted: Result<mssql.BulkResult, mssql.Error>, number: u32,
+) needs { std.test.Asserts } {
+    let assert .Err(error) = attempted
+    assert error.stage == .Receive && error.kind == .Server && error.outcome == .Completed
+    let assert .Some(message) = error.server
+    assert message.number == number
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L36 a server check failure rejects the entire autocommit load" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let attempted = try c.bulk_insert(
+            guarded_target(), [[.Int(11), .Int(110)], [.Int(12), .Int(-1)]], .{ check_constraints: true, fire_triggers: true },
+        )
+        assert_bulk_failure(move attempted, 547)
+        assert_clean(mut c, id)?
+        assert scalar_int(mut c, "SELECT COUNT(*) FROM dbo.bulk_guarded WHERE id IN (11,12)")? == 0
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L37 duplicate bulk keys preclude committing earlier transaction writes" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        c.begin()?
+        let preload = c.simple_query("INSERT dbo.bulk_guarded VALUES (21,210)")?
+        assert preload.counts == [1u64, 1u64]
+        let attempted = try c.bulk_insert(
+            guarded_target(), [[.Int(22), .Int(220)], [.Int(21), .Int(211)]], .{ check_constraints: true, fire_triggers: true },
+        )
+        assert_bulk_failure(move attempted, 2627)
+        assert c.tx_status() == .RollbackOnly
+        assert (try { c.commit()?; false } catch { e => e.kind is .Transaction(_) })
+        c.rollback()?
+        assert_clean(mut c, id)?
+        assert scalar_int(mut c, "SELECT COUNT(*) FROM dbo.bulk_guarded WHERE id IN (21,22)")? == 0
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L38 bulk copy reports the load count independently of trigger writes" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let sent = c.bulk_insert(
+            guarded_target(), [[.Int(31), .Int(311)], [.Int(32), .Int(322)]],
+            .{ fire_triggers: true, check_constraints: true },
+        )?
+        assert sent.submitted == 2
+        assert sent.result.counts == [2u64]
+        assert scalar_int(mut c, "SELECT COUNT(*) FROM dbo.bulk_guarded WHERE id IN (31,32)")? == 2
+        assert scalar_int(mut c, "SELECT COUNT(*) FROM dbo.bulk_guarded_audit WHERE n=2")? == 1
+        assert_clean(mut c, id)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L39 a denied bulk setup never calls the producer and keeps a synchronized connection" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let called = false
+        // This account can insert rows but cannot suppress the trigger.
+        let attempted = try c.bulk_copy(guarded_target(), |_columns: [tds.Column]| -> Option<Vec<tds.Value>> {
+            called = true
+            .None
+        }, .{ check_constraints: true })
+        assert_bulk_failure(move attempted, 5304)
+        assert !called
+        assert_clean(mut c, id)?
+    }
+}

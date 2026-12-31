@@ -1,0 +1,140 @@
+/// A visitor runs in the caller's scope. Cancellation and expiry become
+/// observable when it returns, including when more events are buffered.
+namespace mssql.sql
+
+@derive(Copy)
+priv enum PauseScenario { CancelTransaction, ExpireBeforeDrain }
+
+// The delay itself is the workload. Start the entire request budget again
+// at callback entry so this does not depend on network timing or on a
+// guessed interval for a second task to start.
+priv fn hold_visitor_past_deadline() needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(INTERRUPT_AFTER_MS.to_i64()))
+}
+
+priv fn cancel_from_sibling(token: std.tasks.CancelToken) needs { std.tasks.Tasks } {
+    scope {
+        let sibling = fork { token.cancel() }
+        sibling.join_ok()
+    }
+}
+
+priv fn delayed_stream(scenario: PauseScenario) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.tasks.Tasks, tls.Tls, std.test.Asserts,
+} fails { MissingFixtureSetting, FixtureFailure, mssql.Error } {
+    let pinned = scenario is .CancelTransaction
+    let config = fixture_config()?
+    config.application_name = if pinned { "blood-e2e-stream-task" } else { "blood-e2e-stream-deadline" }
+    if !pinned { config.request_timeout_ms = INTERRUPT_AFTER_MS }
+    let c = mssql.connect_with_roots(config, fixture_roots()?)?
+    defer c.close()
+    let observer = open_live()?
+    defer observer.close()
+    let id = spid(mut c)?
+    if pinned {
+        c.begin()?
+        assert c.exec("INSERT dbo.effects VALUES (@P1)", [.Int(92)])? == [1u64]
+    }
+    let sql = "SELECT value, REPLICATE(N'x', 3000) FROM GENERATE_SERIES(1, @P1) ORDER BY value; WAITFOR DELAY '00:00:20'; INSERT dbo.effects VALUES (93)"
+    let events = 0u64
+    let before = std.sys.Clock.now()
+    let attempt: Result<tds.QueryResult, mssql.Error> = scope {
+        let token = std.tasks.scope_token()
+        try c.stream(.Rpc { text: sql, params: [.Int(4)] }, |move event: tds.ReplyEvent| -> mssql.StreamAction {
+            events += 1
+            if event is .Row(_) {
+                // A separate physical connection waits for the independent
+                // observer to see this exact session executing WAITFOR.
+                let _ = observer.exec("EXEC dbo.await_stream_observation @P1", [.Int(id)])?
+                if pinned {
+                    cancel_from_sibling(token)
+                    return .Continue
+                }
+                hold_visitor_past_deadline()
+                return .Drain
+            }
+            .Continue
+        })
+    }
+    let error = expected_failure(move attempt)?
+    assert events == 2 && std.sys.Clock.now() - before < 7_000_000_000
+    assert error.stage == .Receive && error.outcome == .Unknown
+    assert error.cleanup.is_none() && error.server.is_none()
+    if pinned {
+        assert error.kind == .Cancelled && c.tx_status() == .RollbackOnly
+        c.rollback()?
+    } else {
+        assert error.kind == .Timeout
+    }
+    assert_clean(mut c, id)?
+    assert scalar_int(mut observer, "SELECT COUNT(*) FROM dbo.effects WHERE id IN (92,93)")? == 0
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L60 a sibling cancels a paused transactional RPC visitor before its next delivery" {
+    provide { LiveHost, std.tasks.PoolTasks } { delayed_stream(.CancelTransaction)? }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L61 a deadline during a paused RPC visitor interrupts even when the visitor asks to drain" {
+    provide { LiveHost, std.tasks.PoolTasks } { delayed_stream(.ExpireBeforeDrain)? }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L62 a delayed visitor with the final packet in hand reports completed work without replay" {
+    provide { LiveHost } {
+        let config = fixture_config()?
+        config.request_timeout_ms = INTERRUPT_AFTER_MS
+        let c = mssql.connect_with_roots(config, fixture_roots()?)?
+        defer c.close()
+        let id = spid(mut c)?
+        let events = Vec.new<tds.ReplyEvent>()
+        let sql = "INSERT dbo.effects OUTPUT INSERTED.id VALUES (120)"
+        let error = expected_failure(try c.stream(.Batch(sql), |move event: tds.ReplyEvent| -> mssql.StreamAction {
+            if event is .Row(_) { hold_visitor_past_deadline() }
+            events.push(move event)
+            .Continue
+        }))?
+        assert events.len() == 2 && events[1] == .Row([.Int(120)])
+        assert error.kind == .Timeout && error.stage == .Receive && error.outcome == .Completed
+        assert error.cleanup.is_none() && error.server.is_none()
+        assert_clean(mut c, id)?
+        assert scalar_int(mut c, "SELECT COUNT(*) FROM dbo.effects WHERE id=120")? == 1
+    }
+}
+
+@derive(Copy)
+priv enum VisitorFailure { Rejected(i32) }
+
+@tag("live")
+@timeout(ms: 90000)
+test "L63 an application failure retains its payload and disconnect rolls back the transaction" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        c.begin()?
+        let sql = "INSERT dbo.effects OUTPUT INSERTED.id VALUES (122)"
+        let rejected = try {
+            let _ = c.stream(.Batch(sql), |move event: tds.ReplyEvent| -> mssql.StreamAction {
+                if event is .Row(values) && values.len() == 1 && values[0] is .Int(key) {
+                    fail VisitorFailure.Rejected(key)
+                }
+                .Continue
+            })?
+            0i32
+        } catch {
+            VisitorFailure.Rejected(key) => key,
+            cause => fail cause,
+        }
+        assert rejected == 122 && c.is_closed()
+        let error = expected_failure(try c.simple_query("SELECT 1"))?
+        assert error.kind == .Closed && error.outcome == .NotSent
+        let observer = open_live()?
+        defer observer.close()
+        assert scalar_int(mut observer, "SELECT COUNT(*) FROM dbo.effects WHERE id=122")? == 0
+    }
+}

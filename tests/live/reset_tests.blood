@@ -1,0 +1,41 @@
+namespace mssql.sql
+
+priv const RESET_ENVIRONMENT_SQL: str = "SELECT DB_NAME(), @@LANGUAGE, CONVERT(int, @@DATEFIRST)"
+priv const RESET_RESIDUE_SQL: str =
+    "SELECT CASE WHEN OBJECT_ID(N'tempdb..#borrower') IS NULL THEN 0 ELSE 1 END, ISNULL(CONVERT(int, SESSION_CONTEXT(N'blood.borrower')), 0)"
+
+@tag("live")
+@timeout(ms: 60000)
+test "L84 reset restores login state, drops borrowed data and explicitly restores isolation on the same connection" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let initial = only_row(c.simple_query(RESET_ENVIRONMENT_SQL)?)?
+        let size = c.packet_size()
+        assert c.database() == "blood_lab"
+        c.begin(.Serializable)?
+        let assert .Err(denied) = try c.reset()
+        assert denied.kind is .Transaction(_) && denied.outcome == .NotSent
+        assert scalar_int(mut c, "SELECT @@TRANCOUNT")? == 1
+        c.rollback()?
+        let _ = c.simple_query("CREATE TABLE #borrower (n int); EXEC sys.sp_set_session_context @key=N'blood.borrower', @value=119, @read_only=1")?
+        let _ = c.simple_query("USE tempdb; SET LANGUAGE British; SET DATEFIRST 2; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")?
+        assert c.database() == "tempdb"
+        assert only_row(c.simple_query(RESET_ENVIRONMENT_SQL)?)? == [tds.Value.Text("tempdb"), .Text("British"), .Int(2)]
+        assert only_row(c.simple_query(RESET_RESIDUE_SQL)?)? == [tds.Value.Int(1), .Int(119)]
+        assert scalar_int(mut c, ACTIVE_ISOLATION)? == 4
+        for _ in 0..2 {
+            c.reset()?
+            assert c.database() == "blood_lab" && c.packet_size() == size
+            assert only_row(c.simple_query(RESET_ENVIRONMENT_SQL)?)? == initial
+            assert only_row(c.simple_query(RESET_RESIDUE_SQL)?)? == [tds.Value.Int(0), .Int(0)]
+            assert scalar_int(mut c, ACTIVE_ISOLATION)? == 2
+            assert_clean(mut c, id)?
+        }
+        c.begin()?
+        c.ping()?
+        c.commit()?
+        assert_clean(mut c, id)?
+    }
+}

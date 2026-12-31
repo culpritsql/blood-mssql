@@ -1,0 +1,84 @@
+// SQL Server for Linux has no Browser service. Use a single loopback UDP
+// responder, redirecting just its well-known port to avoid contention with
+// installed Browsers. All SQL traffic goes to the live disposable server.
+namespace mssql.sql
+
+priv const BROWSER_WAIT_NS: u64 = 2_000_000_000
+
+priv fn wait_for_discovery(mut poller: std.sys.Poller, server: std.os.Fd)
+    needs { std.sys.Poll } fails { std.sys.IoError }
+{
+    std.sys.Poll.register_fd(mut poller, server.borrow(), .{ raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    let count = std.sys.Poll.wait(mut poller, mut events, .Some(BROWSER_WAIT_NS))?
+    if count == 0 { fail std.sys.io(.Invalid, "missing instance request") }
+}
+
+priv fn receive_instance_request(server: std.os.Fd) -> std.sys.SocketAddr
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError }
+{
+    let poller = std.sys.Poll.open()?
+    let ready = try wait_for_discovery(mut poller, server)
+    let closed = try std.sys.Poll.close(mut poller)
+    ready?
+    closed?
+    let bytes = std.bytes.Bytes.new()
+    let request = std.sys.Net.recv_from(server, mut bytes, 34)?
+    if std.enc.hex_str(bytes.view_of()) != "044d5353514c53455256455200" {
+        fail std.sys.io(.Invalid, "expected MSSQLSERVER unicast request")
+    }
+    request.addr
+}
+
+priv fn reply_with_port(server: std.os.Fd, port: u16) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let source = receive_instance_request(server)?
+    let record = "ServerName;ignored.invalid;InstanceName;MSSQLSERVER;IsClustered;No;Version;17.0;tcp;$port;;"
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_byte(0x05)
+    bytes.push_u16_le(record.len().to_u16())
+    bytes.push_str(record)
+    if std.sys.Net.send_to(server, source, bytes.view_of())? != bytes.len() {
+        fail std.sys.io(.Invalid, "incomplete instance reply")
+    }
+}
+
+priv layer LocalBrowser(server: std.os.Fd, address: std.sys.SocketAddr, port: u16): std.sys.Net
+    needs { std.sys.Net, std.sys.Poll }
+{
+    fn send_to(fd: std.os.Fd, target: std.sys.SocketAddr, data: [u8]) -> u64 fails { std.sys.IoError } {
+        if target != std.sys.SocketAddr.localhost(1434) { fail std.sys.io(.Invalid, "wrong discovery address") }
+        let sent = std.sys.Net.send_to(fd, address, data)?
+        reply_with_port(server, port)?
+        sent
+    }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        let reply = std.sys.Net.recv_from(fd, mut into, max)?
+        if reply.addr != address { fail std.sys.io(.Invalid, "unexpected instance responder") }
+        .{ addr: std.sys.SocketAddr.localhost(1434), len: reply.len }
+    }
+    ..
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L34 unicast instance discovery leads to a strict named PRELOGIN and a real SQL query" {
+    provide { LiveHost } {
+        let config = fixture_config()?
+        let port = config.port
+        config.port = mssql.DISCOVER_INSTANCE_PORT
+        config.instance = "MSSQLSERVER"
+        let roots = fixture_roots()?
+        let server = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move server)
+        std.sys.Net.set_nonblocking(server, true)?
+        let address = std.sys.SocketAddr.localhost(std.sys.Net.local_port(server)?)
+        provide { LocalBrowser(server, address, port) } {
+            let c = mssql.connect_with_roots(config, move roots)?
+            defer c.close()
+            let id = spid(mut c)?
+            assert only_row(c.simple_query("SELECT DB_NAME(), ORIGINAL_LOGIN()")?)? ==
+                [tds.Value.Text("blood_lab"), .Text("blood_app")]
+            assert_clean(mut c, id)?
+        }
+    }
+}

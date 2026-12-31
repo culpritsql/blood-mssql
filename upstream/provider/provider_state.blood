@@ -1,0 +1,120 @@
+/// Ownership and transaction permissions for one sql.Db scope. Only the driver
+/// knows the server transaction descriptor. A runtime ID identifies a live checkout.
+namespace mssql.sql
+
+@derive(Copy, Eq, Show)
+priv struct TransactionPin {
+    // A failed BEGIN consumes its candidate too. Never accept zero or
+    // an older candidate, even if the runtime counter wraps.
+    priv last_id: u64 = 0,
+    // Snapshot when the sole handle returned. A rollback-only pin must
+    // refuse even requests that would never reach the driver.
+    priv status: mssql.TxStatus = .Idle,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ProviderCall {
+    Request(sql.TxScope),
+    Begin(sql.TxMode, u64),
+    Commit(u64),
+    Rollback(u64),
+}
+
+priv linear struct Lease<C> {
+    priv conn: C,
+    priv pin: TransactionPin,
+}
+
+priv enum ProviderSlot<C> {
+    Available(Lease<C>),
+    Busy,
+    Retired,
+}
+
+priv fn authorize(pin: TransactionPin, call: ProviderCall) fails { sql.Error } {
+    match call {
+        .Request(.Auto) => if pin.status != .Idle { fail .Transaction },
+        .Request(.In(id)) | .Commit(id) | .Rollback(id) => {
+            if pin.status == .Idle || pin.last_id != id { fail .Transaction }
+            if pin.status == .RollbackOnly && !(call is .Rollback(_)) { fail .Transaction }
+        },
+        .Begin(mode, id) => {
+            if mode != .Deferred { fail .Usage }
+            if pin.status != .Idle || id <= pin.last_id { fail .Transaction }
+        },
+    }
+}
+
+/// Check the requested operation before moving the sole handle out of its slot.
+priv fn checkout<C: ?Discard + std.Storable>(
+    mut slot: ProviderSlot<C>, call: ProviderCall,
+) -> Lease<C> fails { sql.Error } {
+    match slot {
+        .Busy => fail .Busy,
+        .Retired => fail .Connection,
+        .Available(lease) => authorize(lease.pin, call)?,
+    }
+    match move std.mem.replace(mut slot, .Busy) {
+        .Available(lease) => move lease,
+        .Busy | .Retired => fail .Internal,
+    }
+}
+
+/// A confirmed result can outlive its transport. A still-open transaction
+/// instead needs a usable connection for its next operation.
+@derive(Copy, Eq)
+priv enum LeaseDecision {
+    Restore(TransactionPin),
+    CompleteClosed,
+    Discard,
+}
+
+priv fn decide_lease(
+    pin: TransactionPin, call: ProviderCall, success: bool, health: Option<mssql.TxStatus>,
+) -> LeaseDecision {
+    let .Some(status) = health else {
+        if success && call is .Request(.Auto) | .Commit(_) | .Rollback(_) { return .CompleteClosed }
+        return .Discard
+    }
+    match call {
+        .Request(_) => {
+            if status == pin.status { return .Restore(pin) }
+            if !success && pin.status == .Active && status == .RollbackOnly {
+                return .Restore(.{ status, ..pin })
+            }
+            .Discard
+        },
+        .Begin(_, id) => {
+            let expected: mssql.TxStatus = if success { .Active } else { .Idle }
+            if status != expected { return .Discard }
+            .Restore(.{ last_id: id, status })
+        },
+        .Commit(_) | .Rollback(_) => {
+            // A refused commit can leave a pin for sql.tx's rollback guard.
+            if !success && call is .Commit(_) && status != .Idle { return .Restore(.{ status, ..pin }) }
+            if !success || status != .Idle { return .Discard }
+            .Restore(.{ last_id: pin.last_id })
+        },
+    }
+}
+
+/// Transfer the same handle back to its sole slot or relinquish it for disposal.
+priv fn next_slot<C: ?Discard>(
+    move lease: Lease<C>, decision: LeaseDecision,
+) -> (ProviderSlot<C>, Option<C>) {
+    let Lease { conn, .. } = move lease
+    let .Restore(pin) = decision else { return (.Retired, .Some(move conn)) }
+    (.Available(Lease { conn: move conn, pin }), .None)
+}
+
+/// Preserve driver failures, including incomplete operations. A confirmed
+/// success after a clean close remains valid only for a terminal operation.
+priv fn release_result<T>(move result: Result<T, sql.Error>, decision: LeaseDecision) -> T fails { sql.Error } {
+    let value = result?
+    if decision == .Discard { fail .Connection }
+    move value
+}
+
+priv fn cleanup_requires_rollback(health: Option<mssql.TxStatus>) -> bool {
+    health is .Some(.Active) | .Some(.RollbackOnly)
+}

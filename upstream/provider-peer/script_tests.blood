@@ -1,0 +1,162 @@
+/// A03 exercises the actual Db layer over the driver's loopback TDS peer.
+/// Only the staged driver test manifest depends on mssql.sql.
+namespace mssql
+
+@derive(Copy, Eq, Show)
+pub enum ProviderCase {
+    Batch, Pinned, RollbackOnly, RollbackCleanup, LostCommit, Cleanup, LostCleanup, AlreadyActive, Busy,
+    Cancel, LostAttention,
+}
+
+priv fn provider_row(mut peer: Peer) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    respond(mut peer, RPC_ROW)?
+}
+
+priv fn serve_batch(
+    mut peer: Peer,
+) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    expect_batch(mut peer, "SET NOCOUNT OFF", 0)?
+    respond(mut peer, FINAL_DONE)?
+    expect_rpc_text(mut peer, "SELECT @P1 AS [i]", 0)?
+    provider_row(mut peer)?
+    expect_rpc_text(mut peer, "UPDATE [t] SET [i] = @P1", 0)?
+    respond(mut peer, RPC_CHANGED)?
+    expect_rpc_text(mut peer, "DELETE FROM [t] OUTPUT DELETED.i", 0)?
+    provider_row(mut peer)?
+    expect_rpc_text(mut peer, "INSERT INTO [t] VALUES (1)", 0)?
+    respond(mut peer, DUPLICATE)?
+    // The failed batch must not send its second operation.
+    expect_rpc_text(mut peer, "SELECT 42 AS i", 0)?
+    provider_row(mut peer)?
+}
+
+priv fn serve_pins(
+    mut peer: Peer,
+) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    serve_begin(mut peer)?
+    expect_rpc_text(mut peer, "SELECT 42 AS i", PEER_DESCRIPTOR)?
+    provider_row(mut peer)?
+    expect_transaction(mut peer, .Commit, PEER_DESCRIPTOR)?
+    respond(mut peer, "${COMMIT_TOKEN}${FINAL_DONE}")?
+    // Reuse the server descriptor. The provider still has to issue a fresh ID.
+    serve_begin(mut peer)?
+    serve_rollback(mut peer)?
+    expect_rpc_text(mut peer, "SELECT 42 AS i", 0)?
+    provider_row(mut peer)?
+}
+
+priv fn serve_provider_case(
+    mut peer: Peer, example: ProviderCase, started: std.sync.WaitFlag, resume: std.sync.WaitFlag,
+) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    match example {
+        .Batch => serve_batch(mut peer)?,
+        .Pinned => serve_pins(mut peer)?,
+        .RollbackOnly | .RollbackCleanup => {
+            serve_begin(mut peer)?
+            expect_rpc_text(mut peer, "INSERT INTO [t] VALUES (1)", PEER_DESCRIPTOR)?
+            respond(mut peer, DUPLICATE)?
+            serve_rollback(mut peer)?
+            if example == .RollbackOnly {
+                expect_rpc_text(mut peer, "SELECT 42 AS i", 0)?
+                provider_row(mut peer)?
+            }
+        },
+        .Cleanup | .AlreadyActive => {
+            serve_begin(mut peer)?
+            serve_rollback(mut peer)?
+        },
+        .LostCommit | .LostCleanup => {
+            serve_begin(mut peer)?
+            let command: Command = if example == .LostCommit { .Commit } else { .Rollback }
+            expect_transaction(mut peer, command, PEER_DESCRIPTOR)?
+            return
+        },
+        .Cancel | .LostAttention => {
+            serve_begin(mut peer)?
+            expect_rpc_text(mut peer, "WAITFOR DELAY '00:01:00'", PEER_DESCRIPTOR)?
+            started.notify_all()
+            expect_attention(mut peer)?
+            if example == .LostAttention { return }
+            respond(mut peer, ATTN_ACK)?
+            serve_rollback(mut peer)?
+            expect_rpc_text(mut peer, "SELECT 42 AS i", 0)?
+            provider_row(mut peer)?
+        },
+        .Busy => {
+            expect_rpc_text(mut peer, "SELECT 1", 0)?
+            provider_row(mut peer)?
+            expect_rpc_text(mut peer, "SELECT 2", 0)?
+            started.notify_all()
+            if !resume.wait_timeout(2_000_000_000) { fail .Timeout }
+            provider_row(mut peer)?
+            expect_rpc_text(mut peer, "SELECT 42 AS i", 0)?
+            provider_row(mut peer)?
+        },
+    }
+    await_abandon(mut peer)?
+}
+
+priv fn provider_server(
+    listener: std.os.Fd, cert: TestAuthority, example: ProviderCase,
+    started: std.sync.WaitFlag, resume: std.sync.WaitFlag,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } fails { PeerError } {
+    let identity = test_listener_identity(cert, ["tds/8.0"])?
+    defer tls.Tls.close_server(move identity)
+    let seed: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut seed)
+    peer_key(mut seed)?
+    let deadline = std.sys.Clock.now() + 8_000_000_000
+    let socket = accept_peer(listener, deadline)?
+    let peer = accept_tls(identity, move socket, deadline, seed)?
+    defer close_peer(move peer)
+    if !exchange_login(mut peer, .Query)? { fail .Payload }
+    serve_provider_case(mut peer, example, started, resume)?
+}
+
+@inline
+priv fn with_provider_peer<E: std.Show>(
+    example: ProviderCase,
+    check: |move Conn, std.sync.WaitFlag, std.sync.WaitFlag| -> Result<(), E> from { check },
+) needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, tls.Tls }
+    fails { Error, PeerError, tls.CertRejected, std.sys.IoError }
+{
+    let listener = open_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let config = Config {
+        host: "127.0.0.1", port: std.sys.Net.local_port(listener)?,
+        auth: .Sql { user: "test_provider", password: std.Redacted.new<str>("synthetic test password") },
+        connect_timeout_ms: 3000, request_timeout_ms: 3000, cleanup_timeout_ms: 1000,
+    }
+    let cert = issue_test_certificate(config.host)?
+    defer std.mem.volatile_zero(mut cert.signing_key)
+    let roots = tls.TrustStore.new()
+    roots.insert_der(cert.root.view_of())?
+    let started = std.sync.WaitFlag.new()
+    defer started.close()
+    let resume = std.sync.WaitFlag.new()
+    defer resume.close()
+    scope {
+        let server = fork { provider_server(listener, cert, example, started, resume)? }
+        let opened = try connect_with_roots(config, move roots)
+        let client = match move opened {
+            .Ok(c) => move c,
+            .Err(error) => {
+                if move server.join() is .Err(cause) { fail cause }
+                fail error
+            },
+        }
+        let observed = check(move client, started, resume)
+        if move server.join() is .Err(cause) { fail cause }
+        if observed is .Err(reason) { fail PeerError.Assertion(std.text.show(reason)) }
+    }
+}
+
+priv fn run_provider_case(
+    example: ProviderCase,
+) needs { std.test.Asserts, std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, tls.Tls }
+    fails { Error, PeerError, tls.CertRejected, std.sys.IoError }
+{
+    with_provider_peer(example, |move client, started, resume| {
+        try mssql.provider_peer.check_client(move client, example, started, resume)
+    })?
+}

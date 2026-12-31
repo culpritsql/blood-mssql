@@ -1,0 +1,112 @@
+namespace mssql.sql
+
+@tag("live")
+@timeout(ms: 120000)
+test "L49 bulk transfer preserves legacy code pages, Unicode and image boundaries" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let image = Vec.filled<u8>(16385, 0x71)
+        image[0] = 0
+        image[16384] = 255
+        let rows: Vec<Vec<tds.Value>> = [
+            [.Int(1), .Null(.LegacyText), .Null(.NText), .Null(.Image)],
+            [.Int(2), .LegacyText(""), .NText(""), .Image([])],
+            [.Int(3), .LegacyText(std.text.repeat("Мир", 4097)), .NText(std.text.repeat("λ😀", 2500)), .Image(move image)],
+        ]
+        let target = mssql.BulkTarget { schema: "dbo", table: "bulk_legacy" }
+        let sent = c.bulk_insert(target, rows.clone())?
+        assert sent.submitted == rows.len()
+        let result = c.simple_query("SELECT id,t,n,b FROM dbo.bulk_legacy ORDER BY id")?
+        assert result.sets.len() == 1 && result.sets[0].rows == rows
+        assert_clean(mut c, id)?
+    }
+}
+
+priv fn serialized_point(mut c: mssql.Conn) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls } fails { FixtureFailure, mssql.Error }
+{
+    let cell = only_row(c.simple_query("SELECT CONVERT(varbinary(max),geometry::Point(12.5,-7.25,4326))")?)?
+    if cell.len() != 1 { fail FixtureFailure.Shape }
+    let .Binary(bytes) = cell[0] else { fail FixtureFailure.Shape }
+    bytes.clone()
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L50 binary bulk transfer of bounded and MAX CLR types preserves serialized bytes" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let source = only_row(c.simple_query("SELECT CONVERT(varbinary(892),hierarchyid::Parse('/1/2/'))")?)?
+        assert source.len() == 1
+        let assert .Binary(path) = source[0]
+        let rows: Vec<Vec<tds.Value>> = [
+            [.Int(1), .Null(.Udt), .Null(.Udt)],
+            [.Int(2), .Udt(path.clone()), .Udt(serialized_point(mut c)?)],
+        ]
+        let target = mssql.BulkTarget { schema: "dbo", table: "bulk_clr" }
+        let sent = c.bulk_insert(target, rows.clone())?
+        assert sent.submitted == rows.len()
+        let result = c.simple_query("SELECT id,h,point_value FROM dbo.bulk_clr ORDER BY id")?
+        assert result.sets.len() == 1 && result.sets[0].rows == rows
+        assert_clean(mut c, id)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L51 a bad CLR serialization cannot commit a valid prefix of a bulk load" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let rows: Vec<Vec<tds.Value>> = [
+            [.Int(1), .Udt(serialized_point(mut c)?)], [.Int(2), .Udt([0xff])],
+        ]
+        let target = mssql.BulkTarget { schema: "dbo", table: "bulk_clr_rejected" }
+        let assert .Err(error) = try c.bulk_insert(target, move rows)
+        assert error.stage == .Receive && error.kind == .Server && error.outcome == .Completed
+        let assert .Some(message) = error.server
+        assert message.number == 6522
+        assert_clean(mut c, id)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L80 geography retains CLR metadata, SRID, latitude and longitude through query and bulk" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        // SRID 4326, serialization version 1, valid single point, latitude
+        // 12.5 and longitude -7.25 as two little-endian binary64 values.
+        let point: Vec<u8> = [
+            0xe6,0x10,0,0,1,0x0c, 0,0,0,0,0,0,0x29,0x40, 0,0,0,0,0,0,0x1d,0xc0,
+        ]
+        let source = c.simple_query("SELECT geography::Point(12.5,-7.25,4326) AS p")?
+        assert source.sets.len() == 1 && source.sets[0].columns.len() == 1
+        let column = source.sets[0].columns[0]
+        assert column.sql_type == .Udt
+        let assert .Some(metadata) = column.extra
+        let assert .Udt { name, .. } = metadata.view()
+        assert name == "geography"
+        assert only_row(move source)? == [tds.Value.Udt(point.clone())]
+
+        let _ = c.simple_query("CREATE TABLE #places (id int NOT NULL, p geography NULL)")?
+        c.begin()?
+        let target = mssql.BulkTarget { table: "#places" }
+        let sent = c.bulk_insert(target, [[.Int(1), .Udt(point.clone())], [.Int(2), .Null(.Udt)]])?
+        assert sent.submitted == 2
+        let result = c.simple_query("SELECT p, p.STSrid, p.Lat, p.Long FROM #places ORDER BY id")?
+        assert result.sets.len() == 1 && result.sets[0].rows.len() == 2
+        assert result.sets[0].rows[0] == [tds.Value.Udt(point), .Int(4326), .Float(12.5), .Float(-7.25)]
+        assert result.sets[0].rows[1] == [tds.Value.Null(.Udt), .Null(.Int), .Null(.Float), .Null(.Float)]
+        c.rollback()?
+        assert scalar_int(mut c, "SELECT COUNT(*) FROM #places")? == 0
+        assert_clean(mut c, id)?
+    }
+}

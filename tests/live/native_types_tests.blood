@@ -1,0 +1,116 @@
+namespace mssql.sql
+
+priv const BOTH_NATIVE: tds.NativeTypes = tds.NativeTypes { json: true, vector: true }
+
+priv fn open_native(native: tds.NativeTypes, utf8: bool = true) -> mssql.Conn needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll,
+    std.sys.Clock, std.sys.Random, tls.Tls
+} fails { MissingFixtureSetting, FixtureFailure, mssql.Error } {
+    let cfg = fixture_config()?
+    cfg.native = native
+    cfg.utf8 = utf8
+    mssql.connect_with_roots(cfg, fixture_roots()?)?
+}
+
+priv fn check_unoffered(
+    mut c: mssql.Conn, value: tds.Value,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.test.Asserts } fails { FixtureFailure } {
+    let error = expected_failure(try c.query("SELECT @P1", [value.clone()]))?
+    assert error.stage == .Bind && error.outcome == .NotSent
+    assert error.kind is .Wire(.Unsupported(_))
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L70 SQL Server honors each JSON and VECTOR offer independently of UTF8_SUPPORT" {
+    provide { LiveHost } {
+        for mask in 0u64..8 {
+            let native = tds.NativeTypes { json: (mask & 1) != 0, vector: (mask & 2) != 0 }
+            let utf8 = (mask & 4) != 0
+            let c = open_native(native, utf8)?
+            defer c.close()
+            let id = spid(mut c)?
+            assert c.native_types() == native && c.utf8_enabled() == utf8
+            let query = "SELECT CAST(N'{\"s\":\"Ł 🦁\"}' AS json), CAST('[1.5,-2,0]' AS vector(3)) OPTION (RECOMPILE)"
+            let pair = only_row(c.simple_query(query)?)?
+            assert pair.len() == 2
+            if native.json { assert pair[0] == .Json("{\"s\":\"Ł 🦁\"}") }
+            else {
+                assert pair[0] == .Text("{\"s\":\"Ł 🦁\"}")
+                check_unoffered(mut c, .Json("{}"))?
+            }
+            if native.vector { assert pair[1] == .Vector([1.5, -2.0, 0.0]) }
+            else {
+                let assert .Text(text) = pair[1]
+                assert text.contains("1.5") && text.contains("-2")
+                check_unoffered(mut c, .Null(tds.SqlType.vector(3)?))?
+            }
+            assert_clean(mut c, id)?
+        }
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L71 large UTF-8 JSON, maximum VECTOR, nullable parameters and malformed JSON preserve session state" {
+    provide { LiveHost } {
+        let c = open_native(BOTH_NATIVE)?
+        defer c.close()
+        let id = spid(mut c)?
+        let title = std.text.repeat("Ł 🦁", 3000)
+        let json = "{\"title\":\"$title\"}"
+        let dimensions = tds.SqlType.vector(1998)?
+        let elements = Vec.new<f32>()
+        for i in 0u64..1998 { elements.push(i.to_i32().to_f32() - 0.5) }
+        let params: Vec<tds.Value> = [
+            .Json(json.clone()), .Vector(elements.clone()), .Null(.Json), .Null(dimensions),
+        ]
+        let row = only_row(c.query(
+            "SELECT @P1,@P2,@P3,@P4,ISJSON(@P1),DATALENGTH(CAST(@P1 AS nvarchar(max)))",
+            params.view_of(),
+        )?)?
+        assert row == [
+            tds.Value.Json(json), .Vector(elements), .Null(.Json), .Null(dimensions),
+            .Int(1), .BigInt(24024),
+        ]
+        let malformed = expected_failure(try c.query("SELECT @P1", [.Json("{")]))?
+        assert malformed.kind == .Server && malformed.outcome == .Completed
+        let assert .Some(message) = malformed.server
+        assert message.severity >= 11 && message.severity < 20
+        assert_clean(mut c, id)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L72 bulk JSON and VECTOR preserve Unicode, components and typed NULLs inside a transaction" {
+    provide { LiveHost } {
+        let c = open_native(BOTH_NATIVE)?
+        defer c.close()
+        let id = spid(mut c)?
+        let _ = c.simple_query("CREATE TABLE #documents (id int NOT NULL,j json NULL,v vector(3) NULL)")?
+        let target = mssql.BulkTarget { table: "#documents" }
+        let dimensions = tds.SqlType.vector(3)?
+        let columns = c.column_metadata(target)?
+        assert columns.len() == 3 && columns[1].sql_type == .Json && columns[2].sql_type == dimensions
+        let text = std.text.repeat("Ł 🦁", 3073)
+        let document = "{\"title\":\"$text\"}"
+        c.begin()?
+        let inserted = c.bulk_insert(target, [
+            [.Int(1), .Json(document.clone()), .Vector([1.5,-2.0,0.0])],
+            [.Int(2), .Null(.Json), .Null(dimensions)],
+        ])?
+        assert inserted.submitted == 2
+        let returned = c.simple_query("SELECT j,v FROM #documents ORDER BY id")?
+        assert returned.sets.len() == 1 && returned.sets[0].rows.len() == 2
+        assert returned.sets[0].rows[0] == [tds.Value.Json(document), .Vector([1.5,-2.0,0.0])]
+        assert returned.sets[0].rows[1] == [tds.Value.Null(.Json), .Null(dimensions)]
+        let observed = only_row(c.simple_query(
+            "SELECT ISJSON(j), DATALENGTH(CAST(j AS nvarchar(max))), CAST(JSON_VALUE(CAST(v AS nvarchar(max)), '$$[1]') AS real) FROM #documents WHERE id = 1",
+        )?)?
+        assert observed == [tds.Value.Int(1), .BigInt(24608), .Real(-2.0)]
+        c.rollback()?
+        assert scalar_int(mut c, "SELECT COUNT(*) FROM #documents")? == 0
+        assert_clean(mut c, id)?
+    }
+}

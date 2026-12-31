@@ -1,0 +1,100 @@
+/// Control the candidate list and the refused port, leaving TCP readiness,
+/// connection completion, certificate validation and SQL traffic on the host.
+namespace mssql.sql
+
+priv layer TwoAddresses: std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        if host != "localhost" { return [] }
+        ["::1", "0:0:0:0:0:0:0:1", "127.0.0.1"]
+    }
+}
+
+priv struct CandidateLog {
+    priv starts: Vec<std.sys.SocketAddr> = [],
+    priv opened: Vec<i32> = [],
+    priv closed: Vec<i32> = [],
+    priv serial: bool = false,
+}
+
+priv fn candidate_id(started: std.os.TcpConnectStart) -> i32 {
+    match started {
+        .Connected { fd } | .InProgress { fd } => fd.borrow().raw_fd(),
+    }
+}
+
+priv layer LocalFailover(log: std.sync.Mutex<CandidateLog>, sql: u16, occupied: u16): std.sys.Net
+    needs { std.sys.Net }
+{
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        log.with(|mut l: CandidateLog| { l.serial = true })
+        fail std.sys.io(.Invalid, "unexpected serial dial")
+    }
+
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        log.with(|mut l: CandidateLog| { l.starts.push(addr) })
+        let actual = if addr == std.sys.SocketAddr.localhost_v6(sql) {
+            std.sys.SocketAddr.localhost(occupied)
+        } else if addr == std.sys.SocketAddr.localhost(sql) {
+            addr
+        } else {
+            fail std.sys.io(.Invalid, "unexpected dial address")
+        }
+        let started = std.sys.Net.connect_start(actual)?
+        let id = candidate_id(started)
+        log.with(|mut l: CandidateLog| { l.opened.push(id) })
+        move started
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let id = fd.borrow().raw_fd()
+        log.with(|mut l: CandidateLog| { l.closed.push(id) })
+        std.sys.Net.close(move fd)?
+    }
+    ..
+}
+
+priv fn check_failover(config: mssql.Config, occupied: u16, log: std.sync.Mutex<CandidateLog>) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.test.Asserts
+} fails { MissingFixtureSetting, FixtureFailure, mssql.Error } {
+    let roots = fixture_roots()?
+    provide { TwoAddresses, LocalFailover(log, config.port, occupied) } {
+        let c = mssql.connect_with_roots(config, move roots)?
+        defer c.close()
+        let remaining = log.with(|mut l: CandidateLog| l.opened.len() == l.closed.len() + 1)
+        assert remaining
+        let id = spid(mut c)?
+        assert only_row(c.simple_query("SELECT DB_NAME(), ORIGINAL_LOGIN()")?)? ==
+            [tds.Value.Text("blood_lab"), .Text("blood_app")]
+        assert_clean(mut c, id)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L46 parallel dial loses a live loopback candidate and publishes only the SQL Server session" {
+    provide { LiveHost } {
+        let config = fixture_config()?
+        config.host = "localhost"
+        config.multi_subnet_failover = true
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+        let guard = std.sys.Net.connect(endpoint, .Some(.{ sec: 10, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move guard)
+        let peer = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        // The connected client owns this port without listening on it.
+        let occupied = std.sys.Net.local_port(guard)?
+        assert occupied != 0 && occupied != config.port
+        let log = std.sync.Mutex.new<CandidateLog>(.{})
+        errdefer { let _ = std.sync.Mutex.into_inner(move log) }
+        check_failover(config, occupied, log)?
+        let trace = std.sync.Mutex.into_inner(move log)
+        assert !trace.serial && trace.starts == [
+            std.sys.SocketAddr.localhost_v6(config.port), std.sys.SocketAddr.localhost(config.port),
+        ]
+        // A synchronous refusal can occur before connect_start yields an fd.
+        assert trace.opened.len() == 1 || trace.opened.len() == 2
+        assert trace.opened == trace.closed
+    }
+}

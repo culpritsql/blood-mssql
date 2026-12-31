@@ -1,0 +1,76 @@
+/// Exercise typed results, transaction effects and recovery on the same connection.
+namespace mssql.sql
+
+priv fn assert_session_values(mut c: mssql.Conn) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts,
+} fails { FixtureFailure, mssql.Error } {
+    let identity = c.simple_query("SELECT CAST(SERVERPROPERTY('ProductMajorVersion') AS int), DB_NAME(), ORIGINAL_LOGIN(), @@TRANCOUNT")?
+    assert only_row(move identity)? == [tds.Value.Int(17), .Text("blood_lab"), .Text("blood_app"), .Int(0)]
+    let large = ""
+    for _ in 0u64..2048 { large.push("🎲λé") }
+    let bytes: Vec<u8> = []
+    for i in 0u64..16_501 { bytes.push((i % 251).to_u8()) }
+    let args: Vec<tds.Value> = [
+        .BigInt(std.i64.MIN), .Text(move large), .Binary(move bytes),
+        .Guid(.{ hi: 0x1234_5678_9abc_4def, lo: 0xb012_3456_789a_bcde }), .Null(.Int), .Float(-0.25),
+    ]
+    let reply = c.query("SELECT @P1 AS n, @P2 AS t, @P3 AS b, @P4 AS u, @P5 AS missing, @P6 AS f", args)?
+    assert only_row(move reply)? == args
+
+    let multi = c.simple_query("SELECT 1 AS a WHERE 0=1; SELECT 5 AS b UNION ALL SELECT 7 ORDER BY b; SELECT CAST(NULL AS bigint) AS c")?
+    assert multi.sets.len() == 3 && multi.sets[0].rows.is_empty()
+    assert multi.sets[0].columns.len() == 1 && multi.sets[0].columns[0].name == "a"
+    assert multi.sets[1].rows == [[tds.Value.Int(5)], [tds.Value.Int(7)]]
+    assert multi.sets[2].rows == [[tds.Value.Null(.BigInt)]]
+
+    let temporal = c.simple_query(
+        "SELECT CAST('2024-02-29' AS date), CAST('23:59:59.9999999' AS time(7)), CAST('2024-03-01T04:05:06.1234567+05:30' AS datetimeoffset(7))",
+    )?
+    // The offset crosses midnight. The wire value is 22:35:06.1234567 UTC on February 29.
+    assert only_row(move temporal)? == [
+        tds.Value.Date(738_944), .Time { ticks: 863_999_999_999, scale: 7 },
+        .DateTimeOffset { days: 738_944, ticks: 813_061_234_567, scale: 7, offset_minutes: 330 },
+    ]
+}
+
+priv fn assert_session_effects(mut c: mssql.Conn) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts,
+} fails { FixtureFailure, mssql.Error } {
+    let _ = c.simple_query("CREATE TABLE #session_rows (i int NOT NULL, v nvarchar(32) NULL)")?
+    c.begin(.Serializable)?
+    let counts = c.exec("INSERT #session_rows VALUES (1,N'one'),(2,NULL); UPDATE #session_rows SET v=N'two' WHERE i=2; DELETE #session_rows WHERE i=9", [])?
+    assert counts == [2u64, 1, 0]
+    c.save("checkpoint_1")?
+    assert c.exec("INSERT #session_rows VALUES (@P1,N'x')", [.Int(4)])? == [1u64]
+    c.rollback_to("checkpoint_1")?
+    let active = c.simple_query("SELECT SUM(i),@@TRANCOUNT, XACT_STATE() FROM #session_rows")?
+    assert only_row(move active)? == [tds.Value.Int(3), .Int(1), .SmallInt(1)]
+    c.commit()?
+    assert only_row(c.simple_query("SELECT SUM(i),@@TRANCOUNT FROM #session_rows")?)? == [tds.Value.Int(3), .Int(0)]
+    let assert .Err(reason) = try c.exec("THROW 51052, 'session failure', 1", [])
+    assert reason.server is .Some(message) && message.number == 51052
+    assert scalar_int(mut c, "SELECT 99")? == 99
+
+    let copied = c.bulk_insert(.{ table: "#session_rows" }, [
+        [.Int(3), .Text("λ😀")], [.Int(4), .Null(.Text)], [.Int(5), .Text("")],
+    ])?
+    assert copied.submitted == 3 && copied.result.counts == [3u64]
+    let after = c.simple_query("SELECT i,v FROM #session_rows ORDER BY i")?
+    assert after.sets.len() == 1 && after.sets[0].rows == [
+        [tds.Value.Int(1), .Text("one")], [.Int(2), .Text("two")],
+        [.Int(3), .Text("λ😀")], [.Int(4), .Null(.Text)], [.Int(5), .Text("")],
+    ]
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L53 successive operations preserve values, empty results, counts, rollback and error recovery" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        assert_session_values(mut c)?
+        assert_session_effects(mut c)?
+        assert_clean(mut c, id)?
+    }
+}

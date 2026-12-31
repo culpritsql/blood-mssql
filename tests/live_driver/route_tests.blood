@@ -1,0 +1,77 @@
+/// A scripted, independently trusted TLS peer issues the LOGIN7 redirect.
+/// Only a fresh connection to the mapped loopback service gets lab credentials.
+namespace mssql
+
+@derive(Copy, Eq, Show)
+priv enum MissingFixtureSetting { Missing }
+
+@derive(Copy, Eq, Show)
+priv enum RouteFixtureFailure { WrongTarget, UnexpectedSession }
+
+priv fn request_route() -> tds.Route needs {
+    std.test.Asserts, std.tasks.Tasks, std.sys.Net, std.sys.Dns,
+    std.sys.Random, std.sys.Clock, std.sys.Poll, tls.Tls,
+} fails { PeerError, tls.CertRejected, std.sys.IoError, RouteFixtureFailure } {
+    let cert = issue_test_certificate("sql.example.test")?
+    defer std.mem.volatile_zero(mut cert.signing_key)
+    let roots = tls.TrustStore.new()
+    roots.insert_der(cert.root.view_of())?
+    let listener = open_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let cfg = Config {
+        host: "127.0.0.1", port: std.sys.Net.local_port(listener)?,
+        auth: .Sql { user: "route_probe", password: std.Redacted.new<str>("fake loopback credential") },
+    }
+    security_config(mut cfg, .Routing)
+    let started = std.sync.WaitFlag.new()
+    defer started.close()
+    let (result, server) = scope {
+        let worker = fork { act_as_server(listener, cert, .Security(.Routing), started)? }
+        let reply: Result<Conn, Error> = try connect_with_roots(cfg, move roots)
+        (move reply, worker.join())
+    }
+    match move result {
+        .Ok(c) => { c.close(); fail .UnexpectedSession }
+        .Err(reason) => {
+            if move server is .Err(cause) { fail cause }
+            check_security_error(reason, .Routing)
+            let .Routed(route) = move reason.kind else { fail .WrongTarget }
+            route
+        }
+    }
+}
+
+priv fn route_setting(key: str) -> str from {} needs { std.sys.Env } fails { MissingFixtureSetting } {
+    let .Some(value) = std.sys.Env.var(key) else { fail .Missing }
+    if value.is_empty() { fail .Missing }
+    value
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L52 the caller authorizes a TLS redirect before opening a fresh SQL Server session" {
+    provide { PeerHost, std.sys.SystemFs, std.sys.SystemEnv } {
+        let port = std.num.parse_u16(route_setting("BLOOD_TEST_PORT")?)?
+        let route = request_route()?
+        // The entire allowlist is one logical service, explicitly mapped
+        // to the fixture. The server cannot choose any network address.
+        if route.host != "db" || route.port != 1433 || port == 0 { fail RouteFixtureFailure.WrongTarget }
+        let root = std.sys.Fs.read(route_setting("BLOOD_TEST_ROOT")?)?
+        let trust = tls.TrustStore.from_pem(root.view_of())?
+        let cfg = Config {
+            host: route.host.clone(), port: route.port, certificate_name: .Some("localhost"),
+            database: "blood_lab", application_name: "route-target", read_only: true,
+            auth: .Sql { user: "blood_app", password: std.Redacted.new<str>(route_setting("BLOOD_TEST_PASSWORD")?) },
+        }
+        let socket = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(.{ sec: 10, nsec: 0 }))?
+        let c = connect_with_stream_roots(cfg, move socket, move trust)?
+        defer c.close()
+        let reply = c.simple_query("SELECT DB_NAME(), ORIGINAL_LOGIN(), APP_NAME(), @@TRANCOUNT")?
+        assert reply.sets.len() == 1 && reply.sets[0].rows.len() == 1
+        assert reply.sets[0].rows[0] == [
+            tds.Value.Text("blood_lab"), .Text("blood_app"), .Text("route-target"), .Int(0),
+        ]
+        check_single_row(c.simple_query("SELECT 42 AS i")?)
+        assert c.tx_status() == .Idle && !c.is_closed()
+    }
+}

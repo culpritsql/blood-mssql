@@ -1,0 +1,119 @@
+namespace mssql.sql
+
+priv fn boundary_batch(payload_bytes: u64) -> str {
+    // One 22-byte ALL_HEADERS prefix, followed by a UTF-16 batch.
+    let text = "SELECT 42"
+    let units = (payload_bytes - 22) / 2
+    while text.len() < units { text.push(" ") }
+    text
+}
+
+@tag("live")
+@timeout(ms: 120000)
+test "L05 packet boundaries, empty sets, duplicate names and MAX values" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let capacity = c.packet_size().to_u64() - 8
+        for size in [capacity - 2, capacity, capacity + 2, capacity * 20] {
+            let text = boundary_batch(size)
+            assert scalar_int(mut c, text)? == 42
+        }
+        let bytes: Vec<u8> = []
+        let text = ""
+        for _ in 0..11000 { text.push("界😀") }
+        for size in [0u64, 1, 7999, 8000, 8001, 65537, 1_048_579] {
+            for j in bytes.len()..size { bytes.push((j % 251).to_u8()) }
+            let values: Vec<tds.Value> = [.Binary(bytes.clone()), .Text(text.clone())]
+            let row = only_row(c.query("SELECT @P1, @P2", values.view_of())?)?
+            assert row == values
+        }
+        let result = c.simple_query("SELECT 1 AS i WHERE 1=0; SELECT 11 AS i, 12 AS i; SELECT 13 AS j")?
+        assert result.sets.len() == 3 && result.sets[0].rows.is_empty()
+        assert result.sets[0].columns.len() == 1
+        assert result.sets[1].columns[0].name == result.sets[1].columns[1].name
+        assert result.sets[1].rows[0] == [tds.Value.Int(11), .Int(12)]
+        assert result.sets[2].rows[0] == [tds.Value.Int(13)]
+        let assert .Some(first) = result.sets[1].cell(0, "i")
+        assert first is .Int(11)
+        assert result.into_row().is_none()
+        assert_clean(mut c, id)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L06 counts, NOCOUNT, PRINT, nested procedures and a late error" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let r = c.simple_query("INSERT dbo.effects VALUES (6); UPDATE dbo.effects SET id=0 WHERE id=-100; PRINT N'fixture'; SELECT 42")?
+        assert r.counts == [1u64, 0, 1]
+        assert tds.total_affected(r.counts)? == 2
+        assert r.messages.len() == 1 && r.messages[0].message == "fixture"
+        let quiet = c.simple_query("SET NOCOUNT ON; SELECT 2; SET NOCOUNT OFF")?
+        assert quiet.sets.len() == 1 && quiet.counts.is_empty()
+        assert tds.total_affected(quiet.counts)? == 0
+        let assert .Some(first) = quiet.into_first_result()
+        assert first.rows[0] == [tds.Value.Int(2)]
+        let nested = c.simple_query("EXEC dbo.outer_fixture")?
+        assert nested.sets.len() == 1 && nested.sets[0].rows[0] == [tds.Value.Int(67)]
+        let late = expected_failure(try c.simple_query("SELECT 1; RAISERROR(N'late',16,3)"))?
+        let assert .Some(message) = late.server
+        assert message.number == 50000 && message.state == 3
+        assert_clean(mut c, id)?
+    }
+}
+
+priv fn expect_sql_error(mut c: mssql.Conn, text: str, number: u32)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.test.Asserts } fails { FixtureFailure }
+{
+    let error = expected_failure(try c.simple_query(text))?
+    assert error.kind == .Server && error.outcome == .Completed
+    let assert .Some(message) = error.server
+    assert message.number == number && message.severity >= 11 && message.severity < 20
+    assert message.line > 0
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L07 SQL diagnostics are recoverable only after complete consumption" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        expect_sql_error(mut c, "SELECT 1 +", 102)?
+        assert_clean(mut c, id)?
+        expect_sql_error(mut c, "INSERT dbo.effects VALUES (1)", 2627)?
+        assert_clean(mut c, id)?
+        expect_sql_error(mut c, "INSERT dbo.effects VALUES (-1)", 547)?
+        assert_clean(mut c, id)?
+        expect_sql_error(mut c, "RAISERROR(N'test error',16,2)", 50000)?
+        assert_clean(mut c, id)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L81 column matching is local, first-match and independent of SQL collation" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let result = c.simple_query("SELECT CAST(NULL AS int) AS [CHANGED_by], 42 AS [CHANGED_BY], 7 AS [É]")?
+        assert result.sets.len() == 1
+        let columns = result.sets[0].columns.view_of()
+        assert tds.column_index(columns, "changed_by").is_none()
+        assert tds.column_index(columns, "CHANGED_BY") == .Some(1)
+        assert tds.column_index(columns, "CHANGED_BY", .AsciiInsensitive) == .Some(0)
+        let assert .Some(first) = result.sets[0].cell(0, "CHANGED_BY", .AsciiInsensitive)
+        assert first is .Null(.Int)
+        let assert .Some(second) = result.sets[0].cell(0, "CHANGED_BY")
+        assert second is .Int(42)
+        assert result.sets[0].cell(0, "é", .AsciiInsensitive).is_none()
+        assert result.sets[0].cell(1, "changed_by", .AsciiInsensitive).is_none()
+        assert spid(mut c)? == id
+    }
+}

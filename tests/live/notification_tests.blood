@@ -1,0 +1,106 @@
+/// The independent sqlcmd session records the server's actual subscription
+/// IDs and wait state. No server-wide monitoring permission is granted here.
+namespace mssql.sql
+
+// The broker can deliver the expiry event well after the subscription's
+// requested lifetime. The independent observer verifies the lifetime.
+priv const EXPIRY_WAIT_MS: u32 = 95_000
+
+priv fn watched_query(identity: str, seconds: u32) -> tds.QueryNotification from {} {
+    .{
+        user_data: identity.clone(), options: "service=BloodNotifications;local database=blood_lab",
+        timeout_seconds: .Some(seconds),
+    }
+}
+
+priv fn expect_invalidation(
+    mut receiver: mssql.Conn, id: str, info: str, source: str, wait_ms: u32,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.test.Asserts }
+    fails { FixtureFailure, mssql.Error, mssql.NotificationReadError }
+{
+    let queue = mssql.NotificationQueue { schema: "dbo", name: "notify_inbox" }
+    let assert .Some(msg) = receiver.receive_notification(queue, wait_ms)?
+    assert msg.message_type.ends_with("/QueryNotification")
+    let assert .Some(payload) = move msg.body
+    // Decode the committed broker XML separately. The payload is a binary
+    // parameter and never becomes part of the SQL command.
+    let sql = "DECLARE @q xml = CONVERT(xml, @P1); SELECT "
+    sql.push("@q.value('(/*/@type)[1]', 'nvarchar(32)'), ")
+    sql.push("@q.value('(/*/@source)[1]', 'nvarchar(32)'), ")
+    sql.push("@q.value('(/*/@info)[1]', 'nvarchar(64)'), ")
+    sql.push("@q.value('(/*/*:Message/text())[1]', 'nvarchar(2000)')")
+    let row = only_row(receiver.query(sql, [.Binary(move payload)])?)?
+    assert row == [tds.Value.Text("change"), .Text(source.clone()), .Text(info.clone()), .Text(id.clone())]
+    let next = receiver.receive_notification(queue, 50)?
+    assert next.is_none()
+    assert receiver.tx_status() == .Idle && receiver.scoped_rollback_error().is_none()
+}
+
+@tag("live")
+@timeout(ms: 150000)
+test "L88 batch registration survives rollback and a bound subscription expires after re-registration" {
+    provide { LiveHost } {
+        let profile = fixture_config()?
+        profile.request_timeout_ms = EXPIRY_WAIT_MS.to_u64() + 10_000
+        let c = mssql.connect_with_roots(profile, fixture_roots()?)?
+        defer c.close()
+        let other = open_live()?
+        defer other.close()
+        let settings = "SET ANSI_NULLS, ANSI_PADDING, ANSI_WARNINGS, ARITHABORT, CONCAT_NULL_YIELDS_NULL, QUOTED_IDENTIFIER ON; SET NUMERIC_ROUNDABORT OFF"
+        let _ = c.simple_query(settings)?
+        let _ = other.simple_query(settings)?
+        let id = spid(mut c)?
+        c.begin()?
+        let first = c.query_with_notification("SELECT id, revision FROM dbo.notify_target WHERE id = 1",
+            watched_query("changed-Ω", 61))?
+        assert only_row(move first)? == [tds.Value.Int(1), .Int(41)]
+        c.rollback()?
+        let _ = other.exec("EXEC dbo.await_subscription @P1", [.Int(61)])?
+        let _ = other.exec("UPDATE dbo.notify_target SET revision = @P1 WHERE id = 1", [.Int(42)])?
+        expect_invalidation(mut c, "changed-Ω", "update", "data", 15_000)?
+        let second = c.query_with_notification("SELECT id, revision FROM dbo.notify_target WHERE id = @P1",
+            watched_query("expiry-2", 4), .Some([.Int(1)]))?
+        assert only_row(move second)? == [tds.Value.Int(1), .Int(42)]
+        let _ = other.exec("EXEC dbo.await_subscription @P1", [.Int(4)])?
+        expect_invalidation(mut c, "expiry-2", "none", "timeout", EXPIRY_WAIT_MS)?
+        assert_clean(mut c, id)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L89 a denied receive retires a server-aborted transaction without repeating rollback" {
+    provide { LiveHost } {
+        let c = open_live()?
+        errdefer c.close()
+        let denied = mssql.NotificationQueue { schema: "dbo", name: "notify_denied" }
+        let assert .Err(.BeforeCommit(error)) = try c.receive_notification(denied, 0)
+        let assert .Some(message) = error.server
+        assert error.kind == .Server && message.number == 1088 && message.state == 42
+        assert error.stage == .Receive && error.outcome == .Completed && error.cleanup.is_none()
+        assert c.is_closed() && c.tx_status() == .Idle && c.scoped_rollback_error().is_none()
+        assert c.close_checked().is_none()
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L90 cancellation stops one suspended broker read and rolls back its transaction" {
+    provide { LiveHost, std.tasks.PoolTasks } {
+        let (c, id) = identified_session("blood-e2e-notify")?
+        defer c.close()
+        let idle = mssql.NotificationQueue { schema: "dbo", name: "notify_pause" }
+        let result = scope {
+            let token = std.tasks.scope_token()
+            let interrupt = fork { cancel_observed_request(token) }
+            let outcome = try c.receive_notification(idle, 20_000)
+            interrupt.join_ok()
+            outcome
+        }
+        let assert .Err(.BeforeCommit(error)) = result
+        assert error.kind == .Cancelled && error.cleanup.is_none()
+        assert error.stage == .Receive && error.outcome == .Unknown
+        assert c.scoped_rollback_error().is_none()
+        assert_clean(mut c, id)?
+    }
+}

@@ -1,0 +1,109 @@
+/// Compare one representative of every (LCID, CodePage) catalog pair
+/// with the column metadata, decoded value and SQL Server's raw bytes.
+namespace mssql.sql
+
+priv const COLLATION_PAIR_COUNT: u64 = 170
+
+priv struct CollationSample {
+    priv name: str,
+    priv lcid: u32,
+    priv page: u16,
+    priv text: str,
+    priv octets: Vec<u8>,
+}
+
+// SQL Server's catalog reports page zero for Unicode-only collations.
+// The corresponding NVARCHAR sample must therefore arrive in UTF-16LE.
+priv fn page_sample(page: u16) -> (str, Vec<u8>) fails { FixtureFailure } {
+    match page {
+        0 => ("λ", [0xbb, 0x03]),
+        437 => ("é", [0x82]),
+        850 => ("ø", [0x9b]),
+        874 => ("ก", [0xa1]),
+        932 => ("日", [0x93, 0xfa]),
+        936 => ("中", [0xd6, 0xd0]),
+        949 => ("한", [0xc7, 0xd1]),
+        950 => ("中", [0xa4, 0xa4]),
+        1250 => ("Ł", [0xa3]),
+        1251 => ("Я", [0xdf]),
+        1252 => ("€", [0x80]),
+        1253 => ("Ω", [0xd9]),
+        1254 => ("ğ", [0xf0]),
+        1255 => ("א", [0xe0]),
+        1256 => ("ش", [0xd4]),
+        1257 => ("Ė", [0xcb]),
+        1258 => ("Đ", [0xd0]),
+        65001 => ("😀", [0xf0, 0x9f, 0x98, 0x80]),
+        _ => fail .Shape,
+    }
+}
+
+priv fn collation_sample(row: [tds.Value]) -> CollationSample from {} fails { FixtureFailure } {
+    if row.len() != 3 { fail .Shape }
+    let .Int(lcid) = row[0] else { fail .Shape }
+    let .Int(page) = row[1] else { fail .Shape }
+    let .Text(name) = row[2] else { fail .Shape }
+    if lcid < 0 || lcid > 0x000f_ffff || page < 0 || page > 65535 { fail .Shape }
+    // COLLATE requires an unquoted name. Accept a single bounded catalog
+    // token with a letter first, followed only by ASCII letters, digits or _.
+    if name.is_empty() || name.len() > 128 || !std.text.is_ascii_alpha(name.byte(0)) { fail .Shape }
+    for i in 1..name.len() {
+        if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' { fail .Shape }
+    }
+    let (text, octets) = page_sample(page.to_u16())?
+    .{ name: name.clone(), lcid: lcid.to_u32(), page: page.to_u16(), text: move text, octets: move octets }
+}
+
+priv fn collation_projection(samples: [CollationSample]) -> str from {} {
+    let sql = "SELECT "
+    for i in 0..samples.len() {
+        if i != 0 { sql.push(", ") }
+        let sample = samples[i]
+        let kind = if sample.page == 0 { "nvarchar" } else { "varchar" }
+        let term = "CONVERT(${kind}(8),N'${sample.text}' COLLATE ${sample.name})"
+        sql.push("$term AS [${sample.name}], CONVERT(varbinary(8),$term)")
+    }
+    move sql
+}
+
+priv fn check_projected_collation(set: tds.RowSet, i: u64, sample: CollationSample)
+    needs { std.test.Asserts } fails { tds.Error }
+{
+    let column = set.columns[2 * i]
+    let d = column.descriptor
+    assert column.name == sample.name
+    let assert .Some(raw) = d.collation
+    let c = tds.Collation.from_bytes(raw)
+    assert c.lcid() == sample.lcid
+    assert c.utf8() == (sample.page == 65001)
+    if sample.page == 0 {
+        assert d.column_type() == .Some(.NVarChar) && d.code_page()? == .Some(1200)
+        assert (try c.varchar_code_page()) is .Err(.Unsupported(_))
+    } else {
+        assert d.column_type() == .Some(.VarChar) && d.code_page()? == .Some(sample.page)
+        assert c.varchar_code_page()? == sample.page
+    }
+    assert set.rows[0][2 * i] == .Text(sample.text.clone())
+    assert set.rows[0][2 * i + 1] == .Binary(sample.octets.clone())
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L35 each catalog locale and code page pair agrees with the wire and the server bytes" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        assert c.utf8_enabled()
+        let catalog = c.simple_query(
+            "WITH codes AS (SELECT name, CONVERT(int,COLLATIONPROPERTY(name,'LCID')) AS lcid, CONVERT(int,COLLATIONPROPERTY(name,'CodePage')) AS cp FROM sys.fn_helpcollations()) SELECT lcid, cp, MIN(name) FROM codes GROUP BY lcid, cp ORDER BY lcid, cp"
+        )?
+        assert catalog.sets.len() == 1 && catalog.sets[0].rows.len() == COLLATION_PAIR_COUNT
+        let samples = Vec.with_capacity<CollationSample>(COLLATION_PAIR_COUNT)
+        for row in catalog.sets[0].rows { samples.push(collation_sample(row.view_of())?) }
+        let result = c.simple_query(collation_projection(samples.view_of()))?
+        assert result.sets.len() == 1 && result.sets[0].rows.len() == 1
+        let set = result.sets[0]
+        assert set.columns.len() == samples.len() * 2 && set.rows[0].len() == set.columns.len()
+        for i in 0..samples.len() { check_projected_collation(set, i, samples[i])? }
+    }
+}

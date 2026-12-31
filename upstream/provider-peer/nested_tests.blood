@@ -1,0 +1,64 @@
+/// A03. Tx methods consult the current Db. Nest two real Open providers
+/// and try to use the outer handle while both first transactions are live.
+namespace mssql.provider_peer
+
+pub fn check_inner(
+    move client: mssql.Conn, outer: sql.Tx,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts } fails { sql.Error } {
+    provide { mssql.sql.Open(move client) } {
+        let inner = sql.Db.begin(.Deferred)?
+        assert inner != 0 && inner != outer.id()
+        assert (try outer.scalar<i64>(sql"SELECT 42 AS i")).err() == .Some(.Transaction)
+        reject_tx_id(outer.id())
+        assert sql.Db.run_batch(.In(inner), [])?.is_empty()
+        sql.Db.rollback(inner)?
+        reject_tx_id(inner)
+    }
+}
+
+priv fn outer_transaction() -> u64 needs {
+    sql.Db, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll, std.sys.Clock, tls.Tls,
+    std.test.Asserts, std.tasks.Tasks,
+} fails { sql.Error } {
+    sql.tx(|mut outer: sql.Tx| -> u64 {
+        let nested: Option<()> = try mssql.check_inner_pair(outer)
+        assert nested.is_some()
+        assert outer.scalar<i64>(sql"SELECT 42 AS i")? == 42
+        outer.id()
+    })?
+}
+
+pub fn check_outer(move client: mssql.Conn) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll, std.sys.Clock, tls.Tls,
+    std.test.Asserts, std.tasks.Tasks,
+} fails { sql.Error } {
+    provide { mssql.sql.Open(move client) } {
+        let first = outer_transaction()?
+        let second = sql.Db.begin(.Deferred)?
+        reject_tx_id(first)
+        sql.Db.rollback(second)?
+        provider_sentinel()?
+    }
+}
+
+namespace mssql
+
+pub fn check_inner_pair(
+    outer: sql.Tx,
+) needs { std.test.Asserts, std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, tls.Tls }
+    fails { Error, PeerError, tls.CertRejected, std.sys.IoError }
+{
+    with_provider_peer(.Cleanup, |move client, _started, _resume| {
+        try mssql.provider_peer.check_inner(move client, outer)
+    })?
+}
+
+@tag("peer")
+@timeout(ms: 20000)
+test "A03 an outer Tx cannot execute on another provider with its own first transaction" {
+    provide { PeerHost } {
+        with_provider_peer(.Pinned, |move client, _started, _resume| {
+            try mssql.provider_peer.check_outer(move client)
+        })?
+    }
+}

@@ -1,0 +1,154 @@
+namespace mssql.sql
+
+@tag("live")
+@timeout(ms: 120000)
+test "L24 bulk copy streams 300 rows through packet wrap, generated columns and a trigger" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let target = mssql.BulkTarget { schema: "dbo", table: "bulk]rows" }
+        let physical = c.column_metadata(target)?
+        assert physical.len() == 10 && physical[0].name == "id" && physical[2].name == "a]b"
+        let next = 0u64
+        let sent = c.bulk_copy(target, |columns: [tds.Column]| -> Option<Vec<tds.Value>> {
+            assert columns.len() == 7 && columns[0].name == "order" && columns[6].name == "bonus"
+            if next == 300 { return .None }
+            next += 1
+            let bytes = Vec.filled<u8>(4097, 0)
+            bytes[4096] = (next % 251).to_u8()
+            .Some([
+                .Int(next.to_i32()), .Text("λ😀"), .Text("Мир"), .Binary(move bytes),
+                .Decimal(.{ lo: 12345, precision: 18, scale: 2 }), .Xml("<x>42</x>"), .Null(.Int),
+            ])
+        }, .{ check_constraints: true, table_lock: true, fire_triggers: true })?
+        assert sent.submitted == 300 && next == 300
+        assert scalar_int(mut c, "SELECT COUNT(*) FROM dbo.[bulk]]rows]")? == 300
+        assert_clean(mut c, id)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L25 bulk projection order, kept identity and NULL, ordering hint, empty copy and rollback" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let _ = c.simple_query("CREATE TABLE #dest (n int IDENTITY PRIMARY KEY, label nvarchar(30), bonus int DEFAULT (99))")?
+        let target = mssql.BulkTarget { table: "#dest", columns: ["label", "n", "bonus"] }
+        let options = mssql.BulkOptions { keep_identity: true, keep_nulls: true, order: [.{ column: "n" }] }
+        let committed = c.tx<mssql.BulkResult>(|tx: mssql.Tx| -> mssql.BulkResult {
+            let columns = tx.column_metadata(target)?
+            assert columns.len() == 3 && columns[1].name == "n"
+            tx.bulk_insert(target, [[.Text("a"), .Int(81), .Null(.Int)], [.Text("b"), .Int(82), .Int(10)]], options)?
+        })?
+        assert committed.submitted == 2
+        let empty = c.bulk_insert(target, [], options)?
+        assert empty.submitted == 0
+        assert scalar_int(mut c, "SELECT COUNT(*) FROM #dest WHERE n=81 AND bonus IS NULL AND label=N'a'")? == 1
+        assert scalar_int(mut c, "SELECT COUNT(*) FROM #dest WHERE n=82 AND bonus=10 AND label=N'b'")? == 1
+        c.begin()?
+        let more = c.bulk_insert(target, [[.Text("c"), .Int(90), .Int(2)]], options)?
+        assert more.submitted == 1 && scalar_int(mut c, "SELECT COUNT(*) FROM #dest")? == 3
+        c.rollback()?
+        assert scalar_int(mut c, "SELECT COUNT(*) FROM #dest")? == 2
+        assert_clean(mut c, id)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L26 invalid producer row after a partial bulk write retires the pinned connection" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let target = mssql.BulkTarget { schema: "dbo", table: "bulk_aborted" }
+        let supplied = 0u64
+        let outcome = try c.tx<mssql.BulkResult>(|tx: mssql.Tx| -> mssql.BulkResult {
+            tx.bulk_copy(target, |_columns: [tds.Column]| -> Option<Vec<tds.Value>> {
+                supplied += 1
+                if supplied == 1 { return .Some([.Int(1), .Binary(Vec.filled<u8>(16384, 0x7f))]) }
+                .Some([.Int(2), .Int(3)])
+            })?
+        })
+        let assert .Err(error) = outcome
+        assert supplied == 2 && error.kind is .Wire(.Value(_))
+        assert error.stage == .Send && error.outcome == .Unknown && c.is_closed()
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L27 bulk PLP values distinguish NULL, empty and multi-packet content" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let binary = Vec.filled<u8>(16385, 0x7f)
+        binary[8192] = 0
+        binary[16384] = 255
+        let text = std.text.repeat("λ😀", 2500)
+        let japanese = std.text.repeat("日本", 3000)
+        let rows: Vec<Vec<tds.Value>> = [
+            [.Int(1), .Null(.Binary), .Null(.Text), .Null(.Text), .Null(.Xml)],
+            [.Int(2), .Binary([]), .Text(""), .Text(""), .Xml("")],
+            [.Int(3), .Binary(move binary), .Text(text.clone()), .Text(move japanese), .Xml("<r>$text</r>")],
+        ]
+        let sent = c.bulk_insert(.{ schema: "dbo", table: "bulk_plp" }, rows.clone())?
+        assert sent.submitted == rows.len()
+        let received = c.simple_query("SELECT id,b,n,s,x FROM dbo.bulk_plp ORDER BY id")?
+        assert received.sets.len() == 1 && received.sets[0].rows == rows
+        assert_clean(mut c, id)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L30 bulk loads every baseline scalar and its typed NULL into the independent wire fixture" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let target = mssql.BulkTarget { schema: "dbo", table: "wire_values" }
+        let columns = c.column_metadata(target)?
+        assert columns.len() == 20 && columns[0].name == "id"
+        let values = all_types()
+        let row: Vec<tds.Value> = [.Int(3)]
+        row.append_move(values.clone())
+        let empty: Vec<tds.Value> = [.Int(4)]
+        for col in columns[1..] { empty.push(.Null(col.sql_type)) }
+        let rows: Vec<Vec<tds.Value>> = [move row, move empty]
+        let sent = c.bulk_insert(target, rows.clone(), .{ keep_nulls: true })?
+        assert sent.submitted == 2
+        let actual = c.simple_query("SELECT * FROM dbo.wire_values WHERE id IN (3,4) ORDER BY id")?
+        assert actual.sets.len() == 1 && actual.sets[0].rows == rows
+        assert_clean(mut c, id)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L31 bulk preserves sql_variant base metadata and applies fixed width padding" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let _ = c.simple_query("CREATE TABLE #kinds (id int PRIMARY KEY, box sql_variant, a char(5), b nchar(4), c binary(3))")?
+        let stored = only_row(c.simple_query("SELECT CONVERT(sql_variant,-42), CONVERT(sql_variant,N'λ')")?)?
+        let rows: Vec<Vec<tds.Value>> = [
+            [.Int(1), stored[0].clone(), .Text("abc"), .Text("λ😀"), .Binary([1])],
+            [.Int(2), stored[1].clone(), .Text(""), .Text(""), .Binary([])],
+            [.Int(3), .Null(.Variant), .Null(.Text), .Null(.Text), .Null(.Binary)],
+        ]
+        let sent = c.bulk_insert(.{ table: "#kinds" }, move rows)?
+        assert sent.submitted == 3
+        let actual = c.simple_query("SELECT box,a,b,c FROM #kinds ORDER BY id")?
+        let values = actual.sets[0].rows.view_of()
+        assert values.len() == 3
+        assert values[0] == [stored[0].clone(), .Text("abc  "), .Text("λ😀 "), .Binary([1,0,0])]
+        assert values[1] == [stored[1].clone(), .Text("     "), .Text("    "), .Binary([0,0,0])]
+        assert values[2] == [tds.Value.Null(.Variant), .Null(.Text), .Null(.Text), .Null(.Binary)]
+        assert_clean(mut c, id)?
+    }
+}

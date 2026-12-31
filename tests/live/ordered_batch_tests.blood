@@ -1,0 +1,78 @@
+namespace mssql.sql
+
+priv fn check_batch_failure(events: [tds.BatchEvent]) needs { std.test.Asserts } {
+    assert events.len() == 12
+    let assert .Info(before) = events[0]
+    assert before.message == "before"
+    let assert .Done(first) = events[1]
+    assert first.kind == .Statement && first.more() && !first.failed() && first.rows.is_none()
+    let assert .Metadata(x) = events[2]
+    assert x.len() == 1 && x[0].name == "x"
+    assert events[3] == .Row([.Int(2)])
+    let assert .Done(second) = events[4]
+    assert second.closes_set && second.more() && second.rows == .Some(1)
+    let assert .Error(error) = events[5]
+    assert error.number == 50_000 && error.severity == 16 && error.state == 5 && error.message == "still here"
+    let assert .Done(failed) = events[6]
+    assert failed.failed() && failed.more() && !failed.closes_set && failed.rows.is_none()
+    let assert .Info(after) = events[7]
+    assert after.message == "after"
+    let assert .Done(resumed) = events[8]
+    assert !resumed.failed() && resumed.more() && resumed.rows.is_none()
+    let assert .Metadata(y) = events[9]
+    assert y.len() == 1 && y[0].name == "y"
+    assert events[10] == .Row([.Int(3)])
+    let assert .Done(last) = events[11]
+    assert last.closes_set && !last.more() && !last.failed() && last.rows == .Some(1)
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L73 ordered batches expose every message, failure and later provisional row before final status" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let events = Vec.new<tds.BatchEvent>()
+        let batch = "PRINT N'before'; SELECT 2 AS x; RAISERROR(N'still here', 16, 5); PRINT N'after'; SELECT 3 AS y"
+        let outcome = try c.simple_batch(batch, |move event: tds.BatchEvent| -> mssql.StreamAction {
+            events.push(move event)
+            .Continue
+        })
+        let failure = expected_failure(move outcome)?
+        assert failure.kind == .Server && failure.outcome == .Completed
+        let assert .Some(first) = failure.server
+        assert first.number == 50_000 && first.state == 5
+        check_batch_failure(events.view_of())
+        assert_clean(mut c, id)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L74 transaction batch preserves zero counts and aggregates without type erasure" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let events = Vec.new<tds.BatchEvent>()
+        let batch = "CREATE TABLE #empty(i int); DELETE #empty; SELECT COUNT(i),COUNT_BIG(*) FROM #empty"
+        let result = c.tx<tds.QueryResult>(|tx: mssql.Tx| -> tds.QueryResult {
+            tx.simple_batch(batch, |move event: tds.BatchEvent| -> mssql.StreamAction {
+                events.push(move event)
+                .Continue
+            })?
+        })?
+        assert result.sets.is_empty() && result.counts == [0u64,1]
+        assert events.len() == 5
+        let assert .Done(created) = events[0]
+        let assert .Done(deleted) = events[1]
+        assert created.rows.is_none() && deleted.rows == .Some(0)
+        let assert .Metadata(columns) = events[2]
+        assert columns.len() == 2 && columns[0].sql_type == .Int && columns[1].sql_type == .BigInt
+        assert events[3] == .Row([.Int(0),.BigInt(0)])
+        let assert .Done(last) = events[4]
+        assert last.closes_set && last.rows == .Some(1) && !last.more()
+        assert_clean(mut c, id)?
+    }
+}

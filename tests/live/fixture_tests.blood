@@ -1,0 +1,103 @@
+/// Staged in the adapter's test batch by the verification tool. The host,
+/// database and principal are fixed to the disposable local fixture.
+namespace mssql.sql
+
+priv layer LiveHost = {
+    std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+    std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, tls.Unaudited,
+}
+
+@derive(Eq, Show)
+priv enum MissingFixtureSetting { Missing(str) }
+
+@derive(Copy, Eq, Show)
+priv enum FixtureFailure { InvalidPort, InvalidTrust, Shape }
+
+priv fn setting(key: str) -> str from {} needs { std.sys.Env } fails { MissingFixtureSetting } {
+    let .Some(value) = std.sys.Env.var(key) else { fail .Missing(key.clone()) }
+    if value.is_empty() { fail .Missing(key.clone()) }
+    value
+}
+
+priv fn fixture_config() -> mssql.Config needs { std.sys.Env } fails { MissingFixtureSetting, FixtureFailure } {
+    let raw = setting("BLOOD_TEST_PORT")?
+    let port = try { std.num.parse_u16(raw)? } catch { _ => fail FixtureFailure.InvalidPort }
+    if port == 0 { fail .InvalidPort }
+    mssql.Config {
+        host: "127.0.0.1", port, auth: .Sql { user: "blood_app", password: std.Redacted.new<str>(setting("BLOOD_TEST_PASSWORD")?) },
+        database: "blood_lab", application_name: "blood-e2e",
+        connect_timeout_ms: 10_000, request_timeout_ms: 20_000, cleanup_timeout_ms: 3_000,
+    }
+}
+
+priv fn read_roots(key: str) -> tls.TrustStore needs { std.sys.Env, std.sys.Fs } fails { MissingFixtureSetting, FixtureFailure } {
+    let path = setting(key)?
+    try {
+        let pem = std.sys.Fs.read(path)?
+        tls.TrustStore.from_pem(pem.view_of())?
+    } catch { _ => fail FixtureFailure.InvalidTrust }
+}
+
+priv fn fixture_roots() -> tls.TrustStore needs { std.sys.Env, std.sys.Fs } fails { MissingFixtureSetting, FixtureFailure } {
+    read_roots("BLOOD_TEST_ROOT")?
+}
+
+priv fn open_live() -> mssql.Conn needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll,
+    std.sys.Clock, std.sys.Random, tls.Tls
+} fails { MissingFixtureSetting, FixtureFailure, mssql.Error } {
+    let config = fixture_config()?
+    mssql.connect_with_roots(config, fixture_roots()?)?
+}
+
+priv fn only_row(move result: tds.QueryResult) -> Vec<tds.Value> fails { FixtureFailure } {
+    if result.sets.len() != 1 { fail .Shape }
+    let .Some(set) = result.sets.try_pop() else { fail .Shape }
+    if set.rows.len() != 1 { fail .Shape }
+    let .Some(row) = set.rows.try_pop() else { fail .Shape }
+    row
+}
+
+priv fn scalar_int(mut c: mssql.Conn, text: str) -> i32
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls } fails { FixtureFailure, mssql.Error }
+{
+    let values = only_row(c.simple_query(text)?)?
+    if values.len() != 1 { fail FixtureFailure.Shape }
+    let .Int(n) = values[0] else { fail FixtureFailure.Shape }
+    n
+}
+
+priv fn spid(mut c: mssql.Conn) -> i32
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls } fails { FixtureFailure, mssql.Error }
+{
+    scalar_int(mut c, "SELECT CONVERT(int, @@SPID)")?
+}
+
+priv fn assert_clean(
+    mut c: mssql.Conn, id: i32,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.test.Asserts } fails { FixtureFailure, mssql.Error } {
+    assert !c.is_closed() && c.tx_status() == .Idle
+    // Sample before SELECT can open its own implicit statement transaction.
+    let row = only_row(c.simple_query(
+        "DECLARE @level int = @@TRANCOUNT, @state int = XACT_STATE(); SELECT CAST(@@SPID AS int), @level, @state, 173",
+    )?)?
+    assert row == [tds.Value.Int(id), .Int(0), .Int(0), .Int(173)]
+}
+
+priv fn expected_failure(
+    move result: Result<tds.QueryResult, mssql.Error>,
+) -> mssql.Error fails { FixtureFailure } {
+    let .Err(error) = move result else { fail .Shape }
+    error
+}
+
+priv const LARGE_RESPONSE_TIMEOUT_MS: u64 = 120_000
+
+priv fn open_large_response() -> mssql.Conn needs {
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll,
+    std.sys.Clock, std.sys.Random, tls.Tls
+} fails { MissingFixtureSetting, FixtureFailure, mssql.Error } {
+    let config = fixture_config()?
+    config.request_timeout_ms = LARGE_RESPONSE_TIMEOUT_MS
+    mssql.connect_with_roots(config, fixture_roots()?)?
+}

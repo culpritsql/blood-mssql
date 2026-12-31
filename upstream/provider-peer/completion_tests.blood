@@ -1,0 +1,102 @@
+/// A03. The final TDS response and authenticated TLS close share a read.
+/// Confirmed terminal results survive retirement. A live pin cannot.
+namespace mssql
+
+@derive(Copy, Eq)
+pub enum ClosingReply {
+    Update, Batch, Script, Query, ErrorReply, MissingStatus, Begin,
+    Pinned, Commit, MissingCommit, Rollback, MissingRollback,
+}
+
+priv fn final_tokens(reply: ClosingReply) -> str {
+    match reply {
+        .Update | .Batch => RPC_CHANGED,
+        .Script | .MissingStatus => FINAL_DONE,
+        .Query | .Pinned => RPC_ROW,
+        .ErrorReply => DUPLICATE,
+        .Begin => BEGAN,
+        .Commit => ENDED,
+        .Rollback => UNDONE,
+        .MissingCommit => COMMIT_TOKEN,
+        .MissingRollback => ROLLBACK_TOKEN,
+    }
+}
+
+priv fn closing_windows(
+    c: Conn, move peer: Peer, reply: ClosingReply,
+) -> (tls.io.Wire, Vec<u64>) needs {
+    std.sys.Net, std.sys.Clock, std.sim.NetCtrl, std.sim.ClockCtrl, tls.Tls,
+} fails { PeerError } {
+    let pinned = reply is .Pinned | .Commit | .MissingCommit | .Rollback | .MissingRollback
+    let prefix: Vec<str> = if pinned { [BEGAN] } else { [] }
+    let windows = try { queue_replies(c, mut peer, prefix)? } catch {
+        error => { close_peer(move peer); fail error },
+    }
+    let before = if pinned { windows[0] } else { 0u64 }
+    let wire = close_after_reply(move peer, final_tokens(reply))?
+    errdefer wire.close()
+    let total = encrypted_bytes(c)?
+    if total <= before { fail .Setup }
+    windows.push(total - before)
+    (move wire, move windows)
+}
+
+@tag("fault")
+@timeout(ms: 15000)
+test "A03 clean closure preserves only confirmed results without an outstanding pin" {
+    for reply in [
+        ClosingReply.Update, .Batch, .Script, .Query, .ErrorReply, .MissingStatus,
+        .Begin, .Pinned, .Commit, .MissingCommit, .Rollback, .MissingRollback,
+    ] {
+        provide { SimulatedNetwork, tls.Unaudited } {
+            let (transport, peer) = connected_pair()?
+            let c = ready_connection(move transport)
+            let (wire, windows) = try { closing_windows(c, move peer, reply)? } catch {
+                error => { c.close(); fail error },
+            }
+            errdefer wire.close()
+            provide { ScriptedDelivery(move windows), mssql.sql.Open(move c) } {
+                mssql.provider_peer.check_closing_reply(reply)?
+            }
+            wire.close()
+            assert_no_handles()
+        }
+    }
+}
+
+namespace mssql.provider_peer
+
+pub fn check_closing_reply(
+    reply: mssql.ClosingReply,
+) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    let update = "UPDATE [t] SET [i] = 2"
+    match reply {
+        .Update => assert (try sql.Db.run(.Auto, .Exec, update, [], 0)) == .Ok(.Exec { changes: 1 }),
+        .Batch => {
+            let assert .Ok(result) = try sql.Db.run_batch(.Auto, [.{ kind: .Exec, sql: update, params: [] }])
+            assert result.len() == 1 && result[0] == .Exec { changes: 1 }
+        },
+        .Script => assert (try sql.Db.exec_script("SET NOCOUNT OFF")).is_ok(),
+        .Query => provider_sentinel()?,
+        .ErrorReply => assert (try sql.Db.run(.Auto, .Exec, update, [], 0)).err() == .Some(.UniqueViolation),
+        .MissingStatus => assert (try sql.Db.run(.Auto, .Exec, update, [], 0)).err() == .Some(.Connection),
+        .Begin => assert (try sql.Db.begin(.Deferred)).err() == .Some(.Connection),
+        .Pinned => {
+            let id = sql.Db.begin(.Deferred)?
+            let result = try sql.Db.run(.In(id), .Query, "SELECT 42 AS i", [], 0)
+            assert result.err() == .Some(.Connection)
+            assert (try sql.Db.rollback(id)).err() == .Some(.Connection)
+        },
+        .Commit | .MissingCommit => {
+            let id = sql.Db.begin(.Deferred)?
+            let result = try sql.Db.commit(id)
+            if reply == .Commit { assert result.is_ok() } else { assert result.err() == .Some(.Connection) }
+        },
+        .Rollback | .MissingRollback => {
+            let id = sql.Db.begin(.Deferred)?
+            let result = try sql.Db.rollback(id)
+            if reply == .Rollback { assert result.is_ok() } else { assert result.err() == .Some(.Connection) }
+        },
+    }
+    assert (try sql.Db.run_batch(.Auto, [])).err() == .Some(.Connection)
+}

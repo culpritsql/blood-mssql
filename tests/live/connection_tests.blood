@@ -1,0 +1,67 @@
+namespace mssql.sql
+
+@tag("live")
+@timeout(ms: 60000)
+test "L28 supplied TCP descriptor is upgraded to strict TLS and remains usable" {
+    provide { LiveHost } {
+        let config = fixture_config()?
+        let roots = fixture_roots()?
+        let address = std.sys.SocketAddr.localhost(config.port)
+        let socket = std.sys.Net.connect(address, .Some(.{ sec: 10, nsec: 0 }))?
+        let c = mssql.connect_with_stream_roots(config, move socket, move roots)?
+        defer c.close()
+        let id = spid(mut c)?
+        assert c.database() == "blood_lab"
+        assert only_row(c.query("SELECT @P1,ORIGINAL_LOGIN()", [.Int(28)])?)? ==
+            [tds.Value.Int(28), .Text("blood_app")]
+        assert_clean(mut c, id)?
+    }
+}
+
+@derive(Copy)
+priv enum LoginSyntax { Ado, Jdbc, SharedAdo, SharedJdbc }
+
+priv fn login_config(syntax: LoginSyntax) -> mssql.Config needs { std.sys.Env } fails { MissingFixtureSetting, mssql.ErrorKind } {
+    let port = setting("BLOOD_TEST_PORT")?
+    let secret = setting("BLOOD_TEST_PASSWORD")?
+    let jdbc = syntax is .Jdbc | .SharedJdbc
+    let password = if jdbc {
+        let quoted = secret.replace("}", "}}")
+        "{$quoted}"
+    } else {
+        let quoted = secret.replace("'", "''")
+        "'$quoted'"
+    }
+    let endpoint = match syntax {
+        .Jdbc => "jdbc:sqlserver://127.0.0.1:$port;databaseName=blood_lab;user=blood_app;applicationName=jdbc;workstationID=lab-j",
+        .Ado => "Server=tcp:127.0.0.1,$port;Database=blood_lab;UID=blood_app;App=ado;WSID=lab-a",
+        .SharedJdbc => "jdbc:sqlserver://127.0.0.1:$port;Initial Catalog=blood_lab;User ID=blood_app;Application Name=jdbc;Workstation ID=lab-j",
+        .SharedAdo => "Server=tcp:127.0.0.1,$port;DatabaseName=blood_lab;userName=blood_app;ApplicationName=ado;WorkstationID=lab-a",
+    }
+    let key = if syntax is .SharedJdbc { "pwd" } else { "password" }
+    let options = "encrypt=strict;multiSubnetFailover=true;applicationIntent=ReadOnly"
+    let identity = if syntax is .SharedJdbc | .SharedAdo { ";Hostname In Certificate=localhost" } else { "" }
+    let input = std.Redacted.new<str>("$endpoint;$options$identity;$key=$password")
+    if jdbc { mssql.Config.from_jdbc(input)? } else { mssql.Config.from_ado(input)? }
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L29 ADO and JDBC select a strict connection with parallel dialing and LOGIN7 options" {
+    provide { LiveHost } {
+        for syntax in [LoginSyntax.Ado, .Jdbc, .SharedAdo, .SharedJdbc] {
+            let cfg = login_config(syntax)?
+            assert cfg.multi_subnet_failover && cfg.read_only
+            if syntax is .SharedAdo | .SharedJdbc { assert cfg.certificate_name == .Some("localhost") }
+            let c = mssql.connect_with_roots(cfg, fixture_roots()?)?
+            defer c.close()
+            let id = spid(mut c)?
+            let identity = only_row(c.simple_query("SELECT HOST_NAME(),APP_NAME(),DB_NAME(),ORIGINAL_LOGIN()")?)?
+            let jdbc = syntax is .Jdbc | .SharedJdbc
+            let client = if jdbc { "lab-j" } else { "lab-a" }
+            let app = if jdbc { "jdbc" } else { "ado" }
+            assert identity == [tds.Value.Text(client), .Text(app), .Text("blood_lab"), .Text("blood_app")]
+            assert_clean(mut c, id)?
+        }
+    }
+}

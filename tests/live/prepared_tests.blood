@@ -1,0 +1,69 @@
+namespace mssql.sql
+
+priv fn exercise_plan(p: mssql.Prepared) -> tds.QueryResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts }
+    fails { mssql.Error, FixtureFailure }
+{
+    let first = only_row(p.query([.Int(1), .Text("Ł🦁")])?)?
+    assert first == [tds.Value.Int(1), .Text("Ł🦁")]
+    let wrong = expected_failure(try p.query([.Int(2), .Int(3)]))?
+    assert wrong.stage == .Bind && wrong.outcome == .NotSent
+    let visits = 0u64
+    let _ = p.stream([.Int(3), .Null(.Text)], |move event: tds.ReplyEvent| -> mssql.StreamAction {
+        if event is .Row(values) {
+            assert values == [tds.Value.Int(3), .Null(.Text)]
+            let assert .Err(busy) = try p.query([.Int(4), .Text("blocked")])
+            assert busy.kind == .StatementBusy && busy.outcome == .NotSent
+            visits += 1
+        }
+        .Continue
+    })?
+    assert visits == 1
+    p.query([.Int(4), .Text("last")])?
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L76 one prepared handle survives a rejected binding and an ordered stream then returns the connection" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let result = c.prepare<tds.QueryResult>("SELECT @P1 AS n, @P2 AS t", [.Int,.Text], |p: mssql.Prepared| -> tds.QueryResult {
+            exercise_plan(p)?
+        })?
+        assert only_row(move result)? == [tds.Value.Int(4), .Text("last")]
+        assert_clean(mut c, id)?
+    }
+}
+
+priv fn use_prepared_transaction(tx: mssql.Tx) -> tds.QueryResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts }
+    fails { mssql.Error }
+{
+    let counts = tx.prepare<Vec<u64>>("INSERT #plan VALUES(@P1)", [.Int], |p: mssql.Prepared| -> Vec<u64> {
+        assert p.exec([.Int(7)])? == [1u64]
+        p.exec([.Int(11)])?
+    })?
+    assert counts == [1u64]
+    tx.prepare<tds.QueryResult>("SELECT SUM(n) AS total FROM #plan", [], |p: mssql.Prepared| -> tds.QueryResult {
+        p.query([])?
+    })?
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L77 transaction prepares writes and a zero-parameter query before commit on the same connection" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let id = spid(mut c)?
+        let _ = c.simple_query("CREATE TABLE #plan(n int)")?
+        let result = c.tx<tds.QueryResult>(|tx: mssql.Tx| -> tds.QueryResult {
+            use_prepared_transaction(tx)?
+        })?
+        assert only_row(move result)? == [tds.Value.Int(18)]
+        assert scalar_int(mut c, "SELECT SUM(n) FROM #plan")? == 18
+        assert_clean(mut c, id)?
+    }
+}

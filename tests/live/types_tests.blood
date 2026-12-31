@@ -1,0 +1,203 @@
+/// sqlcmd inserts row 1 and compares row 2 after the driver writes it.
+/// Both directions include values that would be lossy through floating point.
+namespace mssql.sql
+
+priv const VALUE_COLUMNS: str = "flag, tiny, small, regular, big, single_value, double_value, label, payload, guid_value, exact_value, date_value, clock_value, moment, zoned, narrow_money, wide_money, legacy_minute, legacy_tick"
+
+priv fn all_types() -> Vec<tds.Value> {
+    [
+        .Bit(true), .TinyInt(255), .SmallInt(-32768), .Int(-123456), .BigInt(std.i64.MIN),
+        .Real(1.25), .Float(-12.5), .Text("n'Ș😀"), .Binary([0, 0xff, 0x7f]),
+        .Guid(.{ hi: 0x0011_2233_4455_6677, lo: 0x8899_aabb_ccdd_eeff }),
+        .Decimal(.{ negative: true, hi: 5_421_010_862_427_522_170, lo: 687_399_551_400_673_279, precision: 38, scale: 8 }),
+        .Date(0), .Time { ticks: 863_999_999_999, scale: 7 },
+        .DateTime2 { days: 3_652_058, ticks: 863_999_999_999, scale: 7 },
+        .DateTimeOffset { days: 1, ticks: 0, scale: 7, offset_minutes: 120 },
+        .SmallMoney(76543), .Money(-123456789),
+        .SmallDateTime { days: 0, minutes: 1 }, .DateTime { days: 0, ticks: 1 },
+    ]
+}
+
+priv fn check_types_and_nulls(mut c: mssql.Conn)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.test.Asserts }
+    fails { FixtureFailure, mssql.Error }
+{
+    let values = all_types()
+    let seeded = c.simple_query("SELECT ${VALUE_COLUMNS} FROM dbo.wire_values WHERE id=1")?
+    assert seeded.sets.len() == 1
+    let nulls: Vec<tds.Value> = []
+    for column in seeded.sets[0].columns { nulls.push(.Null(column.sql_type)) }
+    assert only_row(move seeded)? == values
+    let slots = "@P1,@P2,@P3,@P4,@P5,@P6,@P7,@P8,@P9,@P10,@P11,@P12,@P13,@P14,@P15,@P16,@P17,@P18,@P19"
+    let insert = "INSERT dbo.wire_values (id,${VALUE_COLUMNS}) VALUES (2,${slots})"
+    assert c.exec(insert, values.view_of())? == [1u64]
+    assert only_row(c.query("SELECT ${slots}", values.view_of())?)? == values
+    assert only_row(c.query("SELECT ${slots}", nulls.view_of())?)? == nulls
+}
+
+// Each bound value is projected alongside a literal evaluated independently
+// by SQL Server. This also detects matching errors in encoding and decoding.
+priv struct LiteralBatch {
+    priv text: str = "SELECT ",
+    priv params: Vec<tds.Value> = [],
+}
+
+priv fn compare_literal(mut batch: LiteralBatch, move value: tds.Value, expression: str) {
+    if !batch.params.is_empty() { batch.text.push(", ") }
+    batch.params.push(move value)
+    batch.text.push("@P${batch.params.len()}, $expression")
+}
+
+priv fn check_literal_batch(mut c: mssql.Conn, batch: LiteralBatch)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.test.Asserts }
+    fails { mssql.Error }
+{
+    let result = c.query(batch.text, batch.params.view_of())?
+    assert result.sets.len() == 1 && result.sets[0].rows.len() == 1
+    let set = result.sets[0]
+    assert set.columns.len() == batch.params.len() * 2
+    assert set.rows[0].len() == set.columns.len()
+    for i in 0..batch.params.len() {
+        let bound = 2 * i
+        let literal = bound + 1
+        assert set.columns[bound].sql_type == set.columns[literal].sql_type
+        assert set.rows[0][bound] == batch.params[i]
+        assert set.rows[0][literal] == batch.params[i]
+    }
+}
+
+priv fn decimal_maximum(precision: u64, scale: u64) -> str {
+    let digits = if precision == scale { "0" } else { std.text.repeat("9", precision - scale) }
+    if scale != 0 {
+        digits.push(".")
+        digits.push(std.text.repeat("9", scale))
+    }
+    move digits
+}
+
+// One RPC per precision. Build the binary coefficient with arbitrary-precision
+// arithmetic and derive the independent SQL operand from strings of nines.
+priv fn decimal_batch(p: u64) -> LiteralBatch {
+    let batch = LiteralBatch {}
+    let ten = std.bigint.BigInt.from_u64(10)
+    let maximum = ten.pow(p.to_u32()).sub(std.bigint.BigInt.one())
+    let hi = maximum.shr(64).to_u64_wrapping()
+    let lo = maximum.to_u64_wrapping()
+    let precision = p.to_u8()
+    // Keep magnitude one at both scale extremes. These probes also admit a
+    // short payload under a wider decimal declaration.
+    let zeros = std.text.repeat("0", p - 1)
+    compare_literal(mut batch, .Decimal(.{ precision, scale: 0, lo: 1 }), "CAST('1' AS decimal($p,0))")
+    compare_literal(mut batch, .Decimal(.{ precision, scale: precision, lo: 1, negative: true }),
+        "CAST('-0.${zeros}1' AS decimal($p,$p))")
+    for s in 0u64..=p {
+        let scale = s.to_u8()
+        let number = tds.Decimal { precision, scale, hi, lo }
+        let digits = decimal_maximum(p, s)
+        let kind = "decimal($p,$s)"
+        compare_literal(mut batch, .Decimal(number), "CAST('$digits' AS $kind)")
+        compare_literal(mut batch, .Decimal(.{ negative: true, ..number }), "CAST('-$digits' AS $kind)")
+        compare_literal(mut batch, .Null(.Decimal { precision, scale }), "CAST(NULL AS $kind)")
+    }
+    move batch
+}
+
+priv fn check_decimal_pairs(mut c: mssql.Conn)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.test.Asserts }
+    fails { mssql.Error }
+{
+    let pairs = 0u64
+    for p in 1u64..=38 {
+        let batch = decimal_batch(p)
+        assert batch.params.len() == 2 + 3 * (p + 1)
+        check_literal_batch(mut c, batch)?
+        pairs += p + 1
+    }
+    assert pairs == 779
+}
+
+priv fn scaled_clocks(mut batch: LiteralBatch) {
+    let unit = 10_000_000u64
+    for s in 0u64..8 {
+        let scale = s.to_u8()
+        let ticks = 864_000_000_000u64 - unit
+        let fraction = std.text.repeat("9", s)
+        let suffix = if s == 0 { "" } else { ".$fraction" }
+        compare_literal(mut batch, .Time { ticks, scale }, "CAST('23:59:59$suffix' AS time($s))")
+        compare_literal(mut batch, .DateTime2 { days: 0, ticks, scale },
+            "CAST('0001-01-01T23:59:59$suffix' AS datetime2($s))")
+        compare_literal(mut batch, .DateTimeOffset { days: 1, ticks, scale, offset_minutes: -840 },
+            "CAST('0001-01-02T09:59:59${suffix}-14:00' AS datetimeoffset($s))")
+        unit /= 10
+    }
+}
+
+priv fn calendar_edges(mut batch: LiteralBatch) {
+    compare_literal(mut batch, .Date(0), "CAST('0001-01-01' AS date)")
+    compare_literal(mut batch, .Date(3_652_058), "CAST('9999-12-31' AS date)")
+    compare_literal(mut batch, .SmallDateTime { days: 0, minutes: 0 },
+        "CAST('1900-01-01T00:00:00' AS smalldatetime)")
+    compare_literal(mut batch, .SmallDateTime { days: 65_535, minutes: 1439 },
+        "CAST('2079-06-06T23:59:00' AS smalldatetime)")
+    compare_literal(mut batch, .DateTime { days: -53_690, ticks: 0 },
+        "CAST('1753-01-01T00:00:00' AS datetime)")
+    compare_literal(mut batch, .DateTime { days: 2_958_463, ticks: 25_919_999 },
+        "CAST('9999-12-31T23:59:59.997' AS datetime)")
+    // Both the UTC instant and its local representation have calendar limits.
+    compare_literal(mut batch, .DateTimeOffset { days: 0, ticks: 0, scale: 7, offset_minutes: 840 },
+        "CAST('0001-01-01T14:00:00+14:00' AS datetimeoffset(7))")
+    compare_literal(mut batch, .DateTimeOffset { days: 0, ticks: 504_000_000_000, scale: 7, offset_minutes: -840 },
+        "CAST('0001-01-01T00:00:00-14:00' AS datetimeoffset(7))")
+    compare_literal(mut batch, .DateTimeOffset { days: 3_652_058, ticks: 359_999_999_999, scale: 7, offset_minutes: 840 },
+        "CAST('9999-12-31T23:59:59.9999999+14:00' AS datetimeoffset(7))")
+    compare_literal(mut batch, .DateTimeOffset { days: 3_652_058, ticks: 863_999_999_999, scale: 7, offset_minutes: -840 },
+        "CAST('9999-12-31T09:59:59.9999999-14:00' AS datetimeoffset(7))")
+}
+
+priv fn currency_edges(mut batch: LiteralBatch) {
+    compare_literal(mut batch, .SmallMoney(std.i32.MIN), "CAST('-214748.3648' AS smallmoney)")
+    compare_literal(mut batch, .SmallMoney(std.i32.MAX), "CAST('214748.3647' AS smallmoney)")
+    compare_literal(mut batch, .Money(std.i64.MIN), "CAST('-922337203685477.5808' AS money)")
+    compare_literal(mut batch, .Money(std.i64.MAX), "CAST('922337203685477.5807' AS money)")
+}
+
+priv fn unicode_edges(mut batch: LiteralBatch) {
+    // Decomposed accent, NUL and a surrogate pair occupy five UTF-16 units.
+    for prefix in [3995u64, 3996u64] {
+        let text = std.text.repeat("Ω", prefix)
+        text.push("é\0😀")
+        compare_literal(mut batch, .Text(move text),
+            "REPLICATE(CONVERT(nvarchar(max),0xA903),$prefix) + CONVERT(nvarchar(max),0x6500010300003DD800DE)")
+    }
+}
+
+priv fn check_scalar_edges(mut c: mssql.Conn)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.test.Asserts }
+    fails { mssql.Error }
+{
+    let batch = LiteralBatch {}
+    scaled_clocks(mut batch)
+    calendar_edges(mut batch)
+    currency_edges(mut batch)
+    unicode_edges(mut batch)
+    assert batch.params.len() == 40
+    check_literal_batch(mut c, batch)?
+}
+
+@tag("live")
+@timeout(ms: 120000)
+test "L04 independent SQL fixtures and bidirectional scalar conversions" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let session = spid(mut c)?
+        check_types_and_nulls(mut c)?
+        check_decimal_pairs(mut c)?
+        check_scalar_edges(mut c)?
+        let fixed = only_row(c.simple_query(
+            "SELECT CAST('a' AS char(2)), CAST(N'Ș' AS nchar(2)), CAST(0x01 AS binary(2)), CONVERT(varchar(8),'abc')",
+        )?)?
+        assert fixed == [tds.Value.Text("a "), .Text("Ș "), .Binary([1, 0]), .Text("abc")]
+        assert_clean(mut c, session)?
+    }
+}

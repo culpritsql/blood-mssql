@@ -1,0 +1,57 @@
+namespace mssql.sql
+
+@derive(Copy, Eq, Show)
+priv enum RollbackRequested { ByCaller }
+
+priv fn insert_then_abort(
+    mut c: mssql.Conn,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { mssql.Error, RollbackRequested } {
+    c.tx<u64>(|tx: mssql.Tx| -> u64 {
+        let _ = tx.exec("INSERT dbo.effects VALUES (@P1)", [.Int(81)])?
+        fail RollbackRequested.ByCaller
+    })?
+}
+
+@tag("live")
+@timeout(ms: 90000)
+test "L08 independent observer verifies commit, rollback and transaction cleanup" {
+    provide { LiveHost } {
+        let c = open_live()?
+        defer c.close()
+        let other = open_live()?
+        defer other.close()
+        let id = spid(mut c)?
+        assert id != spid(mut other)?
+        c.begin()?
+        assert c.tx_status() == .Active
+        assert (try { c.begin()?; false } catch { e => e.kind is .Transaction(_) && e.outcome == .NotSent })
+        assert c.exec("INSERT dbo.effects VALUES (@P1)", [.Int(80)])? == [1u64]
+        c.commit()?
+        assert_clean(mut c, id)?
+        assert scalar_int(mut other, "SELECT COUNT(*) FROM dbo.effects WHERE id=80")? == 1
+        let caller_error = try {
+            let _ = insert_then_abort(mut c)?
+            false
+        } catch { RollbackRequested.ByCaller => true, error => fail error }
+        assert caller_error
+        assert_clean(mut c, id)?
+        c.begin()?
+        let _ = c.simple_query("INSERT dbo.effects VALUES (82)")?
+        expect_sql_error(mut c, "INSERT dbo.effects VALUES (1)", 2627)?
+        assert c.tx_status() == .RollbackOnly
+        assert (try { c.commit()?; false } catch { e => e.kind is .Transaction(_) })
+        c.rollback()?
+        assert_clean(mut c, id)?
+        assert scalar_int(mut other, "SELECT COUNT(*) FROM dbo.effects WHERE id IN (81,82)")? == 0
+
+        let _ = c.simple_query("SET XACT_ABORT ON")?
+        c.begin()?
+        let duplicate = expected_failure(try c.simple_query("INSERT dbo.effects VALUES (1)"))?
+        assert duplicate.kind == .Server && map_error(duplicate) == .UniqueViolation
+        if !c.is_closed() {
+            assert c.tx_status() == .RollbackOnly
+            c.rollback()?
+            assert_clean(mut c, id)?
+        }
+    }
+}

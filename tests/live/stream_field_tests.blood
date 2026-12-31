@@ -1,0 +1,51 @@
+namespace mssql.sql
+
+priv const LARGE_FIELD_SQL: str = "SELECT CONVERT(varbinary(max),REPLICATE(CONVERT(varchar(max),'q'), @P1)),173"
+
+@tag("live")
+@timeout(ms: 180000)
+test "L47 a streamed binary field just below the row limit preserves every byte and the next value" {
+    provide { LiveHost } {
+        let c = open_large_response()?
+        defer c.close()
+        let id = spid(mut c)?
+        // Allow for SQL Server's variable PLP chunk count and row headers.
+        let size = tds.MAX_MESSAGE_BYTES - 65536
+        let rows = 0u64
+        let result = c.stream(.Rpc { text: LARGE_FIELD_SQL, params: [.Int(size.to_i32())] },
+            |move event: tds.ReplyEvent| -> mssql.StreamAction {
+                if event is .Row(fields) {
+                    rows += 1
+                    assert fields.len() == 2 && fields[1] == .Int(173)
+                    let assert .Binary(data) = fields[0]
+                    assert data.len() == size
+                    for byte in data { if byte != 0x71 { assert false } }
+                }
+                .Continue
+            },
+        )?
+        assert rows == 1 && result.sets.is_empty() && result.return_status == .Some(0)
+        assert_clean(mut c, id)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 180000)
+test "L48 a field that exhausts the entire token allowance publishes no row and leaves no reusable wire" {
+    provide { LiveHost } {
+        let c = open_large_response()?
+        defer c.close()
+        let rows = 0u64
+        // Even a single chunk needs a length, terminator and token header.
+        let size = tds.MAX_MESSAGE_BYTES.to_i32()
+        let outcome = try c.stream(.Rpc { text: LARGE_FIELD_SQL, params: [.Int(size)] },
+            |move event: tds.ReplyEvent| -> mssql.StreamAction {
+                if event is .Row(_) { rows += 1 }
+                .Continue
+            },
+        )
+        let assert .Err(error) = outcome
+        assert error.stage == .Receive && error.kind is .Wire(.Limit(_))
+        assert error.outcome == .Unknown && rows == 0 && c.is_closed()
+    }
+}

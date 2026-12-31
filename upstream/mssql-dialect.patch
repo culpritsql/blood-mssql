@@ -1,0 +1,1109 @@
+diff --git a/pkg/sql/README.md b/pkg/sql/README.md
+index fd283c93..b9ed33bc 100644
+--- a/pkg/sql/README.md
++++ b/pkg/sql/README.md
+@@ -194,7 +194,10 @@ Layers you can stack on any database:
+ - `sql.pg` uses Blood's cryptography and TLS, which are early pre-alpha and unaudited. Don't use them in production. See [sql.pg](pg/README.md).
+ - `sql.sqlite.Open` can lose the last few commits if the machine loses power. To flush every commit, run `sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")` after opening. It is slower.
+ - `sql.sqlite` groups and joins with a fixed hash key, so crafted data can make queries slow. Take care with values from untrusted users.
+-- Adapters exist for SQLite and PostgreSQL only. `Mysql` and `Duckdb` are dialects that queries can render for, with no adapter. `sql.migrate` can't apply migrations on MySQL.
++- This package ships adapters for SQLite and PostgreSQL. Query rendering also supports MySQL, DuckDB and SQL Server (`Dialect.Mssql`). Migrations reject MySQL and SQL Server.
++- SQL Server uses bracketed identifiers and `?` slots for the adapter to bind by ordinal. Allow at most 2,098 slots per statement and 1,000 rows per `INSERT ... VALUES`. A multi-chunk insert uses one deferred transaction.
++- SQL Server supports native null placement only. Use `sql.order(col, .Asc, .First)` or `sql.desc(col)`. Other combinations, including `sql.asc`, fail with `Error.Usage`. Supply T-SQL `OUTPUT` explicitly when returning changed rows through a `Query`. Generated `RETURNING` and batch returning slots are unavailable.
++- Derived SQL Server DDL checks `OBJECT_ID` before creating a table. Text and binary key columns use `NVARCHAR(450)` and `VARBINARY(900)` to fit a 900-byte key. Supply SQL Server syntax for custom types and default expressions.
+ - `sql.frag` and `sql.unsafe_raw` paste text into SQL. Never pass user input to them.
+ - Migrations only go forward, and only one migrator may run at a time. Versions must be positive and ascending. A new version lower than one already applied fails with `Usage`, and so does a script with its own `BEGIN`, `COMMIT` or other transaction statement.
+ - Run a nested `sql.tx`, `sql.tx_write` or `sql.tx_retry` inside `provide { sql.InTx(tx.id()) }`, from a separate `needs { sql.Db }` function, not directly in that block. Without `InTx` it starts a second transaction. SQLite then fails with `Busy`, and PostgreSQL runs it on another connection.
+diff --git a/pkg/sql/bulk.blood b/pkg/sql/bulk.blood
+index a18e31f8..5c10ce96 100644
+--- a/pkg/sql/bulk.blood
++++ b/pkg/sql/bulk.blood
+@@ -33,7 +33,7 @@ priv fn bulk_in_max_binds(dialect: Dialect, ncols: u64) -> u64 {
+             }
+             if budget < SQLITE_IN_MAX_IDS { budget } else { SQLITE_IN_MAX_IDS }
+         },
+-        Dialect.Postgres | Dialect.Mysql | Dialect.Duckdb => bind_cap,
++        Dialect.Postgres | Dialect.Mysql | Dialect.Duckdb | Dialect.Mssql => bind_cap,
+     }
+     if cap < bind_cap { cap } else { bind_cap }
+ }
+@@ -196,7 +196,10 @@ priv struct InsertPlan {
+     priv total: i64,
+ }
+ 
+-/// Opens a `TxMode.Immediate` transaction when `row_count > rows_per_chunk` (no fallible call runs
++// SQL Server's INSERT ... VALUES row limit applies independently of the parameter budget.
++priv const MSSQL_MAX_INSERT_ROWS: u64 = 1_000u64
++
++/// Opens a transaction when `row_count > rows_per_chunk` (no further fallible call runs
+ /// before return); the caller must immediately attach a `defer` rollback guard for the `TxScope`.
+ priv fn begin_insert_plan(
+     table: str,
+@@ -214,10 +217,15 @@ priv fn begin_insert_plan(
+     let cap = dialect.caps().max_bind_params
+     let limit = if max_binds is .Some(mb) { std.num.min(cap, mb) } else { cap }
+     if ncols > limit { fail .Usage }
+-    let rows_per_chunk = limit / ncols
++    let rows_per_chunk = if dialect is .Mssql {
++        std.num.min(limit / ncols, MSSQL_MAX_INSERT_ROWS)
++    } else {
++        limit / ncols
++    }
+     let first_count = std.num.min(row_count, rows_per_chunk)
+     let prefix = bulk_format_insert_prefix(dialect, table, cols)
+-    let scope: TxScope = if row_count > rows_per_chunk { .In(Db.begin(.Immediate)?) } else { .Auto }
++    let mode: TxMode = if dialect is .Mssql { .Deferred } else { .Immediate }
++    let scope: TxScope = if row_count > rows_per_chunk { .In(Db.begin(mode)?) } else { .Auto }
+     let params = Vec.with_capacity<Val>(first_count * ncols)
+     let plan = InsertPlan { dialect, ncols, prefix, stmt: "", stmt_count: 0, params, total: 0 }
+     .Some((move plan, rows_per_chunk, scope))
+@@ -303,7 +311,7 @@ pub fn each<T: Row + std.Storable>(
+ /// identifiers for `Db.dialect()`. When `ids` is empty, returns an empty `Map` with 0 `Db` calls.
+ /// Deduplicates `ids` in first-seen order before encoding using Blood `Eq`/`Hash` equality (not
+ /// collation-aware SQL equality). Splits the `IN (...)` list to `dialect.caps().max_bind_params`
+-/// (32,767 on PostgreSQL; 65,535 on MySQL and DuckDB), and on SQLite additionally caps each query to stay
++/// (2,098 on SQL Server, 32,767 on PostgreSQL, 65,535 on MySQL and DuckDB). SQLite additionally caps each query to stay
+ /// within 32,000 lexer tokens (accounting for `T.columns().len()`, minimum 1) and at most 14,000
+ /// IDs (below `bsqlite`'s 32,768 `MAX_SQL_TOKENS`). Inlines the loop directly rather than
+ /// forwarding `key_of` to `load_many_chunked`, matching `sql.tx`; call from a `needs { sql.Db }`
+@@ -333,9 +341,8 @@ pub fn load_many<T: Row, K: ToVal + std.Eq + std.Hash + std.Clone>(
+ }
+ 
+ /// Like `load_many`, capping each `IN (...)` query to at most `max_binds` parameters (clamped to
+-/// the safe per-statement `IN (...)` limit: on SQLite, within the 32,000-token budget accounting
+-/// for `T.columns().len()` and at most 14,000 IDs; on PostgreSQL, MySQL, and DuckDB,
+-/// `dialect.caps().max_bind_params` — 32,767 on PostgreSQL, 65,535 on MySQL and DuckDB).
++/// `dialect.caps().max_bind_params`). On SQLite this also respects the 32,000-token budget accounting
++/// for `T.columns().len()` and at most 14,000 IDs.
+ /// Fails with `Error.Usage` if `max_binds == 0`, even when `ids` is empty.
+ ///
+ /// Deduplicates `ids` and groups results into unkeyed `Set`/`Map` (for trusted keys only). Call
+@@ -444,9 +451,9 @@ pub fn load_many_chunked_with_key<T: Row, K: ToVal + std.Eq + std.SipHash + std.
+ /// is empty. Reuses one row `Vec<Val>` across rows, plus the chunk `params` buffer and full-chunk
+ /// `INSERT` SQL across chunks; fails with `Error.Usage` if `encode` pushes
+ /// a number of values different from `cols.len()` or if `cols.len()` exceeds
+-/// `dialect.caps().max_bind_params` (32,766 on SQLite; 32,767 on PostgreSQL; 65,535 on MySQL and DuckDB).
+-/// A single-chunk insert executes one `Db.run`;
+-/// a multi-chunk insert runs inside a single `TxMode.Immediate` transaction (or nested savepoint
++/// `dialect.caps().max_bind_params`. SQL Server allows at most 2,098 binds and 1,000 rows per statement.
++/// A single-chunk insert executes one `Db.run`. A multi-chunk insert runs inside a single
++/// transaction (`TxMode.Deferred` on SQL Server, `TxMode.Immediate` elsewhere, or nested savepoint
+ /// under `sql.InTx`) and rolls back on any chunk, encode, or commit error while preserving the
+ /// primary error. Inlines the loop directly rather than forwarding `encode` to
+ /// `insert_many_chunked`, matching `sql.tx`; call from a `needs { sql.Db }` helper when nested
+@@ -486,7 +493,7 @@ pub fn insert_many<R>(
+ }
+ 
+ /// Like `insert_many`, capping each `INSERT` statement to at most `max_binds` parameters (clamped
+-/// to `dialect.caps().max_bind_params`: 32,766 on SQLite; 32,767 on PostgreSQL; 65,535 on MySQL and DuckDB).
++/// to `dialect.caps().max_bind_params`). SQL Server's 1,000-row cap still applies.
+ /// Fails with `Error.Usage` if `max_binds == 0` or `cols.len() > max_binds`, even when `rows`
+ /// is empty.
+ @inline
+diff --git a/pkg/sql/clause.blood b/pkg/sql/clause.blood
+index b5ea9abc..87ce4f80 100644
+--- a/pkg/sql/clause.blood
++++ b/pkg/sql/clause.blood
+@@ -312,22 +312,30 @@ pub enum Nulls {
+     Last,
+ }
+ 
++priv fn push_order_suffix(dialect: Dialect, mut buf: str, dir: Dir, nulls: Nulls) fails { Error } {
++    if dialect is .Mssql {
++        // Duplicating an arbitrary column expression in a CASE could change its semantics.
++        let native_first = dialect.caps().nulls_first_on_asc == (dir is .Asc)
++        if native_first != (nulls is .First) { fail .Usage }
++    }
++    std.text.push(mut buf, if dir is .Asc { " ASC" } else { " DESC" })
++    if !(dialect is .Mssql) {
++        std.text.push(mut buf, if nulls is .First { " NULLS FIRST" } else { " NULLS LAST" })
++    }
++}
++
+ /// Build an ordering item such as `col ASC NULLS FIRST` or `col DESC NULLS LAST`.
+-/// Note: explicit `NULLS FIRST`/`NULLS LAST` targets SQLite 3.30+, PostgreSQL, and DuckDB and is
+-/// not supported by MySQL.
++/// SQL Server accepts its native ordering (`ASC` with nulls first or `DESC` with nulls last).
++/// Other NULL positions fail with `Error.Usage` at build time on SQL Server.
++/// The explicit `NULLS FIRST`/`NULLS LAST` emitted for other dialects is unsupported by MySQL.
+ @inline
+ pub fn order<C: Column>(col: C, dir: Dir, nulls: Nulls) -> Query {
+-    let suffix: str = match dir {
+-        Dir.Asc => match nulls {
+-            Nulls.First => " ASC NULLS FIRST",
+-            Nulls.Last => " ASC NULLS LAST",
+-        },
+-        Dir.Desc => match nulls {
+-            Nulls.First => " DESC NULLS FIRST",
+-            Nulls.Last => " DESC NULLS LAST",
+-        },
++    let b = begin(2u64, 0u64)
++    b.col(col)
++    if b.err is .None {
++        b.holes.push(QueryHole.Order { cut: b.sql.len(), dir, nulls })
+     }
+-    suffix_op(col, suffix)
++    b.finish()
+ }
+ 
+ /// Build an ascending ordering item defaulting to explicit `NULLS LAST` for cross-dialect
+diff --git a/pkg/sql/db.blood b/pkg/sql/db.blood
+index 0ddfe1d4..df17fb55 100644
+--- a/pkg/sql/db.blood
++++ b/pkg/sql/db.blood
+@@ -151,8 +151,10 @@ pub service Db {
+ 
+     /// Execute a savepoint lifecycle statement (`SAVEPOINT sp_<seq>`, `RELEASE SAVEPOINT sp_<seq>`,
+     /// `ROLLBACK TO SAVEPOINT sp_<seq>`), rejecting `seq == 0` with `Error.Usage`. Backends may
+-    /// override this to customize savepoint handling (for example, `sql.pg` preserving
+-    /// `last_server_error` on failed rollbacks while `TxStatus.Failed`). Direct calls are enforced
++    /// override this to customize savepoint handling. SQL Server providers must override
++    /// this operation and reject unsupported savepoints with `Error.Usage`.
++    /// For example, `sql.pg` preserves
++    /// `last_server_error` on failed rollbacks while `TxStatus.Failed`. Direct calls are enforced
+     /// normally by `ReadOnly` (rejected with `Error.Usage`), `QueryBudget` (charged 1 query),
+     /// `SlowLog` (timed and logged when slow), and `InTx` (checks poisoned and scope status first,
+     /// rejects `seq == 0` or live managed savepoint sequence numbers with `Error.Usage`, and
+diff --git a/pkg/sql/derive/table.blood b/pkg/sql/derive/table.blood
+index 9c6f03c3..1c3b6cdd 100644
+--- a/pkg/sql/derive/table.blood
++++ b/pkg/sql/derive/table.blood
+@@ -170,7 +170,20 @@ priv fn col_kind_canonical_sql(k: ColSqlKind) -> str {
+     }
+ }
+ 
+-priv fn col_kind_dialect_sql(dialect: Dialect, k: ColSqlKind) -> str {
++// A single-column primary or unique key must fit the 900-byte clustered key budget.
++priv fn mssql_column_type(k: ColSqlKind, keyed: bool) -> str {
++    match k {
++        .Int32 => "INT",
++        .Int64 => "BIGINT",
++        .Float32 => "REAL",
++        .Float64 => "FLOAT(53)",
++        .Bool => "BIT",
++        .Text | .Custom => if keyed { "NVARCHAR(450)" } else { "NVARCHAR(MAX)" },
++        .Blob => if keyed { "VARBINARY(900)" } else { "VARBINARY(MAX)" },
++    }
++}
++
++priv fn col_kind_dialect_sql(dialect: Dialect, k: ColSqlKind, keyed: bool) -> str {
+     match dialect {
+         Dialect.Sqlite => match k {
+             ColSqlKind.Int32 | ColSqlKind.Int64 | ColSqlKind.Bool => "INTEGER",
+@@ -183,12 +196,36 @@ priv fn col_kind_dialect_sql(dialect: Dialect, k: ColSqlKind) -> str {
+             _ => col_kind_canonical_sql(k),
+         },
+         Dialect.Mysql | Dialect.Duckdb => col_kind_canonical_sql(k),
++        Dialect.Mssql => mssql_column_type(k, keyed),
++    }
++}
++
++priv fn push_mssql_constraints(mut buf: str, c: PlannedCol) {
++    std.text.push(mut buf, if c.nullable && !c.primary_key { " NULL" } else { " NOT NULL" })
++    if c.default_expr is .Some(expr) {
++        std.text.push(mut buf, " DEFAULT ")
++        if c.kind is .Bool && std.text.eq_ignore_ascii_case(expr, "false") {
++            std.text.push_byte(mut buf, '0')
++        } else if c.kind is .Bool && std.text.eq_ignore_ascii_case(expr, "true") {
++            std.text.push_byte(mut buf, '1')
++        } else {
++            std.text.push(mut buf, expr)
++        }
+     }
++    if c.primary_key { std.text.push(mut buf, " PRIMARY KEY") }
++    else if c.unique { std.text.push(mut buf, " UNIQUE") }
+ }
+ 
+ priv fn build_create_table_sql(dialect: Dialect, table: str, cols: Vec<PlannedCol>) -> str {
+     let buf: str = std.text.with_capacity(64u64 + cols.len() * 32u64)
+-    std.text.push(mut buf, "CREATE TABLE IF NOT EXISTS ")
++    if dialect is .Mssql {
++        // The derived table name passed validate_ident, excluding quotes and brackets.
++        std.text.push(mut buf, "IF OBJECT_ID(N'")
++        push_ident_raw(dialect, mut buf, table)
++        std.text.push(mut buf, "', N'U') IS NULL CREATE TABLE ")
++    } else {
++        std.text.push(mut buf, "CREATE TABLE IF NOT EXISTS ")
++    }
+     push_ident_raw(dialect, mut buf, table)
+     std.text.push(mut buf, " (")
+     for i in 0u64..cols.len() {
+@@ -199,9 +236,13 @@ priv fn build_create_table_sql(dialect: Dialect, table: str, cols: Vec<PlannedCo
+         let ty_sql: str = if c.custom_type.len() > 0u64 {
+             c.custom_type
+         } else {
+-            col_kind_dialect_sql(dialect, c.kind)
++            col_kind_dialect_sql(dialect, c.kind, c.primary_key || c.unique)
+         }
+         std.text.push(mut buf, ty_sql)
++        if dialect is .Mssql {
++            push_mssql_constraints(mut buf, c)
++            continue
++        }
+         if c.primary_key { std.text.push(mut buf, " PRIMARY KEY") }
+         if !c.nullable { std.text.push(mut buf, " NOT NULL") }
+         if c.unique { std.text.push(mut buf, " UNIQUE") }
+@@ -634,15 +675,18 @@ priv fn emit_table_bodies(
+     let ddl_pg = std.meta.str_lit(mut b, build_create_table_sql(Dialect.Postgres, table_name, plan.planned))
+     let ddl_my = std.meta.str_lit(mut b, build_create_table_sql(Dialect.Mysql, table_name, plan.planned))
+     let ddl_dk = std.meta.str_lit(mut b, build_create_table_sql(Dialect.Duckdb, table_name, plan.planned))
++    let ddl_ms = std.meta.str_lit(mut b, build_create_table_sql(Dialect.Mssql, table_name, plan.planned))
+     let pat_sq = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: u.dialect, variant: "Sqlite", fields: Vec.new<std.meta.PatField>() })
+     let pat_pg = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: u.dialect, variant: "Postgres", fields: Vec.new<std.meta.PatField>() })
+     let pat_my = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: u.dialect, variant: "Mysql", fields: Vec.new<std.meta.PatField>() })
+     let pat_dk = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: u.dialect, variant: "Duckdb", fields: Vec.new<std.meta.PatField>() })
++    let pat_ms = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: u.dialect, variant: "Mssql", fields: Vec.new<std.meta.PatField>() })
+     let arm_sq = std.meta.arm(mut b, pat_sq, ddl_sq)
+     let arm_pg = std.meta.arm(mut b, pat_pg, ddl_pg)
+     let arm_my = std.meta.arm(mut b, pat_my, ddl_my)
+     let arm_dk = std.meta.arm(mut b, pat_dk, ddl_dk)
+-    let arms: Vec<std.meta.MatchArm> = [arm_sq, arm_pg, arm_my, arm_dk]
++    let arm_ms = std.meta.arm(mut b, pat_ms, ddl_ms)
++    let arms: Vec<std.meta.MatchArm> = [arm_sq, arm_pg, arm_my, arm_dk, arm_ms]
+     let create_sql_body: std.meta.Expr = quote { match $p0 { ..$arms } }
+ 
+     let target_ty = types.target_ty
+diff --git a/pkg/sql/derive_table_tests.blood b/pkg/sql/derive_table_tests.blood
+index 9424ed71..d396a422 100644
+--- a/pkg/sql/derive_table_tests.blood
++++ b/pkg/sql/derive_table_tests.blood
+@@ -406,6 +406,9 @@ test "derive(sql.Table) supports struct-header name and typed column_defs" {
+ 
+ test "derive(sql.Table) emits CREATE TABLE IF NOT EXISTS across all 4 dialects" {
+     assert User.create_table_sql(.Sqlite) == gen_create_sql<User>(.Sqlite)
++    assert User.create_table_sql(.Mssql) == gen_create_sql<User>(.Mssql)
++    assert User.create_table_sql(.Mssql) == "IF OBJECT_ID(N'[users]', N'U') IS NULL CREATE TABLE [users] ([id] BIGINT NOT NULL PRIMARY KEY, [email] NVARCHAR(450) NOT NULL UNIQUE, [bio] NVARCHAR(MAX) NULL, [active] BIT NOT NULL DEFAULT 0, [avatar] VARBINARY(MAX) NOT NULL, [score] FLOAT(53) NOT NULL DEFAULT 0.0, [small] INT NOT NULL, [ratio] REAL NOT NULL, [med_u] BIGINT NOT NULL, [big_u] BIGINT NOT NULL)"
++    assert LedgerEntry.create_table_sql(.Mssql) == "IF OBJECT_ID(N'[ledger]', N'U') IS NULL CREATE TABLE [ledger] ([code] INTEGER NOT NULL, [entry_key] NVARCHAR(450) NOT NULL PRIMARY KEY, [amount] NUMERIC(10, 2) NOT NULL DEFAULT 0.00, [note] NVARCHAR(MAX) NULL, [status] NVARCHAR(MAX) NOT NULL DEFAULT 'active')"
+     assert User.create_table_sql(.Sqlite) == "CREATE TABLE IF NOT EXISTS \"users\" (\"id\" INTEGER PRIMARY KEY NOT NULL, \"email\" TEXT NOT NULL UNIQUE, \"bio\" TEXT, \"active\" INTEGER NOT NULL DEFAULT false, \"avatar\" BLOB NOT NULL, \"score\" REAL NOT NULL DEFAULT 0.0, \"small\" INTEGER NOT NULL, \"ratio\" REAL NOT NULL, \"med_u\" INTEGER NOT NULL, \"big_u\" INTEGER NOT NULL)"
+     assert User.create_table_sql(.Postgres) == "CREATE TABLE IF NOT EXISTS \"users\" (\"id\" BIGINT PRIMARY KEY NOT NULL, \"email\" TEXT NOT NULL UNIQUE, \"bio\" TEXT, \"active\" BOOLEAN NOT NULL DEFAULT false, \"avatar\" BYTEA NOT NULL, \"score\" DOUBLE PRECISION NOT NULL DEFAULT 0.0, \"small\" INTEGER NOT NULL, \"ratio\" REAL NOT NULL, \"med_u\" BIGINT NOT NULL, \"big_u\" BIGINT NOT NULL)"
+     assert User.create_table_sql(.Mysql) == "CREATE TABLE IF NOT EXISTS `users` (`id` BIGINT PRIMARY KEY NOT NULL, `email` TEXT NOT NULL UNIQUE, `bio` TEXT, `active` BOOLEAN NOT NULL DEFAULT false, `avatar` BLOB NOT NULL, `score` DOUBLE PRECISION NOT NULL DEFAULT 0.0, `small` INTEGER NOT NULL, `ratio` REAL NOT NULL, `med_u` BIGINT NOT NULL, `big_u` BIGINT NOT NULL)"
+diff --git a/pkg/sql/error.blood b/pkg/sql/error.blood
+index 5cab35ee..a8065be5 100644
+--- a/pkg/sql/error.blood
++++ b/pkg/sql/error.blood
+@@ -8,6 +8,7 @@ pub enum Dialect {
+     Postgres,
+     Mysql,
+     Duckdb,
++    Mssql,
+ }
+ 
+ /// Static capability flags and syntax defaults for a SQL dialect.
+@@ -15,6 +16,7 @@ pub enum Dialect {
+ pub struct DialectCaps {
+     pub dialect: Dialect,
+     pub dollar_params: bool,
++    /// Opening identifier delimiter. SQL Server closes `[` with `]`.
+     pub quote_byte: u8,
+     pub max_bind_params: u64,
+     pub has_returning: bool,
+@@ -72,6 +74,18 @@ pub fn Dialect.caps(d: Dialect) -> DialectCaps {
+             nulls_first_on_asc: false,
+             has_set_default: true,
+         },
++        Dialect.Mssql => DialectCaps {
++            dialect: Dialect.Mssql,
++            dollar_params: false,
++            quote_byte: '[',
++            // sp_executesql consumes two of SQL Server's 2,100 slots for @stmt and @params.
++            max_bind_params: 2_098u64,
++            has_returning: false,
++            has_any_array: false,
++            has_on_conflict: false,
++            nulls_first_on_asc: true,
++            has_set_default: true,
++        },
+     }
+ }
+ 
+diff --git a/pkg/sql/lex.blood b/pkg/sql/lex.blood
+index f58f150b..1a9915fc 100644
+--- a/pkg/sql/lex.blood
++++ b/pkg/sql/lex.blood
+@@ -190,7 +190,7 @@ priv fn find_block_stop(bs: [u8], i: u64, end: u64, nested: bool) -> u64 {
+ }
+ 
+ /// Advance past a `/* ... */` block comment starting at `start`.
+-/// When `nested` is true (PostgreSQL/DuckDB), nested `/*` increase depth; when false
++/// When `nested` is true (PostgreSQL/DuckDB/SQL Server), nested `/*` increase depth. Otherwise
+ /// (SQLite/MySQL), the first `*/` closes the comment.
+ priv fn skip_sql_block_comment_mode(src: str, start: u64, nested: bool) -> u64 fails { Error } {
+     let bs: [u8] = src
+@@ -321,11 +321,14 @@ priv fn has_non_ascii_ws(bs: [u8], start: u64, end: u64) -> bool {
+ @derive(Copy)
+ priv enum QuoteEscape { None, Backslash, EString }
+ 
++@derive(Copy)
++priv enum BracketSyntax { None, FirstClose, DoubledClose }
++
+ @derive(Copy)
+ priv struct SpanSyntax {
+     priv quote_escape: QuoteEscape,
+     priv backtick: bool,
+-    priv bracket: bool,
++    priv bracket: BracketSyntax,
+     priv dash_needs_ws: bool,
+     priv hash_comment: bool,
+     priv stop_on_cr: bool,
+@@ -336,20 +339,25 @@ priv struct SpanSyntax {
+ priv fn span_syntax_for(dialect: Dialect) -> SpanSyntax {
+     match dialect {
+         .Postgres | .Duckdb => SpanSyntax {
+-            quote_escape: .EString, backtick: false, bracket: false,
++            quote_escape: .EString, backtick: false, bracket: .None,
+             dash_needs_ws: false, hash_comment: false, stop_on_cr: true,
+             nested_block: true, dollar_quote: true,
+         },
+         .Sqlite => SpanSyntax {
+-            quote_escape: .None, backtick: true, bracket: true,
++            quote_escape: .None, backtick: true, bracket: .FirstClose,
+             dash_needs_ws: false, hash_comment: false, stop_on_cr: false,
+             nested_block: false, dollar_quote: false,
+         },
+         .Mysql => SpanSyntax {
+-            quote_escape: .Backslash, backtick: true, bracket: false,
++            quote_escape: .Backslash, backtick: true, bracket: .None,
+             dash_needs_ws: true, hash_comment: true, stop_on_cr: false,
+             nested_block: false, dollar_quote: false,
+         },
++        .Mssql => SpanSyntax {
++            quote_escape: .None, backtick: false, bracket: .DoubledClose,
++            dash_needs_ws: false, hash_comment: false, stop_on_cr: true,
++            nested_block: true, dollar_quote: false,
++        },
+     }
+ }
+ 
+@@ -378,8 +386,12 @@ priv fn scan_sql_span_with(src: str, i: u64, syn: SpanSyntax) -> SqlSpan fails {
+         let end = skip_sql_quoted(src, i, b, quote_escape_for(syn.quote_escape, b, is_e))?
+         return .Quote { end: if is_e { skip_estring_continuations(src, end, syn)? } else { end } }
+     }
+-    if syn.bracket && b == 91u8 {
+-        return SqlSpan.Quote { end: skip_sql_bracket_ident(src, i)? }
++    if b == '[' {
++        match syn.bracket {
++            .None => {},
++            .FirstClose => return .Quote { end: skip_sql_bracket_ident(src, i)? },
++            .DoubledClose => return .Quote { end: skip_sql_quoted(src, i, ']', false)? },
++        }
+     }
+     if b == 45u8 && i + 1u64 < n && bs[i + 1u64] == 45u8 && (!syn.dash_needs_ws || i + 2u64 == n || is_mysql_dash_follow(bs[i + 2u64])) {
+         return SqlSpan.LineComment { end: skip_sql_line_comment_body(bs, i + 2u64, n, syn.stop_on_cr) }
+@@ -400,9 +412,9 @@ priv fn scan_sql_span_with(src: str, i: u64, syn: SpanSyntax) -> SqlSpan fails {
+ 
+ /// If a quoted literal (including PostgreSQL/DuckDB `E'...'` newline continuations), quoted
+ /// identifier, line comment (`--`, plus `#` on MySQL), `/* ... */`
+-/// block comment (nested on PostgreSQL/DuckDB), or PostgreSQL/DuckDB `$tag$...$tag$` literal
++/// block comment (nested on PostgreSQL/DuckDB/SQL Server), or PostgreSQL/DuckDB `$tag$...$tag$` literal
+ /// begins at byte offset `i` in `src` under `dialect`, return the offset immediately past it (`> i`)
+-/// — for line comments, the offset *of* the terminating LF (or LF/CR on PostgreSQL/DuckDB), or
++/// — for line comments, the offset *of* the terminating LF (or LF/CR on PostgreSQL/DuckDB/SQL Server), or
+ /// `src.len()` at EOF. Otherwise (including `i >= src.len()`) return `i`.
+ /// Assumes default server modes: MySQL `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES` off (with `--`
+ /// requiring trailing whitespace/control/EOF) and PostgreSQL/DuckDB `standard_conforming_strings = on`.
+@@ -544,7 +556,11 @@ priv fn guard_scan_advance(mut s: GuardScan, buf: str) {
+                     s.mode = .Quote {
+                         quote: b, esc, pending_bs: false, pending_q: false, at: i, depth: s.depth,
+                     }
+-                } else if s.syn.bracket && b == 91u8 {
++                } else if b == '[' && s.syn.bracket is .DoubledClose {
++                    s.mode = .Quote {
++                        quote: ']', esc: false, pending_bs: false, pending_q: false, at: i, depth: s.depth,
++                    }
++                } else if b == '[' && s.syn.bracket is .FirstClose {
+                     s.mode = GuardLexMode.Bracket { at: i, depth: s.depth }
+                 } else if b == 45u8 {
+                     s.mode = GuardLexMode.Dash { at: i }
+diff --git a/pkg/sql/migrate.blood b/pkg/sql/migrate.blood
+index dcb90e12..1062e77e 100644
+--- a/pkg/sql/migrate.blood
++++ b/pkg/sql/migrate.blood
+@@ -151,7 +151,7 @@ priv enum SplitMode {
+ priv fn initial_split_mode(dialect: Dialect) -> SplitMode {
+     match dialect {
+         .Sqlite | .Postgres => .StmtStart,
+-        .Mysql | .Duckdb => .Normal,
++        .Mysql | .Duckdb | .Mssql => .Normal,
+     }
+ }
+ 
+@@ -256,7 +256,7 @@ priv fn advance_split_word(mode: SplitMode, word: view str, dialect: Dialect) ->
+             } else {
+                 pg_create_target(word)
+             },
+-            .Mysql | .Duckdb => .Normal,
++            .Mysql | .Duckdb | .Mssql => .Normal,
+         },
+         .AfterCreateTemp => if std.text.eq_ignore_ascii_case(word, "TRIGGER") {
+             trigger_header_start()
+@@ -674,7 +674,7 @@ priv fn create_migrations_table(dialect: Dialect) needs { Db } fails { Error } {
+     let ddl: str = match dialect {
+         Dialect.Sqlite => "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL)",
+         Dialect.Postgres | Dialect.Duckdb => "CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL)",
+-        Dialect.Mysql => fail Error.Usage,
++        Dialect.Mysql | Dialect.Mssql => fail Error.Usage,
+     }
+     let _ = db_run_exec(TxScope.Auto, ddl, [], 0u64)?
+ }
+@@ -778,7 +778,7 @@ priv fn apply_one_migration(
+ ///
+ /// Preflight validates metadata across the entire input slice in memory before touching `Db`
+ /// (positive strictly ascending versions, non-blank ASCII-whitespace/UTF-8-BOM `name`, non-empty
+-/// `up`). It then queries `Db.dialect()` and rejects `Dialect.Mysql` with `Error.Usage` before
++/// `up`). It then queries `Db.dialect()` and rejects MySQL and SQL Server with `Error.Usage` before
+ /// running any dialect-specific lexical preflight or touching schema state. That preflight splits
+ /// statements and checks non-empty statements, terminated lexical spans rather than full backend
+ /// SQL grammar, dialect-specific comments/quotes/identifiers (assuming default server string modes:
+@@ -818,17 +818,12 @@ priv fn apply_one_migration(
+ /// `main` database), failing `Error.ForeignKeyViolation` and rolling back on any returned row.
+ /// Checksums always cover the unmodified `up` text.
+ ///
+-/// Rejects `Dialect.Mysql` with `Error.Usage` right after `Db.dialect()` and before lexical
+-/// preflight, creating `schema_migrations`, or running any DDL, query, or transaction (when
+-/// `migrations` is non-empty), because MySQL DDL causes an implicit commit and cannot guarantee
+-/// atomic rollback with the `schema_migrations` record.
++/// MySQL DDL implicitly commits. SQL Server requires T-SQL batch handling for migrations.
+ pub fn migrate(migrations: [Migration]) -> u64 needs { Db } fails { Error } {
+     if migrations.len() == 0u64 { return 0u64 }
+     validate_migration_meta(migrations)?
+     let dialect: Dialect = Db.dialect()
+-    // MySQL DDL triggers an implicit commit, so a failing later statement would leave earlier
+-    // schema changes applied without a schema_migrations row.
+-    if dialect is Dialect.Mysql { fail Error.Usage }
++    if dialect is Dialect.Mysql | Dialect.Mssql { fail Error.Usage }
+     let prepared: Vec<PreparedMigration> = prepare_migrations(migrations, dialect)?
+     create_migrations_table(dialect)?
+     let applied: AppliedState = load_applied_migrations()?
+diff --git a/pkg/sql/patch.blood b/pkg/sql/patch.blood
+index a4a9671d..07301078 100644
+--- a/pkg/sql/patch.blood
++++ b/pkg/sql/patch.blood
+@@ -229,7 +229,7 @@ priv fn patch_run_rows<T: Table + Row, P: Patch, I: ToVal>(
+         let (w_sql, w_params) = wheres_cap(up.wheres.view_of())
+         let base_cap: u64 = sat_add_u64(16u64 + table.len(), bulk_cols_bytes(cols.view_of()))
+         let cap: u64 = sat_add_u64(sat_add_u64(base_cap, w_sql), placeholder_bytes_range(dialect, 1u64, w_params))
+-        let q: QueryBuf = qb_with_capacity(dialect, cap, w_params)
++        let q: QueryBuf = qb_with_capacity(dialect, cap, w_params)?
+         qb_push_sql(mut q, "SELECT ")
+         for i in 0u64..cols.len() {
+             if i > 0u64 { qb_push_sql(mut q, ", ") }
+diff --git a/pkg/sql/query.blood b/pkg/sql/query.blood
+index 9f4ca73b..7e45291c 100644
+--- a/pkg/sql/query.blood
++++ b/pkg/sql/query.blood
+@@ -7,6 +7,7 @@ namespace sql;
+ priv enum QueryHole {
+     Val { cut: u64, val: Val },
+     Ident { cut: u64, name: str },
++    Order { cut: u64, dir: Dir, nulls: Nulls },
+     GuardStart { cut: u64 },
+     GuardEnd { cut: u64 },
+ }
+@@ -14,7 +15,7 @@ priv enum QueryHole {
+ @inline
+ priv fn hole_cut(h: QueryHole) -> u64 {
+     match h {
+-        QueryHole.Val { cut, .. } | QueryHole.Ident { cut, .. } => cut,
++        QueryHole.Val { cut, .. } | QueryHole.Ident { cut, .. } | QueryHole.Order { cut, .. } => cut,
+         QueryHole.GuardStart { cut } | QueryHole.GuardEnd { cut } => cut,
+     }
+ }
+@@ -24,20 +25,30 @@ priv fn clone_hole_at(h: QueryHole, cut: u64) -> QueryHole {
+     match h {
+         QueryHole.Val { val, .. } => QueryHole.Val { cut, val: clone_val_fast(val) },
+         QueryHole.Ident { name, .. } => QueryHole.Ident { cut, name: name.clone() },
++        QueryHole.Order { dir, nulls, .. } => QueryHole.Order { cut, dir, nulls },
+         QueryHole.GuardStart { .. } => QueryHole.GuardStart { cut },
+         QueryHole.GuardEnd { .. } => QueryHole.GuardEnd { cut },
+     }
+ }
+ 
++// Shared by top-level queries and UPDATE predicates. Value placeholders are sized separately.
++priv fn extra_hole_bytes(h: QueryHole) -> u64 {
++    match h {
++        .Ident { name, .. } => sat_add_u64(name.len(), 2u64),
++        .Order { .. } => " DESC NULLS FIRST".len(),
++        .GuardEnd => 1u64,
++        .Val | .GuardStart => 0u64,
++    }
++}
++
+ /// Dialect-neutral parameterized SQL query or composable fragment.
+ ///
+ /// Stores literal SQL bytes in a single buffer alongside `holes` sorted by non-decreasing byte
+-/// offset `cut`, marking where each bound parameter or deferred identifier sits. `holes` also
++/// offset `cut`, marking where each bound parameter, identifier or order suffix sits. `holes` also
+ /// carries private `GuardStart`/`GuardEnd` delimiter markers emitted by clause combinators.
+ /// Keeping all hole kinds in one sequence preserves their exact relative order even when adjacent
+ /// at the same byte offset. Because neither placeholder syntax nor identifier quotes are committed
+-/// during construction, the same `Query` can be rendered for any `Dialect` (`?` on SQLite/MySQL,
+-/// `$1`, `$2`, ... on PostgreSQL/DuckDB; backticks on MySQL, double quotes elsewhere) and spliced
++/// during construction, the same `Query` can be rendered for any `Dialect` (see `Query.build`) and spliced
+ /// inside an outer `QueryBuilder` without altering literal text (including `?` inside SQL string
+ /// literals).
+ ///
+@@ -198,8 +209,7 @@ priv fn builder_push_static_ident(mut b: QueryBuilder, name: view str) {
+ }
+ 
+ /// Validate `name` with `validate_ident` and append a dialect-deferred SQL identifier slot
+-/// (emitted with backticks on MySQL and double quotes on SQLite, PostgreSQL, and DuckDB by
+-/// `Query.build`). Does not increment `param_count`. Marks the builder as dynamic-shape so
++/// (see `Query.build`). Does not increment `param_count`. Marks the builder as dynamic-shape so
+ /// execution skips automatic prepared-statement caching unless `with_prepare(PrepareMode.Always)`
+ /// is set. Records `Error.Usage` (and ignores subsequent appends) if invalid.
+ pub fn QueryBuilder.push_ident(mut b: QueryBuilder, name: str) {
+@@ -384,7 +394,7 @@ priv fn ident_with_shape(name: str, static_shape: bool) -> Query from {} {
+ }
+ 
+ /// Build a validated SQL identifier fragment whose quote delimiter is chosen when `Query.build`
+-/// runs (backticks on `Dialect.Mysql`, double quotes on SQLite, PostgreSQL, and DuckDB).
++/// runs (brackets on SQL Server, backticks on MySQL and double quotes elsewhere).
+ /// Reuses `validate_ident` eagerly; invalid identifiers record `Error.Usage` on the returned
+ /// `Query`. Counts as non-empty (`is_empty() == false`) with `param_count() == 0`.
+ /// Treated as dynamic-shape so execution skips automatic prepared-statement caching unless
+@@ -483,6 +493,7 @@ priv fn peek_next_rendered_byte(q: Query, hole_idx: u64, cut: u64, dialect: Dial
+         match q.holes[cursor] {
+             .Val { .. } => return (true, if dialect.caps().dollar_params { '$' } else { '?' }),
+             .Ident { .. } => return (true, dialect.caps().quote_byte),
++            .Order { .. } => return (true, ' '),
+             QueryHole.GuardStart { .. } | QueryHole.GuardEnd { .. } => cursor += 1u64,
+         }
+     }
+@@ -545,9 +556,9 @@ priv fn guard_scan_leave(
+ }
+ 
+ /// Render `q` into a dialect-native `(sql, params)` pair without consuming `q`.
+-/// Emits `?` for `Dialect.Sqlite`/`Dialect.Mysql` and 1-based monotonic `$1`, `$2`, ... for
+-/// `Dialect.Postgres`/`Dialect.Duckdb`, and quotes deferred identifiers with backticks on
+-/// `Dialect.Mysql` and double quotes elsewhere, with checked 1-based `u64` placeholder numbering.
++/// Emits `?` for SQLite, MySQL and SQL Server and checked 1-based `$1`, `$2`, ... for PostgreSQL and DuckDB.
++/// Identifiers use brackets on SQL Server, backticks on MySQL and double quotes elsewhere.
++/// SQL Server returns `Error.Usage` for more than 2,098 values or non-native NULL placement.
+ /// Identifier slots do not increment placeholder indices or append to `params`.
+ /// Literal text (including `?` inside SQL string literals) is copied verbatim. Clause-joiner
+ /// delimiter guards (from `and_all`, `or_all`, `where_all`, `where_any`, `set_all`,
+@@ -564,18 +575,13 @@ pub fn Query.build(q: Query, dialect: Dialect) -> (str, Vec<Val>) fails { Error
+     let n: u64 = q.holes.len()
+     if q.param_count > n { fail Error.Usage }
+     if n == 0u64 { return (q.sql.clone(), Vec.new<Val>()) }
++    check_bind_count(dialect, q.param_count)?
+     let val_n: u64 = q.param_count
+     let sql_len: u64 = q.sql.len()
+     let extra: u64 = placeholder_bytes_range(dialect, 1u64, val_n)
+     if val_n < n {
+         for i in 0u64..n {
+-            match q.holes[i] {
+-                QueryHole.Ident { name, .. } => {
+-                    extra = sat_add_u64(extra, sat_add_u64(name.len(), 2u64))
+-                },
+-                QueryHole.GuardEnd { .. } => extra = sat_add_u64(extra, 1u64),
+-                _ => {},
+-            }
++            extra = sat_add_u64(extra, extra_hole_bytes(q.holes[i]))
+         }
+     }
+     let buf: str = str_reserve_heap(sat_add_u64(sql_len, extra))
+@@ -596,6 +602,7 @@ pub fn Query.build(q: Query, dialect: Dialect) -> (str, Vec<Val>) fails { Error
+                 args.push(clone_val_fast(val))
+             },
+             QueryHole.Ident { name, .. } => push_ident_raw(dialect, mut buf, name),
++            QueryHole.Order { dir, nulls, .. } => push_order_suffix(dialect, mut buf, dir, nulls)?,
+             QueryHole.GuardStart { .. } => guard_scan_enter(mut scan, buf)?,
+             QueryHole.GuardEnd { .. } => guard_scan_leave(mut scan, mut buf, q, i, cut, dialect, mut peek_cursor)?,
+         }
+@@ -630,6 +637,7 @@ priv fn qb_push_query(mut qb: QueryBuf, q: Query) fails { Error } {
+         match q.holes[i] {
+             QueryHole.Val { val, .. } => qb_push_val(mut qb, clone_val_fast(val))?,
+             QueryHole.Ident { name, .. } => push_ident_raw(qb.dialect, mut qb.buf, name),
++            QueryHole.Order { dir, nulls, .. } => push_order_suffix(qb.dialect, mut qb.buf, dir, nulls)?,
+             QueryHole.GuardStart { .. } => guard_scan_enter(mut scan, qb.buf)?,
+             QueryHole.GuardEnd { .. } => guard_scan_leave(mut scan, mut qb.buf, q, i, cut, qb.dialect, mut peek_cursor)?,
+         }
+diff --git a/pkg/sql/query_buf.blood b/pkg/sql/query_buf.blood
+index 26055594..dce23bab 100644
+--- a/pkg/sql/query_buf.blood
++++ b/pkg/sql/query_buf.blood
+@@ -56,7 +56,7 @@ priv fn placeholder_bytes_range(dialect: Dialect, start: u64, count: u64) -> u64
+ }
+ 
+ /// Accumulates a SQL string alongside its bound `Val` parameters in lockstep.
+-/// Emits `?` for `Dialect.Sqlite` and `Dialect.Mysql`, and strictly 1-based monotonic `$1`,
++/// Emits `?` for SQLite, MySQL and SQL Server, and strictly 1-based monotonic `$1`,
+ /// `$2`, ... for `Dialect.Postgres` and `Dialect.Duckdb`. Uses `0` in `next_param` as an exhausted sentinel so `u64` parameter
+ /// indices never overflow or wrap.
+ priv struct QueryBuf {
+@@ -79,10 +79,17 @@ priv fn qb_with_sql(dialect: Dialect, initial: str) -> QueryBuf {
+     QueryBuf { dialect, buf: initial.clone(), args: Vec.new<Val>(), next_param: 1u64 }
+ }
+ 
++/// Enforce the SQL Server RPC budget before allocating or rendering a generated statement.
++@inline
++priv fn check_bind_count(dialect: Dialect, count: u64) fails { Error } {
++    if dialect is .Mssql && count > dialect.caps().max_bind_params { fail .Usage }
++}
++
+ /// Create an empty `QueryBuf` with pre-allocated capacity for `sql_cap` SQL bytes and
+ /// `param_cap` bound parameters.
+ @inline
+-priv fn qb_with_capacity(dialect: Dialect, sql_cap: u64, param_cap: u64) -> QueryBuf {
++priv fn qb_with_capacity(dialect: Dialect, sql_cap: u64, param_cap: u64) -> QueryBuf fails { Error } {
++    check_bind_count(dialect, param_cap)?
+     QueryBuf { dialect, buf: str_reserve_heap(sql_cap), args: Vec.with_capacity<Val>(param_cap), next_param: 1u64 }
+ }
+ 
+@@ -196,10 +203,14 @@ priv fn build_bulk_values_sql(dialect: Dialect, prefix: str, count: u64, ncols:
+ 
+ @inline
+ priv fn push_ident_raw(dialect: Dialect, mut buf: str, name: str) {
+-    let quote = if dialect.caps().quote_byte == '`' { "`" } else { "\"" }
+-    std.text.push(mut buf, quote)
++    let (open, close) = match dialect.caps().quote_byte {
++        '[' => ("[", "]"),
++        '`' => ("`", "`"),
++        _ => ("\"", "\""),
++    }
++    std.text.push(mut buf, open)
+     std.text.push(mut buf, name)
+-    std.text.push(mut buf, quote)
++    std.text.push(mut buf, close)
+ }
+ 
+ /// Append the next dialect placeholder (`?` or `$N`) and bind `v`.
+@@ -223,7 +234,7 @@ priv fn qb_push_bound(mut q: QueryBuf, prefix: str, move v: Val) fails { Error }
+ }
+ 
+ /// Validate `name` with `validate_ident` and append it as a dialect-quoted SQL identifier
+-/// (`` `name` `` for MySQL, `"name"` for SQLite, PostgreSQL, and DuckDB). Fails with
++/// as in `Query.build`. Fails with
+ /// `Error.Usage` without mutating `q` if invalid.
+ priv fn qb_push_ident(mut q: QueryBuf, name: str) fails { Error } {
+     validate_ident(name)?
+@@ -231,7 +242,7 @@ priv fn qb_push_ident(mut q: QueryBuf, name: str) fails { Error } {
+     push_ident_raw(q.dialect, mut q.buf, name)
+ }
+ 
+-/// Build `prefix` followed by `IN (?, ...)` (SQLite/MySQL) or `IN ($1, ...)` (PostgreSQL/DuckDB)
++/// Build `prefix` followed by `IN (?, ...)` (SQLite/MySQL/SQL Server) or `IN ($1, ...)` (PostgreSQL/DuckDB)
+ /// for `n` 1-based bound parameters. Fails with `Error.Usage` when `n == 0` or the byte length
+ /// overflows `u64` (including 8 bytes of trailing scratch space for `fill_dollar_csv`).
+ priv fn build_bulk_in_sql(dialect: Dialect, prefix: str, n: u64) -> str fails { Error } {
+diff --git a/pkg/sql/query_patch_migrate_tests.blood b/pkg/sql/query_patch_migrate_tests.blood
+index c647b959..577b0d74 100644
+--- a/pkg/sql/query_patch_migrate_tests.blood
++++ b/pkg/sql/query_patch_migrate_tests.blood
+@@ -614,6 +614,7 @@ priv fn assert_where_frag_cases(
+             .Sqlite => r#"UPDATE "items" SET "title" = ? WHERE "#,
+             .Postgres | .Duckdb => r#"UPDATE "items" SET "title" = $1 WHERE "#,
+             .Mysql => "UPDATE `items` SET `title` = ? WHERE ",
++            .Mssql => "UPDATE [items] SET [title] = ? WHERE ",
+         }
+         match cases[i].2 {
+             .Keep => {
+@@ -1857,6 +1858,12 @@ test "Update runners hash static-shape statements and skip dynamic-shape where_q
+         // Bare -- at EOF appends \n; SQLite [col --] vs Postgres arr[1] = 1 -- c.
+         (.Sqlite, "id = 1 --", .Newline),
+         (.Sqlite, "[col --] = 1", .Keep),
++        (.Mssql, "[col]]--name] = 1", .Keep),
++        (.Mssql, "a = [col]]--name", .Syntax(4)),
++        (.Mssql, "a = [col]]", .Syntax(4)),
++        (.Mssql, "id = 1 --comment\rAND b = 2", .Keep),
++        (.Mssql, "id = 1 /* nested /* c */ */ --comment", .Newline),
++        (.Mssql, "id = 1 /* nested /* c */", .Syntax(7)),
+         (.Postgres, "arr[1] = 1 -- c", .Newline),
+         // Non-nested /* /* */ closes at first */ on SQLite/MySQL; nested fails on Postgres.
+         (.Sqlite, "/* /* */ id = 1 -- tail", .Newline),
+diff --git a/pkg/sql/sql_tests.blood b/pkg/sql/sql_tests.blood
+index e6da5eab..7a76469c 100644
+--- a/pkg/sql/sql_tests.blood
++++ b/pkg/sql/sql_tests.blood
+@@ -1353,17 +1353,18 @@ test "InTx preserves stmt_id across run and run_batch" {
+     }
+ }
+ 
+-test "Dialect.caps reports accurate capabilities for all four dialects" {
+-    let all_d: [sql.Dialect; 4] = [
++test "Dialect.caps reports accurate capabilities for all dialects" {
++    let all_d: [sql.Dialect; 5] = [
+         sql.Dialect.Sqlite,
+         sql.Dialect.Postgres,
+         sql.Dialect.Mysql,
+         sql.Dialect.Duckdb,
++        sql.Dialect.Mssql,
+     ]
+-    for i in 0u64..4u64 {
++    for i in 0u64..all_d.len() {
+         let d_copy = all_d[i]
+         assert d_copy == all_d[i]
+-        for j in (i + 1u64)..4u64 {
++        for j in (i + 1u64)..all_d.len() {
+             assert all_d[i] != all_d[j]
+         }
+         let shown: str = ""
+@@ -1424,6 +1425,17 @@ test "Dialect.caps reports accurate capabilities for all four dialects" {
+         nulls_first_on_asc: false,
+         has_set_default: true,
+     }
++    assert sql.Dialect.Mssql.caps() == sql.DialectCaps {
++        dialect: sql.Dialect.Mssql,
++        dollar_params: false,
++        quote_byte: '[',
++        max_bind_params: 2_098u64,
++        has_returning: false,
++        has_any_array: false,
++        has_on_conflict: false,
++        nulls_first_on_asc: true,
++        has_set_default: true,
++    }
+     assert cs != cp && cp != cm && cp != cd
+     let cap_shown: str = ""
+     std.Show.show(cm, mut cap_shown)
+diff --git a/pkg/sql/table.blood b/pkg/sql/table.blood
+index 457ec965..d9035839 100644
+--- a/pkg/sql/table.blood
++++ b/pkg/sql/table.blood
+@@ -57,7 +57,7 @@ pub fn Col.table<T>(c: Col<T>) -> str from {} {
+ }
+ 
+ /// Emit a validated, alias-qualified column fragment whose identifier quotes are deferred to
+-/// `Query.build` (`` `alias`.`name` `` on `Dialect.Mysql`, `"alias"."name"` elsewhere).
++/// `Query.build` (for example `[alias].[name]` on SQL Server).
+ /// Keeps static shape for automatic prepared-statement caching; pass a fixed literal alias rather
+ /// than unbounded runtime strings.
+ /// Records `Error.Usage` on the returned `Query` if `alias` or `c.name` fails `validate_ident`.
+@@ -95,8 +95,7 @@ priv fn count_csv_segments(csv: str) -> u64 {
+ }
+ 
+ /// Format a comma-separated list of column identifiers (`"id,title,done"`) as a validated,
+-/// dialect-deferred column-list fragment (`` `id`, `title`, `done` `` on `Dialect.Mysql`,
+-/// `"id", "title", "done"` elsewhere) without allocating an intermediate `Vec<str>`.
++/// dialect-deferred column-list fragment without allocating an intermediate `Vec<str>`.
+ /// Referenced by `@derive(sql.Table)` expansions. Records `Error.Usage` if `cols_csv` is
+ /// empty or any segment (including empty or whitespace-padded segments) fails `validate_ident`.
+ pub fn sql.internal.table_cols(cols_csv: str) -> Query from {} {
+@@ -127,9 +126,7 @@ pub fn sql.internal.table_cols(cols_csv: str) -> Query from {} {
+ }
+ 
+ /// Format a comma-separated list of column identifiers (`"id,title,done"`) as validated,
+-/// alias-qualified, dialect-deferred SQL (`` `alias`.`id`, `alias`.`title` `` on
+-/// `Dialect.Mysql`, `"alias"."id", "alias"."title"` elsewhere) without allocating an intermediate
+-/// `Vec<str>`.
++/// alias-qualified, dialect-deferred SQL without allocating an intermediate `Vec<str>`.
+ /// Keeps static shape for automatic prepared-statement caching; pass a fixed literal alias rather
+ /// than unbounded runtime strings (matching `Col.of`).
+ /// Referenced by `@derive(sql.Table)` expansions. Records `Error.Usage` if `alias` is invalid,
+@@ -332,7 +329,9 @@ pub fn sql.internal.table_insert(table: str, cols_csv: str, params: Vec<Val>) ->
+     if params.len() != count_csv_segments(cols_csv) {
+         fail Error.Usage
+     }
+-    let s: str = table_insert_sql(Db.dialect(), table, cols_csv)
++    let dialect = Db.dialect()
++    check_bind_count(dialect, params.len())?
++    let s: str = table_insert_sql(dialect, table, cols_csv)
+     db_run_exec(TxScope.Auto, s, params.view_of(), stmt_id_for_sql(s))?
+ }
+ 
+@@ -355,7 +354,9 @@ pub fn sql.internal.table_update(table: str, set_cols_csv: str, pk_col: str, par
+     if params.len() != count_csv_segments(set_cols_csv) + 1u64 {
+         fail Error.Usage
+     }
+-    let s: str = table_update_by_pk_sql(Db.dialect(), table, set_cols_csv, pk_col)
++    let dialect = Db.dialect()
++    check_bind_count(dialect, params.len())?
++    let s: str = table_update_by_pk_sql(dialect, table, set_cols_csv, pk_col)
+     db_run_exec(TxScope.Auto, s, params.view_of(), stmt_id_for_sql(s))?
+ }
+ 
+@@ -443,5 +444,8 @@ pub trait Table {
+     fn cols() -> Query from {}
+     fn cols_as(alias: str) -> Query from {}
+     fn column_defs() -> Vec<ColumnDef> from {}
++    /// Generated SQL Server DDL uses a guarded CREATE TABLE and explicit nullability.
++    /// Indexed text and binary columns default to NVARCHAR(450) and VARBINARY(900).
++    /// Explicit type and default expressions must be valid in the target dialect.
+     fn create_table_sql(dialect: Dialect) -> str from {}
+ }
+diff --git a/pkg/sql/table_params_tests.blood b/pkg/sql/table_params_tests.blood
+index a58f3281..212ab888 100644
+--- a/pkg/sql/table_params_tests.blood
++++ b/pkg/sql/table_params_tests.blood
+@@ -587,6 +587,12 @@ test "derive(sql.Params) and Template support 0-field, 2-field, reuse, reorder,
+     )?
+     assert al_my == "SELECT `t`.`id`, `t`.`title`, `t`.`note`, `t`.`done`, `t`.`ord` FROM `todos` AS `t` WHERE `t`.`title` = ?"
+     assert al_my_v == [sql.Val.Text("hi")]
++    let (al_ms, al_ms_v) = t_alias.build(
++        FilterParams { term: "hi", note: Option<str>.None, limit: 1u64 },
++        sql.Dialect.Mssql,
++    )?
++    assert al_ms == "SELECT [t].[id], [t].[title], [t].[note], [t].[done], [t].[ord] FROM [todos] AS [t] WHERE [t].[title] = ?"
++    assert al_ms_v == [sql.Val.Text("hi")]
+     let (al_dk, al_dk_v) = t_alias.build(
+         FilterParams { term: "hi", note: Option<str>.None, limit: 1u64 },
+         sql.Dialect.Duckdb,
+diff --git a/pkg/sql/update.blood b/pkg/sql/update.blood
+index e5500960..db01d18f 100644
+--- a/pkg/sql/update.blood
++++ b/pkg/sql/update.blood
+@@ -25,7 +25,7 @@ priv enum ReturningMode {
+ 
+ /// Safe, dialect-aware `UPDATE` statement builder.
+ /// Validates table, column, and `RETURNING` identifiers via `validate_ident` (emitting them
+-/// dialect-quoted: backticks on MySQL, double quotes elsewhere), rejects duplicate `SET` columns,
++/// dialect-quoted as in `Query.build`), rejects duplicate `SET` columns,
+ /// rejects empty `SET` lists, and rejects
+ /// unbounded `UPDATE` statements lacking a `WHERE` clause unless `allow_unbounded` is called.
+ pub struct Update {
+@@ -131,7 +131,7 @@ pub fn Update.set_null(mut u: Update, col: str) fails { Error } {
+     u.push_new_col(col, SetOp.Null)?
+ }
+ 
+-/// Assign `"col" = DEFAULT` (or backtick-quoted on MySQL) without consuming a bind parameter slot.
++/// Assign `DEFAULT` to a quoted column without consuming a bind parameter slot.
+ /// Fails with `Error.Usage` if `col` is invalid or was already assigned in `u`. Building for a
+ /// dialect where `!dialect.caps().has_set_default` (such as SQLite) fails with `Error.Usage`.
+ pub fn Update.set_default(mut u: Update, col: str) fails { Error } {
+@@ -234,10 +234,10 @@ pub fn Update.where_eq(mut u: Update, col: str, move val: Val) fails { Error } {
+ /// Scan the rendered `WHERE` fragment `src[start..]` under `dialect`'s quoting and comment rules.
+ /// Returns `true` when `src[start..]` ends inside an unterminated line comment (`--`, requiring
+ /// trailing whitespace/control/EOF — `0x00..=0x20`, `0x7F`, or EOF — on MySQL; plus `#` on MySQL;
+-/// stopping at `\r` or `\n` on PostgreSQL/DuckDB and `\n` elsewhere) so callers can append `\n`.
++/// stopping at `\r` or `\n` on PostgreSQL/DuckDB/SQL Server and `\n` elsewhere) so callers can append `\n`.
+ /// Fails with `Error.Syntax { at }` (with `at` relative to `start`) on unterminated quotes,
+ /// bracket identifiers, dollar-quotes, or block comments (non-nested on SQLite/MySQL, nested on
+-/// PostgreSQL/DuckDB) so e.g. an unclosed `/*` on SQLite cannot silently swallow `)`, `AND`, or
++/// PostgreSQL/DuckDB/SQL Server) so e.g. an unclosed `/*` on SQLite cannot silently swallow `)`, `AND`, or
+ /// `RETURNING`. Assumes default server modes (MySQL `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES` off,
+ /// with `'...'` and `"..."` honoring `\` escapes and `/*!...*/` scanned as opaque non-nested block
+ /// comments; PostgreSQL/DuckDB `standard_conforming_strings = on`).
+@@ -264,13 +264,7 @@ priv fn wheres_cap(wheres: [WhereItem]) -> (u64, u64) {
+             WhereItem.Query { query } => {
+                 sql_cap = sat_add_u64(sql_cap, sat_add_u64(query.sql.len(), 3u64))
+                 for j in 0u64..query.holes.len() {
+-                    match query.holes[j] {
+-                        QueryHole.Ident { name, .. } => {
+-                            sql_cap = sat_add_u64(sql_cap, sat_add_u64(name.len(), 2u64))
+-                        },
+-                        QueryHole.GuardEnd { .. } => sql_cap = sat_add_u64(sql_cap, 1u64),
+-                        _ => {},
+-                    }
++                    sql_cap = sat_add_u64(sql_cap, extra_hole_bytes(query.holes[j]))
+                 }
+                 param_cap = sat_add_u64(param_cap, query.param_count)
+             },
+@@ -310,10 +304,10 @@ priv fn qb_push_wheres(mut q: QueryBuf, wheres: [WhereItem], dialect: Dialect) f
+ /// markers do not count; comment-only predicates are not rejected eagerly).
+ /// During `build`, each rendered fragment is scanned with `dialect`'s quoting and comment rules:
+ /// unterminated literals, identifiers, dollar-quotes, or block comments (non-nested on
+-/// SQLite/MySQL, nested on PostgreSQL/DuckDB) fail with `Error.Syntax { at }` (offset relative
++/// SQLite/MySQL, nested on PostgreSQL/DuckDB/SQL Server) fail with `Error.Syntax { at }` (offset relative
+ /// to the rendered fragment), and an unterminated trailing line comment (`--`, requiring trailing
+ /// whitespace/control/EOF on MySQL; plus `#` on MySQL; `--` also ends at `\r` on
+-/// PostgreSQL/DuckDB) is terminated with `\n` so it cannot swallow `)`, `AND`, or `RETURNING`.
++/// PostgreSQL/DuckDB/SQL Server) is terminated with `\n` so it cannot swallow `)`, `AND`, or `RETURNING`.
+ /// Assumes default server settings (MySQL `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES` off, with
+ /// `/*!...*/` scanned as opaque non-nested block comments; PostgreSQL/DuckDB
+ /// `standard_conforming_strings = on`). Dynamic shape propagates so `Update` runners skip automatic
+@@ -385,7 +379,7 @@ priv fn update_build_for(
+     let caps: DialectCaps = dialect.caps()
+     if has_returning && !caps.has_returning { fail Error.Usage }
+     if u.has_default && !caps.has_set_default { fail Error.Usage }
+-    if u.has_upper && dialect is Dialect.Sqlite | Dialect.Mysql | Dialect.Duckdb {
++    if u.has_upper && dialect is Dialect.Sqlite | Dialect.Mysql | Dialect.Duckdb | Dialect.Mssql {
+         let sn: u64 = u.sets.len()
+         if sn <= 16u64 {
+             for i in 0u64..sn {
+@@ -434,7 +428,7 @@ priv fn update_build_for(
+         ReturningMode.All => sql_cap = sat_add_u64(sql_cap, 12u64),
+         ReturningMode.Cols { cols } => sql_cap = sat_add_u64(sql_cap, sat_add_u64(11u64, bulk_cols_bytes(cols.view_of()))),
+     }
+-    let q: QueryBuf = qb_with_capacity(dialect, sql_cap, param_cap)
++    let q: QueryBuf = qb_with_capacity(dialect, sql_cap, param_cap)?
+     qb_push_sql(mut q, "UPDATE ")
+     push_ident_raw(dialect, mut q.buf, u.table)
+     qb_push_sql(mut q, " SET ")
+@@ -474,7 +468,7 @@ priv fn update_stmt_id(u: Update, s: str) -> u64 {
+ 
+ /// Build the parameterized `UPDATE` statement for `dialect` without consuming `u`.
+ /// Fails with `Error.Usage` if zero columns are set, if no `WHERE` clause was added without
+-/// calling `allow_unbounded`, if `dialect` is `Sqlite`, `Mysql`, or `Duckdb` and two `SET`
++/// calling `allow_unbounded`, if `dialect` is `Sqlite`, `Mysql`, `Mssql` or `Duckdb` and two `SET`
+ /// columns differ only by ASCII case, if `RETURNING` is requested when
+ /// `!dialect.caps().has_returning` (such as `Dialect.Mysql`), or if `set_default` is used when
+ /// `!dialect.caps().has_set_default` (such as `Dialect.Sqlite`). Also fails with
+diff --git a/pkg/sql/mssql_tests.blood b/pkg/sql/mssql_tests.blood
+new file mode 100644
+index 00000000..52565ce2
+--- /dev/null
++++ b/pkg/sql/mssql_tests.blood
+@@ -0,0 +1,153 @@
++/// SQL Server rendering contracts at the Db boundary. No network backend is required.
++namespace sql.tests;
++
++@derive(Copy, sql.Table, Eq, Show)
++@sql.Table(name: "order")
++priv struct MsOrder {
++    priv id: i64,
++    priv rank: i64,
++}
++
++@derive(Copy, sql.Patch)
++priv struct MsPatch {
++    priv rank: std.FieldPatch<i64> = .Unchanged,
++}
++
++priv fn ms_ids(n: u64) -> Vec<i64> {
++    let ids = Vec.with_capacity<i64>(n)
++    for i in 0u64..n { ids.push(i.to_i64()) }
++    ids
++}
++
++test "Mssql defers quoting, placeholders and native null order through composed fragments" {
++    let cols = MsOrder.c()
++    let by = sql.order_by([sql.order(cols.rank, .Asc, .First), sql.desc(cols.id)])
++    let ids = sql.list([7i64, 9i64])
++    let q = sql"SELECT '?' FROM ${MsOrder.table()} WHERE ${cols.id} IN $ids $by"
++    let (text, args) = q.build(.Mssql)?
++    assert text == "SELECT '?' FROM [order] WHERE [id] IN (?, ?) ORDER BY [rank] ASC, [id] DESC"
++    assert args == [sql.int(7), sql.int(9)]
++    assert (try sql.asc(cols.id).build(.Mssql)).err() == .Some(.Usage)
++    assert (try sql.order(cols.id, .Desc, .First).build(.Mssql)).err() == .Some(.Usage)
++    let (pg, _) = by.build(.Postgres)?
++    assert pg == "ORDER BY \"rank\" ASC NULLS FIRST, \"id\" DESC NULLS LAST"
++    assert (try sql.ident("bad]name").build(.Mssql)).err() == .Some(.Usage)
++}
++
++test "Mssql UPDATE protects joined predicates and rejects duplicate or RETURNING assignments" {
++    let u = sql.Update.new("order")?
++    u.set_default("rank")?
++    u.where_query(sql.frag("[a]]--b] = 4 --tail"))?
++    u.where_eq("id", sql.int(5))?
++    let (text, args) = u.build(.Mssql)?
++    assert text == "UPDATE [order] SET [rank] = DEFAULT WHERE ([a]]--b] = 4 --tail\n) AND [id] = ?"
++    assert args == [sql.int(5)]
++    u.returning_star()
++    assert (try u.build(.Mssql)).err() == .Some(.Usage)
++    let dup = sql.Update.new("t")?
++    dup.set("col", sql.int(1))?
++    dup.set("Col", sql.int(2))?
++    dup.where_eq("id", sql.int(3))?
++    assert (try dup.build(.Mssql)).err() == .Some(.Usage)
++}
++
++test "Mssql refuses unsupported generated operations before any Db write" {
++    provide { sql.Recorder(sql.Dialect.Mssql) } {
++        let patch = MsPatch { rank: .Set(7) }
++        assert (try sql.patch_opt<MsOrder, MsPatch, i64>(42, patch)).err() == .Some(.Usage)
++        let batch = sql.batch()
++        let _ = batch.exec(sql.frag("DELETE FROM t"))
++        let _ = batch.returning_all<MsOrder>(sql.frag("DELETE FROM t RETURNING *"))
++        assert (try batch.run()).err() == .Some(.Usage)
++        let m = sql.Migration { version: 1, name: "unavailable", up: "/*" }
++        assert (try sql.migrate([m])).err() == .Some(.Usage)
++        assert sql.migrate([])? == 0
++        let calls = sql.RecorderCtrl.calls()
++        assert calls.len() == 3
++        for call in calls { assert call is .Dialect }
++    }
++}
++
++test "Mssql preserves caller-authored OUTPUT and routes derived CRUD through the dialect" {
++    provide { sql.Recorder(sql.Dialect.Mssql) } {
++        let row = MsOrder { id: 8, rank: 2 }
++        let _ = MsOrder.insert(row)?
++        let _ = MsOrder.update(row)?
++        sql.RecorderCtrl.push_rows(sql.Rows {
++            columns: ["id", "rank"], items: [sql.Record { vals: [sql.int(8), sql.int(2)] }],
++        })
++        let del = sql"DELETE FROM ${MsOrder.table()} OUTPUT DELETED.* WHERE [id] = ${row.id}"
++        assert del.returning_one<MsOrder>()? == row
++        let calls = sql.RecorderCtrl.calls()
++        assert calls[1] == sql.RecordedCall.Exec {
++            sql: "INSERT INTO [order] ([id], [rank]) VALUES (?, ?)", params: [sql.int(8), sql.int(2)],
++        }
++        assert calls[3] == sql.RecordedCall.Exec {
++            sql: "UPDATE [order] SET [rank] = ? WHERE [id] = ?", params: [sql.int(2), sql.int(8)],
++        }
++        assert calls[5] == sql.RecordedCall.Returning {
++            sql: "DELETE FROM [order] OUTPUT DELETED.* WHERE [id] = ?", params: [sql.int(8)],
++        }
++    }
++}
++
++test "Mssql checks total bind count and chunks IN queries at 2098 parameters" {
++    let ids = ms_ids(2_099)
++    let valid = sql.in_list(sql.ident("id"), ids[0..2_098])
++    let (_, args) = valid.build(.Mssql)?
++    assert args.len() == 2_098
++    let u = sql.Update.new("order")?
++    u.set("rank", sql.int(1))?
++    u.where_query(valid)?
++    assert (try u.build(.Mssql)).err() == .Some(.Usage)
++    let too_many = sql.list(ids.view_of())
++    assert (try too_many.build(.Mssql)).err() == .Some(.Usage)
++    provide { sql.Recorder(sql.Dialect.Mssql) } {
++        let _ = sql.load_many<MsOrder, i64>("order", "id", ids.view_of(), |r| { r.id })?
++        let calls = sql.RecorderCtrl.calls()
++        assert calls.len() == 3
++        assert calls[1] is .Query { params, .. } && params.len() == 2_098
++        assert calls[2] == sql.RecordedCall.Query {
++            sql: "SELECT [id], [rank] FROM [order] WHERE [id] IN (?)", params: [sql.int(2_098)],
++        }
++    }
++}
++
++test "Mssql limits VALUES to 1000 rows and commits the chunks together" {
++    provide { sql.Recorder(sql.Dialect.Mssql) } {
++        sql.RecorderCtrl.push_exec(1_000)
++        sql.RecorderCtrl.push_exec(1)
++        let ids = ms_ids(1_001)
++        let n = sql.insert_many<i64>("order", ["id"], ids.view_of(), |v, mut out| {
++            out.push(sql.int(v))
++        })?
++        assert n == 1_001
++        let calls = sql.RecorderCtrl.calls()
++        assert calls.len() == 5
++        assert calls[1] is .Begin { mode: .Deferred }
++        assert calls[2] is .TxExec { tx_id: 1, params, .. } && params.len() == 1_000
++        assert calls[3] == sql.RecordedCall.TxExec {
++            tx_id: 1, sql: "INSERT INTO [order] ([id]) VALUES (?)", params: [sql.int(1_000)],
++        }
++        assert calls[4] is .Commit { tx_id: 1 }
++    }
++}
++
++test "Mssql caps wide multi-row inserts by bind count and rolls back a later error" {
++    provide { sql.Recorder(sql.Dialect.Mssql) } {
++        sql.RecorderCtrl.push_exec(699)
++        sql.RecorderCtrl.push_exec_err(.Constraint)
++        let ids = ms_ids(700)
++        let res = try sql.insert_many_chunked<i64>("t", ["a", "b", "c"], ids.view_of(), 99_999, |v, mut out| {
++            out.push(sql.int(v))
++            out.push(sql.int(v))
++            out.push(sql.int(v))
++        })
++        assert res.err() == .Some(.Constraint)
++        let calls = sql.RecorderCtrl.calls()
++        assert calls.len() == 5
++        assert calls[2] is .TxExec { params, .. } && params.len() == 2_097
++        assert calls[3] is .TxExec { params, .. } && params.len() == 3
++        assert calls[4] is .Rollback { tx_id: 1 }
++    }
++}
+diff --git a/releases/migrations/to-0.0.28.blood b/releases/migrations/to-0.0.28.blood
+index 0db15ae..e3b488b 100644
+--- a/releases/migrations/to-0.0.28.blood
++++ b/releases/migrations/to-0.0.28.blood
+@@ -1,4 +1,6 @@
+ // Migration rules for v0.0.28 (schema_version 1).
++// - sql.order, sql.asc and sql.desc defer NULL ordering until Query.build.
++//   Query Eq and Show now distinguish these helpers from literal SQL.
+ //
+ // Struct-field additions and behavioral changes are recorded as type-keyed
+ // `.Note` entries because fields are not top-level items.
+@@ -7,6 +9,7 @@ Migration {
+     schema_version: 1
+     to: "0.0.28"
+     rules: [
++        .Note { symbol: "sql.Dialect", message: "adds Mssql for SQL Server. Update exhaustive matches and use ] to close a [ identifier delimiter.", origin: .Blood }
+         .Note { symbol: "crypto.openssl.Live", message: "removed with pkg/crypto/openssl; replace the dep with crypto.awslc (allow_ffi: true) and provide crypto.awslc.Sys, crypto.awslc.Live (includes Argon2d/i/id)", origin: .Blood }
+         .Note { symbol: "crypto.openssl.Sys", message: "removed with pkg/crypto/openssl; replace the dep with crypto.awslc (allow_ffi: true) and provide crypto.awslc.Sys", origin: .Blood }
+         .Note { symbol: "tls.openssl.Live", message: "removed with pkg/tls/openssl; replace the dep with tls.awslc (allow_ffi: true, caps: [.Fs, .Random]) and provide tls.awslc.Sys, tls.awslc.Live (TLS 1.3 client and server; RsaPssPss* unsupported)", origin: .Blood }
