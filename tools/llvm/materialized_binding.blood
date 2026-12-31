@@ -1,0 +1,67 @@
+// The generated thunk receives a column view, flag and closure
+// environment. Inspect its actual definition in the linked module.
+// The directly proved producer must be its only call target.
+namespace checks
+
+priv const INSERT_THUNK: str = "qfnthunk_61ded35cc1407d38250c006f0982fcbc"
+priv const REVERSE_INSERT_ROWS: str = "blood$$std.Vec.reverse_afeed00bdddc7555bc2905d100d3d905616dff4521a0b079$$b69c4f462020ae368029039cee12d2c2"
+priv const DROP_INSERT_ROWS: str = "__blood_drop_t_194530b05fc480609cfc7bf9f5c5a5bb"
+priv const DROP_INSERT_FAILURE: str = "__blood_drop_t_Res_af99820eddc7fc057be3e01359e1bc00"
+priv const INSERT_RESULT_ABI: str = "{ i64, i64, i64 }"
+
+priv fn check_insert_forwarder(modules: Modules, entry: Definition, output: str)
+    needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    let .Ok(next) = try modules.primary.get("$INSERT_SOURCE.next") else { fail .Evidence("missing row producer") }
+    if entry.symbol != INSERT_ENTRY || next.symbol != INSERT_NEXT || next.shard != entry.shard {
+        fail .Evidence("wrong materialized row owner")
+    }
+    let file = "$output/$INSERT_SOURCE.thunk.ll"
+    let _ = run(modules.directory, ["llvm-extract", "--func=$INSERT_THUNK", "-S", "-o", file.clone(), LINKED_IR])?
+    let _ = run(modules.directory, ["opt", "-passes=verify", "-disable-output", file.clone()])?
+    require_insert_thunk(read_text(file)?)?
+}
+
+priv fn require_insert_thunk(ir: str) fails { Failure } {
+    let inputs = "ptr noalias readonly align 8, i64 noundef, i1 noundef, ptr noalias nonnull align 8 dereferenceable(24)"
+    let call = "fastcc $INSERT_RESULT_ABI @\"$INSERT_NEXT\""
+    require_declaration(ir, "declare hidden $call($inputs) #", "")?
+    let view = "ptr %t_0, i64 %t_1, i1 %t_2"
+    let head = "define weak_odr hidden fastcc $INSERT_RESULT_ABI @$INSERT_THUNK($view, ptr %env) #"
+    require_declaration(ir, head, " {")?
+    let .Ok(definition) = try std.text.split_once(ir, "\n$head") else { fail .Evidence("missing producer thunk") }
+    let .Ok(code) = try std.text.split_once(definition.after, "\n") else { fail .Evidence("missing closure binding") }
+    let instructions: Vec<str> = [
+        "entry:",
+        "  %cp_0 = getelementptr inbounds [1 x ptr], ptr %env, i64 0, i64 0",
+        "  %c_0 = load ptr, ptr %cp_0, align 8",
+        "  %r = tail call $call($view, ptr nonnull align 8 %c_0)",
+        "  ret $INSERT_RESULT_ABI %r",
+        "}", "",
+    ]
+    if !code.after.starts_with(std.text.join(instructions, "\n")) { fail .Evidence("misrouted materialized rows") }
+}
+
+priv fn require_insert_abi(ir: str, name: str, target: str) fails { Failure } {
+    if name != "mssql.Conn.bulk_copy" { fail .Evidence("unknown bulk insert effect") }
+    let result = "ptr noalias nonnull sret(%0) align 8 dereferenceable(216)"
+    let owner = "ptr noalias nonnull align 8 dereferenceable(1016)"
+    let view = "ptr noalias nonnull readonly align 8"
+    let input = "$view dereferenceable"
+    let args = "$result, $owner, $view, $input(16), $input(32), $input(8)"
+    require_declaration(ir, "declare hidden fastcc void $target($args) #", " align 64")?
+}
+
+priv fn require_insert_runtime(ir: str, owner: str) fails { Failure } {
+    let rows = "ptr noalias nonnull align 8 dereferenceable(24)"
+    require_declaration(ir, "declare hidden fastcc i8 @\"$REVERSE_INSERT_ROWS\"($rows) #", " align 64")?
+    require_effect_count(ir, owner, REVERSE_INSERT_ROWS, 1)?
+    let result = "declare hidden fastcc $INSERT_RESULT_ABI"
+    require_declaration(ir, "$result @$INSERT_THUNK(ptr, i64, i1, ptr) #", "")?
+    for name in [DROP_INSERT_ROWS.clone(), DROP_INSERT_FAILURE.clone()] {
+        require_declaration(ir, "declare hidden void @$name(ptr nonnull captures(none)) #", "")?
+        require_effect_count(ir, owner, name, if name == DROP_INSERT_ROWS { 2 } else { 1 }, .Destructor)?
+    }
+    require_declaration(ir, "declare hidden void @__blood_trap_assertion_failed(ptr) #", "")?
+    require_effect_count(ir, owner, "__blood_trap_assertion_failed", 1, .Destructor)?
+}

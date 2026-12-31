@@ -1,0 +1,154 @@
+namespace checks
+
+test "materialized bulk rows require both emitted bodies with a single direct source" {
+    let owner = materialized_rows()
+    let producer = insert_producer()
+    let requests = RequestedModules {}
+    request_contract(mut requests, producer)?
+    request_continuation(mut requests, owner)?
+    let modules = Modules { directory: "" }
+    let listing = "define hidden void @$INSERT_ENTRY()\ndefine hidden void @$INSERT_NEXT()\n"
+    index_shard(mut modules, "rows.ll", listing, requests)?
+    assert modules.primary.len() == 2 && !modules.primary.contains(INSERT_SOURCE)
+    assert modules.primary.get(owner.subject)?.symbol == INSERT_ENTRY
+    let body = modules.primary.get(producer.name)?
+    assert body.symbol == INSERT_NEXT
+    let direct = Map.new<str, DirectProof>()
+    record_direct(mut direct, producer, body)?
+    let proof = direct.get(INSERT_SOURCE)?
+    assert direct.len() == 1 && proof.paths == ["verification/llvm/mssql.Conn.bulk_insert.next.saw"]
+    assert proof.goals == 8 && proof.additional_controls == 1
+    assert (try record_direct(mut direct, producer, body)).is_err()
+    assert (try request_continuation(mut requests, owner)).is_err()
+    let other = replace_once(INSERT_ENTRY, "0347cd", "0347ce")?
+    assert source_symbol(other) == .Some(INSERT_SOURCE)
+    assert (try index_shard(mut modules, "other.ll", "define hidden void @$other()", requests)).is_err()
+    assert (try index_shard(mut modules, "extra.ll", listing, requests)).is_err()
+}
+
+test "both materialized aliases select a single producer and the checked bulk copy owner" {
+    let owner = materialized_rows()
+    let producer = insert_producer()
+    let catalog = llvm_contracts()
+    let owners = outlined_proofs()
+    let selected = select_proofs(catalog, owners, [owner.subject.clone()])?
+    let plan = proof_plan(selected)?
+    let parent = single_owner_job(selected, plan, "mssql.Conn.bulk_copy")?
+    let entry = single_owner_job(selected, plan, owner.subject)?
+    assert parent < entry && plan[entry].requires_jobs.contains(parent)
+    let prerequisites = completed_parents(selected, plan, entry)?
+    assert prerequisites.checked.contains(INSERT_SOURCE)
+    assert prerequisites.continuations.contains("mssql.Conn.bulk_copy")
+    let both = select_proofs(catalog, owners, [INSERT_SOURCE.clone(), producer.name.clone(), owner.subject.clone()])?
+    assert both.regions.len() == selected.regions.len() && both.contracts.len() == selected.contracts.len()
+    let sibling = select_proofs(catalog, owners, [producer.name.clone()])?
+    assert single_owner_job(sibling, proof_plan(sibling)?, owner.subject)? == entry
+    require_insert_producer(selected.contracts)?
+    assert (try require_insert_producer([])).is_err()
+    assert (try require_insert_producer([producer.clone(), producer.clone()])).is_err()
+    let wrong = producer.clone()
+    wrong.specialization = owner.specialization.clone()
+    assert (try require_insert_producer([move wrong])).is_err()
+    let stale = owner.clone()
+    stale.specialization = producer.specialization.clone()
+    assert (try check_continuation_roles(stale)).is_err()
+    assert (try check_instance_catalog(session_proofs(), continuation_instances())).is_err()
+}
+
+@tag("host")
+test "materialized copy cannot consume a second vector, skip reversal or publish the wrong return arm" {
+    provide { std.sys.Host } {
+        reject_channel_edits(materialized_rows(), [
+            ("$INSERT_RESULT_ABI %arg3, ptr %i)", "$INSERT_RESULT_ABI %arg3, ptr %i7)"),
+            ("@\"$REVERSE_INSERT_ROWS\"(ptr %i)", "@\"unknown\"(ptr %i)"),
+            ("store ptr %i, ptr %i8", "store ptr %i7, ptr %i8"),
+            ("store ptr @$INSERT_THUNK", "store ptr @unexpected"),
+            ("store ptr %i8, ptr %i16", "store ptr %i, ptr %i16"),
+            ("ptr %i6, ptr %arg4", "ptr %i8, ptr %arg4"),
+            ("i8 0, label %codeRepl1", "i8 0, label %codeRepl2"),
+            ("<failed.call>\"(ptr %arg, ptr %i7)", "<failed.call>\"(ptr %arg, ptr %i)"),
+            ("store i8 1, ptr %arg", "store i8 0, ptr %arg"),
+            ("icmp eq i8 %i25, 2", "icmp eq i8 %i25, 1"),
+            ("label %bb29, label %bb28", "label %UnifiedReturnBlock, label %bb28"),
+        ])?
+    }
+}
+
+// Pre-cut compiler boundaries. The full owner is inspected independently
+// after LLVM checks the reversible cuts and extracts the regions.
+priv fn materialized_candidate() -> str {
+    let dispose = "  call void @$DROP_INSERT_ROWS(ptr nonnull %i)"
+    let finish = "  call void @llvm.lifetime.end.p0(i64 216, ptr nonnull %i7)"
+    let sites: Vec<str> = [
+        "define hidden void @\"$INSERT_ENTRY\"() {", "bb:",
+        "  %i8 = alloca [1 x ptr], align 8",
+        "  %i9 = extractvalue { i64, i64, i64 } %arg3, 0",
+        pool_copy("memcpy", "%i19", "%i20", 88),
+        finish.clone(), dispose.clone(), "  store i8 0, ptr %arg, align 1",
+        pool_copy("memcpy", "%i22", "%i23", 208),
+        finish.clone(), dispose.clone(), "  store i8 1, ptr %arg, align 1",
+        "  ret void", "}", "",
+    ]
+    std.text.join(sites, "\n")
+}
+
+test "materialized split preserves both drops and rejects changed ownership boundaries" {
+    let original = materialized_candidate()
+    let marked = materialized_slots(original, INSERT_ENTRY)?
+    let restored = marked.clone()
+    for cut in [OutlineEntry.MaterializedRows, .SuccessDrop, .ErrorDrop] {
+        restored = replace_once(restored, entry_branch(cut), "")?
+        assert (try materialized_slots("$original\n${entry_name(cut)}:", INSERT_ENTRY)).is_err()
+    }
+    assert restored == original
+    assert (try materialized_slots(marked, INSERT_ENTRY)).is_err()
+    assert (try materialized_slots(original, INSERT_NEXT)).is_err()
+    let slot = "  %i8 = alloca [1 x ptr], align 8"
+    for altered in [
+        "$original\nblockaddress(@insert, %bb)",
+        "$original\n$slot\n",
+        replace_once(original, "i64 88,", "i64 80,")?,
+        replace_once(original, "i64 208,", "i64 216,")?,
+        replace_once(original, "%arg3, 0", "%arg3, 1")?,
+        replace_once(original, "store i8 1", "store i8 0")?,
+        replace_once(original, "ptr nonnull %i)\n  store i8 0", "ptr nonnull %i7)\n  store i8 0")?,
+    ] {
+        assert (try materialized_slots(altered, INSERT_ENTRY)).is_err()
+    }
+}
+
+priv fn insert_thunk_fixture() -> str {
+    let next = "@\"$INSERT_NEXT\""
+    let tuple = "{ i64, i64, i64 }"
+    let rows = "ptr noalias nonnull align 8 dereferenceable(24)"
+    let arguments = "ptr noalias readonly align 8, i64 noundef, i1 noundef, $rows"
+    let lines: Vec<str> = [
+        "declare hidden fastcc $tuple $next($arguments) #0",
+        "define weak_odr hidden fastcc $tuple @$INSERT_THUNK(ptr %t_0, i64 %t_1, i1 %t_2, ptr %env) #1 {",
+        "entry:",
+        "  %cp_0 = getelementptr inbounds [1 x ptr], ptr %env, i64 0, i64 0",
+        "  %c_0 = load ptr, ptr %cp_0, align 8",
+        "  %r = tail call fastcc $tuple $next(ptr %t_0, i64 %t_1, i1 %t_2, ptr nonnull align 8 %c_0)",
+        "  ret $tuple %r",
+        "}", "",
+    ]
+    std.text.join(lines, "\n")
+}
+
+test "the linked insert thunk forwards the supplied view flag and unique row capture" {
+    let ir = insert_thunk_fixture()
+    require_insert_thunk(ir)?
+    for altered in [
+        replace_once(ir, "dereferenceable(24)", "dereferenceable(8)")?,
+        replace_once(ir, INSERT_THUNK, "wrong")?,
+        replace_once(ir, "[1 x ptr]", "[2 x ptr]")?,
+        replace_once(ir, "ptr %env, i64", "ptr %t_0, i64")?,
+        replace_once(ir, "i1 %t_2, ptr nonnull", "i1 false, ptr nonnull")?,
+        replace_once(ir, "align 8 %c_0)", "align 8 %env)")?,
+        replace_once(ir, "@\"$INSERT_NEXT\"(ptr %t_0", "@\"$INSERT_ENTRY\"(ptr %t_0")?,
+        replace_once(ir, "%r = tail", "%unused = call i64 @unexpected()\n  %r = tail")?,
+        "$ir$ir",
+    ] {
+        assert (try require_insert_thunk(altered)).is_err()
+    }
+}

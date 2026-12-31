@@ -204,6 +204,46 @@ No conclusion here establishes arbitrary catalog semantics, producer
 termination, remote execution, the recursive behavior of destructors
 or physical erasure by the runtime wipe.
 
+## Materialized rows
+
+The compiler emits two definitions for `Conn.bulk_insert`. The runner
+requires the [row producer](../../verification/llvm/mssql.Conn.bulk_insert.next.saw)
+and the [entry owner](../../verification/continuation/mssql.Conn.bulk_insert.cfg)
+under one source name. It selects the same dependencies from either
+alias. The [binding check](../../tools/llvm/materialized_binding.blood)
+inspects the forwarding thunk in the linked module. Its only call must
+pass the original column view, flag and captured owner to that producer.
+
+The eight producer checks use both a null empty column view and an
+unreadable column allocation, with arbitrary flag. For private row
+storage of capacity `0 < c < 2^48` and length `0 ≤ n ≤ c`, the backing
+bytes are read-only and only the first `24n` bytes are initialized.
+
+* At zero rows, the result is two zero words and the all-ones exhaustion
+  tag. The owner is unchanged. Separate checks with no readable row
+  storage cover null and retained empty vectors.
+* Otherwise, the result is the three words at offset `24(n − 1)`.
+  Capacity and backing address survive and the new length is `n − 1`.
+  A two-row case with an unreadable first row checks that a real
+  allocation address survives in the second row. Wrong exhaustion
+  and first-in-place-of-last claims must produce counterexamples.
+
+Three [reversible splits](../../tools/llvm/materialized_cut.blood)
+expose the initial transfer and both return paths. Nine checks cover
+the captured vector descriptor, all 88 bytes of the success payload
+including a separate projection of its three owned vectors, and all
+208 bytes of the driver failure including separate nested error address
+checks. The [caller](../../tools/llvm/materialized_control.blood) must
+reverse the captured owner once, call `Conn.bulk_copy` with the checked
+thunk, drop that same owner on each returning path, then publish the
+correct tag. Each region has its own rejected postcondition.
+
+The reversal and destructor calls are checked at their actual sites.
+Their internal implementations, recursive deallocation, shared
+copy-on-write storage and arbitrary callback behavior are outside these
+checks. Interpreting a returned descriptor as a row requires a legal
+inner vector capacity distinct from the exhaustion and failure tags.
+
 ## Entering bulk mode
 
 The [setup path](../../verification/continuation/mssql.enter_bulk.cfg)
