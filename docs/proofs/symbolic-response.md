@@ -4,7 +4,7 @@ The [runner](../../tools/llvm/run.blood) checks emitted LLVM for the [response d
 
 The checks use SAW with path satisfiability and vacuity detection, no function overrides and no manual LLVM edits. See the [toolchain and trust boundary](../../verification/llvm/README.md) and [reader setup](symbolic-readers.md). Each function receives a legal memory layout for the fields under observation. Hidden fields are either uninitialized, opaque words or deliberately fixed. Opaque words are useful for checking preservation, but are never a claim that arbitrary pointer bits form valid Blood objects. The [shared specifications](../../verification/llvm/response.saw) state the expected type and value extents independently of the emitted instructions. A short physical fragment can have a known endpoint beyond its length. The field scanner may then wait for more bytes without rereading the prefix.
 
-These tables describe 60 functions, 161 positive partitions and 61 negative controls. The type and value window entries reuse existing coverage with shared expectation code. The totals exclude separate evidence for [reader and message arithmetic](symbolic-readers.md), [stream progress](symbolic-streams.md), [compiled response loops](response-loops.md) and [server state](reply-induction.md).
+These tables describe 60 functions, 154 positive partitions and 61 negative controls. The type and value window entries reuse existing coverage with shared expectation code. The totals exclude separate evidence for [reader and message arithmetic](symbolic-readers.md), [stream progress](symbolic-streams.md), [compiled response loops](response-loops.md) and [server state](reply-induction.md).
 
 ## Reader boundaries and dispatch
 
@@ -63,6 +63,21 @@ for every count and `P && F` again on the subset with `n == 0`.
 Failed changes require no initialized destination. The two reader
 controls independently omit the count increment and alter the expected
 transaction descriptor by one.
+
+### Procedure return metadata
+
+The proof checks all 256 type tags against ten physical families, with
+a witness tag for each family. A second check
+assigns each tag to exactly one of three branches and compares it
+with the branch selected by its family. Fixed and unknown tags need
+no suffix. VARCHAR and CHAR need a code page lookup. The other eight
+families share one simulation with symbolic type predicates.
+
+Every branch keeps the cursor, error, descriptor, name and nullability
+checks. For each witness tag, a prefix length of zero with all other
+inputs zero satisfies the shared preconditions, including the exclusion
+of typed XML. The verifier also checks each branch for vacuity.
+The finite checks run inside the script and issue no separate receipts.
 
 ### Diagnostic payloads
 
@@ -137,7 +152,7 @@ conditions constrain the initial 480 bytes.
 | Function | Goals | Inputs and postcondition |
 | --- | ---: | --- |
 | [read_return_header](../../verification/llvm/tds.read_return_header.saw) | 2 | Every ordinal and contract size through 2,100. An input, occupied or out-of-range slot rejects before its name. For an unused output, cover empty or incomplete names against the inline declaration `@q`. Separately, a call with no outputs rejects any complete ordinal without reading the receipt table or suffix. |
-| [read_output_type](../../verification/llvm/tds.read_output_type.saw) | 10 | Every type tag, UserType, flag word and short metadata prefix through fourteen bytes. Vary declaration, profile, collation, width and nullability and track a static name of at most 128 bytes. Include JSON encoding, VECTOR dimensions and the downlevel VECTOR text rules. Exclude typed XML requiring schema names. |
+| [read_output_type](../../verification/llvm/tds.read_output_type.saw) | 3 | Every type tag, UserType, flag word and short metadata prefix through fourteen bytes. Vary declaration, profile, collation, width and nullability and track a static name of at most 128 bytes. Include JSON encoding, VECTOR dimensions and the downlevel VECTOR text rules. Exclude typed XML requiring schema names. |
 | [scan_output_value](../../verification/llvm/tds.scan_output_value.saw), [scan_output](../../verification/llvm/tds.scan_output.saw) | 10 | Six cases start with a parsed header. Each scanner checks a concrete INTN prefix and partitions arbitrary fields into legacy LOB tags and all remaining tags. Measure any non-PLP field or resume a cached endpoint, including PLP. Check that waiting, sizing errors and budget refusal preserve the pending output and accumulated charge. A short token cannot wait once the shared 16 MiB limit is reached. Four additional cases cover a fresh header and successful or refused INT or INTN receipt below. |
 | [read_return_value](../../verification/llvm/tds.read_return_value.saw) | 1 | A duplicate RETURNVALUE in any slot of a 1–2,100-entry contract must stop after the ordinal. Check preservation of every byte of the writable vector, count and previous ordinal. |
 | [complete_return](../../verification/llvm/tds.complete_return.saw) | 2 | A previously authorized INT or INTN output in the middle of three slots. Preserve both neighbors. On success move the complete column with the exact scalar bits or typed NULL and update receipt bookkeeping once. On refusal preserve all three slots. Vary static and inline names, both native capabilities and the previous large-output marker. |
