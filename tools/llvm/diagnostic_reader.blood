@@ -1,0 +1,133 @@
+// SAW 1.6 evaluates inactive poison fields in the non-ASCII conversion
+// aggregate. Let LLVM inline only the same cold helper as the UTF-16 loop.
+// Pin its compiler ABI and its two cold callers before changing the flag.
+namespace checks
+
+priv const CONVERSION_CORE: str = "aaaccf77ef7c48af1ddf5bbf8cf18ccd"
+priv const CONVERSION_TARGET: str = "\"frame-pointer\"=\"non-leaf\" \"less-precise-fpmad\"=\"false\" \"no-infs-fp-math\"=\"false\" \"no-nans-fp-math\"=\"false\" \"probe-stack\"=\"inline-asm\" \"stack-probe-size\"=\"16384\" \"target-cpu\"=\"apple-m1\" \"unsafe-fp-math\"=\"false\" \"warn-stack-size\"=\"16777216\""
+
+priv fn short_conversion_signature(group: str) -> str from {} {
+    let params = "ptr noalias readonly align 2 %arg_0_ptr, i64 noundef %arg_0_len, i8 noundef %arg_1, ptr nonnull %__blame_fn, i32 %__blame_site"
+    "define hidden fastcc { i64, i64, i64 } @\"$SHORT_CONVERSION\"($params) #$group {"
+}
+
+priv struct ConversionSite {
+    priv owner: str,
+    priv call: str,
+}
+
+@derive(Copy)
+priv enum ConversionPath { Early, Late }
+
+priv fn conversion_site(group: str, path: ConversionPath) -> ConversionSite from {} {
+    let (block, value, nonnull, site) = match path {
+        .Early => ("9", "%callb_14", "nonnull ", "50"),
+        .Late => ("8", "%callb_29", "", "97"),
+    }
+    let core = "blood$$std.utf16.utf16_to_utf8_core$$${CONVERSION_CORE}.cold.$block"
+    let args = "ptr %arg_0_ptr, i64 %arg_0_len, i8 %slot_29.0, ptr $value.out"
+    let actual = "ptr ${nonnull}%arg_0_ptr, i64 %arg_0_len, i8 %slot_29.0, ptr @.fn_$CONVERSION_CORE, i32 $site"
+    .{
+        owner: "define internal void @\"$core\"($args) #$group {",
+        call: "  $value = call fastcc { i64, i64, i64 } @\"$SHORT_CONVERSION\"($actual)",
+    }
+}
+
+priv fn check_conversion_sites(ir: str, signature: str, group: str) fails { Failure } {
+    let first = conversion_site(group, .Early)
+    let second = conversion_site(group, .Late)
+    let owner = ""
+    let early = false
+    let late = false
+    for line in ir.split("\n") {
+        if line.starts_with("define ") { owner = line.clone() }
+        if line == "}" { owner = "" }
+        if !line.contains("utf16_to_utf8_short_slow") || line == signature { continue }
+        if owner == first.owner && line == first.call && !early {
+            early = true
+        } else if owner == second.owner && line == second.call && !late {
+            late = true
+        } else { fail .Evidence("unexpected short conversion reference") }
+    }
+    if !early || !late { fail .Evidence("missing short conversion call site") }
+}
+
+priv fn inline_conversion_group(ir: str, original: str) -> str from {} fails { Failure } {
+    let expected = "attributes #$original = { cold minsize noinline nounwind $CONVERSION_TARGET }"
+    let suffix = " = { cold minsize nounwind $CONVERSION_TARGET }"
+    let matched = false
+    let next: Option<str> = .None
+    for line in ir.split("\n") {
+        if !line.starts_with("attributes #") { continue }
+        if line.starts_with("attributes #$original = ") {
+            if matched || line != expected { fail .Evidence("unexpected short conversion attributes") }
+            matched = true
+        }
+        if !line.ends_with(suffix) { continue }
+        let group = line["attributes #".len..line.len - suffix.len]
+        if next.is_some() || !decimal_id(group) { fail .Evidence("ambiguous conversion group") }
+        next = .Some(group.clone())
+    }
+    if !matched { fail .Evidence("missing original conversion group") }
+    let .Some(group) = move next else { fail .Evidence("missing inline conversion group") }
+    let prefix = "attributes #$group = "
+    if (ir.find(prefix) ?? ir.len) != (ir.rfind(prefix) ?? ir.len) { fail .Evidence("duplicate inline conversion group") }
+    move group
+}
+
+// Only the comparison oracle is constructed here. The optimizer always
+// receives LLVM's own file, with every other byte checked for equality.
+priv fn expected_conversion_module(ir: str) -> str from {} fails { Failure } {
+    let original = conversion_group(ir)?
+    let eligible = inline_conversion_group(ir, original)?
+    let definition = short_conversion_signature(original)
+    check_conversion_sites(ir, definition, eligible)?
+    let before = "; Function Attrs: cold minsize noinline nounwind\n$definition"
+    let after = "; Function Attrs: cold minsize nounwind\n${short_conversion_signature(eligible)}"
+    replace_once(ir, before, after)?
+}
+
+priv fn require_exact_conversion(expected: str, actual: str) fails { Failure } {
+    if expected != actual { fail .Evidence("changed UTF-16 conversion module") }
+}
+
+priv fn prepare_short_conversion(dir: str, linked: str) -> str from {} needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let input = "$linked.before.ll"
+    let output = "$linked.after.ll"
+    let _ = run(dir, ["opt", "-S", "-preserve-ll-uselistorder", "-passes=verify", linked.clone(), "-o", input.clone()])?
+    let expected = expected_conversion_module(read_text(input)?)?
+    let _ = run(dir, [
+        "opt", "-S", "-preserve-ll-uselistorder", "-passes=forceattrs",
+        "-force-remove-attribute=$SHORT_CONVERSION:noinline", linked.clone(), "-o", output.clone(),
+    ])?
+    require_exact_conversion(expected, read_text(output)?)?
+    move output
+}
+
+priv fn require_diagnostic_profile(spec: Contract) fails { Failure } {
+    if spec.name != "tds.read_server_message" || spec.extraction != .DiagnosticReader ||
+        spec.inlining != .Expanded || spec.observes.is_some() || spec.return_shape.is_some() ||
+        spec.specialization.is_some() || spec.thread.is_some() || spec.helpers != server_text_helpers()
+    {
+        fail .Evidence("unexpected diagnostic conversion profile")
+    }
+}
+
+priv fn prepare_diagnostic_reader(spec: Contract, body: Definition, modules: Modules, source: str, output: str)
+    needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    require_diagnostic_profile(spec)?
+    let dir = modules.directory
+    let library = "$source.utf16.bc"
+    let owner = "$source.owner.bc"
+    let normalized = "$source.normalized.bc"
+    let linked = "$source.linked.bc"
+    partition_loop(dir, ["--rfunc=^blood[$$]std[.]utf16[.]"], source, library, owner)?
+    let _ = run(dir, [
+        "opt", "-passes=function(sroa,instcombine,dce),hotcoldsplit", "-hotcoldsplit-threshold=0",
+        move library, "-o", normalized.clone(),
+    ])?
+    let _ = run(dir, ["llvm-link", move owner, move normalized, "-o", linked.clone()])?
+    let checked = prepare_short_conversion(dir, linked)?
+    let _ = run(dir, optimizer(.SimplifiedReader, body.symbol, checked, output, .Expanded, .Standalone)?)?
+}

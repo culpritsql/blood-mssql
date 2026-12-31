@@ -442,13 +442,7 @@ let reply_unit_array count = do {
 // One or two arbitrary UTF-16 code units. A valid surrogate pair encodes
 // one supplementary scalar. Every isolated surrogate maps to one U+FFFD
 // under replacement and fails the strict conversion.
-let reply_code_units = do {
-    count <- llvm_fresh_var "units" (llvm_int 64);
-    llvm_precond {{ (count >= 1) && (count <= 2) }};
-    (text,memory) <- reply_unit_array count;
-    let a = {{ join (reverse (arrayRangeLookup memory 0 : [2][8])) }};
-    let b = {{ join (reverse (arrayRangeLookup memory 2 : [2][8])) }};
-    let two = {{ count == 2 }};
+let rendered_units a b two = do {
     let surrogate = {{ \x -> (x >= 0xd800) && (x <= 0xdfff) }};
     let pair = {{ two && (a >= 0xd800) && (a <= 0xdbff) && (b >= 0xdc00) && (b <= 0xdfff) }};
     let valid = {{ pair || (~(surrogate a) && ~(two && surrogate b)) }};
@@ -467,6 +461,17 @@ let reply_code_units = do {
     let size = {{ if pair then 4 else width first + (if two then width second else 0) }};
 
     let expected = {{ [bytes,0,(128 + size) << 56] }};
+    return (valid,expected);
+};
+
+let reply_code_units = do {
+    count <- llvm_fresh_var "units" (llvm_int 64);
+    llvm_precond {{ (count >= 1) && (count <= 2) }};
+    (text,memory) <- reply_unit_array count;
+    let a = {{ join (reverse (arrayRangeLookup memory 0 : [2][8])) }};
+    let b = {{ join (reverse (arrayRangeLookup memory 2 : [2][8])) }};
+    let two = {{ count == 2 }};
+    (valid,expected) <- rendered_units a b two;
     return (count,text,valid,expected);
 };
 
@@ -584,6 +589,31 @@ let reply_subreader data size = do {
     return r;
 };
 
+let diagnostic_payload number line state severity = {{
+    reverse (split number : [4][8]) # [state,severity,0,0,0,0] # reverse (split line : [4][8])
+}};
+
+// Invalid INFO severity fails after consuming a diagnostic slot, while a
+// malformed record fails before accounting. ERROR keeps the first record.
+let diagnostic_result prior complete exact errorTag severity = do {
+    let quota = {{ complete && (prior == 256) }};
+    let parsed = {{ complete && ~quota && exact && (severity <= 25) }};
+    let error = {{ parsed && errorTag }};
+    let info = {{ parsed && ~errorTag && (severity <= 10) }};
+    return (quota,parsed,error,info,{{ error || info }});
+};
+
+let diagnostic_details number line state severity present field = do {
+    let empty index = llvm_conditional_points_to_at_type present (llvm_elem field index)
+        (llvm_array 2 (llvm_int 64)) (llvm_term {{ zero : [2][64] }});
+    empty 1;
+    empty 4;
+    empty 7;
+    llvm_conditional_points_to present (llvm_elem field 9) (llvm_term {{ line # number }});
+    llvm_conditional_points_to_at_type present (llvm_elem field 10) (llvm_int 16)
+        (llvm_term {{ severity # state }});
+};
+
 // Every prefix of a 14-byte INFO or ERROR with empty text, including
 // overstatement, understatement and a trailing byte. Supply bookkeeping
 // independently of the projection. No capacity expansion is needed.
@@ -601,10 +631,9 @@ let diagnostic_case = do {
     fatal <- llvm_fresh_var "fatal" (llvm_int 8);
     llvm_precond {{ (prior <= 256) && (decl <= 15) && ((tag == 1) || (tag == 2)) }};
     llvm_precond {{ (seen < 2) && (failed < 2) && (fatal < 2) }};
-    let id = {{ reverse (split number : [4][8]) }};
-    let row = {{ reverse (split line : [4][8]) }};
+    let payload = diagnostic_payload number line state severity;
     src <- llvm_alloc_readonly (llvm_array 17 (llvm_int 8));
-    llvm_points_to src (llvm_term {{ [decl,0] # id # [state,severity,0,0,0,0] # row # [trailingByte] }});
+    llvm_points_to src (llvm_term {{ [decl,0] # payload # [trailingByte] }});
     size <- llvm_fresh_var "available" (llvm_int 64);
     llvm_precond {{ size <= 17 }};
     let data = llvm_elem src 0;
@@ -632,11 +661,7 @@ let diagnostic_case = do {
     llvm_points_to_at_type (llvm_elem server 10) (llvm_int 16) (llvm_term codes);
     let extent = {{ 2 + ((zero : [56]) # decl) }};
     let complete = {{ size >= extent }};
-    let quota = {{ complete && (prior == 256) }};
-    let parsed = {{ complete && ~quota && (decl == 14) && (severity <= 25) }};
-    let error = {{ parsed && (tag == 1) }};
-    let info = {{ parsed && (tag == 2) && (severity <= 10) }};
-    let valid = {{ error || info }};
+    (quota,parsed,error,info,valid) <- diagnostic_result prior complete {{ decl == 14 }} {{ tag == 1 }} severity;
     let observe out = do {
         reader_progress r data size {{ if complete then extent else if size < 2 then 0 else 2 }};
         result_tag out {{ (if valid then 0 else 1) : [8] }};
@@ -647,11 +672,7 @@ let diagnostic_case = do {
         llvm_points_to terminal (llvm_term {{ if error && (severity >= 20) then 1 else fatal }});
         llvm_points_to (llvm_elem decoder 0) (llvm_term {{ if error then 1 else seen }});
         llvm_points_to (llvm_elem decoder 4) (llvm_term {{ (if info then 1 else 0) : [64] }});
-        let details present field = do {
-            llvm_conditional_points_to present (llvm_elem field 9) (llvm_term {{ line # number }});
-            llvm_conditional_points_to_at_type present (llvm_elem field 10) (llvm_int 16)
-                (llvm_term {{ severity # state }});
-        };
+        let details = diagnostic_details number line state severity;
         details {{ error && (seen == 0) }} server;
         llvm_conditional_points_to {{ seen == 1 }} (llvm_elem server 9) (llvm_term numbers);
         llvm_conditional_points_to_at_type {{ seen == 1 }} (llvm_elem server 10) (llvm_int 16) (llvm_term codes);

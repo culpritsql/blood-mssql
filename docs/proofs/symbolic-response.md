@@ -4,7 +4,7 @@ The [runner](../../tools/llvm/run.blood) checks emitted LLVM for the [response d
 
 The checks use SAW with path satisfiability and vacuity detection, no function overrides and no manual LLVM edits. See the [toolchain and trust boundary](../../verification/llvm/README.md) and [reader setup](symbolic-readers.md). Each function receives a legal memory layout for the fields under observation. Hidden fields are either uninitialized, opaque words or deliberately fixed. Opaque words are useful for checking preservation, but are never a claim that arbitrary pointer bits form valid Blood objects. The [shared specifications](../../verification/llvm/response.saw) state the expected type and value extents independently of the emitted instructions. A short physical fragment can have a known endpoint beyond its length. The field scanner may then wait for more bytes without rereading the prefix.
 
-These tables describe 60 functions, 149 positive partitions and 60 negative controls. The type and value window entries reuse existing coverage with shared expectation code. The totals exclude separate evidence for [reader and message arithmetic](symbolic-readers.md), [stream progress](symbolic-streams.md), [compiled response loops](response-loops.md) and [server state](reply-induction.md).
+These tables describe 60 functions, 158 positive partitions and 60 negative controls. The type and value window entries reuse existing coverage with shared expectation code. The totals exclude separate evidence for [reader and message arithmetic](symbolic-readers.md), [stream progress](symbolic-streams.md), [compiled response loops](response-loops.md) and [server state](reply-induction.md).
 
 ## Reader boundaries and dispatch
 
@@ -14,7 +14,7 @@ These tables describe 60 functions, 149 positive partitions and 60 negative cont
 | [read_environment_text](../../verification/llvm/tds.read_environment_text.saw), [read_packet_change](../../verification/llvm/tds.read_packet_change.saw) | 2 | Stop before complete nonempty text decoding. Cover both environment text prefixes, zero to two previous changes with any tag, every kind, wrong timing and duplicate packet size offers. |
 | [parse_packet_size](../../verification/llvm/tds.parse_packet_size.saw) | 2 | Every string of zero to seven bytes in inline or static storage, including every canonical legal size, packed four-byte decimals, malformed signs, overflow and leading zeroes. A base-ten fold must match the result or Protocol. Longer noncanonical forms and the eight-byte parser are outside these checks. |
 | [accept_environment](../../verification/llvm/tds.accept_environment.saw) | 2 | Non-text subtypes, including collation, transaction changes, unsupported identifiers and the 256-change limit. Check cursor and length at every index with spare capacity for a successful append. Inspect the active new payload at index zero. |
-| [accept_login](../../verification/llvm/tds.accept_login.saw), [read_server_message](../../verification/llvm/tds.read_server_message.saw) | 2 | All interfaces, negotiated and program version words, prior login acknowledgment states, severity, state, number and line. Empty, unreachable or incomplete text fields. |
+| [accept_login](../../verification/llvm/tds.accept_login.saw), [read_server_message](../../verification/llvm/tds.read_server_message.saw) | 8 | All login interfaces, negotiated and program version words, and prior acknowledgment states. Diagnostic severity, state, number and line, including empty and incomplete text fields. Also check deferred display decoding, three independent ASCII fields and UTF-16 handling in each field. |
 | [read_feature_ack](../../verification/llvm/tds.read_feature_ack.saw) | 1 | Whole function for every duplicate and every suffix up to seven bytes. The [compiled step](../../verification/loops/tds.read_feature_ack.step.saw) proves every remaining length, cursor, request, prior admission and byte sequence for FEDAUTH, UTF-8, JSON and VECTOR. On every backedge the cursor advances within bounds and the count of vacant slots drops by one. The [reviewed wrapper](../../verification/loops/tds.read_feature_ack.cfg) binds the duplicate guard, initial padding, marker and latch. |
 | [login_token](../../verification/llvm/tds.login_token.saw), [decode_login](../../verification/llvm/tds.decode_login.saw) | 10 | UTF8_SUPPORT placement and routing prefixes through twelve bytes. The public parser covers all prefixes of eight empty-program-name replies. These include no feature, FedAuth or UTF-8 alone, both orders of that pair, JSON alone, VECTOR alone and all four together. Check authorization, enabled flags, terminal fields and error classes. |
 | [NativeTypes.incoming](../../verification/llvm/tds.NativeTypes.incoming.saw), [IncomingTypes.capabilities](../../verification/llvm/tds.IncomingTypes.capabilities.saw) | 2 | Every pair of JSON and VECTOR permissions with either UTF-8 session setting. JSON encoding is disabled, UTF-8 or UTF-16LE. Either active encoding grants the JSON capability on the reverse projection. |
@@ -26,8 +26,68 @@ These tables describe 60 functions, 149 positive partitions and 60 negative cont
 | [read_row](../../verification/llvm/tds.read_row.saw) | 3 | For nine nullable fixed INT columns, every 38-byte input, both row encodings and every bit of both bitmap octets. Partition by whether the NBC bitmap omits all nine values, with one predicate and its negation. Check exact cursor position and empty output on the discard path. Separately reject a truncated NBC bitmap before allocation for every width from 1 through 4,096 and either retention decision. |
 | [accept_row](../../verification/llvm/tds.accept_row.saw) | 1 | One fixed INT or nullable-width INTN column, every prefix and offset, both declared nullabilities, all row and cell quotas, prior active row phases and four text policies. Failure, cancellation or explicit event discard suppresses storage. Advance both counters and enter Rows only after valid decoding. A NULL carried in an NBC field is illegal even if the column is nullable. |
 | [decode_token](../../verification/llvm/tds.decode_token.saw) | 1 | Every ROW and NBCROW rejection for absent metadata or an exhausted row or cell budget. Every sized subtype and metadata when fewer than two bytes remain. No decoder or reader movement. |
-| [read_reply_token](../../verification/llvm/tds.read_reply_token.saw) | 1 | All fixed and unknown tags before Final with empty pending rows and spare count capacity. All tags after Final. Every flag, status and count through thirteen bytes. |
+| [read_reply_token](../../verification/llvm/tds.read_reply_token.saw) | 3 | All fixed and unknown tags before Final with empty pending rows and spare count capacity. All tags after Final. Every flag, status and count through thirteen bytes. Also check the variable-token refusals below. |
 | [decode_reply](../../verification/llvm/tds.decode_reply.saw), [decode_reply_detailed](../../verification/llvm/tds.decode_reply_detailed.saw) | 3 | Prefixes of RETURNSTATUS followed by any completion, and one trailing byte after a terminal marker. Check status suppression on cancellation and error. The detailed operation retains the first diagnostic across malformed or unsupported suffixes, and rejects oversized messages before parsing. |
+
+Two rejection contracts also enter through the wire identifier at any
+reader position in a message of at most 16 MiB. They check the cursor,
+the protocol or limit error, the unchanged input and all 336 decoder bytes.
+
+- For ROW and NBCROW, cover absent metadata and the row and cell
+  ceilings. For COLMETADATA, cover misplaced headers, the set ceiling,
+  incomplete, missing and excessive widths, and any width whose columns
+  cannot each have eight bytes. No column allocation is required.
+- For all five length-prefixed token types, cover every truncated size
+  or payload. A complete ERROR or INFO with all 256 diagnostic slots
+  already taken must consume the entire envelope before failing.
+  A prior final DONE prevents even the identifier read in the source.
+  These partitions check the unchanged cursor on that path.
+
+The active decoder fields have in-range phase, kind and pending-state
+tags, at most 256 sets and diagnostics, and fewer than 2⁴⁸ pending wire
+entries. The row and cell counters range over all unsigned 64-bit words.
+Valid variable payloads and growth are outside these rejection checks.
+
+### Diagnostic payloads
+
+A display field can fill all 65,535 UTF-16 units before the server,
+procedure and line fields arrive. The direct message proof checks the
+cursor and protocol failure for every complete nonempty display followed
+by absent, empty or truncated names and an incomplete suffix. If the
+reader stops immediately before the first name length, it supplies only
+the eight-byte header and leaves the entire display area unreadable.
+
+A separate 104-byte record carries three independent 15-character ASCII
+fields, including embedded NULs, any valid severity and arbitrary number,
+state and line. The final zero to four line bytes are logically available.
+Only a complete line succeeds. Check all three inline descriptors on
+success, the exact cursor on both paths and preservation of the input.
+
+Three more partitions place every sequence of one or two UTF-16 units
+in the display field, server name or procedure name. Both other fields
+are empty. The logical record is 16 or 18 bytes in an 18-byte input.
+A valid surrogate pair encodes one supplementary scalar. Each unpaired
+surrogate in the display becomes U+FFFD. In either name it causes a
+protocol failure at the end of that field. The checks cover the exact
+cursor, input preservation and the returned fields on success, including
+the UTF-8 bytes and length of the nonempty string. General combinations
+of lengths, longer Unicode data and heap-backed results remain open.
+The [UTF-16 contracts](symbolic-utf16.md) use the same scalar oracle for
+the conversion routines.
+
+The [diagnostic reader profile](../../tools/llvm/diagnostic_reader.blood)
+uses only the linked program and standard LLVM passes. The simpler
+profile leaves a call to the short non-ASCII conversion unresolved.
+Retaining that path without separate normalization exposes intermediate
+poison fields in aggregate returns that SAW 1.6 cannot evaluate.
+The runner separates the retained `std.utf16` functions for scalarization
+and cold-block splitting, then links them back with the original caller.
+It checks the pinned short conversion signature, both call sites and
+the two attribute groups for this toolchain. LLVM's `forceattrs` may
+remove `noinline` from that helper alone. The runner compares the entire
+printed modules before the final inline pass. Only that definition's
+attribute summary and group reference may differ. The optimizer consumes
+LLVM's own output. No helper is replaced with an assumed specification.
 
 ## Incremental decoding
 
@@ -45,7 +105,7 @@ These tables describe 60 functions, 149 positive partitions and 60 negative cont
 | [advance_reply](../../verification/llvm/tds.advance_reply.saw), [ReplyStream.next](../../verification/llvm/tds.ReplyStream.next.saw) | 3 | RETURNSTATUS and every incomplete next completion, then separately an empty queue or any one-byte prefix at an empty row boundary. Account for every phase and text policy, all incoming type settings, exhausted set quota and retained errors with static or inline strings. Check all 32 bytes of a previously stored error on return. No procedure is active. The additional stopped-stream check below also applies. |
 | [take_event](../../verification/llvm/tds.take_event.saw) | 3 | Publication and suppression under both discard settings for empty metadata, one pending row with an opaque owned descriptor, one closed set or neither. Observe descriptor transfer and the set counter. Deep column copying is excluded. |
 | [ReplyStream.finish](../../verification/llvm/tds.ReplyStream.finish.saw), [ReplyStream.finish_with_outputs](../../verification/llvm/tds.ReplyStream.finish_with_outputs.saw) | 2 | Drained queue, empty collections and no named call. Active strings mix static and inline storage. Final is necessary and a stopped stream retains its original error and diagnostic even after Final. Failure and cancellation suppress status. Ordinary streams yield no procedure outputs. |
-| [ReplyStream.next_batch](../../verification/llvm/tds.ReplyStream.next_batch.saw) | 2 | An empty queue or any first octet, every phase, raw and discard bit, reply kind and set quota. Only a non-raw Query or Cancel is eligible. A sticky error precedes a mode failure. The row phase is empty. All text and incoming type settings vary. Active strings use static or inline storage. A stored error is checked in full on return. |
+| [ReplyStream.next_batch](../../verification/llvm/tds.ReplyStream.next_batch.saw) | 3 | An empty queue or any first octet, every phase, raw and discard bit, reply kind and set quota. Only a non-raw Query or Cancel is eligible. A sticky error precedes a mode failure. The row phase is empty. All text and incoming type settings vary. Active strings use static or inline storage. A stored error is checked in full on return. Also cover pull through diagnostic delivery and retention below. |
 | [advance_batch](../../verification/llvm/tds.advance_batch.saw) | 2 | One RETURNSTATUS or DONE family token at the queue head, through 17 arbitrary available bytes including a suffix. Every status value, flag, command, row count and prior failure state. Verify the event payload, cursor, set closure, phase and statement count. The vectors have a spare slot and set descriptors own no live row storage. |
 | [batch_event](../../verification/llvm/tds.batch_event.saw) | 1 | Each INFO or ERROR with empty strings, all numeric fields and severities, declared lengths through 15 bytes and all available prefixes through byte 17. Check the distinct event, its fields and the same aggregate state as the typed diagnostic reader, including earlier ERROR identity. |
 | [BatchDone.more](../../verification/llvm/tds.BatchDone.more.saw), [BatchDone.failed](../../verification/llvm/tds.BatchDone.failed.saw) | 2 | All 65,536 DONE flag words. Read MORE independently of the two error bits. |
@@ -82,6 +142,19 @@ intact. Both contracts still include unsupported inputs. This setting
 applies to the proof artifacts only. The driver build is unchanged.
 
 ## Assumptions and outstanding cases
+
+The public ordered pull also starts three bytes into a query queue with
+an empty scanner. It reads any prefix of one INFO or ERROR with empty
+text fields and up to one arbitrary trailing byte. The declared length
+ranges over all 16-bit words. The message number, line, state, severity,
+phase, failure flags and diagnostic budget all vary. Each valid event
+carries the current message. The reply retains its first error and
+appends INFO to zero or one prior entries with spare capacity. Check the
+active fields, untouched INFO slots, failure and fatal flags, head and
+accounting, and the sticky cause tag with the retained error on failure.
+A complete high-severity INFO can charge a diagnostic slot before
+rejection. An incomplete frame waits without advancing the head unless
+a final DONE already forbids more input.
 
 The [ordered pull](../../tds/response/stream/batch.blood) shares the first-byte and diagnostic oracles with the typed path. Its local proofs exclude arbitrary strings, allocated row ownership and execution of visitor code. The [ordered history model](reply-induction.md#ordered-sqlbatch-projection) separately checks event order and delivery cutoffs. The [wire fixtures](../../tds/response/stream/batch_tests.blood) and [encrypted driver cases](../../mssql/fault/batch_tests.blood) exercise complete calls.
 

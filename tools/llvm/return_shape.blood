@@ -20,19 +20,22 @@ priv fn aggregate_type(shape: ReturnShape) -> str from {} {
     }
 }
 
-// Both the definition and the single use are checked by the chain.
-// A local named %result is distinct from %result.field or %result1.
-// Only bare SSA identifiers from LLVM's canonical printer are accepted.
-priv fn require_private_value(body: str, name: str) fails { Failure } {
+// Include the definition. A local named %result is distinct from
+// %result.field or %result1. Accept only LLVM's canonical bare names.
+priv fn require_local_count(body: str, name: str, expected: u64) fails { Failure } {
     if !local_value(name) || body.contains("%\"${name[1..]}\"") {
-        fail .Evidence("unexpected aggregate intermediate name")
+        fail .Evidence("unexpected SSA register spelling")
     }
     let parts = body.split(name)
     let occurrences = 0u64
     for suffix in parts[1..] {
         if suffix.is_empty() || !identifier_byte(suffix.byte(0)) { occurrences += 1 }
     }
-    if occurrences != 2 { fail .Evidence("aggregate intermediate is not private") }
+    if occurrences != expected { fail .Evidence("unexpected use of $name") }
+}
+
+priv fn require_private_value(body: str, name: str) fails { Failure } {
+    require_local_count(body, name, 2)?
 }
 
 // LLVM prints constant i64 lanes in canonical signed decimal.
@@ -64,30 +67,49 @@ priv fn field_preparation(line: str) -> bool {
     parts.after.starts_with("load ") || parts.after.starts_with("getelementptr ") || parts.after.starts_with("zext ")
 }
 
-priv fn return_seed(body: str, shape: ReturnShape) -> str from {} fails { Failure } {
+// The return must follow the last insert immediately. Uses are
+// counted throughout the function, including after this return.
+priv fn require_complete_return(body: str, tail: [str], shape: ReturnShape) fails { Failure } {
     let kind = aggregate_type(shape)
-    let marker = " = insertvalue $kind poison, "
-    if body.split(marker).len() != 2 || body.split("\n  ret ").len() != 2 {
-        fail .Evidence("expected one aggregate seed and one return")
-    }
     let fields = if shape is .Triple | .StringDescriptor { 3u64 } else { 2u64 }
     let previous = "poison"
     let count = 0u64
-    let seed = ""
-    for line in body.split("\n") {
-        if count == 0 && !line.contains(marker) { continue }
+    for line in tail {
         if count == fields {
             if line != "  ret $kind $previous" { fail .Evidence("aggregate return does not match the final field") }
-            return move seed
+            return
         }
         if count > 0 && field_preparation(line) { continue }
         let next = inserted_field(line, previous, shape, count)?
         require_private_value(body, next)?
-        if count == 0 { seed = line.clone() }
         previous = move next
         count += 1
     }
     fail .Evidence("incomplete aggregate return")
+}
+
+priv fn checked_return_seeds(body: str, shape: ReturnShape, expected: u64) -> Vec<str> from {} fails { Failure } {
+    let marker = " = insertvalue ${aggregate_type(shape)} poison, "
+    let lines = body.split("\n")
+    let seeds: Vec<str> = []
+    for i in 0..lines.len() {
+        if !lines[i].contains(marker) { continue }
+        require_complete_return(body, lines[i..], shape)?
+        seeds.push(lines[i].clone())
+    }
+    if seeds.len() != expected { fail .Evidence("unexpected number of aggregate seeds") }
+    move seeds
+}
+
+priv fn return_seed(body: str, shape: ReturnShape) -> str from {} fails { Failure } {
+    if body.split("\n  ret ").len() != 2 { fail .Evidence("expected one aggregate return") }
+    let seeds = checked_return_seeds(body, shape, 1)?
+    seeds[0].clone()
+}
+
+priv fn complete_seed(body: str, seed: str) -> str from {} fails { Failure } {
+    let complete = replace_once(seed, " poison, ", " zeroinitializer, ")?
+    replace_once(body, "\n$seed\n", "\n$complete\n")?
 }
 
 priv fn normalize_return(ir: str, symbol: str, shape: ReturnShape) -> str from {} fails { Failure } {
@@ -96,21 +118,21 @@ priv fn normalize_return(ir: str, symbol: str, shape: ReturnShape) -> str from {
     let .Ok(body) = try std.text.split_once(owner.after, "\n}") else { fail .Evidence("missing aggregate function end") }
     if owner.after.contains(signature) { fail .Evidence("ambiguous aggregate owner") }
     let seed = return_seed(body.before, shape)?
-    let complete = replace_once(seed, " poison, ", " zeroinitializer, ")?
-    let checked = replace_once(body.before, "\n$seed\n", "\n$complete\n")?
+    let checked = complete_seed(body.before, seed)?
     "${owner.before}$signature$checked\n}${body.after}"
 }
 
-priv fn prepare_return(dir: str, name: str, symbol: str, shape: ReturnShape)
+priv fn prepare_return(dir: str, spec: Contract, symbol: str)
     needs { std.sys.Process, std.sys.Fs } fails { Failure }
 {
-    let original = "$name.original.ll"
-    let complete = "$name.complete.ll"
-    let _ = run(dir, ["opt", "-passes=verify", "-preserve-ll-uselistorder", "-S", "$name.bc", "-o", original.clone()])?
-    let ir = read_text("$dir/$original")?
-    let expected = normalize_return(ir, symbol, shape)?
-    write_text("$dir/$complete", expected)?
-    let _ = run(dir, ["opt", "-passes=verify", "-preserve-bc-uselistorder", complete, "-o", "$name.bc"])?
-    let verified = run(dir, ["opt", "-passes=verify", "-preserve-ll-uselistorder", "-S", "$name.bc", "-o", "-"])?
-    if verified != expected { fail .Evidence("assembled return failed LLVM round trip for $name") }
+    let helpers = spec.extraction == .InlineStringReader
+    if helpers && spec.return_shape != .Some(.StringDescriptor) {
+        fail .Evidence("string growth requires the descriptor assembly proof")
+    }
+    let .Some(shape) = spec.return_shape else { return }
+    let name = spec.name
+    let ir = verified_ir(dir, name, .Aggregate)?
+    let expected = if helpers { normalize_string_helpers(ir, symbol)? }
+        else { normalize_return(ir, symbol, shape)? }
+    write_verified_ir(dir, name, .Aggregate, expected)?
 }

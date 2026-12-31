@@ -1,0 +1,150 @@
+/// A proof scoped to a single non-migrating thread can name its
+/// initialized, disjoint runtime slots. Bind only the direct intrinsic
+/// calls counted when reviewing the exact optimized definition.
+namespace checks
+
+@derive(Copy, Eq)
+priv struct ThreadBindings {
+    priv runtime: u64,
+    priv allocations: u64 = 0,
+    priv bytes: u64 = 0,
+    priv deadline: u64 = 0,
+}
+
+priv fn on_calling_thread(bindings: ThreadBindings, move proof: Contract) -> Contract from {} {
+    proof.thread = .Some(bindings)
+    move proof
+}
+
+priv struct ThreadSlot {
+    priv name: str,
+    priv initial: str,
+    priv alignment: u64 = 8,
+    priv calls: u64,
+}
+
+priv fn thread_slots(binding: ThreadBindings) -> Vec<ThreadSlot> from {} {
+    [
+        .{ name: "__blood_rt_tls", initial: "[512 x i8] zeroinitializer", alignment: 16, calls: binding.runtime },
+        .{ name: "__blood_heap_allocs", initial: "i64 0", calls: binding.allocations },
+        .{ name: "__blood_heap_bytes", initial: "i64 0", calls: binding.bytes },
+        .{ name: "__blood_heap_deadline", initial: "i64 -1", calls: binding.deadline },
+    ]
+}
+
+priv fn export_thread_slots(mut exports: str, binding: ThreadBindings) {
+    for slot in thread_slots(binding) {
+        if slot.calls > 0 { exports.push(",${slot.name}") }
+    }
+}
+
+priv fn thread_extraction(spec: Contract) -> str from {} {
+    let mode = "${spec.extraction}"
+    if spec.thread is .Some(b) {
+        mode.push("@thread(rt=${b.runtime},allocs=${b.allocations},bytes=${b.bytes},deadline=${b.deadline})")
+    }
+    move mode
+}
+
+priv const THREAD_ADDRESS: str = "@llvm.threadlocal.address.p0"
+
+priv fn thread_attribute(text: str) -> bool {
+    let index: Option<u64> = try std.num.parse_u64(text)
+    let .Some(value) = index else { return false }
+    text == "$value"
+}
+
+// Disassembly preserves LLVM's use-list order. Only the address
+// intrinsic loses its uses. Keep all other order directives intact.
+priv fn require_thread_permutation(line: str, prefix: str, calls: u64) fails { Failure } {
+    if !line.starts_with(prefix) || !line.ends_with(" }") || line.len() <= prefix.len() + 2 {
+        fail .Evidence("malformed thread address use order")
+    }
+    let entries = line[prefix.len()..line.len()-2].clone()
+    let indices = entries.split(", ")
+    if indices.len() != calls { fail .Evidence("wrong thread address use count") }
+    let seen = Map.new<u64, bool>()
+    for index in indices {
+        let parsed: Option<u64> = try std.num.parse_u64(index)
+        let .Some(n) = parsed else { fail .Evidence("missing thread address use index") }
+        if n >= calls || index != "$n" || seen.contains(n) { fail .Evidence("wrong thread address permutation") }
+        seen.insert(n, true)
+    }
+}
+
+priv fn thread_instruction(assignment: str, slot: ThreadSlot, reverse: bool) -> str from {} fails { Failure } {
+    let .Ok(pair) = try std.text.split_once(assignment, " = ") else { fail .Evidence("missing thread address result") }
+    let prefix = pair.before
+    let required = "call align ${slot.alignment} ptr $THREAD_ADDRESS(ptr @${slot.name})"
+    let lowered = "getelementptr i8, ptr @${slot.name}, i64 0"
+    let input = if reverse { lowered.clone() } else { required.clone() }
+    if !prefix.starts_with("  %") || !local_value(prefix[2..]) || pair.after != input {
+        fail .Evidence("unexpected thread address instruction")
+    }
+    if reverse { "$prefix = $required" } else { "$prefix = $lowered" }
+}
+
+// LLVM's parser has already resolved global spellings and checked
+// each local name. Require one initialized, live definition, and no
+// other use, alias or pre-existing GEP mentioning that global.
+priv fn bind_slot(mut lines: Vec<str>, slot: ThreadSlot) -> u64 fails { Failure } {
+    let calls = 0u64
+    let declarations = 0u64
+    let symbol = "@${slot.name}"
+    let defined = "$symbol = hidden thread_local(initialexec) global ${slot.initial}, align ${slot.alignment}"
+    let order = "uselistorder ptr $symbol, { "
+    for i in 0..lines.len() {
+        if !lines[i].contains(symbol) { continue }
+        if lines[i] == defined {
+            declarations += 1
+        } else if lines[i].starts_with(order) {
+            require_thread_permutation(lines[i], order, calls)?
+        } else {
+            let address = thread_instruction(lines[i], slot, false)?
+            if thread_instruction(address, slot, true)? != lines[i] { fail .Evidence("irreversible thread address") }
+            lines[i] = move address
+            calls += 1
+        }
+    }
+    let definitions = if slot.calls == 0 { 0u64 } else { 1u64 }
+    if declarations != definitions || calls != slot.calls {
+        fail .Evidence("thread storage drift at $symbol")
+    }
+    calls
+}
+
+priv fn bind_thread_addresses(source: str, binding: ThreadBindings) -> str from {} fails { Failure } {
+    let lines = source.split("\n")
+    let calls = 0u64
+    for slot in thread_slots(binding) {
+        if source.contains("@\"${slot.name}\"") { fail .Evidence("quoted runtime global") }
+        calls += bind_slot(mut lines, slot)?
+    }
+    if calls == 0 { fail .Evidence("no thread storage bound") }
+    let declaration = "declare nonnull ptr $THREAD_ADDRESS(ptr nonnull) #"
+    let declared = false
+    let order = "uselistorder ptr $THREAD_ADDRESS, { "
+    let discard: Option<str> = .None
+    for line in lines {
+        if !line.contains("llvm.threadlocal.") { continue }
+        if !declared && line.starts_with(declaration) && thread_attribute(line[declaration.len()..]) {
+            declared = true
+        } else if discard.is_none() && line.starts_with(order) {
+            require_thread_permutation(line, order, calls)?
+            discard = .Some("\n$line\n")
+        } else {
+            fail .Evidence("unexpected thread address reference")
+        }
+    }
+    if !declared { fail .Evidence("missing thread address declaration") }
+    let linked = std.text.join(lines, "\n")
+    if discard is .Some(row) { return replace_once(linked, row, "\n")? }
+    move linked
+}
+
+priv fn resolve_thread_storage(dir: str, name: str, binding: ThreadBindings)
+    needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    let source = verified_ir(dir, name, .Thread)?
+    write_verified_ir(dir, name, .Thread, bind_thread_addresses(source, binding)?)?
+}

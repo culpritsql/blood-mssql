@@ -14,7 +14,8 @@ priv const READER_PASSES: str = "-passes=always-inline,cgscc(inline),function(re
 // Thread the result branches before value numbering so that the
 // verifier does not read unused payload bytes from a temporary.
 priv const SCALAR_RESULT_PASSES: str = "function(jump-threading,gvn,simplifycfg,dce)"
-priv const AGGREGATE_PASSES: str = "-passes=always-inline,cgscc(inline),function(sroa,instcombine<max-iterations=16>,reg2mem,sroa,instsimplify,dce)"
+priv const TRANSFER_PASSES: str = "function(sroa,instcombine<max-iterations=16>,reg2mem,sroa,instsimplify,dce)"
+priv const AGGREGATE_PASSES: str = "-passes=always-inline,cgscc(inline),$TRANSFER_PASSES"
 
 // Expand short string comparisons to the equivalent scalar byte reads.
 // Keep inactive aggregate fields untouched on the memory-preserving path.
@@ -50,7 +51,7 @@ priv fn inlining_threshold(mode: Extraction, budget: InliningBudget) -> u64 fail
     let ordinary: u64 = match mode {
         .InlinedReader => 1000,
         .AggregateReader | .WordReader | .ScalarResultReader | .SimplifiedReader | .BufferedReader | .SpecializedReader |
-        .ComparedReader | .IsolatedLookup | .ComparedMemory | .LoopReader | .ComparedLoopReader | .BindingReader => READER_INLINE_THRESHOLD,
+        .ComparedReader | .IsolatedLookup | .ComparedMemory | .LoopReader | .ComparedLoopReader | .InlineStringReader | .BindingReader | .DiagnosticReader => READER_INLINE_THRESHOLD,
         .Direct | .ConstantTables | .LiteralResult | .Fallible | .Reader | .OptimizedReader | .Memory | .Packet | .Buffer | .Compare => 0,
     }
     if budget == .Standard { return ordinary }
@@ -71,7 +72,7 @@ priv enum ModuleUse { Component, Standalone }
 
 priv fn optimizer(
     mode: Extraction, symbol: str, input: str, out: str, inlining: InliningBudget = .Standard,
-    purpose: ModuleUse = .Component,
+    purpose: ModuleUse = .Component, thread: Option<ThreadBindings> = .None,
 ) -> Vec<str> from {} fails { Failure } {
     let pipeline = match mode {
         // Fold literal constructors and retain the complete aggregate load.
@@ -101,7 +102,11 @@ priv fn optimizer(
         .ComparedReader | .IsolatedLookup => COMPARED_READER_PASSES,
         .ComparedMemory => COMPARED_MEMORY_PASSES,
         .BindingReader => fail .Evidence("binding reader requires reviewed slice edges"),
+        .DiagnosticReader => fail .Evidence("diagnostic reader requires a checked conversion"),
         .LoopReader => LOOP_PASSES,
+        // Recover complete three-field descriptor returns after the
+        // string growth loops and cold blocks have been split off.
+        .InlineStringReader => "${LOOP_PASSES},$TRANSFER_PASSES",
         // A planner can both grow vectors and scan names. Expand the
         // short comparisons after outlining the loops and their cold paths.
         // Keep the trim loop's exit load behind its initialization check.
@@ -114,16 +119,17 @@ priv fn optimizer(
     }
     // SAW initializes constant globals for every verification. After the
     // last normalization, discard unused helpers and unrelated literals.
-    let rooted = mode is .Buffer | .LoopReader | .ComparedLoopReader | .SpecializedReader | .OptimizedReader
+    let rooted = mode is .Buffer | .LoopReader | .ComparedLoopReader | .InlineStringReader | .SpecializedReader | .OptimizedReader
     if purpose == .Standalone && !rooted { pipeline.push(",internalize,globaldce") }
     let args: Vec<str> = ["opt", move pipeline]
     if purpose == .Standalone || rooted {
         // The standalone setup can allocate these globals by name even
         // when the optimized entry no longer refers to them directly.
         let exports = if rooted { symbol.clone() } else { "$symbol,__blood_buf_empty,__blood_rt_root" }
+        if thread is .Some(binding) { export_thread_slots(mut exports, binding) }
         args.push("-internalize-public-api-list=$exports")
     }
-    if mode is .Buffer | .LoopReader | .ComparedLoopReader | .SimplifiedReader {
+    if mode is .Buffer | .LoopReader | .ComparedLoopReader | .InlineStringReader | .SimplifiedReader {
         args.push("-hotcoldsplit-threshold=0")
     }
     // Inline nested prefix readers whose aggregate returns include an
@@ -150,15 +156,24 @@ priv fn extract_contract(spec: Contract, body: Definition, modules: Modules, res
 {
     let out = "$results/${spec.name}.bc"
     let args: Vec<str> = ["llvm-extract", "--func=${body.symbol}"]
+    if spec.thread is .Some(binding) {
+        if spec.extraction != .LoopReader { fail .Evidence("unsupported thread storage extraction") }
+        for slot in thread_slots(binding) {
+            if slot.calls > 0 { args.push("--glob=${slot.name}") }
+        }
+    }
     if !(spec.extraction is .Direct | .ConstantTables) {
         let linked = "$results/${spec.name}.linked.bc"
         args.append_move(retained_helpers(spec.helpers))
         args.append_move(["-o", linked.clone(), LINKED_IR])
         let _ = run(modules.directory, args)?
+        if spec.extraction == .DiagnosticReader {
+            return prepare_diagnostic_reader(spec, body, modules, linked, out)?
+        }
         if spec.extraction == .BindingReader {
             return prepare_binding_reader(spec, body, modules, linked, out)?
         }
-        let _ = run(modules.directory, optimizer(spec.extraction, body.symbol, linked, out, spec.inlining, .Standalone)?)?
+        let _ = run(modules.directory, optimizer(spec.extraction, body.symbol, linked, out, spec.inlining, .Standalone, spec.thread)?)?
     } else {
         args.push("--recursive")
         if spec.extraction == .ConstantTables { args.push("--rglob=^qconst_val_.*") }

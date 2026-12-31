@@ -20,3 +20,137 @@ rule <- verify_yices (do {
     llvm_conditional_points_to_at_type valid (field 10) (llvm_int 16) (llvm_term {{ severity # state }});
     llvm_points_to_array_prefix src memory len;
 });
+
+// A complete nonempty display field but no complete diagnostic. The
+// server and procedure names are absent, empty or truncated. Even if all
+// 65,535 units have arrived, the cursor must stop before a partial field.
+delayed <- verify_yices (do {
+    (r, src, len, pos, memory) <- new_reader;
+    out <- result_buffer 11;
+    let left = {{ len - pos }};
+    let severity = {{ arrayLookup memory (pos + 5) }};
+    let units = {{ (zero : [48]) # arrayLookup memory (pos + 7) # arrayLookup memory (pos + 6) }};
+    let end = {{ 8 + 2 * units }};
+    llvm_precond {{ (severity <= 25) && (units > 0) && (left >= end) }};
+    let suffix = {{ left - end }};
+    let server = {{ (zero : [56]) # arrayLookup memory (pos + end) }};
+    let proc = {{ (zero : [56]) # arrayLookup memory (pos + end + 1) }};
+    let names = {{ if suffix == 0 then 0 else if (server != 0) || (suffix == 1) then 1 else 2 : [64] }};
+    let incomplete = {{ if server != 0 then suffix < 1 + 2 * server
+                        else if proc != 0 then suffix < 2 + 2 * proc
+                        else suffix < 6 }};
+    llvm_precond incomplete;
+    llvm_execute_func [out, r];
+    reader_outcome r src len {{ pos + end + names }} out {{ False }};
+    llvm_points_to_array_prefix src memory len;
+});
+
+let message_reader src len = do {
+    r <- llvm_alloc (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64]);
+    llvm_points_to r (llvm_struct_value [src, llvm_term len, llvm_term {{0:[64]}}]);
+    return r;
+};
+
+// End the fragment just before the first label. Supply no readable
+// display bytes at any count, including the 65,535-unit maximum.
+unread <- verify_yices (do {
+    header <- llvm_fresh_var "header" (llvm_array 8 (llvm_int 8));
+    llvm_precond {{ header@5 <= 25 }};
+    let size = {{ (zero : [48]) # (header@7) # (header@6) }};
+    let len = {{ 8 + 2 * size }};
+    src <- llvm_symbolic_alloc true 1 len;
+    llvm_points_to_at_type src (llvm_array 8 (llvm_int 8)) (llvm_term header);
+    r <- message_reader src len;
+    out <- result_buffer 11;
+    llvm_execute_func [out, r];
+    reader_outcome r src len len out {{ False }};
+    llvm_points_to_at_type src (llvm_array 8 (llvm_int 8)) (llvm_term header);
+});
+
+// Decode all three nonempty fields at the scalar ASCII limit. Their
+// contents are independent, including embedded U+0000. Only the complete
+// four-byte line may commit. Observe the full descriptors on success.
+let ascii_field label = do {
+    text <- llvm_fresh_cryptol_var label {| [15][8] |};
+    llvm_precond {{ and [ b < 128 | b <- text ] }};
+    let encoded = {{ join [ [b,0] | b <- text ] }};
+    let descriptor = {{ text # (zero : [8][8]) # [0x8f] }};
+    let words = {{ [ join (reverse w) | w <- split descriptor : [3][8][8] ] : [3][64] }};
+    return (encoded,words);
+};
+
+labels <- verify_yices (do {
+    header <- llvm_fresh_var "header" (llvm_array 6 (llvm_int 8));
+    line <- llvm_fresh_var "line" (llvm_array 4 (llvm_int 8));
+    llvm_precond {{ header@5 <= 25 }};
+    (text,message) <- ascii_field "display";
+    (machine,server) <- ascii_field "server";
+    (routine,proc) <- ascii_field "procedure";
+    let memory = {{ header # [15,0] # text # [15] # machine # [15] # routine # line }};
+    src <- llvm_alloc_readonly (llvm_array 104 (llvm_int 8));
+    llvm_points_to src (llvm_term memory);
+    len <- llvm_fresh_var "received" (llvm_int 64);
+    llvm_precond {{ (len >= 100) && (len <= 104) }};
+    let complete = {{ len == 104 }};
+    r <- message_reader src len;
+    out <- result_buffer 11;
+    llvm_execute_func [out, r];
+    reader_outcome r src len {{ if complete then len else 100 }} out complete;
+    let field i = llvm_elem (llvm_elem out 1) i;
+    llvm_conditional_points_to_at_type complete (field 0) (llvm_array 9 (llvm_int 64)) (llvm_term {{ message # server # proc }});
+    let ids = {{ reverse line # reverse (take header : [4][8]) }};
+    llvm_conditional_points_to complete (field 9) (llvm_term {{ join ids }});
+    llvm_conditional_points_to_at_type complete (field 10) (llvm_int 16) (llvm_term {{ header@5 # header@4 }});
+    llvm_points_to src (llvm_term memory);
+});
+
+// MS-TDS ERROR/INFO. Select which field holds one or two UTF-16 units.
+// The display uses replacement. Names require a well-formed sequence.
+let diagnostic_pair fieldIndex = verify_yices (do {
+    header <- llvm_fresh_var "header" (llvm_array 6 (llvm_int 8));
+    pair <- llvm_fresh_var "units" (llvm_array 4 (llvm_int 8));
+    line <- llvm_fresh_var "line" (llvm_array 4 (llvm_int 8));
+    llvm_precond {{ header@5 <= 25 }};
+    let display = {{ (`fieldIndex : [8]) == 0 }};
+    let firstName = {{ (`fieldIndex : [8]) == 3 }};
+    twoBit <- llvm_fresh_var "pair" (llvm_int 1);
+    let two = {{ twoBit == 1 }};
+    let first = {{ take pair : [2][8] }};
+    let single = {{ if display then [1,0] # first # [0,0]
+                    else if firstName then [0,0,1] # first # [0]
+                    else [0,0,0,1] # first }};
+    let body = {{ if display then [2,0] # pair # [0,0]
+                  else if firstName then [0,0,2] # pair # [0]
+                  else [0,0,0,2] # pair }};
+    let wire = {{ if two then header # body # line
+                   else header # single # line # (drop pair : [2][8]) }};
+    let a = {{ pair@1 # pair@0 }};
+    let b = {{ pair@3 # pair@2 }};
+    (wellFormed,words) <- rendered_units a b two;
+    let ok = {{ display || wellFormed }};
+    let len = {{ if two then 18 else 16 : [64] }};
+    let end = {{ if ok then len else if firstName then len-5 else len-4 }};
+    src <- llvm_alloc_readonly (llvm_array 18 (llvm_int 8));
+    llvm_points_to src (llvm_term wire);
+    r <- message_reader src len;
+    out <- result_buffer 11;
+    llvm_execute_func [out, r];
+    reader_outcome r src len end out ok;
+    let field i = llvm_elem (llvm_elem out 1) i;
+    let check_field index lengths = if eval_bool {{ (`fieldIndex : [8]) == `index }} then
+        llvm_conditional_points_to_at_type ok (field index) (llvm_array 3 (llvm_int 64)) (llvm_term words)
+    else
+        llvm_conditional_points_to_at_type ok (field lengths)
+            (llvm_array 2 (llvm_int 64)) (llvm_term {{ zero : [2][64] }});
+    check_field 0 1;
+    check_field 3 4;
+    check_field 6 7;
+    let ids = {{ reverse line # reverse (take header : [4][8]) }};
+    llvm_conditional_points_to ok (field 9) (llvm_term {{ join ids }});
+    llvm_conditional_points_to_at_type ok (field 10) (llvm_int 16) (llvm_term {{ header@5 # header@4 }});
+    llvm_points_to src (llvm_term wire);
+});
+
+display_field <- diagnostic_pair 0;
+server_name <- diagnostic_pair 3;
+procedure_name <- diagnostic_pair 6;

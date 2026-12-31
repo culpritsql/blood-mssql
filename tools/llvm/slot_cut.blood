@@ -5,18 +5,27 @@ namespace checks
 
 priv const SLOT_BLOCK: str = "verified.slots"
 priv const SLOT_PREFIX_LINES: u64 = 7
+priv const COLUMN_LOCATION: str = "@.site_.fn_70a75736aaa71f98c9fd77a8920346c9_0"
 priv const SLOT_LOCATION: str = "@.site_.fn_4a25f2d28ab31bb090987634a60990f6_10"
 
 priv struct SlotGrant {
+    priv address: str,
     priv data: str,
     priv capacity: str,
 }
 
-priv fn slot_grant(lines: [str], runtime: str) -> SlotGrant from {} fails { Failure } {
+priv fn slot_grant(
+    lines: [str], runtime: str, boundary: RuntimeBoundary = .AlignedVector,
+) -> SlotGrant from {} fails { Failure } {
     if lines.len() < SLOT_PREFIX_LINES { fail .Evidence("truncated slot allocation") }
-    // A grow on empty storage at index 2 reserves at least three 64-byte
-    // elements. Both the data pointer and capacity must reach the writer.
-    let prefix = "call fastcc { i64, i64 } @\"$runtime\"(i64 0, i64 2, i64 0, i64 64, i64 8, i64 ptrtoint (ptr $SLOT_LOCATION to i64)) #"
+    // The highest requested index is one less than the element count.
+    // The explicit alignment operand belongs only to the aligned ABI.
+    let (index, arguments, site) = match boundary {
+        .AlignedVector => (2u64, "i64 64, i64 8", SLOT_LOCATION.clone()),
+        .FreshVector => (1u64, "i64 24", COLUMN_LOCATION.clone()),
+        _ => fail .Evidence("unknown slot allocator"),
+    }
+    let prefix = "call fastcc { i64, i64 } @\"$runtime\"(i64 0, i64 $index, i64 0, $arguments, i64 ptrtoint (ptr $site to i64)) #"
     let call = composition_operation(lines[0])?
     if !call.starts_with(prefix) || !decimal_id(call[prefix.len()..]) {
         fail .Evidence("unexpected slot allocation")
@@ -26,18 +35,23 @@ priv fn slot_grant(lines: [str], runtime: str) -> SlotGrant from {} fails { Fail
     let address = release_value(lines[1], "$extract, 0")?
     let capacity = release_value(lines[2], "$extract, 1")?
     let data = release_value(lines[3], "inttoptr i64 $address to ptr")?
-    require_grant_bound(lines[4..6], capacity, .Fixed(3))?
+    require_grant_bound(lines[4..6], capacity, .Fixed(index + 1))?
     if lines[6] != "  call void @llvm.assume(i1 true) [ \"nonnull\"(ptr $data) ]" {
         fail .Evidence("wrong slot grant pointer")
     }
-    .{ data: move data, capacity: move capacity }
+    .{ address: move address, data: move data, capacity: move capacity }
 }
 
-priv fn straight_slot_writer(ir: str, symbol: str) -> str from {} fails { Failure } {
+priv fn slot_owner(ir: str, symbol: str, result: str) -> str from {} fails { Failure } {
     if ir.contains(SLOT_BLOCK) || ir.contains("<SUBJECT>") || ir.contains("blockaddress(") {
         fail .Evidence("ambiguous slot writer entry")
     }
-    let owner = replace_once(ir, "\ndefine hidden fastcc void @\"$symbol\"(", "\ndefine hidden fastcc void @\"<SUBJECT>\"(")?
+    let signature = "\ndefine hidden fastcc $result"
+    replace_once(ir, "$signature @\"$symbol\"(", "$signature @\"<SUBJECT>\"(")?
+}
+
+priv fn straight_slot_writer(ir: str, symbol: str) -> str from {} fails { Failure } {
+    let owner = slot_owner(ir, symbol, "void")?
     let .Ok(definition) = try std.text.split_once(owner, "\ndefine ") else { fail .Evidence("missing slot owner") }
     if definition.after.contains("\ndefine ") { fail .Evidence("multiple slot owners") }
     let body = composition_body(owner)?
@@ -65,8 +79,12 @@ priv fn check_slot_split(original: str, marked: str, last: str) fails { Failure 
     if restored != original { fail .Evidence("slot split changed the LLVM owner") }
 }
 
-priv fn mark_slot_entry(ir: str, symbol: str) -> str from {} fails { Failure } {
-    let last = straight_slot_writer(ir, symbol)?
+priv fn mark_slot_entry(ir: str, symbol: str, boundary: RuntimeBoundary = .AlignedVector) -> str from {} fails { Failure } {
+    let last = match boundary {
+        .AlignedVector => straight_slot_writer(ir, symbol)?,
+        .FreshVector => column_slot_writer(ir, symbol)?,
+        _ => fail .Evidence("missing slot entry"),
+    }
     let label = slot_label()
     let marked = replace_once(ir, "$last\n", "$last\n$label")?
     check_slot_split(ir, marked, last)?
@@ -84,15 +102,31 @@ priv fn canonical_slot_owner(dir: str, file: str) -> str from {}
     contents[prefix.len()..].clone()
 }
 
-priv fn split_slot_owner(dir: str, path: str, symbol: str) -> str from {}
+priv fn slot_normalization(boundary: RuntimeBoundary) -> Vec<str> from {} fails { Failure } {
+    if boundary == .FreshVector {
+        let .Ok(before) = try std.text.split_once(COMPOSITION_PASSES, ",extract-blocks,") else {
+            fail .Evidence("missing composition passes")
+        }
+        let options: Vec<str> = ["${before.before},verify"]
+        add_inline_threshold(mut options, READER_INLINE_THRESHOLD)
+        return move options
+    }
+    if boundary != .AlignedVector { fail .Evidence("unexpected slot profile") }
+    let scalar = "sroa,instcombine<max-iterations=16>"
+    let passes = "-passes=verify,function($scalar),hotcoldsplit,function($scalar,memcpyopt,$scalar,dse,simplifycfg,adce),strip,function(instnamer),verify"
+    [move passes, "-hotcoldsplit-threshold=0"]
+}
+
+priv fn split_slot_owner(dir: str, path: str, symbol: str, boundary: RuntimeBoundary) -> str from {}
     needs { std.sys.Process, std.sys.Fs } fails { Failure }
 {
     let original = "$path.straight.ll"
     let marked = "$path.split.ll"
-    let scalar = "sroa,instcombine<max-iterations=16>"
-    let passes = "-passes=verify,function($scalar),hotcoldsplit,function($scalar,memcpyopt,$scalar,dse,simplifycfg,adce),strip,function(instnamer),verify"
-    let _ = run(dir, ["opt", "-S", move passes, "-hotcoldsplit-threshold=0", "$path.owner.bc", "-o", original.clone()])?
-    write_text(marked, mark_slot_entry(read_text(original)?, symbol)?)?
+    let args: Vec<str> = ["opt", "-S"]
+    args.append_move(slot_normalization(boundary)?)
+    args.append_move(["$path.owner.bc", "-o", original.clone()])
+    let _ = run(dir, args)?
+    write_text(marked, mark_slot_entry(read_text(original)?, symbol, boundary)?)?
     let before = canonical_slot_owner(dir, original)?
     let after = canonical_slot_owner(dir, marked)?
     if before != after { fail .Evidence("slot split changed the canonical module") }

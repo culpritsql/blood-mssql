@@ -4,3 +4,115 @@ enable_what4_eval;
 let precedence sticky oldCode code = {{ if sticky == 1 then oldCode else code }};
 rule <- first_stream_byte {{ True }} precedence;
 stopped <- verify_reader refuse_stopped;
+
+// Pull an entire diagnostic or any prefix in place after a consumed token.
+// A pending INFO has one free successor slot. A prior ERROR may be inline.
+delivery <- verify_reader (do {
+    noise <- llvm_fresh_var "consumed" (llvm_array 3 (llvm_int 8));
+    isError <- llvm_fresh_var "isError" (llvm_int 1);
+    decl <- llvm_fresh_var "declaredBytes" (llvm_int 16);
+    number <- llvm_fresh_var "number" (llvm_int 32);
+    line <- llvm_fresh_var "line" (llvm_int 32);
+    state <- llvm_fresh_var "state" (llvm_int 8);
+    severity <- llvm_fresh_var "severity" (llvm_int 8);
+    tailByte <- llvm_fresh_var "nextByte" (llvm_int 8);
+    let tag = {{ (if isError == 1 then 0xaa else 0xab) : [8] }};
+    let payload = diagnostic_payload number line state severity;
+    let bytes = {{ noise # [tag] # reverse (split decl : [2][8]) # payload # [tailByte] }};
+    src <- llvm_alloc_readonly (llvm_array 21 (llvm_int 8));
+    llvm_points_to src (llvm_term bytes);
+    available <- llvm_fresh_var "available" (llvm_int 64);
+    received <- llvm_fresh_var "received" (llvm_int 64);
+    sets <- llvm_fresh_var "closed" (llvm_int 64);
+    let len = {{ 3 + available }};
+    llvm_precond {{ (available <= 18) && (received >= len) && (received <= 2^^30) && (sets <= 256) }};
+    let room = llvm_term {{ 21 : [64] }};
+    let queue = llvm_struct_value [llvm_elem src 0, room, room, llvm_term len];
+    old <- llvm_fresh_var "previousError" (llvm_array 12 (llvm_int 64));
+    prior <- llvm_fresh_var "diagnostics" (llvm_int 64);
+    failed <- llvm_fresh_var "failed" (llvm_int 8);
+    fatal <- llvm_fresh_var "fatal" (llvm_int 8);
+    count <- llvm_fresh_var "infoCount" (llvm_int 64);
+    phase <- llvm_fresh_var "phase" (llvm_int 8);
+    policy <- llvm_fresh_var "text and incoming policy" (llvm_array 4 (llvm_int 8));
+    llvm_precond {{ (policy@0 <= 1) && (policy@1 <= 1) && (policy@2 <= 2) && (policy@3 <= 1) }};
+    llvm_precond {{ local_stream_message old && (phase < 4) && (failed <= 1) && (fatal <= 1) }};
+    llvm_precond {{ (prior <= 256) && (count <= 1) && (count <= prior) }};
+    let seen = {{ drop `{56} (old@0) }};
+    let record = llvm_array 11 (llvm_int 64);
+    messages <- llvm_alloc (llvm_array 2 record);
+    previous <- llvm_fresh_var "priorInfo" record;
+    spare <- llvm_fresh_var "spareInfo" record;
+    llvm_points_to (llvm_elem messages 0) (llvm_term previous);
+    llvm_points_to (llvm_elem messages 1) (llvm_term spare);
+    let buffer = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64];
+    stream <- llvm_alloc (llvm_struct_type [
+        llvm_array 12 (llvm_int 64), llvm_array 6 (llvm_int 64),
+        llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_array 4 (llvm_int 64),
+        llvm_array 8 (llvm_int 8), llvm_array 14 (llvm_int 64), llvm_int 64, llvm_array 8 (llvm_int 8),
+        llvm_array 5 (llvm_int 64), llvm_int 8, llvm_array 4 (llvm_int 64),
+        buffer, llvm_array 4 (llvm_int 64)
+    ]);
+    let field i = llvm_elem stream i;
+    let control = llvm_term {{ policy # [1,phase,0,0] }};
+    let infoData = llvm_elem (llvm_elem messages 0) 0;
+    let capacity = llvm_term {{ 2 : [64] }};
+    llvm_points_to (field 0) (llvm_term old);
+    llvm_points_to (field 2) infoData;
+    llvm_points_to (field 3) (llvm_term count);
+    llvm_points_to (field 4) capacity;
+    llvm_points_to (field 6) (llvm_term {{ [0,0,failed,fatal,0,0,0,0] }});
+    llvm_points_to (field 8) (llvm_term prior);
+    llvm_points_to (field 9) control;
+    llvm_points_to (field 10) (llvm_term {{ zero : [5][64] }});
+    llvm_points_to (field 11) (llvm_term {{ 0 : [8] }});
+    llvm_points_to (field 13) queue;
+    llvm_points_to (field 14) (llvm_term {{ [0,3,received,sets] }});
+
+    let extent = {{ 3 + ((zero : [48]) # decl) }};
+    let blocked = {{ (phase == 3) && (available > 0) }};
+    let complete = {{ ~blocked && (available >= extent) }};
+    (quota,parsed,error,info,valid) <- diagnostic_result prior complete {{ decl == 14 }} {{ isError == 1 }} severity;
+    let rejected = {{ blocked || (complete && ~valid) }};
+    let stop = llvm_term {{ (if rejected then 1 else 0) : [8] }};
+    let code = llvm_term {{ (if quota then 2 else 0) : [8] }};
+    let headAfter = {{ if valid then 3 + extent else 3 }};
+    out <- result_buffer 16;
+    llvm_execute_func [out,stream];
+    result_tag out {{ (if rejected then 1 else 0) : [8] }};
+    let event n = llvm_elem (llvm_elem out 1) n;
+    llvm_conditional_points_to_at_type {{ ~rejected }} (event 0) (llvm_int 8)
+        (llvm_term {{ (if valid then 1 else 0) : [8] }});
+    llvm_conditional_points_to_at_type valid (event 1) (llvm_int 8)
+        (llvm_term {{ (if error then 4 else 3) : [8] }});
+    let details = diagnostic_details number line state severity;
+    details valid (llvm_cast_pointer (event 2) record);
+    llvm_conditional_points_to_at_type rejected (event 0) (llvm_array 12 (llvm_int 64)) (llvm_term old);
+    llvm_conditional_points_to_at_type rejected (event 12) (llvm_int 8) code;
+    llvm_points_to (field 11) stop;
+    llvm_conditional_points_to_at_type rejected (field 12) (llvm_int 8) code;
+    llvm_points_to (field 8) (llvm_term {{ if parsed then prior + 1 else prior }});
+    let failure = {{ if error then 1 else failed }};
+    let terminal = {{ if error && (severity >= 20) then 1 else fatal }};
+    llvm_points_to (field 6) (llvm_term {{ [0,0,failure,terminal,0,0,0,0] }});
+    let first = {{ error && (seen == 0) }};
+    llvm_conditional_points_to {{ ~first }} (field 0) (llvm_term old);
+    llvm_points_to_at_type (field 0) (llvm_int 8) (llvm_term {{ if error then 1 else seen }});
+    details first (llvm_cast_pointer (llvm_elem (field 0) 1) record);
+    llvm_points_to (field 2) infoData;
+    llvm_points_to (field 3) (llvm_term {{ if info then count + 1 else count }});
+    llvm_points_to (field 4) capacity;
+    let appendFirst = {{ info && (count == 0) }};
+    let appendSecond = {{ info && (count == 1) }};
+    details appendFirst (llvm_elem messages 0);
+    details appendSecond (llvm_elem messages 1);
+    llvm_conditional_points_to {{ ~appendFirst }} (llvm_elem messages 0) (llvm_term previous);
+    llvm_conditional_points_to {{ ~appendSecond }} (llvm_elem messages 1) (llvm_term spare);
+    llvm_points_to (field 9) control;
+    llvm_points_to_at_type (field 10) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    llvm_points_to (llvm_elem (field 10) 3) (llvm_term {{ 0 : [64] }});
+    llvm_points_to (llvm_elem (field 10) 4) (llvm_term {{ 0 : [64] }});
+    llvm_points_to (field 13) queue;
+    llvm_points_to (field 14) (llvm_term {{ [0,headAfter,received,sets] }});
+    llvm_points_to src (llvm_term bytes);
+});

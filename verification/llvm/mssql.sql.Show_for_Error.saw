@@ -1,0 +1,163 @@
+set_path_sat_solver "z3";
+enable_what4_eval;
+
+let written_message arg n byte_at = do {
+    room <- llvm_fresh_var "capacity" (llvm_int 64);
+    offset <- llvm_fresh_var "byte" (llvm_int 7);
+    let used = {{ 3 : [64] }};
+    let probe = {{ (zero : [57]) # offset }};
+    llvm_precond {{ (room <= 96) && (used + n <= room) && (probe < 96) }};
+    let storage = llvm_array 96 (llvm_int 8);
+    before <- llvm_fresh_var "original" storage;
+    data <- llvm_alloc storage;
+    llvm_points_to data (llvm_term before);
+    out <- llvm_alloc (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64]);
+    llvm_points_to out (signature_memory data room used);
+    let expected = {{ if (probe < used) || (probe >= used + n)
+                      then before@probe else byte_at (probe - used) }};
+    llvm_execute_func [arg, out];
+    llvm_points_to out (signature_memory data room {{ used + n }});
+    after <- llvm_fresh_var "result" storage;
+    llvm_points_to data (llvm_term after);
+    llvm_postcond {{ after@probe == expected }};
+    llvm_return (llvm_term {{ 0 : [8] }});
+};
+
+let lead = {{ "SQL Server adapter Error." }};
+let ordinary_code = {{ [
+    (10, "Connection" # (zero : [9][8])),
+    (4, "Busy" # (zero : [15][8])),
+    (7, "Timeout" # (zero : [12][8])),
+    (15, "UniqueViolation" # (zero : [4][8])),
+    (19, "ForeignKeyViolation"),
+    (10, "Constraint" # (zero : [9][8])),
+    (0, zero),
+    (8, "NotFound" # (zero : [11][8])),
+    (6, "Decode" # (zero : [13][8])),
+    (11, "Transaction" # (zero : [8][8])),
+    (0, zero),
+    (5, "Usage" # (zero : [14][8])),
+    (8, "Internal" # (zero : [11][8]))
+] : [13]([64], [19][8]) }};
+
+let portable_name code = {{ lead # (ordinary_code @ code).1 }};
+let portable_length code = {{ 25 + (ordinary_code @ code).0 }};
+
+let adapter_stages = {{ [
+    (9, "Configure" # (zero : [2][8])),
+    (5, "Trust" # (zero : [6][8])),
+    (7, "Resolve" # (zero : [4][8])),
+    (4, "Dial" # (zero : [7][8])),
+    (9, "Handshake" # (zero : [2][8])),
+    (8, "Prelogin" # (zero : [3][8])),
+    (5, "Login" # (zero : [6][8])),
+    (4, "Bind" # (zero : [7][8])),
+    (4, "Send" # (zero : [7][8])),
+    (7, "Receive" # (zero : [4][8])),
+    (9, "Attention" # (zero : [2][8])),
+    (11, "Transaction"),
+    (6, "Result" # (zero : [5][8]))
+] : [13]([64], [11][8]) }};
+
+let adapter_outcomes = {{ [
+    (7, "NotSent" # (zero : [2][8])),
+    (7, "Unknown" # (zero : [2][8])),
+    (9, "Completed")
+] : [3]([64], [9][8]) }};
+
+// Initialize only fields observed by the formatter. In particular no
+// driver or server diagnostic prose is available.
+let display_input tag code detail = do {
+    arg <- llvm_alloc_readonly (llvm_array 29 (llvm_int 64));
+    llvm_points_to_at_type (llvm_elem arg 0) (llvm_int 8) (llvm_term tag);
+    llvm_points_to_at_type (llvm_elem arg 27) (llvm_int 8) (llvm_term code);
+    llvm_points_to (llvm_elem arg 28) (llvm_term detail);
+    return arg;
+};
+let adapter_input tag code = do {
+    detail <- llvm_fresh_var "detail" (llvm_int 64);
+    display_input tag code detail;
+};
+let adapter_route arg stage outcome has_diagnostic = do {
+    llvm_points_to_at_type (llvm_elem arg 1) (llvm_int 8) (llvm_term has_diagnostic);
+    llvm_points_to_at_type (llvm_elem arg 26) (llvm_int 16) (llvm_term {{ outcome # stage }});
+};
+
+
+let ordinary = {{ \(code : [8]) -> (code < 13) && (code != 6) && (code != 10) }};
+local <- verify_reader (do {
+    code <- llvm_fresh_var "code" (llvm_int 8);
+    llvm_precond {{ ordinary code }};
+    arg <- adapter_input {{ 0 : [8] }} code;
+    let label = portable_name code;
+    written_message arg (portable_length code) {{ \i -> label @ (i : [64]) }};
+});
+
+// Keep the offset of the stage prefix concrete in each check.
+// Both the stage and outcome span their complete symbolic domains.
+let driver_message selected = do {
+    let code = {{ `selected : [8] }};
+    proof <- verify_reader (do {
+        arg <- adapter_input {{ 1 : [8] }} code;
+        stage <- llvm_fresh_var "stage" (llvm_int 8);
+        outcome <- llvm_fresh_var "outcome" (llvm_int 8);
+        llvm_precond {{ (stage < 13) && (outcome < 3) }};
+        adapter_route arg stage outcome {{ 0 : [8] }};
+        let label = portable_name code;
+        let extent = portable_length code;
+        let route = {{ " at Stage." # (adapter_stages @ stage).1 }};
+        let state = {{ " (Outcome." # (adapter_outcomes @ outcome).1 }};
+        let p = {{ extent + 10 + (adapter_stages @ stage).0 }};
+        let q = {{ p + 10 + (adapter_outcomes @ outcome).0 }};
+        let byte_at = {{ \i ->
+            if i < extent then label @ i
+            else if i < p then route @ (i - extent)
+            else if i < q then state @ (i - p)
+            else 41 : [8] }};
+        written_message arg {{ q + 1 }} byte_at;
+    });
+    return code;
+};
+checked <- for [0,1,2,3,4,5,7,8,9,11,12] driver_message;
+let completed = list_term checked;
+let coverage = {{ \code ->
+    sum [if tag == code then (1:Integer) else 0 | tag <- completed]
+    == (if ordinary code then 1 else 0) }};
+
+// Server diagnostics at the Receive/Completed boundary. Exercise all
+// recognized server numbers and both endpoints of the u32 domain.
+let server_message selected value width = verify_reader (do {
+    let code = {{ `selected : [8] }};
+    let number = {{ `value : [32] }};
+    arg <- adapter_input {{ 1 : [8] }} code;
+    adapter_route arg {{ 9 : [8] }} {{ 2 : [8] }} {{ 1 : [8] }};
+    llvm_points_to_at_type (llvm_elem arg 11) (llvm_int 32) (llvm_term number);
+    let decimal = {{ drop [48 + drop `{24} ((number / factor) % 10)
+        | factor <- ([1000000000,100000000,10000000,1000000,100000,10000,1000,100,10,1] : [10][32])] : [width][8] }};
+    let label = portable_name code;
+    let extent = portable_length code;
+    let suffix = {{ " at Stage.Receive #" # decimal # " (Outcome.Completed)" }};
+    let byte_at = {{ \i -> if i < extent then label @ i else suffix @ (i - extent) }};
+    written_message arg {{ extent + 39 + `width }} byte_at;
+});
+minimum <- server_message 12 0 1;
+constraints <- for [515,547] (\n -> server_message 5 n 3);
+conflicts <- for [2601,2627] (\n -> server_message 3 n 4);
+busy <- server_message 1 1205 4;
+wait_limit <- server_message 2 1222 4;
+rejected <- server_message 0 18456 5;
+maximum <- server_message 12 4294967295 10;
+
+// These two portable errors carry an additional numeric field.
+let detail_message tag payload suffix size = verify_reader (do {
+    arg <- display_input {{ 0 : [8] }} {{ `tag : [8] }} payload;
+    let spelling = {{ lead # suffix }};
+    written_message arg {{ `size : [64] }} {{ \i -> spelling @ (i : [64]) }};
+});
+syntax_start <- detail_message 6 {{ 0 : [64] }} {{ "Syntax { at: 0 }" }} 41;
+syntax_middle <- detail_message 6 {{ 12 : [64] }} {{ "Syntax { at: 12 }" }} 42;
+syntax_boundary <- detail_message 6 {{ 25165823 : [64] }} {{ "Syntax { at: 25165823 }" }} 48;
+migration_negative <- detail_message 10 {{ 0xffffffffffffffff : [64] }} {{ "MigrationMismatch { version: -1 }" }} 58;
+migration_zero <- detail_message 10 {{ 0 : [64] }} {{ "MigrationMismatch { version: 0 }" }} 57;
+
+prove_partition "mssql.sql.adapter_codes.part-1" coverage;
