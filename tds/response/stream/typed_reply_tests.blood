@@ -1,0 +1,99 @@
+/// Independent server fields. Compare the public, buffered result with a
+/// byte-at-a-time reply while retaining the physical descriptors.
+namespace tds
+
+priv fn typed_rows(data: [u8], decoding: TextDecoding = .{}) -> RowSet from {}
+    needs { std.test.Asserts } fails { ReplyFailure, Error }
+{
+    let reply = decode_reply_detailed(data, .Query, decoding)?
+    let sets = std.mem.take(mut reply.result.sets)
+    let stream = ReplyStream.new(.Query, decoding)?
+    let events = Vec.new<ReplyEvent>()
+    for byte in data { collect_events(mut stream, mut events, [byte])? }
+    assert same_terminal(stream.finish()?, reply)
+    assert matches_events(events, sets)
+    let .Ok(set) = try sets.pop() else { fail Error.Protocol("missing result set") }
+    assert sets.is_empty()
+    move set
+}
+
+test "nullable money columns retain both widths and the least significant ten-thousandth" {
+    let data = reply_bytes([
+        "810200", "0000000001006e04016100", "0000000001006e08016200",
+        "d104983a00000800000000a8610000",
+        "d1040000008008ffffff7c31f8ffff",
+        "d104ffffff7f08ffffff7c32f8ffff",
+        "d10000", "d203", FIXTURE_FINAL,
+    ])?
+    let set = typed_rows(data)?
+    assert set.columns.len() == 2 && set.rows.len() == 5
+    assert set.columns[0].sql_type == .SmallMoney && set.columns[0].descriptor.max_bytes == 4
+    assert set.columns[1].sql_type == .Money && set.columns[1].descriptor.max_bytes == 8
+    for column in set.columns { assert column.nullable && column.descriptor.column_type() == .Some(.MoneyN) }
+    assert set.rows[0] == [Value.SmallMoney(15_000), .Money(25_000)]
+    assert set.rows[1] == [Value.SmallMoney(std.i32.MIN), .Money(9_007_199_254_740_990_001)]
+    assert set.rows[2] == [Value.SmallMoney(std.i32.MAX), .Money(9_007_199_254_740_990_002)]
+    assert set.rows[3] == [Value.Null(.SmallMoney), .Null(.Money)]
+    assert set.rows[4] == set.rows[3]
+}
+
+test "DATETIMEOFFSET retains UTC ticks without applying the offset again" {
+    // All three local times fall on 2026-10-16 with fractional .1234567.
+    // 12:34:56 +03:00, 00:01:01 +14:00, and 23:59:59 -14:00.
+    let data = reply_bytes([
+        "8101000000000000002b07017400",
+        "d10a87b64a5150404a0bb400",
+        "d10a07c31af6533f4a0b4803",
+        "d10a07f0375875414a0bb8fc",
+        FIXTURE_FINAL,
+    ])?
+    let set = typed_rows(data)?
+    assert set.rows.len() == 3 && set.columns[0].sql_type == .DateTimeOffset(7)
+    // UTC days and seconds from midnight are independent of the wire layout.
+    let days = [739_904u32, 739_903, 739_905]
+    let seconds = [9u64 * 3600 + 34 * 60 + 56, 10 * 3600 + 61, 14 * 3600 - 1]
+    let offsets = [180i16, 840, -840]
+    for i in 0u64..3 {
+        assert set.rows[i][0] == .DateTimeOffset {
+            days: days[i], ticks: seconds[i] * 10_000_000 + 1_234_567, scale: 7, offset_minutes: offsets[i],
+        }
+    }
+}
+
+priv fn checked_variant_text(value: Value, flags: [u8; 5], expected: str) -> bool {
+    let .Variant { base, tag, max_bytes, collation } = value else { return false }
+    tag == 0xa7 && max_bytes == 50 && collation == .Some(flags) && base.view() is .Text(text) && text == expected
+}
+
+priv const VARIANT_TEXT_HEADER: str = "81010000000000000062491f0000017600"
+
+test "a VARCHAR inside sql_variant uses its own UTF-8 flag even with a Western locale" {
+    let data = reply_bytes([
+        VARIANT_TEXT_HEADER,
+        "d115000000a7070904d004003200e4b8ade6968720636166c3a9",
+        "d10b000000a70709042000003200c3a9",
+        "d10b000000a70709040002003200c3a9",
+        "d10b000000a70709040008003200c3a9",
+        FIXTURE_FINAL,
+    ])?
+    let set = typed_rows(data)?
+    assert set.rows.len() == 4 && set.columns[0].sql_type == .Variant
+    assert checked_variant_text(set.rows[0][0], [9, 4, 208, 4, 0], "中文 café")
+    // Adjacent flags 21, 25 and 27 leave these identical bytes in CP1252.
+    assert checked_variant_text(set.rows[1][0], [9, 4, 32, 0, 0], "Ã©")
+    assert checked_variant_text(set.rows[2][0], [9, 4, 0, 2, 0], "Ã©")
+    assert checked_variant_text(set.rows[3][0], [9, 4, 0, 8, 0], "Ã©")
+}
+
+test "malformed variant UTF-8 is strict by default and preserves a valid suffix under replacement" {
+    let data = reply_bytes([VARIANT_TEXT_HEADER, "d10b000000a7070904d004003200c341", FIXTURE_FINAL])?
+    assert (try decode_reply(data, .Query)) is .Err(.Protocol(_))
+    let stream = ReplyStream.new(.Query)?
+    stream.discard_events()
+    stream.push(data)?
+    let .Err(error) = try stream.next() else { fail Error.Protocol("malformed variant accepted") }
+    assert error.cause is .Protocol(_)
+    require_stopped(move stream, error)
+    let set = typed_rows(data, .{ code_page: .Replace })?
+    assert checked_variant_text(set.rows[0][0], [9, 4, 208, 4, 0], "�A")
+}

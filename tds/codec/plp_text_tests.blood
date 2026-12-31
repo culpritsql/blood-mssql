@@ -1,0 +1,118 @@
+/// MS-TDS 2.2.5.2.3. A chunk may split a code unit, a surrogate pair,
+/// or a UTF-8 scalar. Enumerate every subset of the gaps between bytes.
+namespace tds
+
+priv fn append_partition(mut field: std.bytes.Bytes, payload: [u8], mask: u64) {
+    let start = 0u64
+    for i in 0..payload.len() {
+        let end = i + 1
+        if end == payload.len() || (mask >> i) % 2 == 1 {
+            field.push_u32_le((end - start).to_u32())
+            field.push_bytes(payload[start..end])
+            start = end
+        }
+    }
+    field.push_u32_le(0)
+    field.push_byte(0xfd)
+}
+
+priv fn check_partitions(
+    encoding: DataEncoding, payload: [u8], expected: [u8], valid: bool,
+) -> u64 needs { std.test.Asserts } {
+    let field = std.bytes.Bytes.new()
+    let kind = if encoding is .Binary { SqlType.Binary } else { SqlType.Text }
+    let count = if payload.is_empty() { 1u64 } else { 1u64 << (payload.len() - 1) }
+    let wire = WireType { sql_type: kind, tag: 0, width: 0xffff, format: .Data(encoding) }
+    for mask in 0u64..count {
+        field.clear()
+        field.push_u64_le(0)
+        append_partition(mut field, payload, mask)
+        // The partition is identical for a declared and an unknown total.
+        for hint in [payload.len(), std.u64.MAX - 1] {
+            field.put_u64_le(0, hint)
+            let r = std.bytes.Reader.new(field.view_of())
+            let decoded = try read_plp(mut r, wire, encoding)
+            assert r.remaining() == 1 && r.peek_u8() == .Some(0xfd)
+            if !valid { assert decoded is .Err(.Protocol(_)) }
+            else if kind == .Binary {
+                let assert .Ok(.Binary(bytes)) = decoded
+                assert std.bytes.eq(bytes.view_of(), expected)
+            } else {
+                let assert .Ok(.Text(text)) = decoded
+                let bytes: [u8] = text
+                assert std.bytes.eq(bytes, expected)
+            }
+        }
+    }
+    2 * count
+}
+
+// A four-symbol alphabet covers NUL, an ordinary non-ASCII unit and each
+// half of a supplementary character. Only the ordered pair is a scalar.
+priv fn check_unicode_partitions(index: u64, length: u64) -> u64 needs { std.test.Asserts } {
+    let raw: Vec<u8> = []
+    let expected: Vec<u8> = []
+    let pending = false
+    let valid = true
+    let word = index
+    for _ in 0u64..length {
+        let symbol = word % 4
+        word /= 4
+        if (symbol == 3) != pending { valid = false }
+        pending = symbol == 2
+        match symbol {
+            0 => { raw.push_bytes([0, 0]); expected.push(0) },
+            1 => { raw.push_bytes([0xac, 0x20]); append_reference_utf8(mut expected, 0x20ac) },
+            2 => raw.push_bytes([0x3d, 0xd8]),
+            _ => { raw.push_bytes([0, 0xde]); append_reference_utf8(mut expected, 0x1f600) },
+        }
+    }
+    check_partitions(.Utf16, raw, expected, valid && !pending)
+}
+
+@tag("large")
+@timeout(ms: 30000)
+test "every chunk partition of up to four UTF16 class symbols preserves text or a precise failure" {
+    let words = 1u64
+    let examined = 0u64
+    for length in 0u64..=4 {
+        for i in 0u64..words { examined += check_unicode_partitions(i, length) }
+        words *= 4
+    }
+    assert examined == 69_906
+}
+
+// A single-byte substitution in these witnesses can only encode a scalar
+// of the original width. A shorter lead leaves an isolated continuation.
+priv fn scalar_substitution(bytes: [u8]) -> bool {
+    let lead = bytes[0]
+    for i in 1u64..bytes.len() { if !continuation(bytes[i]) { return false } }
+    match bytes.len() {
+        1 => lead <= 0x7f,
+        2 => lead >= 0xc2 && lead <= 0xdf,
+        3 => lead >= 0xe0 && lead <= 0xef && allowed_second(lead, bytes[1]),
+        4 => lead >= 0xf0 && lead <= 0xf4 && allowed_second(lead, bytes[1]),
+        _ => false,
+    }
+}
+
+@tag("large")
+@timeout(ms: 30000)
+test "every PLP partition of each UTF8 scalar byte substitution separates text code pages and binary" {
+    let witnesses: Vec<Vec<u8>> = [[0x41], [0xc2, 0x80], [0xe0, 0xa0, 0x80], [0xf0, 0x90, 0x80, 0x80]]
+    let examined = 0u64
+    for example in witnesses {
+        for pos in 0..example.len() {
+            let bytes = example.clone()
+            for n in 0u64..256 {
+                bytes[pos] = n.to_u8()
+                let western: Vec<u8> = []
+                for b in bytes { append_reference_utf8(mut western, windows_code_point(b.to_u64())) }
+                examined += check_partitions(.Utf8, bytes, bytes, scalar_substitution(bytes))
+                examined += check_partitions(.Windows1252, bytes, western, true)
+                examined += check_partitions(.Binary, bytes, bytes, true)
+            }
+        }
+    }
+    assert examined == 75_264
+}

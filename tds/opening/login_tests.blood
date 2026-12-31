@@ -1,0 +1,179 @@
+namespace tds
+
+// MS-TDS 4.1 layout, with this client's version, opaque thread ID and MARS off.
+test "O03 PRELOGIN client includes VERSION first and uses network order offsets" {
+    let packet = frame(.Prelogin, encode_prelogin(), 4096)?
+    let expected = "1201002f0000010000001a00060100200001020021000103002200040400260001ff"
+    expected.push("00010000000001000000000000")
+    assert std.enc.hex_str(packet.view_of()) == expected
+    let reader = MessageReader.new()
+    reader.push(packet)?
+    assert (try reader.next(4096)) is .Err(.Protocol(_))
+}
+
+test "O03 server options may share an empty THREADID boundary, reorder data and omit optional fields" {
+    let body = std.enc.hex_decode_vec("00001a00060100200001020021000103002200000400220001ff110001230000030000")?
+    validate_prelogin(body)?
+    for cut in 0..body.len() {
+        assert (try validate_prelogin(body[0..cut])).is_err()
+    }
+    let reordered = std.enc.hex_decode_vec("00000c000601000b0001ff01110000000000")?
+    for flag in 0..=3 {
+        reordered[11] = flag.to_u8()
+        validate_prelogin(reordered)?
+    }
+    validate_prelogin(std.enc.hex_decode_vec("0000060006ff110000000000")?)?
+}
+
+priv fn invalid_prelogin(hex: str) needs { std.test.Asserts } fails { std.Malformed } {
+    let data = std.enc.hex_decode_vec(hex)?
+    assert (try validate_prelogin(data)) is .Err(.Protocol(_))
+}
+
+test "O03 reject malformed PRELOGIN option tables and invalid server values" {
+    invalid_prelogin("")?
+    invalid_prelogin("ff")?
+    invalid_prelogin("010011000100000b0006ff11000000000001")? // VERSION second
+    invalid_prelogin("00000b00060000110006ff110000000000110000000000")? // Duplicate
+    invalid_prelogin("0000060006110000000000")? // Missing terminator
+    invalid_prelogin("0000050006ff110000000000")? // Points at terminator
+    invalid_prelogin("00000b00060100100001ff11000000000001")? // Overlap
+    invalid_prelogin("0000070006ff00110000000000")? // Gap
+    invalid_prelogin("0000060006ff11000000000000")? // Trailing bytes
+    invalid_prelogin("0000060005ff1100000000")? // Short VERSION
+    invalid_prelogin("00ffffffffffff")? // Both USHORTs at maximum
+    invalid_prelogin("00000b00060100110001ff11000000000080")? // Client certificate bit
+    invalid_prelogin("00000b00060200110001ff11000000000001")? // Instance mismatch
+    invalid_prelogin("00000b00060400110001ff11000000000002")? // Invalid MARS flag
+    invalid_prelogin("00000b00060300110003ff110000000000000000")? // Truncated THREADID
+}
+
+test "O03 reject unadvertised PRELOGIN features" {
+    let body = std.enc.hex_decode_vec("00000b00060400110001ff11000000000001")?
+    assert (try validate_prelogin(body)) is .Err(.Unsupported(_))
+    for token in 5..255 {
+        body[5] = token.to_u8()
+        assert (try validate_prelogin(body)) is .Err(.Unsupported(_))
+    }
+}
+
+test "O03 only the full VERSION span is valid in a one-option server reply" {
+    verify.property(seed: 2303, trials: 300) { mut tape =>
+        let offset = if tape.bool() { tape.draw<u16>() } else { tape.pick(13).to_u16() }
+        let length = if tape.bool() { tape.draw<u16>() } else { tape.pick(13).to_u16() }
+        let reply = std.bytes.Bytes.zeroed(12)
+        reply.put_u16_be(1, offset)
+        reply.put_u16_be(3, length)
+        reply.set(5, 0xff)
+        (try validate_prelogin(reply)).is_ok() == (offset == 6 && length == 6)
+    }
+}
+
+test "O04 LOGIN7 stores byte offsets and UTF-16 counts with synthetic supplementary credentials" {
+    let password = std.Redacted.new("A🙂")
+    let body = encode_login(.{ host: "db", user: "u", password, database: "Ł", application_name: "𝄞" })?
+    defer { body.zeroize() }
+    // MS-TDS 2.2.6.4. Fixed bytes, offset table, then six variable strings.
+    let expected = "860000000400007400100000000000000000000000000000f003000000000000"
+    expected.push("000000005e0000005e00010060000300660002006a000200000000006e000b00")
+    expected.push("0000000084000100000000000000000000000000000000000000000000007500")
+    expected.push("b1a57628814834d81edd6400620062006c006f006f0064002d006d0073007300")
+    expected.push("71006c004101")
+    assert std.enc.hex_str(body.view_of()) == expected
+    assert password.expose() == "A🙂"
+}
+
+test "O04 empty optional LOGIN7 fields keep ibHostName and zero respective lengths" {
+    let password = std.Redacted.new("")
+    let body = encode_login(.{ host: "", user: "u", password, database: "", application_name: "" })?
+    defer { body.zeroize() }
+    assert std.bytes.load_u16_le(body, 36) == 94
+    let empty: [u64; 11] = [38, 46, 50, 54, 58, 66, 70, 80, 84, 86, 88]
+    for slot in empty { assert std.bytes.load_u16_le(body, slot) == 0 }
+    assert std.bytes.load_u32_le(body, 90) == 0
+    assert body.len() == 118
+}
+
+test "O04 enforce 128 UTF-16 code units on every user-controlled LOGIN7 field" {
+    let boundary = std.text.repeat("🙂", 64)
+    let too_long = std.text.repeat("🙂", 65)
+    let password = std.Redacted.new(boundary.clone())
+    let login = Login {
+        host: boundary, user: boundary, password, database: boundary, application_name: boundary,
+    }
+    let body = encode_login(login)?
+    defer { body.zeroize() }
+    assert body.len() == 94 + 5 * 256 + 22
+    let counts: [u64; 5] = [42, 46, 50, 54, 70]
+    for slot in counts { assert std.bytes.load_u16_le(body, slot) == 128 }
+
+    login.host = too_long
+    assert (try validate_login(login)) is .Err(.Limit(_))
+    login.host = boundary
+    login.database = too_long
+    assert (try validate_login(login)) is .Err(.Limit(_))
+    login.database = boundary
+    login.application_name = too_long
+    assert (try validate_login(login)) is .Err(.Limit(_))
+    login.application_name = boundary
+    login.user = too_long
+    assert (try validate_login(login)) is .Err(.Limit(_))
+    login.user = boundary
+    let oversized = std.Redacted.new(too_long.clone())
+    login.password = oversized
+    assert (try encode_login(login)) is .Err(.Limit(_))
+}
+
+test "O04 malformed LOGIN7 fields fail before output without disclosing their contents" {
+    let password = std.Redacted.new("malformed\0credential")
+    let login = Login { host: "db", user: "u", password, database: "", application_name: "" }
+    let .Err(error) = try encode_login(login) else { assert false; return }
+    assert error is .Value(_)
+    assert wire_error_omits(error, ["malformed", "credential"])
+    assert !std.text.show(password).contains("credential")
+    let blank = std.Redacted.new("")
+    login.password = blank
+    login.user = ""
+    assert (try validate_login(login)) is .Err(.Value(_))
+    login.user = "u"
+    login.database = "db\0prefix"
+    assert (try validate_login(login)) is .Err(.Value(_))
+}
+
+// Independent byte arithmetic reverses the specified obfuscation. Never use live credentials here.
+priv fn reverse_login_byte(masked: u8) -> u16 {
+    let byte = (masked ^ 165).to_u16()
+    (byte % 16) * 16 + byte / 16
+}
+
+test "O04 synthetic UTF-16 password bytes survive LOGIN7 transformation in both halves" {
+    verify.property(seed: 2304, trials: 256) { mut tape =>
+        let text = tape.utf8(64)
+        let password = std.Redacted.new(text.clone())
+        let login = Login { host: "s", user: "u", password, database: "", application_name: "" }
+        if text.contains("\0") { return (try encode_login(login)) is .Err(.Value(_)) }
+        let .Ok(body) = try encode_login(login) else { return false }
+        defer { body.zeroize() }
+        let units = std.utf16.utf8_to_utf16(text)
+        if std.bytes.load_u16_le(body, 44) != 96 || std.bytes.load_u16_le(body, 46).to_u64() != units.len() {
+            return false
+        }
+        for i in 0..units.len() {
+            let lo = reverse_login_byte(body.byte(96 + 2 * i))
+            let hi = reverse_login_byte(body.byte(97 + 2 * i))
+            if lo + 256 * hi != units[i] { return false }
+        }
+        true
+    }
+}
+
+// MS-TDS 2.2.6.5 describes THREADID as an ULONG and recommends
+// an empty value on server responses. The packet type carries direction.
+test "ignore an informational server THREADID at its defined four-byte width" {
+    let peer = std.enc.hex_decode_vec("0401001d0000010000000b00060300110004ff11000123000078563412")?
+    let reader = MessageReader.new()
+    reader.push(peer)?
+    let assert .Some(body) = reader.next(4096)?
+    reader.finish()?
+    validate_prelogin(body.view_of())?
+}

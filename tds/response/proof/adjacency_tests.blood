@@ -1,0 +1,153 @@
+/// MS-TDS 2.2.7.4, 2.2.7.15 and 2.2.7.20. Each witness supplies
+/// independent metadata and row bytes. Test adjacent columns in both orders,
+/// including different SQL types with the same wire tag and vice versa.
+namespace tds
+
+priv struct FieldWitness {
+    priv definition: Vec<u8>,
+    priv sql_type: SqlType,
+    priv payload: Vec<u8>,
+    priv value: Value,
+    priv missing: Vec<u8>,
+}
+
+// Empty missing bytes select a non-nullable fixed field. All other fields
+// have both an explicit ROW null encoding and an omitted NBCROW form.
+priv fn wire_field(
+    info: str, kind: SqlType, present: str, move value: Value, missing: str = "00", user: u8 = 0,
+) -> FieldWitness from {} fails { std.Malformed } {
+    let definition: Vec<u8> = [user, 0, 0, 0, if missing.is_empty() { 0u8 } else { 1u8 }, 0]
+    let _ = definition.push_hex_decoded(info)?
+    definition.push(0)
+    FieldWitness {
+        definition, sql_type: kind, payload: std.enc.hex_decode_vec(present)?,
+        value, missing: std.enc.hex_decode_vec(missing)?,
+    }
+}
+
+priv fn fixed_witnesses() -> Vec<FieldWitness> fails { std.Malformed } {
+    [
+        wire_field("30", .TinyInt, "d1", .TinyInt(209), "")?,
+        wire_field("32", .Bit, "01", .Bit(true), "")?,
+        wire_field("34", .SmallInt, "ffff", .SmallInt(-1), "")?,
+        wire_field("38", .Int, "2a000000", .Int(42), "")?,
+        wire_field("3a", .SmallDateTime, "03000400", .SmallDateTime { days: 3, minutes: 4 }, "")?,
+        wire_field("3b", .Real, "0000803f", .Real(1.0), "")?,
+        wire_field("3c", .Money, "0000000005000000", .Money(5), "")?,
+        wire_field("3d", .DateTime, "feffffff09000000", .DateTime { days: -2, ticks: 9 }, "")?,
+        wire_field("3e", .Float, "000000000000f0bf", .Float(-1.0), "")?,
+        wire_field("7a", .SmallMoney, "fdffffff", .SmallMoney(-3), "")?,
+        wire_field("7f", .BigInt, "0200000001000000", .BigInt(4294967298), "")?,
+    ]
+}
+
+priv fn scalar_witnesses() -> Vec<FieldWitness> fails { std.Malformed } {
+    [
+        wire_field("2410", .Guid, "1000000000000000000000000000000000", .Guid(std.Uuid.nil()))?,
+        wire_field("2601", .TinyInt, "01d2", .TinyInt(210))?,
+        wire_field("2602", .SmallInt, "020001", .SmallInt(256))?,
+        wire_field("2604", .Int, "0400000080", .Int(std.i32.MIN))?,
+        wire_field("2608", .BigInt, "08ffffffffffffffff", .BigInt(-1))?,
+        wire_field("6801", .Bit, "0100", .Bit(false))?,
+        wire_field("6d04", .Real, "04000000c0", .Real(-2.0))?,
+        wire_field("6d08", .Float, "080000000000000440", .Float(2.5))?,
+        wire_field("6e04", .SmallMoney, "0409000000", .SmallMoney(9))?,
+        wire_field("6e08", .Money, "08fffffffffeffffff", .Money(-2))?,
+        wire_field("6f04", .SmallDateTime, "0401000200", .SmallDateTime { days: 1, minutes: 2 })?,
+        wire_field("6f08", .DateTime, "080100000002000000", .DateTime { days: 1, ticks: 2 })?,
+        wire_field("28", .Date, "03010000", .Date(1))?,
+        wire_field("2900", .Time(0), "03010000", .Time { ticks: 10000000, scale: 0 })?,
+        wire_field("2a03", .DateTime2(3), "0701000000020000", .DateTime2 { days: 2, ticks: 10000, scale: 3 })?,
+        wire_field("2b07", .DateTimeOffset(7), "0a0100000000020000ffff",
+            .DateTimeOffset { days: 2, ticks: 1, scale: 7, offset_minutes: -1 })?,
+        wire_field("6a050902", .Decimal { precision: 9, scale: 2 }, "0500ff000000",
+            .Decimal(.{ negative: true, lo: 255, precision: 9, scale: 2 }))?,
+        wire_field("6c090a01", .Decimal { precision: 10, scale: 1 }, "09010200000000000000",
+            .Decimal(.{ lo: 2, precision: 10, scale: 1 }))?,
+    ]
+}
+
+priv fn data_witnesses() -> Vec<FieldWitness> fails { std.Malformed } {
+    [
+        wire_field("ad0200", .Binary, "0200aaff", .Binary([0xaa, 0xff]), "ffff")?,
+        wire_field("a50100", .Binary, "0000", .Binary([]), "ffff")?,
+        wire_field("af01000904d00034", .Text, "010080", .Text("€"), "ffff")?,
+        wire_field("a704000904d00400", .Text, "0400f09f9880", .Text("😀"), "ffff")?,
+        wire_field("ef02000904d00034", .Text, "02002000", .Text(" "), "ffff")?,
+        wire_field("e704000904d00034", .Text, "040000006100", .Text("\0a"), "ffff")?,
+        wire_field("ad0800", .Binary, "08000001020304050607", .Binary([0,1,2,3,4,5,6,7]), "ffff", 80)?,
+        wire_field("a5ffff", .Binary, "010000000000000001000000fd00000000", .Binary([0xfd]), "ffffffffffffffff")?,
+        wire_field("a7ffff0904d00400", .Text, "feffffffffffffff01000000c301000000a900000000", .Text("é"), "ffffffffffffffff")?,
+        wire_field("e7ffff0904d00034", .Text, "02000000000000000100000041010000000000000000", .Text("A"), "ffffffffffffffff")?,
+    ]
+}
+
+priv fn append_pair_field(mut bytes: Vec<u8>, field: FieldWitness, omitted: bool, compressed: bool) {
+    if !omitted {
+        bytes.push_bytes(field.payload)
+    } else if !compressed {
+        bytes.push_bytes(field.missing)
+    }
+}
+
+priv fn expected_cell(field: FieldWitness, omitted: bool) -> Value from {} {
+    if omitted { .Null(field.sql_type) } else { field.value.clone() }
+}
+
+priv fn column_for(field: FieldWitness) -> Column {
+    let d = field.definition
+    let descriptor = ColumnDescriptor { tag: d[6], user_type: d[0].to_u32(), flags: d[4].to_u16() }
+    // Scalar witnesses supply their full-width, non-null encoding.
+    descriptor.max_bytes = if field.missing.is_empty() {
+        field.payload.len().to_u32()
+    } else if field.missing.len() == 1 {
+        field.payload[0].to_u32()
+    } else {
+        d[7].to_u32() + 256 * d[8].to_u32()
+    }
+    if field.sql_type == .Text { descriptor.collation = .Some([d[9], d[10], d[11], d[12], d[13]]) }
+    .{ name: "", sql_type: field.sql_type, nullable: !field.missing.is_empty(), descriptor }
+}
+
+priv fn check_field_pair(left: FieldWitness, right: FieldWitness) -> u64
+    needs { std.test.Asserts } fails { Error, std.Malformed }
+{
+    let bytes: Vec<u8> = [0x81, 2, 0]
+    bytes.push_bytes(left.definition)
+    bytes.push_bytes(right.definition)
+    let rows = Vec.new<Vec<Value>>()
+    for bitmap in 0u64..4 {
+        let a = bitmap % 2 == 1
+        let b = bitmap >= 2
+        if (a && left.missing.is_empty()) || (b && right.missing.is_empty()) { continue }
+        for compressed in [false, true] {
+            if compressed { bytes.push_bytes([0xd2, bitmap.to_u8()]) } else { bytes.push(0xd1) }
+            append_pair_field(mut bytes, left, a, compressed)
+            append_pair_field(mut bytes, right, b, compressed)
+            rows.push([expected_cell(left, a), expected_cell(right, b)])
+        }
+    }
+    let _ = bytes.push_hex_decoded(FIXTURE_FINAL)?
+    let result = decode_reply(bytes, .Query)?
+    assert !result.failed && result.result.sets.len() == 1
+    let set = result.result.sets[0]
+    assert set.columns == [column_for(left), column_for(right)]
+    assert set.rows == rows
+    rows.len()
+}
+
+test "all ordered pairs of 39 TDS fields preserve values, typed nulls and alignment in ROW and NBCROW" {
+    let fields = fixed_witnesses()?
+    fields.append_move(scalar_witnesses()?)
+    fields.append_move(data_witnesses()?)
+    let tags = Vec.new<u8>()
+    let rows = 0u64
+    for left in fields {
+        let tag = left.definition[6]
+        if !tags.contains(tag) { tags.push(tag) }
+        for right in fields { rows += check_field_pair(left, right)? }
+    }
+    assert fields.len() == 39 && tags.len() == 29
+    // 11 fixed witnesses, 28 present-or-null witnesses, two row forms.
+    assert rows == 2 * 67 * 67
+}

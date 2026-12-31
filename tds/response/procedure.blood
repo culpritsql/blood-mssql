@@ -1,0 +1,123 @@
+/// MS-TDS 2.2.2.6 and 2.2.7.19. Only a named procedure request can
+/// authorize RETURNVALUE. Ordinary RPC, batch and login decoding stay closed.
+namespace tds
+
+priv const RETURN_VALUE_TAG: u8 = 0xac
+priv const OUTPUT_STATUS: u8 = 1
+
+priv struct ReturnValues {
+    priv slots: Vec<Option<OutputParameter>>,
+    priv received: u64 = 0,
+    priv previous: Option<u16> = .None,
+    priv large: bool = false,
+    priv native: IncomingTypes = .{},
+}
+
+priv struct ReturnHeader {
+    priv ordinal: u16,
+    priv column: Column,
+    priv wire: WireType,
+}
+
+priv fn empty_returns(expected: ProcedureOutputs, native: IncomingTypes = .{}) -> ReturnValues from {} {
+    .{ slots: Vec.filled<Option<OutputParameter>>(expected.slots.len(), .None), native }
+}
+
+priv fn require_return_phase(decoder: ReplyDecoder) fails { Error } {
+    if decoder.phase != .Returned { fail .Protocol("misplaced RETURNVALUE") }
+}
+
+priv fn check_outer_outputs(decoder: ReplyDecoder, values: ReturnValues) fails { Error } {
+    if values.received != 0 && !(decoder.phase is .Returned | .Final) {
+        fail .Protocol("outputs from a nested procedure")
+    }
+}
+
+priv fn check_return_order(values: ReturnValues, ordinal: u16, large: bool) fails { Error } {
+    if values.large && !large { fail .Protocol("small output after large output") }
+    if values.large == large && values.previous is .Some(previous) && ordinal <= previous {
+        fail .Protocol("out-of-order procedure output")
+    }
+}
+
+priv fn read_return_header(
+    mut r: std.bytes.Reader, expected: ProcedureOutputs, values: ReturnValues,
+) -> ReturnHeader from {} fails { Error } {
+    let ordinal = read_u16(mut r)?
+    let i = ordinal.to_u64()
+    if expected.slots.is_empty() { fail .Protocol("procedure call has no output parameters") }
+    if i >= expected.slots.len() { fail .Protocol("unexpected output ordinal") }
+    let .Some(target) = expected.slots[i] else { fail .Protocol("input returned as output") }
+    if values.slots[i].is_some() { fail .Protocol("duplicate procedure output") }
+    let name = read_short_text(mut r)?
+    if !std.text.eq_ignore_ascii_case(name, target.name) { fail .Protocol("wrong output name") }
+    if read_u8(mut r)? != OUTPUT_STATUS { fail .Protocol("unexpected return value status") }
+    let (column, wire) = read_output_type(mut r, target, move name, values.native)?
+    check_return_order(values, ordinal, uses_plp(wire))?
+    .{ ordinal, column, wire }
+}
+
+priv fn complete_return(
+    mut r: std.bytes.Reader, move header: ReturnHeader, mut values: ReturnValues, decoding: TextDecoding,
+) fails { Error } {
+    let ReturnHeader { ordinal, column, wire } = move header
+    let value = read_value(mut r, wire, decoding)?
+    if !column.nullable && value is .Null(_) { fail .Protocol("unexpected NULL output") }
+    values.slots[ordinal.to_u64()] = .Some(OutputParameter { ordinal, column, value })
+    values.received += 1
+    values.previous = .Some(ordinal)
+    values.large = uses_plp(wire)
+}
+
+priv fn read_return_value(
+    mut r: std.bytes.Reader, expected: ProcedureOutputs, mut values: ReturnValues, decoding: TextDecoding,
+) fails { Error } {
+    let header = read_return_header(mut r, expected, values)?
+    complete_return(mut r, move header, mut values, decoding)?
+}
+
+priv fn procedure_token(
+    mut r: std.bytes.Reader, mut decoder: ReplyDecoder, expected: ProcedureOutputs, mut values: ReturnValues,
+) fails { Error } {
+    if r.peek_u8() == .Some(RETURN_VALUE_TAG) {
+        require_return_phase(decoder)?
+        let _ = read_u8(mut r)?
+        read_return_value(mut r, expected, mut values, decoder.decoding)?
+        return
+    }
+    read_reply_token(mut decoder, mut r)?
+    check_outer_outputs(decoder, values)?
+}
+
+priv fn finish_procedure(
+    mut decoder: ReplyDecoder, expected: ProcedureOutputs, move values: ReturnValues,
+) -> ProcedureReply from {} fails { Error } {
+    if !decoder.reply.failed && !decoder.reply.attention_ack && values.received != expected.count {
+        fail .Protocol("missing procedure output")
+    }
+    let publish = keep_results(decoder)
+    let reply = finish_reply(mut decoder)?
+    let outputs = Vec.new<OutputParameter>()
+    if publish {
+        for i in 0..values.slots.len() {
+            if std.mem.take(mut values.slots[i]) is .Some(output) { outputs.push(move output) }
+        }
+    }
+    ProcedureReply { reply, outputs }
+}
+
+/// Decode one ordinary or interrupted named RPC against the original output
+/// contract. Inspect reply.failed, reply.fatal and reply.attention_ack.
+pub fn decode_procedure(
+    body: [u8], kind: ReplyKind, expected: ProcedureOutputs, decoding: TextDecoding = .{}, native: IncomingTypes = .{},
+) -> ProcedureReply from {} fails { ReplyFailure } {
+    let decoder = ReplyDecoder { kind, decoding, native }
+    try {
+        if !(kind is .Rpc | .CancelRpc) { fail Error.Value("expected a procedure RPC") }
+        if body.len() > MAX_MESSAGE_BYTES { fail Error.Limit("procedure reply") }
+        let values = empty_returns(expected, native)
+        let r = std.bytes.Reader.new(body)
+        while !r.is_empty() { procedure_token(mut r, mut decoder, expected, mut values)? }
+        finish_procedure(mut decoder, expected, move values)?
+    } catch { cause => fail ReplyFailure { cause, server: move decoder.reply.server_error } }
+}

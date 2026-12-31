@@ -1,0 +1,79 @@
+namespace tds
+
+priv const MAX_CHANGES: u64 = 256
+priv const COLLATION_BYTES: u8 = 5
+priv const DESCRIPTOR_BYTES: u8 = 8
+
+// Only negotiated features may change session state. In particular redirects,
+// transaction handoffs and connection resets must never be skipped.
+priv fn accept_environment(mut decoder: ReplyDecoder, mut r: std.bytes.Reader) fails { Error } {
+    if decoder.reply.changes.len() >= MAX_CHANGES { fail .Limit("environment changes") }
+    let kind = read_u8(mut r)?
+    let change: Change = match kind {
+        1 => .Database(read_environment_text(mut r)?),
+        2 => .Language(read_environment_text(mut r)?),
+        4 => .PacketSize(read_packet_change(decoder, mut r)?),
+        7 => .Collation(read_collation_change(mut r)?),
+        8 | 9 | 10 => read_transaction_change(decoder.kind, kind, mut r)?,
+        _ => fail .Unsupported("environment change")
+    }
+    decoder.reply.changes.push(move change)
+}
+
+priv fn read_environment_text(mut r: std.bytes.Reader) -> str from {} fails { Error } {
+    let current = read_short_text(mut r)?
+    let _ = read_short_text(mut r)?
+    if current.is_empty() { fail .Protocol("empty environment name") }
+    move current
+}
+
+priv fn read_packet_change(decoder: ReplyDecoder, mut r: std.bytes.Reader) -> u16 fails { Error } {
+    if decoder.kind != .Login { fail .Protocol("packet size outside login") }
+    for change in decoder.reply.changes {
+        if change is .PacketSize(_) { fail .Protocol("duplicate packet size") }
+    }
+    let size = parse_packet_size(read_short_text(mut r)?)?
+    let previous = read_short_text(mut r)?
+    if !previous.is_empty() { let _ = parse_packet_size(previous)? }
+    size
+}
+
+priv fn parse_packet_size(text: str) -> u16 fails { Error } {
+    if text.starts_with("+") { fail .Protocol("signed packet size") }
+    let size = try { std.num.parse_u16(text)? } catch {
+        std.Malformed { .. } => fail Error.Protocol("invalid packet size"),
+        std.Overflow { .. } => fail Error.Protocol("packet size overflow")
+    }
+    if size < MIN_PACKET_SIZE || size > MAX_PACKET_SIZE {
+        fail .Protocol("packet size out of range")
+    }
+    size
+}
+
+priv fn read_collation_change(mut r: std.bytes.Reader) -> [u8; 5] fails { Error } {
+    if read_u8(mut r)? != COLLATION_BYTES { fail .Protocol("invalid collation size") }
+    let bytes = read_span(mut r, COLLATION_BYTES.to_u64())?
+    let current: [u8; 5] = [bytes[0], bytes[1], bytes[2], bytes[3], bytes[4]]
+    let previous = read_u8(mut r)?
+    if previous != 0 && previous != COLLATION_BYTES { fail .Protocol("invalid previous collation size") }
+    let _ = read_span(mut r, previous.to_u64())?
+    current
+}
+
+priv fn read_transaction_change(reply: ReplyKind, kind: u8, mut r: std.bytes.Reader) -> Change fails { Error } {
+    if reply == .Login { fail .Protocol("transaction during login") }
+    let begins = kind == 8
+    if !begins { require_empty_descriptor(mut r)? }
+    if read_u8(mut r)? != DESCRIPTOR_BYTES { fail .Protocol("invalid transaction descriptor size") }
+    let descriptor = read_u64(mut r)?
+    if descriptor == 0 { fail .Protocol("zero transaction descriptor") }
+    if begins {
+        require_empty_descriptor(mut r)?
+        return .Begin(descriptor)
+    }
+    if kind == 9 { .Commit(descriptor) } else { .Rollback(descriptor) }
+}
+
+priv fn require_empty_descriptor(mut r: std.bytes.Reader) fails { Error } {
+    if read_u8(mut r)? != 0 { fail .Protocol("unexpected transaction descriptor") }
+}

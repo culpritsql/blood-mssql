@@ -1,0 +1,83 @@
+/// MS-TDS 2.2.7.17. Projected ORDER ordinals are one based, with zero for unprojected keys. Its length
+/// counts bytes, so each ordinal contributes exactly two.
+namespace tds
+
+test "all ORDER envelopes on a three-column permutation consume exactly the declared ordinals" {
+    let decoder = ReplyDecoder { kind: .Query, pending: tiny_columns(3)? }
+    let bytes: [u8; 10] = [0xa9, 0, 0, 2, 0, 3, 0, 1, 0, 0xd1]
+    let accepted = 0u64
+    for length in 0u64..65536 {
+        decoder.pending.phase = .Metadata
+        bytes[1] = length.to_u8()
+        bytes[2] = (length / 256).to_u8()
+        let reader = std.bytes.Reader.new(bytes)
+        let outcome = try read_reply_token(mut decoder, mut reader)
+        if length == 2 || length == 4 || length == 6 {
+            assert outcome.is_ok() && reader.pos() == length + 3
+            assert decoder.pending.phase is .Ordered
+            accepted += 1
+        } else {
+            assert outcome is .Err(.Protocol(_)) && decoder.pending.phase is .Metadata
+        }
+        assert decoder.pending.set.rows.is_empty() && decoder.reply.result.sets.is_empty()
+    }
+    assert accepted == 3
+}
+
+priv fn check_order_ordinal(mut pending: PendingRows, width: u64) needs { std.test.Asserts } {
+    let bytes: [u8; 2] = [0, 0]
+    let accepted = 0u64
+    for ordinal in 0u64..65536 {
+        bytes[0] = ordinal.to_u8()
+        bytes[1] = (ordinal / 256).to_u8()
+        pending.phase = .Metadata
+        let reader = std.bytes.Reader.new(bytes)
+        let outcome = try accept_order(mut pending, mut reader)
+        if ordinal <= width {
+            assert outcome.is_ok() && pending.phase is .Ordered
+            accepted += 1
+        } else {
+            assert outcome is .Err(.Protocol(_)) && pending.phase is .Metadata
+        }
+        assert reader.is_empty()
+    }
+    assert accepted == width + 1
+}
+
+test "all ORDER ordinals are bounded by the actual width, including the 4096th column" {
+    for width in [1u64, 4096u64] {
+        let metadata = nullable_columns(width)
+        let reader = std.bytes.Reader.new(metadata)
+        let decoder = ReplyDecoder { kind: .Query }
+        read_reply_token(mut decoder, mut reader)?
+        check_order_ordinal(mut decoder.pending, width)
+    }
+}
+
+// Vary hidden and illegal keys across every position, including the last.
+// A rejected token may consume a valid prefix, but cannot advance to the ordered phase.
+test "ORDER permits unprojected keys and validates every projected ordinal" {
+    let pending = tiny_columns(17)?
+    let bytes = Vec.new<u8>()
+    for n in 0u64..17 { bytes.push_bytes([(17 - n).to_u8(), 0]) }
+    for position in 0u64..17 {
+        bytes[position * 2] = 0
+        let hidden = std.bytes.Reader.new(bytes)
+        accept_order(mut pending, mut hidden)?
+        assert hidden.is_empty() && pending.phase is .Ordered
+        pending.phase = .Metadata
+        bytes[position * 2] = 18
+        let reader = std.bytes.Reader.new(bytes)
+        assert (try accept_order(mut pending, mut reader)) is .Err(.Protocol(_))
+        assert pending.phase is .Metadata && reader.pos() == 2 * (position + 1)
+        bytes[position * 2] = (17 - position).to_u8()
+    }
+    let full = std.bytes.Reader.new(bytes)
+    accept_order(mut pending, mut full)?
+    assert full.is_empty() && pending.phase is .Ordered
+    pending.phase = .Metadata
+    bytes.push_bytes([0, 0])
+    let extra = std.bytes.Reader.new(bytes)
+    accept_order(mut pending, mut extra)?
+    assert extra.is_empty() && pending.phase is .Ordered
+}

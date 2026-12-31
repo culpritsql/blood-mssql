@@ -1,0 +1,136 @@
+/// The one-shot path retains its exact allocation contract. Reusing the
+/// same projection and row capacity should require no further storage.
+namespace tds
+
+@budget(max_heap_allocs: 2, max_buffer_copies: 0, runtime: true)
+priv fn owned_bulk_row(layout: BulkLayout, values: [Value]) -> std.bytes.Bytes from {} fails { Error } {
+    layout.row(values)?
+}
+
+@budget(max_heap_allocs: 0, runtime: true)
+priv fn repeat_bulk_row(mut encoder: BulkEncoder, values: [Value]) -> [u8] from { encoder } fails { Error } {
+    encoder.row(values)?
+}
+
+test "Q07 fixed-width rows transfer exact ownership or reuse both allocations" {
+    let layout = BulkLayout.new([bulk_column(.Int, 0x26, 4)])?
+    let owned = owned_bulk_row(layout, [.Int(0x10203040)])?
+    defer owned.zeroize()
+    assert owned.cap() == 6 && std.bytes.eq(owned.view_of(), [0xd1, 4, 0x40, 0x30, 0x20, 0x10])
+    let encoder = layout.encoder()
+    defer encoder.release()
+    let planned_capacity = encoder.cells.cap()
+    let initial = encoder.row([.Int(0x10203040)])?
+    assert std.bytes.eq(initial, owned.view_of())
+    for i in 0u64..256 {
+        let value = repeat_bulk_row(mut encoder, [.Int(i.to_i32())])?
+        assert std.bytes.eq(value, [0xd1, 4, i.to_u8(), 0, 0, 0])
+        let absent = repeat_bulk_row(mut encoder, [.Null(.Int)])?
+        assert std.bytes.eq(absent, [0xd1, 0])
+        encoder.clear()
+        assert encoder.output.is_empty() && encoder.cells.is_empty()
+    }
+    assert encoder.output.cap() == 6 && encoder.cells.cap() == planned_capacity
+    assert std.bytes.eq(owned.view_of(), [0xd1, 4, 0x40, 0x30, 0x20, 0x10])
+}
+
+@budget(max_heap_allocs: 1, runtime: true)
+priv fn growing_bulk_row(mut encoder: BulkEncoder, values: [Value]) -> [u8] from { encoder } fails { Error } {
+    encoder.row(values)?
+}
+
+test "Q07 binary rows own their payload and reveal no retained suffix" {
+    let layout = BulkLayout.new([bulk_column(.Binary, 0xa5, 8000)])?
+    let encoder = layout.encoder()
+    defer encoder.release()
+    for (width, capacity) in [(0u64, 3u64), (1, 6), (4, 12), (8, 12), (21, 24), (22, 48), (8000, 8003), (0, 8003)] {
+        let values: Vec<Value> = [.Binary(Vec.filled<u8>(width, 0xbd))]
+        let token = growing_bulk_row(mut encoder, values)?
+        assert token.len() == 3 + width && token[0] == 0xd1
+        assert std.bytes.load_u16_le(token, 1).to_u64() == width
+        for b in token[3..] { assert b == 0xbd }
+        values.clear()
+        assert encoder.output.cap() == capacity
+        assert encoder.output.len() == 3 + width
+        for b in encoder.output.view_of()[3..] { assert b == 0xbd }
+    }
+    encoder.clear()
+    encoder.clear()
+    assert encoder.output.is_empty() && encoder.output.cap() == 8003
+}
+
+test "Q07 shape and final-cell rejection leave no pending ROW and preserve the next admission" {
+    let required = bulk_column(.Int, 0x26, 4)
+    required.nullable = false
+    required.descriptor.flags = 0
+    let layout = BulkLayout.new([bulk_column(.Int, 0x26, 4), move required])?
+    let encoder = layout.encoder()
+    defer encoder.release()
+    let rejected: Vec<Vec<Value>> = [
+        [], [.Int(1)], [.Int(1), .Int(2), .Int(3)],
+        [.Int(1), .Null(.Int)], [.Int(1), .Text("bad")], [.Null(.Binary), .Int(2)],
+    ]
+    for row in rejected {
+        let good = encoder.row([.Null(.Int), .Int(42)])?
+        assert std.bytes.eq(good, [0xd1, 0, 4, 42, 0, 0, 0])
+        assert (try encoder.row(row)) is .Err(.Value(_))
+        assert encoder.output.is_empty() && encoder.cells.is_empty()
+        assert encoder.output.cap() == 7
+    }
+    assert std.bytes.eq(encoder.row([.Null(.Int), .Int(9)])?, [0xd1, 0, 4, 9, 0, 0, 0])
+}
+
+// Construct an inconsistent private descriptor to force an emitter error
+// after a valid prefix. Public layout construction rejects this width.
+test "Q07 a failed cell writer erases its partial token before returning" {
+    let layout = BulkLayout.new([bulk_column(.Int, 0x26, 4), bulk_column(.Int, 0x26, 4)])?
+    layout.fields[1].wire.width = 8
+    let encoder = layout.encoder()
+    defer encoder.release()
+    let failed = try encoder.row([.Int(1), .Int(2)])
+    assert failed is .Err(.Protocol(reason)) && reason == "incorrect encoded cell length"
+    assert encoder.output.cap() == 15 && encoder.output.is_empty() && encoder.cells.is_empty()
+    assert std.bytes.eq(encoder.row([.Int(3), .Null(.Int)])?, [0xd1, 4, 3, 0, 0, 0, 0])
+}
+
+@tag("large")
+test "Q07 growth above half of the byte limit saturates before the next allocation" {
+    let half = MAX_MESSAGE_BYTES / 2
+    let output = std.bytes.Bytes.with_capacity(half + 1)
+    defer output.zeroize()
+    reserve_bulk_row(mut output, half + 2)
+    assert output.cap() == MAX_MESSAGE_BYTES && output.is_empty()
+    reserve_bulk_row(mut output, MAX_MESSAGE_BYTES)
+    assert output.cap() == MAX_MESSAGE_BYTES && output.is_empty()
+}
+
+// The protocol layout admits a wider projection than the catalog client.
+// Exercise the last plan slot and the all-but-last rollback on that path.
+test "Q07 every plan slot is reusable after the final required column fails" {
+    let columns = Vec.with_capacity<Column>(MAX_COLUMNS + 1)
+    let values = Vec.with_capacity<Value>(MAX_COLUMNS)
+    for i in 0..MAX_COLUMNS {
+        columns.push(.{
+            name: "x$i", sql_type: .Int, nullable: false, descriptor: .{ tag: 0x26, max_bytes: 4 },
+        })
+        values.push(.Int(i.to_i32()))
+    }
+    let layout = BulkLayout.new(columns.view_of())?
+    columns.push(bulk_column(.Int, 0x26, 4))
+    assert (try BulkLayout.new(columns.view_of())) is .Err(.Limit(_))
+    let encoder = layout.encoder()
+    defer encoder.release()
+    let last = MAX_COLUMNS - 1
+    let token = encoder.row(values.view_of())?
+    assert token.len() == 1 + MAX_COLUMNS * 5 && token[0] == 0xd1
+    values[last] = .Null(.Int)
+    assert (try encoder.row(values.view_of())) is .Err(.Value(_))
+    assert encoder.cells.is_empty() && encoder.output.is_empty()
+    values[last] = .Int(last.to_i32())
+    let complete = repeat_bulk_row(mut encoder, values.view_of())?
+    assert complete.len() == 1 + MAX_COLUMNS * 5 && complete[0] == 0xd1
+    for i in 0..MAX_COLUMNS {
+        let start = 1 + i * 5
+        assert complete[start] == 4 && std.bytes.load_u32_le(complete, start + 1).to_u64() == i
+    }
+}

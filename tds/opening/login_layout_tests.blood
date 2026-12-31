@@ -1,0 +1,186 @@
+/// O04. Exhaust a six-symbol product in wire order across the five
+/// caller-controlled LOGIN7 fields. All credentials here are synthetic.
+namespace tds
+
+@derive(Copy, Eq)
+priv enum LoginSymbol { Empty, Ascii, Bmp, Pair, InteriorNul, Oversize }
+
+priv const LOGIN_ALPHABET: [LoginSymbol; 6] = [.Empty, .Ascii, .Bmp, .Pair, .InteriorNul, .Oversize]
+
+priv fn synthetic_field(symbol: LoginSymbol, oversized: view str) -> view str from { oversized } {
+    match symbol {
+        .Empty => "",
+        .Ascii => "uQ",
+        .Bmp => "Š",
+        .Pair => "🙂",
+        .InteriorNul => "omit\0marker",
+        .Oversize => oversized,
+    }
+}
+
+// Explicit code units keep the expected offsets and contents independent
+// of the encoder, even when two, three or four UTF-8 bytes represent a scalar.
+priv fn synthetic_units(symbol: LoginSymbol) -> Vec<u16> {
+    match symbol {
+        .Ascii => [0x75, 0x51],
+        .Bmp => [0x0160],
+        .Pair => [0xd83d, 0xde42],
+        _ => [],
+    }
+}
+
+priv fn matches_login_field(
+    body: [u8], slot: u64, start: u64, units: [u16],
+) -> bool {
+    if std.bytes.load_u16_le(body, slot).to_u64() != start ||
+        std.bytes.load_u16_le(body, slot + 2).to_u64() != units.len() ||
+        start + 2 * units.len() > body.len() { return false }
+    for i in 0..units.len() {
+        let at = start + 2 * i
+        let actual = if slot == 44 {
+            reverse_login_byte(body[at]) + 256 * reverse_login_byte(body[at + 1])
+        } else {
+            std.bytes.load_u16_le(body, at)
+        }
+        if actual != units[i] { return false }
+    }
+    true
+}
+
+priv fn matches_login_layout(body: [u8], fields: [LoginSymbol; 5]) -> bool {
+    if body.len() < 94 || std.bytes.load_u32_le(body, 0).to_u64() != body.len() { return false }
+    if std.enc.hex_str(body[4..40]) != "0400007400100000000000000000000000000000f003000000000000000000005e000000" {
+        return false
+    }
+    // Extension, language, machine ID, SSPI, attach file and changed password
+    // are absent in this profile. No field may occupy those slots.
+    for i in 56..94 {
+        if (i < 60 || (i >= 64 && i < 68) || i >= 72) && body[i] != 0 { return false }
+    }
+    let slots: [u64; 5] = [40, 44, 48, 52, 68]
+    let cursor = 94u64
+    for i in 0..slots.len() {
+        if slots[i] == 68 {
+            let client: [u16; 11] = [98, 108, 111, 111, 100, 45, 109, 115, 115, 113, 108]
+            if !matches_login_field(body, 60, cursor, client) { return false }
+            cursor += 2 * client.len()
+        }
+        let units = synthetic_units(fields[i])
+        if !matches_login_field(body, slots[i], cursor, units) { return false }
+        cursor += 2 * units.len()
+    }
+    cursor == body.len()
+}
+
+@derive(Copy, Eq)
+priv enum LoginDecision { Admit, Invalid, Limit }
+
+priv const MISSING_LOGIN_USER: str = "missing SQL login name"
+priv const NUL_LOGIN_FIELD: str = "NUL in LOGIN7 field"
+priv const OVERSIZE_LOGIN_FIELD: str = "LOGIN7 field exceeds 128 UTF-16 units"
+
+priv fn expected_login_error(fields: [LoginSymbol; 5]) -> Option<Error> from {} {
+    if fields[0] == .Empty { return .Some(.Value(MISSING_LOGIN_USER)) }
+    for field in fields {
+        if field == .InteriorNul { return .Some(.Value(NUL_LOGIN_FIELD)) }
+        if field == .Oversize { return .Some(.Limit(OVERSIZE_LOGIN_FIELD)) }
+    }
+    .None
+}
+
+priv fn check_login_product(fields: [LoginSymbol; 5], oversized: view str) -> LoginDecision
+    needs { std.test.Asserts }
+{
+    let user = synthetic_field(fields[0], oversized)
+    let password = std.Redacted.new<str>(synthetic_field(fields[1], oversized).to_owned())
+    let application_name = synthetic_field(fields[2], oversized)
+    let host = synthetic_field(fields[3], oversized)
+    let database = synthetic_field(fields[4], oversized)
+    let login = Login { host, user, password, database, application_name }
+    let expected = expected_login_error(fields)
+    let preflight = try validate_login(login)
+    let result = try encode_login(login)
+    let password_unchanged = password.expose() == synthetic_field(fields[1], oversized)
+    assert password_unchanged
+    match move result {
+        .Ok(bytes) => {
+            defer bytes.zeroize()
+            assert expected.is_none() && preflight.is_ok()
+            assert matches_login_layout(bytes.view_of(), fields)
+            .Admit
+        },
+        .Err(reason) => {
+            assert preflight is .Err(original) && original == reason
+            assert expected is .Some(canonical) && reason == canonical
+            let limit = reason is .Limit(_)
+            assert limit || reason is .Value(_)
+            let safe_display = std.text.show(reason) == (if limit { "Limit" } else { "Value" })
+            assert safe_display
+            if limit { .Limit } else { .Invalid }
+        },
+    }
+}
+
+@timeout(ms: 30000)
+test "O04 all 6^5 field combinations agree on preflight, exact LOGIN7 output or redacted rejection" {
+    // Check each allowed detail and display label for credential markers.
+    // Every rejection must match both expected strings exactly.
+    for error in [Error.Value(MISSING_LOGIN_USER), .Value(NUL_LOGIN_FIELD), .Limit(OVERSIZE_LOGIN_FIELD)] {
+        assert wire_error_omits(error, ["uQ", "Š", "🙂", "omit", "marker", "Ω"])
+    }
+    let accepted = 0u64
+    let invalid = 0u64
+    let limited = 0u64
+    let oversized = std.text.repeat("Ω", 129)
+    let fields: [LoginSymbol; 5] = [.Empty; 5]
+    // Base-six digits select user, password, application, server and database.
+    for ordinal in 0u64..7776 {
+        let digits = ordinal
+        for i in 0..fields.len() {
+            fields[i] = LOGIN_ALPHABET[digits % LOGIN_ALPHABET.len()]
+            digits /= LOGIN_ALPHABET.len()
+        }
+        match check_login_product(fields, oversized) {
+            .Admit => accepted += 1,
+            .Invalid => invalid += 1,
+            .Limit => limited += 1,
+        }
+    }
+    assert accepted == 3 * 4 * 4 * 4 * 4
+    assert invalid == 4152 && limited == 2856
+}
+
+test "O04 layout oracle detects aliasing, scalar instead of unit counts and unmasked password bytes" {
+    let password = std.Redacted.new<str>("🙂")
+    let body = encode_login(.{ host: "", user: "uQ", password, database: "Š", application_name: "" })?
+    defer body.zeroize()
+    let fields: [LoginSymbol; 5] = [.Ascii, .Pair, .Empty, .Empty, .Bmp]
+    assert matches_login_layout(body, fields)
+    body.put_u16_le(44, 94)
+    assert !matches_login_layout(body, fields)
+    body.put_u16_le(44, 98)
+    body.put_u16_le(46, 1)
+    assert !matches_login_layout(body, fields)
+    body.put_u16_le(46, 2)
+    assert matches_login_layout(body, fields)
+    body.put_u16_le(98, 0xd83d)
+    assert !matches_login_layout(body, fields)
+}
+
+test "O04 every byte value in either half of a legal password code unit survives inversion" {
+    for block in 0u16..8 {
+        let units: Vec<u16> = []
+        for i in 0u16..32 {
+            let byte = block * 32 + i
+            units.push(0x0100 | byte)
+            // Complete any surrogate generated in the high-byte sweep.
+            if byte >= 0xdc && byte <= 0xdf { units.push(0xd800) }
+            units.push((byte << 8) | 0x2a)
+            if byte >= 0xd8 && byte <= 0xdb { units.push(0xdc00) }
+        }
+        let password = std.Redacted.new<str>(std.utf16.utf16_to_utf8_strict(units)?)
+        let body = encode_login(.{ host: "", user: "uQ", password, database: "", application_name: "" })?
+        defer body.zeroize()
+        assert matches_login_field(body, 44, 98, units)
+    }
+}

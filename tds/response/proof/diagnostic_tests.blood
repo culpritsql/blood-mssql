@@ -1,0 +1,171 @@
+/// MS-TDS 2.2.7.10 and 2.2.7.13. Every character in this length
+/// witness has both bytes above 32. A displaced length cannot consume
+/// the remaining fields as a different well-formed short string.
+namespace tds
+
+priv const MESSAGE_WITNESS: str = "aa14000123456789060100414101424201434389abcdef"
+
+priv fn expected_message() -> ServerMessage {
+    .{ number: 0x67452301, state: 0x89, severity: 6, message: "䅁", server: "䉂", procedure: "䍃", line: 0xefcdab89 }
+}
+
+priv fn check_message_token(mut decoder: ReplyDecoder, body: [u8], allowed: bool, expected: ServerMessage)
+    needs { std.test.Asserts }
+{
+    // A rejected INFO severity can charge the budget. Each token starts
+    // uncharged with no published message from the previous observation.
+    decoder.diagnostics = 0
+    let reader = std.bytes.Reader.new(body)
+    let outcome = try read_reply_token(mut decoder, mut reader)
+    if !allowed {
+        assert outcome is .Err(.Protocol(_))
+        assert decoder.reply.server_error.is_none() && decoder.reply.result.messages.is_empty()
+        assert !decoder.reply.failed && !decoder.reply.fatal
+        return
+    }
+    assert outcome.is_ok() && decoder.diagnostics == 1
+    assert reader.remaining() == 1 && reader.peek_u8() == .Some(0xfd)
+    if body[0] == 0xaa {
+        assert decoder.reply.failed && decoder.reply.fatal == (expected.severity >= 20)
+        assert decoder.reply.server_error is .Some(message) && message == expected
+        assert decoder.reply.result.messages.is_empty()
+        decoder.reply.failed = false
+        decoder.reply.fatal = false
+        decoder.reply.server_error = .None
+    } else {
+        assert !decoder.reply.failed && !decoder.reply.fatal && decoder.reply.server_error.is_none()
+        assert decoder.reply.result.messages.len() == 1 && decoder.reply.result.messages[0] == expected
+        decoder.reply.result.messages.clear()
+    }
+}
+
+test "all ERROR and INFO envelopes accept exactly their complete diagnostic" {
+    let body = reply_bytes([MESSAGE_WITNESS, "fd"])?
+    let decoder = ReplyDecoder { kind: .Query }
+    let expected = expected_message()
+    for tag in [0xaau8, 0xabu8] {
+        body[0] = tag
+        for n in 0u64..65536 {
+            body[1] = n.to_u8()
+            body[2] = (n / 256).to_u8()
+            check_message_token(mut decoder, body, n == 20, expected)
+        }
+    }
+}
+
+test "every message length and every server procedure length pair respects the diagnostic envelope" {
+    let body = reply_bytes([MESSAGE_WITNESS, "fd"])?
+    let decoder = ReplyDecoder { kind: .Query }
+    let expected = expected_message()
+    for n in 0u64..65536 {
+        std.bytes.store_u16_le_slice(mut body, 9, n.to_u16())
+        check_message_token(mut decoder, body, n == 1, expected)
+    }
+    body[9] = 1
+    body[10] = 0
+    for server in 0u64..256 {
+        body[13] = server.to_u8()
+        for procedure in 0u64..256 {
+            body[16] = procedure.to_u8()
+            check_message_token(mut decoder, body, server == 1 && procedure == 1, expected)
+        }
+    }
+}
+
+// This profile fails on the ERROR token itself even for an informational
+// class. Fatality begins at class 20. INFO accepts the full 0 through 10 range.
+priv fn message_classes(tag: u8, last: u8) needs { std.test.Asserts } fails { std.Malformed } {
+    let body = reply_bytes([MESSAGE_WITNESS, "fd"])?
+    body[0] = tag
+    let decoder = ReplyDecoder { kind: .Query }
+    let expected = expected_message()
+    for state in 0u64..256 {
+        body[7] = state.to_u8()
+        expected.state = state.to_u8()
+        for severity in 0u64..256 {
+            body[8] = severity.to_u8()
+            expected.severity = severity.to_u8()
+            check_message_token(mut decoder, body, severity <= last.to_u64(), expected)
+        }
+    }
+}
+
+test "all ERROR states and severity classes distinguish failure and fatality" {
+    message_classes(0xaa, 25)?
+}
+
+test "all INFO states and severity classes remain separate from server errors" {
+    message_classes(0xab, 10)?
+}
+
+test "number and line retain every octet at every position including the sign bit" {
+    let factor = 1u64
+    for index in 0u64..4 {
+        let body = reply_bytes(["aa14000000000089060100414101424201434300000000fd"])?
+        let decoder = ReplyDecoder { kind: .Query }
+        let expected = expected_message()
+        for octet in 0u64..256 {
+            body[3 + index] = octet.to_u8()
+            body[19 + index] = (255 - octet).to_u8()
+            expected.number = (factor * octet).to_u32()
+            expected.line = (factor * (255 - octet)).to_u32()
+            check_message_token(mut decoder, body, true, expected)
+            body[0] = 0xab
+            check_message_token(mut decoder, body, true, expected)
+            body[0] = 0xaa
+        }
+        factor *= 256
+    }
+}
+
+priv fn complete_message(units: u64, server: u64, procedure: u64) needs { std.test.Asserts } {
+    let length = 14 + 2 * (units + server + procedure)
+    assert length <= 65535
+    let bytes = Vec.with_capacity<u8>(length + 4)
+    bytes.push_bytes([
+        0xaa, length.to_u8(), (length / 256).to_u8(),
+        1, 0x23, 0x45, 0x67, 0x89, 6, units.to_u8(), (units / 256).to_u8(),
+    ])
+    bytes.push_bytes(std.text.repeat("A\0", units))
+    bytes.push(server.to_u8())
+    bytes.push_bytes(std.text.repeat("B\0", server))
+    bytes.push(procedure.to_u8())
+    bytes.push_bytes(std.text.repeat("C\0", procedure))
+    bytes.push_bytes([0x89, 0xab, 0xcd, 0xef, 0xfd])
+    assert bytes.len() == length + 4
+    let decoder = ReplyDecoder { kind: .Query }
+    let expected = expected_message()
+    expected.message = std.text.repeat("A", units)
+    expected.server = std.text.repeat("B", server)
+    expected.procedure = std.text.repeat("C", procedure)
+    check_message_token(mut decoder, bytes, true, expected)
+}
+
+@timeout(ms: 120000)
+test "full diagnostic names and the largest even USHORT body preserve all three text fields" {
+    for size in 0u64..256 { complete_message(0, size, 255 - size) }
+    complete_message(32760, 0, 0)
+    complete_message(32250, 255, 255)
+}
+
+@budget(max_heap_allocs: 0, runtime: true)
+priv fn rejected_before_display(body: [u8]) -> bool {
+    let reader = std.bytes.Reader.new(body)
+    (try read_server_message(mut reader)) is .Err(.Protocol(_))
+}
+
+test "a long display message stays borrowed until the diagnostic trailer is complete" {
+    let units = 8192u16
+    let body: Vec<u8> = [1, 0, 0, 0, 2, 3]
+    body.push_u16_le(units)
+    for _ in 0u64..units.to_u64() { body.push_u16_le(65) }
+    let display_end = body.len()
+    body.push_bytes([0, 0, 1, 0, 0, 0])
+    for cut in display_end..body.len() {
+        assert rejected_before_display(body[..cut])
+    }
+    let reader = std.bytes.Reader.new(body)
+    let message = read_server_message(mut reader)?
+    assert reader.is_empty() && message.line == 1
+    assert message.message == std.text.repeat("A", units.to_u64())
+}

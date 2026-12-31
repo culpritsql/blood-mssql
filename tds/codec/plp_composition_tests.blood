@@ -1,0 +1,149 @@
+/// MS-TDS 2.2.5.2.3. Compose the declared-value writer, raw bytes and
+/// allocating reader without deriving the oracle from either direction.
+namespace tds
+
+priv const FRAME_PREFIX: [u8; 3] = [0x12, 0x34, 0x56]
+
+priv fn frame_number(mut out: std.bytes.Bytes, number: u64, bytes: u64) {
+    for octet in 0u64..bytes {
+        out.push_byte(((number >> (octet * 8)) % 256).to_u8())
+    }
+}
+
+priv fn plp_frame(payload: [u8], null: bool, unknown: bool) -> std.bytes.Bytes from {} {
+    let frame = std.bytes.Bytes.new()
+    append_plp_frame(mut frame, payload, null, unknown)
+    move frame
+}
+
+priv fn append_plp_frame(mut frame: std.bytes.Bytes, payload: [u8], null: bool, unknown: bool) {
+    let total = if null { std.u64.MAX } else if unknown { std.u64.MAX - 1 } else { payload.len() }
+    frame_number(mut frame, total, 8)
+    if !null {
+        if !payload.is_empty() {
+            frame_number(mut frame, payload.len(), 4)
+            frame.push_bytes(payload)
+        }
+        frame.push_bytes([0, 0, 0, 0])
+    }
+}
+
+// Each successful read commits exactly one whole total, count or body.
+// At a cut, the last whole boundary is the absolute cursor target.
+priv fn frame_cursor(size: u64, payload: u64, cut: u64) -> u64 {
+    if cut >= size { return size }
+    if cut < 8 { return 0 }
+    if cut < 12 { return 8 }
+    if cut < 12 + payload { return 12 }
+    12 + payload
+}
+
+priv fn check_frame_cuts(data: [u8], wire: WireType, value: Value, payload: u64)
+    needs { std.test.Asserts }
+{
+    let base = FRAME_PREFIX.len()
+    let size = data.len() - base - 1
+    for cut in 0u64..=size + 1 {
+        let r = std.bytes.Reader.new(data[..base + cut])
+        assert r.seek(base).is_some()
+        let result = try read_value(mut r, wire)
+        assert r.pos() == base + frame_cursor(size, payload, cut)
+        if cut < size { assert result is .Err(.Protocol(_)) }
+        else { assert result is .Ok(actual) && actual == value }
+        if cut > size { assert r.peek_u8() == .Some(0xfd) }
+    }
+}
+
+priv fn check_plp_frame(wire: WireType, value: Value, payload: [u8])
+    needs { std.test.Asserts } fails { Error }
+{
+    let plan = plan_cell(wire, value)?
+    for mode in [PlpTotal.Known, .Unknown] {
+        let expected = plp_frame(payload, value is .Null(_), mode is .Unknown)
+        assert plan.size == expected.len() && plan.payload == payload.len()
+        let out = std.bytes.Bytes.new()
+        out.push_bytes(FRAME_PREFIX)
+        push_cell(mut out, wire, value, plan, mode)?
+        assert out.view_of()[..FRAME_PREFIX.len()] == FRAME_PREFIX
+        assert out.view_of()[FRAME_PREFIX.len()..] == expected.view_of()
+        out.push_byte(0xfd)
+        check_frame_cuts(out.view_of(), wire, value, payload.len())
+    }
+}
+
+priv fn binary_plp_wire() -> WireType {
+    .{ sql_type: .Binary, tag: 0xa5, width: 0xffff, format: .Data(.Binary) }
+}
+
+test "all cuts of known and unknown binary cells commit only complete PLP fields" {
+    let wire = binary_plp_wire()
+    check_plp_frame(wire, .Null(.Binary), [])?
+    for size in [0u64, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 255, 256, 257] {
+        let bytes = Vec.from_fn<u8>(size, { i => ((i * 197 + 13) % 256).to_u8() })
+        check_plp_frame(wire, .Binary(bytes.clone()), bytes)?
+    }
+}
+
+@tag("large")
+test "one full PLP cell admits the exact message boundary and rejects an extra prefix atomically" {
+    let wire = binary_plp_wire()
+    let value = Value.Binary(Vec.filled<u8>(16_777_200, 0x5a))
+    let plan = plan_cell(wire, value)?
+    assert plan.payload == 16_777_200 && plan.size == 16_777_216
+    let out = std.bytes.Bytes.with_capacity(16_777_216)
+    for mode in [PlpTotal.Known, .Unknown] {
+        out.clear()
+        out.push_byte(0x24)
+        assert (try push_cell(mut out, wire, value, plan, mode)) is .Err(.Limit(_))
+        assert out.len() == 1 && out.byte(0) == 0x24
+        out.clear()
+        push_cell(mut out, wire, value, plan, mode)?
+        assert out.len() == 16_777_216
+        let r = std.bytes.Reader.new(out.view_of())
+        assert read_value(mut r, wire)? == value
+        assert r.is_empty()
+    }
+    let too_large = Value.Binary(Vec.filled<u8>(16_777_201, 0))
+    assert (try plan_cell(wire, too_large)) is .Err(.Limit(_))
+}
+
+priv fn check_plp_text(wire: WireType, value: Value, payload: [u8])
+    needs { std.test.Asserts } fails { Error }
+{
+    check_plp_frame(wire, .Null(wire.sql_type), [])?
+    check_plp_frame(wire, if wire.sql_type == .Xml { Value.Xml("") } else { Value.Text("") }, [])?
+    check_plp_frame(wire, value, payload)?
+    for hint in [payload.len(), std.u64.MAX - 1] {
+        for cut in 1u64..payload.len() {
+            let frame = std.bytes.Bytes.new()
+            frame_number(mut frame, hint, 8)
+            frame_number(mut frame, cut, 4)
+            frame.push_bytes(payload[..cut])
+            frame_number(mut frame, payload.len() - cut, 4)
+            frame.push_bytes(payload[cut..])
+            frame.push_bytes([0, 0, 0, 0, 0xfd])
+            let r = std.bytes.Reader.new(frame.view_of())
+            assert read_value(mut r, wire)? == value
+            assert r.remaining() == 1 && r.peek_u8() == .Some(0xfd)
+        }
+    }
+}
+
+priv fn varchar_plp_wire(encoding: DataEncoding) -> WireType {
+    .{ sql_type: .Text, tag: 0xa7, width: 0xffff, format: .Data(encoding) }
+}
+
+test "PLP lengths count bytes and every split preserves Unicode and double byte text" {
+    let text = Value.Text("A\0é€😀e\u{301}")
+    let unicode: [u8; 16] = [65, 0, 0, 0, 0xe9, 0, 0xac, 0x20, 0x3d, 0xd8, 0, 0xde, 0x65, 0, 1, 3]
+    let utf8: [u8; 14] = [65, 0, 0xc3, 0xa9, 0xe2, 0x82, 0xac, 0xf0, 0x9f, 0x98, 0x80, 0x65, 0xcc, 0x81]
+    check_plp_text(.{ sql_type: .Text, tag: 0xe7, width: 0xffff, format: .Data(.Utf16) }, text, unicode)?
+    check_plp_text(varchar_plp_wire(.Utf8), text, utf8)?
+    check_plp_text(varchar_plp_wire(.Windows1252), .Text("A€é"), [65, 0x80, 0xe9])?
+    check_plp_text(varchar_plp_wire(.Windows932), .Text("A漢字"), [65, 0x8a, 0xbf, 0x8e, 0x9a])?
+    check_plp_text(varchar_plp_wire(.Windows936), .Text("A中"), [65, 0xd6, 0xd0])?
+    check_plp_text(varchar_plp_wire(.Windows949), .Text("A한"), [65, 0xc7, 0xd1])?
+    check_plp_text(varchar_plp_wire(.Windows950), .Text("A中"), [65, 0xa4, 0xa4])?
+    let xml: [u8; 18] = [60, 0, 114, 0, 62, 0, 0x3d, 0xd8, 0, 0xde, 60, 0, 47, 0, 114, 0, 62, 0]
+    check_plp_text(.{ sql_type: .Xml, tag: 0xf1, width: 0xffff, format: .Data(.Utf16) }, .Xml("<r>😀</r>"), xml)?
+}

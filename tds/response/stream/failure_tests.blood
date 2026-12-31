@@ -1,0 +1,171 @@
+/// Streaming cannot revoke an already delivered event. It can stop future
+/// events, retain the first validated ERROR and fail the terminal outcome.
+namespace tds
+
+priv fn require_stopped(move stream: ReplyStream, expected: ReplyFailure) needs { std.test.Asserts } {
+    assert stream.server_error() == expected.server
+    assert (try stream.next()) == .Err(expected.clone())
+    assert (try stream.push([])) == .Err(expected.clone())
+    assert (try stream.interrupt()) == .Err(expected.clone())
+    let .Err(final) = try stream.finish() else { std.test.fail_msg("revived stream"); return }
+    assert final == expected
+}
+
+test "every prefix of a mixed stream can wait and only the complete message can finish" {
+    let body = stream_complex_batch()?
+    for cut in 0..body.len() {
+        let stream = ReplyStream.new(.Query)?
+        let events = Vec.new<ReplyEvent>()
+        collect_events(mut stream, mut events, body[0..cut])?
+        assert stream.next()?.is_none()
+        let .Err(error) = try stream.finish() else { fail Error.Protocol("premature success") }
+        assert error.cause is .Protocol(_) && error.server.is_none()
+    }
+}
+
+test "structural errors are sticky and retain exactly the first complete ERROR" {
+    for prior in ["", FIXTURE_ERROR] {
+        let expected: FirstError = if prior.is_empty() { .None } else { .Recoverable }
+        for suffix in [
+            "81ffff", "810000", "d1", "d2", "aa0000", "ab0100ff", "e30000",
+            "fd080000000000000000000000", "fe200000000000000000000000",
+            "aa0f0050c300000114000000000000000000",
+        ] {
+            let stream = ReplyStream.new(.Query)?
+            let body = reply_bytes([prior.clone(), suffix.clone()])?
+            stream.push(body)?
+            let .Err(broken) = try stream.next() else { fail Error.Protocol("ignored invalid prefix") }
+            assert broken.cause is .Protocol(_) && broken.server == first_error_value(expected)
+            require_stopped(move stream, broken)
+        }
+    }
+
+    let fatal = reply_bytes([FIXTURE_FATAL])?
+    for cut in 0..fatal.len() {
+        let stream = ReplyStream.new(.Rpc)?
+        stream.push(reply_bytes([FIXTURE_ERROR])?)?
+        stream.push(fatal[0..cut])?
+        assert stream.next()?.is_none()
+        assert stream.server_error() == first_error_value(.Recoverable)
+        let .Err(broken) = try stream.finish() else { fail Error.Protocol("incomplete second ERROR") }
+        assert broken.cause is .Protocol(_) && broken.server == first_error_value(.Recoverable)
+    }
+}
+
+test "a later ERROR revokes counts and status after EndSet but subsequent changes and notices survive" {
+    let prelude = reply_bytes([
+        FIXTURE_BEGIN, FIXTURE_INT, "d12a000000", "ff110000000100000000000000",
+        FIXTURE_STATUS, "fe010000000000000000000000",
+    ])?
+    let after = reply_bytes([
+        FIXTURE_ERROR, FIXTURE_INFO, FIXTURE_FATAL, FIXTURE_ROLLBACK, FIXTURE_NULLABLE_INT, "d201", FIXTURE_FINAL,
+    ])?
+    for cut in 0..=after.len() {
+        let stream = ReplyStream.new(.Query)?
+        let events = Vec.new<ReplyEvent>()
+        collect_events(mut stream, mut events, prelude)?
+        assert events.len() == 3 && events[1] == .Row([.Int(42)]) && events[2] == .EndSet(.Some(1))
+        collect_events(mut stream, mut events, after[0..cut])?
+        assert stream.server_error().is_some() == (cut >= 27)
+        collect_events(mut stream, mut events, after[cut..])?
+        assert events.len() == 3
+        let terminal = stream.finish()?
+        assert terminal.failed && terminal.fatal && terminal.server_error == first_error_value(.Recoverable)
+        assert terminal.result.sets.is_empty() && terminal.result.counts.is_empty()
+        assert terminal.result.return_status.is_none()
+        assert terminal.result.messages.len() == 1 && terminal.result.messages[0].number == 5701
+        assert terminal.changes == [Change.Begin(0x0807060504030201), .Rollback(0x0807060504030201)]
+    }
+}
+
+test "failed DONE cannot publish EndSet and trailing bytes remain fatal after a successful EndSet" {
+    let prefix = reply_bytes([FIXTURE_INT, "d12a000000"])?
+    for failed in [false, true] {
+        let stream = ReplyStream.new(.Query)?
+        let events = Vec.new<ReplyEvent>()
+        collect_events(mut stream, mut events, prefix)?
+        assert events.len() == 2
+        if failed {
+            collect_events(mut stream, mut events, reply_bytes(["fd120000000100000000000000"])?)?
+            let reply = stream.finish()?
+            assert events.len() == 2 && reply.failed && reply.result.counts.is_empty()
+        } else {
+            collect_events(mut stream, mut events, reply_bytes([FIXTURE_FINAL])?)?
+            assert events.len() == 3 && events[2] == .EndSet(.None)
+            stream.push([0xee])?
+            let .Err(broken) = try stream.next() else { fail Error.Protocol("accepted trailing byte") }
+            assert broken.cause is .Protocol(_)
+            require_stopped(move stream, broken)
+        }
+    }
+}
+
+test "streams refuse login extensions and classify every unsupported leading octet immediately" {
+    let .Err(usage) = try ReplyStream.new(.Login) else { fail Error.Protocol("streaming login") }
+    assert usage.cause is .Value(_) && usage.server.is_none()
+    let known: Vec<u8> = [0x79, 0x81, 0xa9, 0xaa, 0xab, 0xad, 0xd1, 0xd2, 0xe3, 0xfd, 0xfe, 0xff]
+    for kind in [ReplyKind.Query, .Rpc, .Cancel, .CancelRpc] {
+        for tag in 0u64..256 {
+            if known.contains(tag.to_u8()) { continue }
+            let stream = ReplyStream.new(kind)?
+            stream.push([tag.to_u8()])?
+            assert (try stream.next()) is .Err(ReplyFailure { cause: .Unsupported(_), server: .None })
+        }
+        for login in [FIXTURE_ACK, FIXTURE_PACKET_SIZE, "ae0a0100000001ff", "e30e001409000099050200640062000000"] {
+            let stream = ReplyStream.new(kind)?
+            stream.push(reply_bytes([login.clone()])?)?
+            let .Err(broken) = try stream.next() else { fail Error.Protocol("unrequested login token") }
+            assert broken.cause is .Unsupported(_) | .Protocol(_)
+        }
+    }
+}
+
+test "all interruption points in racing query and RPC responses preserve partial fields and suppress later events" {
+    let prefix = reply_bytes([
+        FIXTURE_BEGIN, "810100000000000100a5ffff00", "d1feffffffffffffff02000000fdd100000000",
+    ])?
+    for kind in [ReplyKind.Query, .Rpc] {
+        let cancel: ReplyKind = if kind == .Rpc { .CancelRpc } else { .Cancel }
+        for ack in [false, true] {
+            let body = prefix.clone()
+            let suffix = if ack {
+                reply_bytes([FIXTURE_ROLLBACK, FIXTURE_ATTENTION])?
+            } else if kind == .Rpc {
+                reply_bytes(["ff110000000100000000000000", FIXTURE_COMMIT, FIXTURE_STATUS, FIXTURE_DONEPROC])?
+            } else {
+                reply_bytes([FIXTURE_COMMIT, "fd100000000100000000000000"])?
+            }
+            body.push_bytes(suffix)
+            let reference = decode_reply(body, cancel)?
+            let last = if ack { body.len() - 1 } else { body.len() }
+            for cut in 0..=last {
+                let stream = ReplyStream.new(kind)?
+                let events = Vec.new<ReplyEvent>()
+                collect_events(mut stream, mut events, body[0..cut])?
+                let before = events.len()
+                stream.interrupt()?
+                stream.interrupt()?
+                collect_events(mut stream, mut events, body[cut..])?
+                assert events.len() == before
+                let result = stream.finish()?
+                assert result.attention_ack == ack && same_terminal(result, reference)
+            }
+        }
+    }
+}
+
+test "cancellation cannot conceal an unfinished RPC or an invalid discarded scalar" {
+    for invalid in [FIXTURE_FINAL, FIXTURE_DONEPROC] {
+        let stream = ReplyStream.new(.Rpc)?
+        stream.push(reply_bytes([FIXTURE_NESTED_STATUS])?)?
+        assert stream.next()?.is_none()
+        stream.interrupt()?
+        stream.push(reply_bytes([invalid.clone()])?)?
+        assert (try stream.next()) is .Err(ReplyFailure { cause: .Protocol(_), .. })
+    }
+    for kind in [ReplyKind.Cancel, .CancelRpc] {
+        let stream = ReplyStream.new(kind)?
+        stream.push(reply_bytes(["8101000000000000003200", "d102", FIXTURE_ATTENTION])?)?
+        assert (try stream.next()) is .Err(ReplyFailure { cause: .Protocol(_), .. })
+    }
+}

@@ -1,0 +1,75 @@
+namespace tds
+
+priv fn legacy_column(kind: SqlType, tag: u8) -> Column {
+    let c = bulk_column(kind, tag, 0x7fff_ffff)
+    if kind != .Image { c.descriptor.collation = .Some([9, 4, 0xd0, 0, 52]) }
+    c.extra = .Some(std.Box.new(ColumnMetadata.Legacy { table: ["ignored]]", "table"] }))
+    move c
+}
+
+priv fn clr_column(width: u32, fixed: bool) -> Column {
+    let c = bulk_column(.Udt, 0xf0, width)
+    if fixed { c.descriptor.flags = 0x101 }
+    c.extra = .Some(std.Box.new(ColumnMetadata.Udt {
+        database: "db", schema: "dbo", name: "untrusted]]", assembly: "assembly",
+    }))
+    move c
+}
+
+test "legacy bulk declarations and bytes agree without emitting table names or pointers" {
+    let absent = "ffffffffffffffff"
+    let text = legacy_column(.LegacyText, 0x23)
+    let unicode = legacy_column(.NText, 0x63)
+    let image = legacy_column(.Image, 0x22)
+    check_bulk_bytes(text, "varchar(max)", "a7ffff0904d00034", .LegacyText("€"),
+        "feffffffffffffff010000008000000000", absent)?
+    check_bulk_bytes(unicode, "nvarchar(max)", "e7ffff0904d00034", .NText("λ😀"),
+        "feffffffffffffff06000000bb033dd800de00000000", absent)?
+    check_bulk_bytes(image, "varbinary(max)", "a5ffff", .Image([0, 0xff]),
+        "feffffffffffffff0200000000ff00000000", absent)?
+    let layout = BulkLayout.new([move text, move unicode, move image])?
+    let empty = layout.row([.LegacyText(""), .NText(""), .Image([])])?
+    let bodies = std.text.repeat("feffffffffffffff00000000", 3)
+    assert std.enc.hex_str(empty.view_of()) == "d1$bodies"
+    assert (try layout.row([.LegacyText("λ"), .NText(""), .Image([])])) is .Err(.Value(_))
+    assert (try layout.row([.LegacyText(""), .Text(""), .Image([])])) is .Err(.Value(_))
+}
+
+test "bounded and unbounded CLR use binary transfer with the original type for NULL" {
+    check_bulk_bytes(clr_column(892, false), "varbinary(892)", "a57c03",
+        .Udt([0x5a, 0xc0]), "02005ac0", "ffff")?
+    check_bulk_bytes(clr_column(65535, false), "varbinary(max)", "a5ffff",
+        .Udt([0x5a, 0xc0]), "feffffffffffffff020000005ac000000000", "ffffffffffffffff")?
+    check_bulk_bytes(clr_column(3, true), "varbinary(3)", "a50300",
+        .Udt([0x01, 0x20, 0xff]), "03000120ff", "ffff")?
+    let fixed = BulkLayout.new([clr_column(3, true)])?
+    assert (try fixed.row([.Udt([1, 2])])) is .Err(.Value(_))
+    assert (try fixed.row([.Udt([1, 2, 3, 4])])) is .Err(.Value(_))
+    assert (try fixed.row([.Null(.Binary)])) is .Err(.Value(_))
+    assert (try fixed.row([.Binary([1, 2, 3])])) is .Err(.Value(_))
+    let variable = BulkLayout.new([clr_column(3, false)])?
+    assert (try variable.row([.Udt([1, 2, 3, 4])])) is .Err(.Value(_))
+    assert variable.row([.Udt([1, 2])])?.len() == 5
+}
+
+test "malformed CLR and legacy column descriptions fail before the bulk declaration" {
+    for width in [0u32, 8001, 65534, 65536, 0xffff_ffff] {
+        assert (try bulk_declaration(clr_column(width, false))) is .Err(.Value(_))
+    }
+    assert (try bulk_declaration(clr_column(65535, true))) is .Err(.Value(_))
+    let clr = clr_column(1, false)
+    let text = legacy_column(.LegacyText, 0x23)
+    let image = legacy_column(.Image, 0x22)
+    image.descriptor.collation = text.descriptor.collation
+    assert (try bulk_declaration(image)) is .Err(.Value(_))
+    text.descriptor.collation = .None
+    assert (try bulk_declaration(text)) is .Err(.Value(_))
+    clr.extra = text.extra.clone()
+    assert (try bulk_declaration(clr)) is .Err(.Value(_))
+    image.descriptor.collation = .None
+    image.extra = .Some(std.Box.new(ColumnMetadata.XmlSchema { database: "", schema: "", collection: "x" }))
+    assert (try bulk_declaration(image)) is .Err(.Value(_))
+    for width in [0u32, 0x8000_0000, 0xffff_ffff] {
+        assert (try bulk_declaration(bulk_column(.Image, 0x22, width))) is .Err(.Value(_))
+    }
+}

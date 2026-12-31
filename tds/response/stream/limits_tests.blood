@@ -1,0 +1,158 @@
+namespace tds
+
+test "streamed message byte budget admits exactly one GiB without resetting on compaction" {
+    let end = reply_bytes([FIXTURE_FINAL])?
+    for left in [12u64, 13u64, 14u64] {
+        let stream = ReplyStream.new(.Query)?
+        stream.received = 1_073_741_824 - left
+        stream.push(end[0..6])?
+        assert stream.next()?.is_none()
+        let outcome = try stream.push(end[6..])
+        if left == 12 {
+            let .Err(error) = outcome else { fail Error.Protocol("extra byte") }
+            assert error.cause is .Limit(_) && error.server.is_none()
+            assert stream.queue.len() == 6 && stream.received == 1_073_741_818
+            require_stopped(move stream, error)
+        } else {
+            assert outcome.is_ok()
+            assert stream.next()?.is_none()
+            stream.push([])?
+            assert stream.queue.is_empty() && stream.received == 1_073_741_824 - left + 13
+            assert same_terminal(stream.finish()?, Reply {})
+        }
+    }
+}
+
+test "row and cell limits apply before reading a streamed or discarded row in either wire form" {
+    for cancel in [false, true] {
+        for compressed in [false, true] {
+            for rows in [9_999_999u64, 10_000_000u64] {
+                for cells in [99_999_997u64, 99_999_998u64, 99_999_999u64, 100_000_000u64] {
+                    let stream = ReplyStream.new(.Query)?
+                    stream.push(nullable_columns(2))?
+                    assert stream.next()? is .Some(.Metadata(_))
+                    if cancel { stream.interrupt()? }
+                    stream.decoder.rows = rows
+                    stream.decoder.cells = cells
+                    if compressed { stream.push([0xd2, 3])? } else { stream.push([0xd1, 0, 0])? }
+                    let outcome = try stream.next()
+                    if rows == 10_000_000 || cells > 99_999_998 {
+                        let .Err(error) = outcome else { fail Error.Protocol("over-budget row") }
+                        assert error.cause is .Limit(_)
+                        assert stream.decoder.rows == rows && stream.decoder.cells == cells && stream.head == 0
+                    } else {
+                        if cancel {
+                            assert outcome is .Ok(.None)
+                        } else {
+                            assert outcome == .Ok(.Some(.Row([.Null(.Int), .Null(.Int)])))
+                        }
+                        assert stream.decoder.rows == rows + 1 && stream.decoder.cells == cells + 2
+                    }
+                    assert stream.decoder.pending.set.rows.is_empty()
+                }
+            }
+        }
+    }
+}
+
+test "discarding each completed set does not evade the 256 set budget" {
+    let payload = reply_bytes([FIXTURE_INT, "fd010000000000000000000000"])?
+    for kind in [ReplyKind.Query, .Cancel] {
+        let stream = ReplyStream.new(kind)?
+        for _ in 0u64..256 {
+            stream.push(payload)?
+            if kind == .Query {
+                assert stream.next()? is .Some(.Metadata(_))
+                assert stream.next()? == .Some(.EndSet(.None))
+            }
+            assert stream.next()?.is_none() && stream.decoder.reply.result.sets.is_empty()
+        }
+        stream.push([0x81])?
+        assert (try stream.next()) is .Err(ReplyFailure { cause: .Limit(_), .. })
+    }
+}
+
+test "declared PLP lengths reserve the whole token including tag chunk header and final terminator" {
+    let meta = STREAM_TRACE[0..13]
+    // 1 tag, 8 total, 4 chunk length and 4 terminator leave 16,777,199 bytes.
+    for total in [16_777_198u64, 16_777_199u64, 16_777_200u64, 16_777_216u64, std.u64.MAX - 2] {
+        let stream = ReplyStream.new(.Query)?
+        stream.push(meta)?
+        assert stream.next()? is .Some(.Metadata(_))
+        let header: Vec<u8> = [0xd1]
+        header.push_u64_le(total)
+        stream.push(header)?
+        let result = try stream.next()
+        if total <= 16_777_199 {
+            assert result is .Ok(.None)
+        } else {
+            assert result is .Err(ReplyFailure { cause: .Limit(_), .. })
+        }
+        assert stream.queue.len() == 9
+    }
+    for size in [16_777_198u32, 16_777_199u32, 16_777_200u32, std.u32.MAX] {
+        let stream = ReplyStream.new(.Query)?
+        stream.push(meta)?
+        assert stream.next()? is .Some(.Metadata(_))
+        let header: Vec<u8> = [0xd1]
+        header.push_u64_le(std.u64.MAX - 1)
+        header.push_u32_le(size)
+        stream.push(header)?
+        let result = try stream.next()
+        if size <= 16_777_199 {
+            assert result is .Ok(.None)
+        } else {
+            assert result is .Err(ReplyFailure { cause: .Limit(_), .. })
+        }
+        assert stream.queue.len() == 13
+    }
+}
+
+test "the PLP cursor advances past each of 1024 single-byte chunks without revisiting prior chunks" {
+    let stream = ReplyStream.new(.Query)?
+    stream.push(STREAM_TRACE[0..13])?
+    assert stream.next()? is .Some(.Metadata(_))
+    stream.push([0xd1, 254, 255, 255, 255, 255, 255, 255, 255])?
+    let expected = Vec.new<u8>()
+    for index in 0u64..1024 {
+        let value = index.to_u8()
+        for byte in [1u8, 0, 0, 0, value] {
+            stream.push([byte])?
+            assert stream.next()?.is_none()
+        }
+        expected.push(value)
+        assert stream.scan.offset == 9 + 5 * (index + 1)
+        assert stream.scan.plp is .Some(progress) && progress.received == index + 1
+        assert stream.decoder.rows == 0
+    }
+    stream.push([0, 0, 0, 0])?
+    assert stream.next()? == .Some(.Row([.Binary(move expected)]))
+    assert stream.scan == TokenScan {} && stream.decoder.rows == 1
+}
+
+@timeout(ms: 20000)
+test "more than sixteen MiB streams through one 8003 byte row buffer with no completed rows retained" {
+    let stream = ReplyStream.new(.Query)?
+    let metadata = reply_bytes(["810100000000000000a5401f00"])?
+    stream.push(metadata)?
+    assert stream.next()? is .Some(.Metadata(_))
+    let row = Vec.filled<u8>(8003, 0xaa)
+    row[0] = 0xd1
+    row[1] = 0x40
+    row[2] = 0x1f
+    for index in 0u64..2100 {
+        row[8002] = index.to_u8()
+        stream.push(row)?
+        let .Some(.Row(values)) = stream.next()? else { fail Error.Protocol("missing binary data") }
+        assert values.len() == 1
+        let .Binary(bytes) = values[0] else { fail Error.Protocol("wrong binary form") }
+        assert bytes.len() == 8000 && bytes[0] == 0xaa && bytes[7999] == index.to_u8()
+        assert stream.decoder.pending.set.rows.is_empty() && stream.queue.len() == 8003
+        assert stream.next()?.is_none()
+    }
+    assert stream.received == 16_806_313 && stream.decoder.rows == 2100
+    stream.push(reply_bytes(["fd100000003408000000000000"])?)?
+    assert stream.next()? == .Some(.EndSet(.Some(2100)))
+    let reply = stream.finish()?
+    assert reply.result.sets.is_empty() && reply.result.counts == [2100]
+}

@@ -1,0 +1,95 @@
+/// Independent policy thresholds for limits shared across result sets.
+/// An empty row distinguishes a budget failure from the subsequent
+/// truncated field or bitmap error without allocating a row of payloads.
+namespace tds
+
+test "all result widths respect both cumulative budgets before consuming discarded row bytes" {
+    let decoder = ReplyDecoder { kind: .Cancel, pending: tiny_columns(1)? }
+    let wire = decoder.pending.wire[0]
+    let column = decoder.pending.set.columns[0].clone()
+    let truncated = 0u64
+    for width in 1u64..4097 {
+        if width > 1 {
+            decoder.pending.wire.push(wire)
+            decoder.pending.set.columns.push(column.clone())
+        }
+        for cells_left in [width - 1, width, width + 1] {
+            for rows_left in [0u64, 1u64] {
+                for compressed in [true, false] {
+                    decoder.rows = 100000 - rows_left
+                    decoder.cells = 1000000 - cells_left
+                    let reader = std.bytes.Reader.new([])
+                    let result = try accept_row(mut decoder, mut reader, compressed)
+                    if rows_left == 0 || cells_left < width {
+                        assert result is .Err(.Limit(_))
+                    } else {
+                        assert result is .Err(.Protocol(_))
+                        truncated += 1
+                    }
+                    assert decoder.pending.set.rows.is_empty() && decoder.pending.phase is .Metadata
+                }
+            }
+        }
+    }
+    assert truncated == 4096 * 2 * 2
+}
+
+test "all positions of the sole ERROR among 257 diagnostics obey the shared retention boundary" {
+    let notice = reply_bytes(["ab0e002a00000001060000000000000000"])?
+    let body = Vec.new<u8>()
+    for _ in 0u64..257 { body.push_bytes(notice) }
+    let _ = body.push_hex_decoded(FIXTURE_FINAL)?
+    for position in 0u64..257 {
+        let index = position * notice.len()
+        body[index] = 0xaa
+        let .Err(failure) = try decode_reply_detailed(body, .Query) else { fail Error.Protocol("diagnostic budget") }
+        assert failure.cause is .Limit(_)
+        if position < 256 {
+            assert failure.server is .Some(message) && message.number == 42 && message.severity == 6
+        } else {
+            assert failure.server.is_none()
+        }
+        body[index] = 0xab
+    }
+}
+
+test "a prior packet negotiation anywhere in 255 earlier changes prevents a duplicate at the limit" {
+    let packet = reply_bytes([FIXTURE_PACKET_SIZE])?
+    let decoder = ReplyDecoder { kind: .Login }
+    let prior = Change.Collation([9, 4, 208, 0, 52])
+    decoder.reply.changes = Vec.filled<Change>(255, prior.clone())
+    for position in 0u64..255 {
+        decoder.reply.changes[position] = .PacketSize(4096)
+        let reader = std.bytes.Reader.new(packet)
+        assert (try read_reply_token(mut decoder, mut reader)) is .Err(.Protocol(_))
+        assert decoder.reply.changes.len() == 255
+        decoder.reply.changes[position] = prior.clone()
+    }
+    let last = std.bytes.Reader.new(packet)
+    read_reply_token(mut decoder, mut last)?
+    assert decoder.reply.changes.len() == 256 && decoder.reply.changes[255] == .PacketSize(8192)
+    let extra = std.bytes.Reader.new(packet)
+    assert (try read_reply_token(mut decoder, mut extra)) is .Err(.Limit(_))
+}
+
+test "a full statement count budget still admits NOCOUNT and procedure summaries" {
+    for size in [4095u64, 4096u64] {
+        let result = QueryResult { counts: Vec.filled<u64>(size, 17) }
+        for kind in [Completion.Statement, .InProcedure, .Procedure] {
+            for flags in [0u16, 16u16] {
+                for rows in [0u64, std.u64.MAX] {
+                    let outcome = try record_count(mut result, kind, flags, rows)
+                    if flags == 0 || kind == .Procedure {
+                        assert outcome is .Ok(.None)
+                    } else if size == 4096 {
+                        assert outcome is .Err(.Limit(_))
+                    } else {
+                        assert outcome == .Ok(.Some(rows))
+                        assert result.counts.try_pop() == .Some(rows)
+                    }
+                    assert result.counts.len() == size && result.counts[size - 1] == 17
+                }
+            }
+        }
+    }
+}

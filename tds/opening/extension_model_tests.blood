@@ -1,0 +1,170 @@
+// O03 and O04. Compose a successful server capability reply with LOGIN7.
+// Test inputs are public synthetic values. The probe retains no wire data.
+namespace tds
+
+@derive(Copy, Eq, Show)
+priv enum LoginProfile { Sql, Integrated, TokenFalse, TokenTrue }
+
+@derive(Copy, Eq, Show)
+priv enum ProfileAction { Login(LoginProfile, u16, u8), Rest }
+
+@derive(Copy, Eq, Hash)
+priv enum ProfileDecision { Ready, Invalid, Encoded, Unexpected }
+
+@derive(Copy)
+priv struct ProfileModel {}
+
+impl verify.Named<ProfileAction> for ProfileModel {
+    fn action_name(_m: Self, a: ProfileAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<ProfileDecision, ProfileAction> for ProfileModel {
+    fn init(_m: Self, mut out: Vec<ProfileDecision>) { out.push(.Ready) }
+
+    fn actions(_m: Self, state: ProfileDecision, mut out: Vec<ProfileAction>) {
+        if state != .Ready { out.push(.Rest); return }
+        let sizes: [u16; 5] = [511, 512, 4096, 32767, 32768]
+        for profile in [LoginProfile.Sql, .Integrated, .TokenFalse, .TokenTrue] {
+            for size in sizes {
+                for flags in 0..8 { out.push(.Login(profile, size, flags.to_u8())) }
+            }
+        }
+    }
+
+    fn step(_m: Self, state: ProfileDecision, a: ProfileAction) -> Option<ProfileDecision> {
+        if state == .Ready && a is .Login(_, size, _) {
+            if size == 511 || size == 32768 { return .Some(.Invalid) }
+            return .Some(.Encoded)
+        }
+        if state != .Ready && a == .Rest { return .Some(state) }
+        .None
+    }
+
+    fn check(_m: Self, state: ProfileDecision, mut errors: Vec<verify.FailureId>) {
+        if state == .Unexpected {
+            errors.push(verify.FailureId.invariant("settings", .Custom("preflight and wire disagree")))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ProfileMutation { None, ClearEcho, ForceUtf8, ClearBulk, ClearIntent }
+
+// Each UTF-16 SQL text field in this fixture occupies two bytes. The
+// non-SQL modes carry no such fields. Integrated security adds three bytes.
+priv fn matching_profile(body: std.bytes.Bytes, profile: LoginProfile, size: u16, flags: u8) -> bool {
+    if body.len() < 116 || std.bytes.load_u32_le(body, 0).to_u64() != body.len() { return false }
+    if std.bytes.load_u32_le(body, 8) != size.to_u32() { return false }
+    let sql = profile == .Sql
+    let sspi = profile == .Integrated
+    let bearer = !sql && !sspi
+    let utf8 = flags >= 4
+    let extensions = utf8 || bearer
+    if body.byte(24) != (if flags % 4 >= 2 { 224u8 } else { 240u8 }) ||
+        body.byte(25) != (if sspi { 131u8 } else { 3u8 }) ||
+        body.byte(26) != 32 * (flags % 2) ||
+        body.byte(27) != (if extensions { 16u8 } else { 0u8 }) { return false }
+    if !sql && std.bytes.load_u64_le(body, 40) != 0 { return false }
+    if !sspi && std.bytes.load_u32_le(body, 78) != 0 { return false }
+    let pointer = if sql { 98u64 } else { 94u64 }
+    let feature = pointer + 22 + (if sspi { 3u64 } else { 0u64 })
+    if !extensions { return std.bytes.load_u32_le(body, 56) == 0 && body.len() == feature }
+    feature += 4
+    if std.bytes.load_u16_le(body, 56).to_u64() != pointer || std.bytes.load_u16_le(body, 58) != 4 ||
+        std.bytes.load_u32_le(body, pointer).to_u64() != feature || body.len() <= feature { return false }
+
+    let expected = match profile {
+        .TokenTrue => "020700000003020000005400",
+        .TokenFalse => "020700000002020000005400",
+        .Sql | .Integrated => "",
+    }
+    if utf8 { expected.push("0a0100000001") }
+    expected.push("ff")
+    std.enc.hex_str(body.view_range(feature, body.len())) == expected
+}
+
+@derive(Copy)
+priv struct ProfileProbe {
+    priv decision: ProfileDecision = .Ready,
+    priv matches: bool = false,
+    priv mutation: ProfileMutation = .None,
+}
+
+priv fn check_profile(mut p: ProfileProbe, profile: LoginProfile, packet_size: u16, flags: u8) {
+    let password = std.Redacted.new("p")
+    let token = std.Redacted.new("T")
+    let initial: [u8; 3] = [0xee, 0, 0x12]
+    let auth: Authentication = match profile {
+        .Sql => .Sql { user: "u", password },
+        .Integrated => .Integrated { initial },
+        .TokenFalse | .TokenTrue => {
+            let reply: [u8; 18] = [0,0,11,0,6,6,0,17,0,1,255,17,0,0,1,0,0,0]
+            if profile == .TokenTrue { reply[17] = 1 }
+            let .Ok(info) = try decode_prelogin(reply, true) else { return }
+            let .Some(echo) = info.fed_auth_required else { return }
+            .AccessToken { token, required: echo && p.mutation != .ClearEcho }
+        },
+    }
+    let login = Login7 {
+        host: "", database: "", application_name: "", auth, packet_size,
+        read_only: flags & 1 != 0 && p.mutation != .ClearIntent,
+        bulk: flags & 2 != 0 && p.mutation != .ClearBulk,
+        utf8: flags & 4 != 0 || p.mutation == .ForceUtf8,
+    }
+    let preflight = try validate_login7(login)
+    match (try encode_login7(login)) {
+        .Ok(bytes) => {
+            defer { bytes.zeroize() }
+            if preflight.is_ok() {
+                p.decision = .Encoded
+                p.matches = matching_profile(bytes, profile, packet_size, flags)
+            }
+        },
+        .Err(.Value(_)) if preflight is .Err(.Value(_)) => { p.decision = .Invalid; p.matches = true },
+        _ => {},
+    }
+}
+
+impl verify.Sut<ProfileDecision, ProfileAction> for ProfileProbe {
+    fn reset(mut p: Self) { p = .{ mutation: p.mutation } }
+    fn observe(p: Self) -> ProfileDecision { p.decision }
+
+    fn apply(mut p: Self, a: ProfileAction) fails { verify.Refused } {
+        if p.decision == .Ready && a is .Login(profile, size, flags) {
+            p.decision = .Unexpected
+            check_profile(mut p, profile, size, flags)
+            return
+        }
+        if p.decision == .Ready || a != .Rest { fail verify.Refused {} }
+        p.matches = false
+    }
+}
+
+// No continuation may inspect a previously emitted LOGIN7.
+impl verify.Snapshot<ProfileDecision> for ProfileProbe {
+    fn save(p: Self) -> ProfileDecision { p.decision }
+    fn restore(mut p: Self, move saved: ProfileDecision) { p = .{ decision: saved, mutation: p.mutation } }
+}
+
+priv fn profile_matches(_before: ProfileDecision, a: ProfileAction, p: ProfileProbe) -> bool {
+    p.matches == (a != .Rest)
+}
+
+test "O04 every profile, capability combination and packet boundary preserves the advertised settings" {
+    let spec = verify.spec<ProfileModel, ProfileDecision, ProfileAction>(ProfileModel {})
+    let graph = spec.try_explore(.{ name: "O04 profile", deadlock: true })
+    graph.verdict.assert_proved()
+    assert graph.space.is_exhausted()
+    assert graph.verdict is .Proved { stats: .Graph { states: 3, edges: 162, depth: 2, .. } }
+    let probe = ProfileProbe {}
+    spec.try_conform(graph.space, mut probe, .{ name: "profile verdict" }).assert_proved()
+    for mutation in [ProfileMutation.None, .ClearEcho, .ForceUtf8, .ClearBulk, .ClearIntent] {
+        probe.mutation = mutation
+        let result = spec.try_refine_out(
+            graph.space, mut probe, .{ name: "profile settings" },
+            { state: ProfileDecision => state }, profile_matches,
+        )
+        if mutation == .None { result.assert_proved() }
+        else { verify.breaks("altered LOGIN7", result, kind: .Some(.ConformOutput)).assert_caught() }
+    }
+}

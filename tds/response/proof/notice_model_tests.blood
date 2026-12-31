@@ -1,0 +1,143 @@
+/// Preserve the order of the two observable sequences and only the
+/// first ERROR identity, plus fatality from any ERROR. The finite window
+/// covers every ordered pair and every possible boundary within it.
+namespace tds
+
+@derive(Copy, Eq, Show)
+priv enum NoticeAction {
+    InfoA, InfoB, Recoverable, Fatal, Database, Language,
+    Done, FailedDone, FatalDone, Attention, MissingDone, InvalidError, Unknown, AfterFinal, Rest,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum FirstError { None, Recoverable, Fatal }
+
+@derive(Eq, Hash)
+priv struct NoticeState {
+    priv consumed: u64 = 0,
+    priv messages: Vec<u32> = [],
+    priv changes: Vec<u8> = [],
+    priv first: FirstError = .None,
+    priv fatal: bool = false,
+    priv ended: bool = false,
+}
+
+priv const NOTICE_LIMIT: u64 = 2
+
+@derive(Copy)
+priv struct NoticeModel {}
+
+impl verify.Named<NoticeAction> for NoticeModel {
+    fn action_name(_m: Self, a: NoticeAction) -> str { std.text.show(a) }
+}
+
+priv fn notice_boundary(a: NoticeAction) -> bool {
+    a is .Done | .FailedDone | .FatalDone | .Attention | .MissingDone | .InvalidError | .Unknown | .AfterFinal
+}
+
+impl verify.Model<NoticeState, NoticeAction> for NoticeModel {
+    fn init(_m: Self, mut out: Vec<NoticeState>) { out.push(NoticeState {}) }
+
+    fn actions(_m: Self, s: NoticeState, mut out: Vec<NoticeAction>) {
+        if s.ended { out.push(.Rest); return }
+        if s.consumed < NOTICE_LIMIT {
+            for event in [NoticeAction.InfoA, .InfoB, .Recoverable, .Fatal, .Database, .Language] {
+                out.push(event)
+            }
+        }
+        for end in [
+            NoticeAction.Done, .FailedDone, .FatalDone, .Attention, .MissingDone, .InvalidError, .Unknown, .AfterFinal,
+        ] { out.push(end) }
+    }
+
+    fn step(_m: Self, s: NoticeState, a: NoticeAction) -> Option<NoticeState> {
+        if s.ended && a is .Rest { return .Some(s.clone()) }
+        if s.ended || a is .Rest { return .None }
+        if notice_boundary(a) { return .Some(NoticeState { ended: true }) }
+        if s.consumed >= NOTICE_LIMIT { return .None }
+        let next = s.clone()
+        next.consumed += 1
+        match a {
+            .InfoA => next.messages.push(5701),
+            .InfoB => next.messages.push(0x67452301),
+            .Database => next.changes.push(1),
+            .Language => next.changes.push(2),
+            .Recoverable | .Fatal => {
+                if next.first is .None {
+                    next.first = if a is .Fatal { .Fatal } else { .Recoverable }
+                }
+                if a is .Fatal { next.fatal = true }
+            },
+            _ => return .None,
+        }
+        .Some(move next)
+    }
+
+    fn check(_m: Self, s: NoticeState, mut broken: Vec<verify.FailureId>) {
+        let errors = if s.first is .None { 0u64 } else { 1u64 }
+        if s.fatal && errors == 0 {
+            broken.push(verify.FailureId.invariant("notices", .Custom("fatal-without-ERROR")))
+        }
+        if s.consumed > NOTICE_LIMIT || s.messages.len() + s.changes.len() + errors > s.consumed {
+            broken.push(verify.FailureId.invariant("notices", .Custom("duplicated-output")))
+        }
+    }
+}
+
+priv fn first_error_value(first: FirstError) -> Option<ServerMessage> {
+    match first {
+        .None => .None,
+        .Recoverable => .Some(ServerMessage {
+            number: 2627, state: 1, severity: 14, message: "dup", server: "s", procedure: "p", line: 305419896,
+        }),
+        .Fatal => .Some(ServerMessage {
+            number: 50000, state: 1, severity: 20, message: "", server: "", procedure: "", line: 0,
+        }),
+    }
+}
+
+priv fn expected_changes(s: NoticeState) -> Vec<Change> from {} {
+    let changes = Vec.new<Change>()
+    for code in s.changes { changes.push(if code == 1 { .Database("x") } else { .Language("y") }) }
+    move changes
+}
+
+priv fn published_result(s: NoticeState, include_data: bool) -> QueryResult from {} {
+    let result = QueryResult {}
+    for number in s.messages {
+        if number == 5701 {
+            result.messages.push(ServerMessage {
+                number: 5701, state: 2, severity: 0, message: "A😀", server: "S", procedure: "", line: 0,
+            })
+        } else {
+            result.messages.push(expected_message())
+        }
+    }
+    if include_data {
+        result.sets.push(RowSet {
+            columns: [Column { name: "i", sql_type: .Int, nullable: false, descriptor: .{ tag: 0x38, max_bytes: 4 } }], rows: [[Value.Int(42)]], row_count: .Some(1),
+        })
+        result.counts.push(1)
+        result.return_status = .Some(1)
+    }
+    move result
+}
+
+priv fn expected_publication(
+    s: NoticeState, a: NoticeAction, kind: ReplyKind, outcome: Result<Reply, ReplyFailure>,
+) -> bool {
+    let accepts_ack = kind is .Cancel | .CancelRpc
+    let invalid = a is .MissingDone | .InvalidError | .Unknown | .AfterFinal || (a is .Attention && !accepts_ack)
+    if invalid {
+        let .Err(failure) = outcome else { return false }
+        let correct = if a is .Unknown { failure.cause is .Unsupported(_) } else { failure.cause is .Protocol(_) }
+        return correct && failure.server == first_error_value(s.first)
+    }
+    let .Ok(reply) = outcome else { return false }
+    let failed = !(s.first is .None) || (a is .FailedDone | .FatalDone)
+    let data = !failed && (kind is .Query | .Rpc)
+    reply.failed == failed && reply.fatal == (s.fatal || a is .FatalDone)
+        && reply.attention_ack == (a is .Attention) && reply.login_ack == (kind is .Login)
+        && reply.server_error == first_error_value(s.first) && reply.changes == expected_changes(s)
+        && reply.result == published_result(s, data)
+}

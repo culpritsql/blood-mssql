@@ -1,0 +1,133 @@
+/// Check event ownership, alignment, and the complete buffered grammar
+/// against every division of each witness into two transport fragments.
+namespace tds
+
+priv fn collect_events(mut stream: ReplyStream, mut events: Vec<ReplyEvent>, data: [u8]) fails { ReplyFailure } {
+    stream.push(data)?
+    while true {
+        let .Some(event) = stream.next()? else { return }
+        events.push(move event)
+    }
+}
+
+priv fn matches_events(events: [ReplyEvent], sets: [RowSet]) -> bool {
+    let index = 0u64
+    for set in sets {
+        if index >= events.len() { return false }
+        let .Metadata(columns) = events[index] else { return false }
+        if columns != set.columns { return false }
+        index += 1
+        for row in set.rows {
+            if index >= events.len() { return false }
+            let .Row(values) = events[index] else { return false }
+            if values != row { return false }
+            index += 1
+        }
+        if index >= events.len() || events[index] != .EndSet(set.row_count) { return false }
+        index += 1
+    }
+    index == events.len()
+}
+
+priv fn same_terminal(actual: Reply, expected: Reply) -> bool {
+    actual.failed == expected.failed && actual.fatal == expected.fatal
+        && actual.attention_ack == expected.attention_ack && actual.login_ack == expected.login_ack
+        && actual.changes == expected.changes && actual.server_error == expected.server_error
+        && actual.result == expected.result
+}
+
+priv fn agree_at_each_cut(body: [u8], kind: ReplyKind)
+    needs { std.test.Asserts } fails { ReplyFailure }
+{
+    let reference = decode_reply_detailed(body, kind)?
+    let sets = std.mem.take(mut reference.result.sets)
+    assert !sets.is_empty() && !reference.failed
+    check_reply_splits(body, kind, reference, sets)?
+}
+
+priv fn check_reply_splits(
+    body: [u8], kind: ReplyKind, reference: Reply, sets: [RowSet], native: IncomingTypes = .{},
+) needs { std.test.Asserts } fails { ReplyFailure } {
+    for cut in 0..=body.len() {
+        let stream = ReplyStream.new(kind, .{}, native)?
+        let events = Vec.new<ReplyEvent>()
+        collect_events(mut stream, mut events, body[0..cut])?
+        collect_events(mut stream, mut events, [])?
+        collect_events(mut stream, mut events, body[cut..])?
+        let terminal = stream.finish()?
+        assert matches_events(events, sets)
+        assert same_terminal(terminal, reference)
+    }
+}
+
+priv fn stream_complex_batch() -> Vec<u8> fails { std.Malformed } {
+    reply_bytes([
+        FIXTURE_BEGIN, FIXTURE_INFO,
+        "810200000000000000380169000000000001002604016900", "a9040002000100",
+        "d1ffffffff00", "d2022a000000", "fd110000000200000000000000",
+        "fd110000000000000000000000", FIXTURE_INT, "fd010000000000000000000000",
+        "810200000000000100e7ffff0904d0003400000000000100a5ffff00",
+        "d102000000000000000100000041010000000000000000",
+        "feffffffffffffff02000000fdd101000000d200000000",
+        "d201000000000000000000000000",
+        "d1ffffffffffffffffffffffffffffffff",
+        FIXTURE_COMMIT, FIXTURE_FINAL,
+    ])?
+}
+
+test "all batch splits preserve changes notices ordered duplicate names empty sets and adjacent PLP values" {
+    let body = stream_complex_batch()?
+    agree_at_each_cut(body, .Query)?
+    let stream = ReplyStream.new(.Query)?
+    let events = Vec.new<ReplyEvent>()
+    for byte in body { collect_events(mut stream, mut events, [byte])? }
+    let reply = stream.finish()?
+    assert events.len() == 11
+    assert events[3] == .EndSet(.Some(2)) && events[5] == .EndSet(.None)
+    assert events[7] == .Row([.Text("A"), .Binary([0xfd, 0xd1, 0xd2])])
+    assert events[8] == .Row([.Null(.Text), .Binary([])])
+    assert events[9] == .Row([.Null(.Text), .Null(.Binary)])
+    assert reply.result.sets.is_empty() && reply.result.counts == [2, 0]
+    assert reply.changes == [Change.Begin(0x0807060504030201), .Commit(0x0807060504030201)]
+}
+
+test "all RPC splits preserve the signed status outer completion and statement count" {
+    let body = reply_bytes([
+        FIXTURE_INT, "d12a000000", "ff1100c1000100000000000000", "7900000080", "fe10000000ffffffffffffffff",
+    ])?
+    agree_at_each_cut(body, .Rpc)?
+}
+
+test "all nine-column bitmap splits respect omissions on either side of the byte boundary" {
+    let body: Vec<u8> = [0x81, 9, 0]
+    for _ in 0u64..9 { body.push_bytes([0, 0, 0, 0, 1, 0, 0x30, 0]) }
+    for suffix in 0u64..4 {
+        body.push_bytes([0xd2, (suffix % 2 * 128).to_u8(), (suffix / 2).to_u8(), 1, 2, 3, 4, 5, 6, 7])
+        if suffix % 2 == 0 { body.push(8) }
+        if suffix < 2 { body.push(9) }
+    }
+    let _ = body.push_hex_decoded(FIXTURE_FINAL)?
+    agree_at_each_cut(body, .Query)?
+}
+
+test "one byte at a time every base wire witness aligns present omitted and explicit null rows" {
+    let fields = fixed_witnesses()?
+    fields.append_move(scalar_witnesses()?)
+    fields.append_move(data_witnesses()?)
+    let body: Vec<u8> = [0x81, fields.len().to_u8(), 0]
+    for field in fields { body.push_bytes(field.definition) }
+    body.push(0xd1)
+    for field in fields { body.push_bytes(field.payload) }
+    body.push(0xd1)
+    for field in fields { append_pair_field(mut body, field, !field.missing.is_empty(), false) }
+    // Eleven fixed witnesses precede twenty-eight nullable witnesses.
+    body.push_bytes([0xd2, 0, 248, 255, 255, 127])
+    for field in fields { append_pair_field(mut body, field, !field.missing.is_empty(), true) }
+    let _ = body.push_hex_decoded(FIXTURE_FINAL)?
+    let stream = ReplyStream.new(.Query)?
+    let events = Vec.new<ReplyEvent>()
+    for byte in body { collect_events(mut stream, mut events, [byte])? }
+    assert stream.finish()?.result.sets.is_empty()
+    assert matches_events(events, decode_reply(body, .Query)?.result.sets)
+    assert events.len() == 5 && events[2] == events[3]
+}

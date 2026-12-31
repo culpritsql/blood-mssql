@@ -1,0 +1,226 @@
+/// MS-TDS 2.2.5.2.3. Read two adjacent short fields from one buffer.
+/// Cross each first field with every prefix of each second field. The oracle
+/// supplies literal bytes and expected values, including typed NULLs.
+namespace tds
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ShortCell {
+    NullBinary, NullText, EmptyBinary, EmptyText, Binary, Unicode, Utf8, Western,
+    RowVersion, NullVersion, TooWide, ShortVersion, Odd, Surrogate, Overlong,
+}
+
+priv const SHORT_CELLS: [ShortCell; 15] = [
+    .NullBinary, .NullText, .EmptyBinary, .EmptyText, .Binary, .Unicode, .Utf8, .Western,
+    .RowVersion, .NullVersion, .TooWide, .ShortVersion, .Odd, .Surrogate, .Overlong,
+]
+
+priv struct ShortExample {
+    priv encoding: DataEncoding,
+    priv bytes: Vec<u8>,
+    priv expected: Option<Value> = .None,
+}
+
+priv fn short_example(cell: ShortCell) -> ShortExample {
+    match cell {
+        .NullBinary => .{ encoding: .Binary, bytes: [255, 255], expected: .Some(.Null(.Binary)) },
+        .NullText => .{ encoding: .Utf8, bytes: [255, 255], expected: .Some(.Null(.Text)) },
+        .EmptyBinary => .{ encoding: .Binary, bytes: [0, 0], expected: .Some(.Binary([])) },
+        .EmptyText => .{ encoding: .Utf16, bytes: [0, 0], expected: .Some(.Text("")) },
+        .Binary => .{ encoding: .Binary, bytes: [2, 0, 255, 0], expected: .Some(.Binary([255, 0])) },
+        .Unicode => .{ encoding: .Utf16, bytes: [4, 0, 0x3d, 0xd8, 0, 0xde], expected: .Some(.Text("😀")) },
+        .Utf8 => .{ encoding: .Utf8, bytes: [4, 0, 0xf0, 0x9f, 0x98, 0x80], expected: .Some(.Text("😀")) },
+        .Western => .{ encoding: .Windows1252, bytes: [2, 0, 0x80, 32], expected: .Some(.Text("€ ")) },
+        .RowVersion => .{
+            encoding: .RowVersion, bytes: [8, 0, 1, 2, 3, 4, 5, 6, 7, 8],
+            expected: .Some(.Binary([1, 2, 3, 4, 5, 6, 7, 8])),
+        },
+        .NullVersion => .{ encoding: .RowVersion, bytes: [255, 255], expected: .Some(.Null(.Binary)) },
+        .TooWide => .{ encoding: .Binary, bytes: [9, 0] },
+        .ShortVersion => .{ encoding: .RowVersion, bytes: [1, 0] },
+        .Odd => .{ encoding: .Utf16, bytes: [1, 0, 65] },
+        .Surrogate => .{ encoding: .Utf16, bytes: [2, 0, 0, 0xd8] },
+        .Overlong => .{ encoding: .Utf8, bytes: [2, 0, 0xc0, 0x80] },
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ShortPair {
+    priv first: ShortCell,
+    priv second: ShortCell,
+    priv supplied: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ShortState { Start, Between(ShortPair), Complete, FirstError, SecondError, Unexpected }
+
+@derive(Copy, Eq, Show)
+priv enum ShortAction { Begin(ShortPair), Next, Idle }
+
+@derive(Copy)
+priv struct ShortSpec {}
+
+impl verify.Model<ShortState, ShortAction> for ShortSpec {
+    fn init(_spec: Self, mut out: Vec<ShortState>) { out.push(.Start) }
+
+    fn actions(_spec: Self, state: ShortState, mut out: Vec<ShortAction>) {
+        match state {
+            .Start => {
+                for second in SHORT_CELLS {
+                    for supplied in 0u64..=short_example(second).bytes.len() {
+                        for first in SHORT_CELLS { out.push(.Begin(.{ first, second, supplied })) }
+                    }
+                }
+                out.push(.Next)
+            },
+            .Between(_) => out.push(.Next),
+            _ => {
+                out.push(.Next)
+                out.push(.Idle)
+            },
+        }
+    }
+
+    fn step(_spec: Self, state: ShortState, action: ShortAction) -> Option<ShortState> {
+        match (state, action) {
+            (.Start, .Begin(pair)) => {
+                if short_example(pair.first).expected.is_some() { .Some(.Between(pair)) }
+                else { .Some(.FirstError) }
+            },
+            (.Between(pair), .Next) => {
+                let item = short_example(pair.second)
+                if pair.supplied == item.bytes.len() && item.expected.is_some() { .Some(.Complete) }
+                else { .Some(.SecondError) }
+            },
+            (.Complete, .Idle) | (.FirstError, .Idle) | (.SecondError, .Idle) => .Some(state),
+            _ => .None,
+        }
+    }
+
+    fn check(_spec: Self, state: ShortState, mut broken: Vec<verify.FailureId>) {
+        if state is .Unexpected || (state is .Between(pair) && short_example(pair.first).expected.is_none()) {
+            broken.push(verify.FailureId.invariant("field", .Custom("reading past a malformed column")))
+        }
+    }
+}
+
+impl verify.Named<ShortAction> for ShortSpec {
+    fn action_name(_spec: Self, action: ShortAction) -> str {
+        match action { .Begin(_) => "first", .Next => "second", .Idle => "idle" }
+    }
+}
+
+impl verify.Temporal<ShortState, ShortAction, bool, bool> for ShortSpec {
+    fn holds(_spec: Self, _pred: bool, state: ShortState) -> bool {
+        state is .Complete | .FirstError | .SecondError
+    }
+    fn properties(_spec: Self, mut props: Vec<verify.Property<bool>>, mut _fair: Vec<verify.Fairness<bool>>) {
+        props.push(.EventuallyAlways { pred: true })
+    }
+}
+
+@derive(Copy, Eq)
+priv struct ShortSnapshot {
+    priv phase: ShortState = .Start,
+    priv cursor: u64 = 0,
+}
+
+priv struct ShortProbe {
+    priv current: ShortSnapshot = .{},
+    priv answer: Option<Value> = .None,
+    priv erase_empty: bool = false,
+}
+
+impl verify.Snapshot<ShortSnapshot> for ShortProbe {
+    fn save(probe: Self) -> ShortSnapshot { probe.current }
+    fn restore(mut probe: Self, move snap: ShortSnapshot) { probe.current = snap }
+}
+
+// A snapshot retains the actual reader position. Reconstitute the immutable
+// input on restore without using the oracle's expected length as a cursor.
+priv fn probe_short(mut probe: ShortProbe, pair: ShortPair, first: bool) -> ShortState {
+    let head = short_example(pair.first)
+    let tail = short_example(pair.second)
+    let wire = try short_wire(if first { head.encoding } else { tail.encoding })
+    let .Ok(metadata) = wire else { return .Unexpected }
+    let bytes = head.bytes
+    bytes.push_bytes(tail.bytes[0..pair.supplied])
+    let r = std.bytes.Reader.new(bytes)
+    if r.seek(probe.current.cursor).is_none() { return .Unexpected }
+    let answer = try read_value(mut r, metadata)
+    probe.current.cursor = r.pos()
+    match answer {
+        .Ok(value) => {
+            if probe.erase_empty && value is .Binary(b) && b.is_empty() { probe.answer = .Some(.Null(.Binary)) }
+            else { probe.answer = .Some(value.clone()) }
+            if first { .Between(pair) } else { .Complete }
+        },
+        .Err(.Protocol(_)) => if first { .FirstError } else { .SecondError },
+        _ => .Unexpected,
+    }
+}
+
+impl verify.Sut<ShortState, ShortAction> for ShortProbe {
+    fn reset(mut probe: Self) { probe.current = ShortSnapshot {} }
+    fn observe(probe: Self) -> ShortState { probe.current.phase }
+
+    fn apply(mut probe: Self, action: ShortAction) fails { verify.Refused } {
+        probe.answer = .None
+        let phase = match (probe.current.phase, action) {
+            (.Start, .Begin(pair)) => probe_short(mut probe, pair, true),
+            (.Between(pair), .Next) => probe_short(mut probe, pair, false),
+            (.Complete, .Idle) | (.FirstError, .Idle) | (.SecondError, .Idle) => return,
+            _ => fail verify.Refused {},
+        }
+        probe.current.phase = phase
+    }
+}
+
+priv fn short_output(state: ShortState, action: ShortAction, probe: ShortProbe) -> bool {
+    if action is .Idle { return probe.answer.is_none() }
+    let pair = match (state, action) {
+        (.Start, .Begin(p)) => p,
+        (.Between(p), .Next) => p,
+        _ => return false,
+    }
+    let head_size = short_example(pair.first).bytes.len()
+    let item = short_example(if state is .Start { pair.first } else { pair.second })
+    let supplied = if state is .Start { head_size } else { pair.supplied }
+    let before = if state is .Start { 0u64 } else { head_size }
+    if supplied < item.bytes.len() {
+        let header = if supplied < 2 { 0u64 } else { 2u64 }
+        return probe.answer.is_none() && probe.current.cursor == before + header
+    }
+    probe.answer == item.expected && probe.current.cursor == before + item.bytes.len()
+}
+
+@tag("large")
+test "all adjacent short field pairs and second field cuts refine typed outputs and cursor movement" {
+    let spec = verify.spec<ShortSpec, ShortState, ShortAction>(ShortSpec {})
+    let graph = spec.try_explore(name: "short fields", deadlock: true)
+    graph.verdict.assert_proved()
+    assert graph.space.is_exhausted()
+    assert graph.verdict is .Proved { stats: .Graph { states: 704, edges: 1753, depth: 3, folded: 0, .. } }
+    let states: Vec<ShortState> = []
+    for i in 0..graph.space.states_len() {
+        let assert .Some(state) = graph.space.get_cloned(i)
+        states.push(state)
+    }
+    for end in [ShortState.Complete, .FirstError, .SecondError] { assert states.contains(end) }
+    spec.try_liveness(graph.space, name: "short fields").assert_proved()
+    let probe = ShortProbe {}
+    spec.try_conform(graph.space, mut probe, name: "short fields").assert_proved()
+    for erase_empty in [false, true] {
+        let candidate = ShortProbe { erase_empty }
+        let result = spec.try_refine_out(
+            graph.space, mut candidate, .{ name: "short fields" },
+            { state: ShortState => state },
+            { s: ShortState, a: ShortAction, p: ShortProbe => short_output(s, a, p) },
+        )
+        if erase_empty {
+            verify.breaks("empty as NULL", result, op: .Some("first"), kind: .Some(.ConformOutput)).assert_caught()
+        } else {
+            result.assert_proved()
+            assert result is .Proved { stats: .Graph { states: 723, edges: 1772, depth: 2, .. } }
+        }
+    }
+}

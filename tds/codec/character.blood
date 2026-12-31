@@ -1,0 +1,102 @@
+namespace tds
+
+priv const REPLACEMENT_CHARACTER: u32 = 0xfffd
+
+priv fn codepage_scalar(encoding: DataEncoding, byte: u8, invalid: InvalidText = .Reject) -> u32 {
+    if byte < 128 { return byte.to_u32() }
+    let i = byte.to_u64() - 128
+    let cp: u16 = match encoding {
+        .Windows1250 => CP1250[i],
+        .Windows1251 => CP1251[i],
+        .Windows1252 => return std.text.windows_1252_char(byte),
+        .Windows1253 => CP1253[i],
+        .Windows1254 => CP1254[i],
+        .Windows1255 => CP1255[i],
+        .Windows1256 => CP1256[i],
+        .Windows1257 => CP1257[i],
+        .Windows1258 => CP1258[i],
+        .Windows874 => CP874[i],
+        .Oem437 => CP437[i],
+        .Oem850 => CP850[i],
+        _ => return 0,
+    }
+    if cp == 0 && invalid is .Replace { return REPLACEMENT_CHARACTER }
+    cp.to_u32()
+}
+
+// High bytes map to BMP scalars. Validate the entire sequence and count
+// the encoded bytes before reserving one destination for a large field.
+priv fn single_byte_size(bytes: [u8], encoding: DataEncoding, invalid: InvalidText = .Reject) -> u64 fails { Error } {
+    if bytes.len() > MAX_MESSAGE_BYTES { fail .Limit("VARCHAR field") }
+    let size = bytes.len()
+    for byte in bytes {
+        if byte < 128 { continue }
+        let cp = codepage_scalar(encoding, byte, invalid)
+        if cp == 0 { fail .Protocol("undefined byte in VARCHAR") }
+        size += if cp < 0x800 { 1u64 } else { 2u64 }
+    }
+    size
+}
+
+priv fn decode_single_byte(bytes: [u8], encoding: DataEncoding, invalid: InvalidText = .Reject)
+    -> str from {} fails { Error } {
+    let text = page_text(single_byte_size(bytes, encoding, invalid)?)
+    for byte in bytes { append_page_scalar(mut text, codepage_scalar(encoding, byte, invalid)) }
+    finish_page_text(move text)?
+}
+
+// The first 256 bytes map scalar blocks to their 64-byte rows in the
+// same table. A zero block or leaf has no round-tripping byte.
+priv fn inverse_codepage(encoding: DataEncoding, scalar: u32) -> u8 {
+    let block = scalar.to_u64() / ENCODE_BLOCK_WIDTH
+    if block >= ENCODE_BLOCK_COUNT { return 0 }
+    let table: [u8] = match encoding {
+        .Windows1250 => CP1250_ENCODE,
+        .Windows1251 => CP1251_ENCODE,
+        .Windows1252 => CP1252_ENCODE,
+        .Windows1253 => CP1253_ENCODE,
+        .Windows1254 => CP1254_ENCODE,
+        .Windows1255 => CP1255_ENCODE,
+        .Windows1256 => CP1256_ENCODE,
+        .Windows1257 => CP1257_ENCODE,
+        .Windows1258 => CP1258_ENCODE,
+        .Windows874 => CP874_ENCODE,
+        .Oem437 => CP437_ENCODE,
+        .Oem850 => CP850_ENCODE,
+        _ => return 0,
+    }
+    let row = table[block]
+    if row == 0 { return 0 }
+    table[row.to_u64() * ENCODE_BLOCK_WIDTH + scalar.to_u64() % ENCODE_BLOCK_WIDTH]
+}
+
+priv fn character_byte(scalar: u32, encoding: DataEncoding) -> u8 fails { Error } {
+    if scalar < 128 { return scalar.to_u8() }
+    let byte = inverse_codepage(encoding, scalar)
+    if byte == 0 { fail .Value("character outside column code page") }
+    byte
+}
+
+priv fn encoded_text_bytes(text: str, encoding: DataEncoding, width: u32) -> u64 fails { Error } {
+    // At most three UTF-8 bytes per single-byte code point or UTF-16 unit.
+    if text.len() > width.to_u64() * 3 { fail .Value("text exceeds column width") }
+    if encoding == .Utf16 { return utf16_units(text) * 2 }
+    if encoding == .Utf8 || std.bytes.find_non_ascii(text, 0, text.len()) == text.len() { return text.len() }
+    if double_byte(encoding) { return encoded_double_byte_size(text, encoding)? }
+    let count = 0u64
+    for scalar in text.chars() {
+        let _ = character_byte(scalar, encoding)?
+        count += 1
+    }
+    count
+}
+
+priv fn push_encoded_text(mut out: std.bytes.Bytes, text: str, encoding: DataEncoding) fails { Error } {
+    if encoding == .Utf16 { push_utf16(mut out, text); return }
+    if encoding == .Utf8 || std.bytes.find_non_ascii(text, 0, text.len()) == text.len() {
+        out.push_bytes(text)
+        return
+    }
+    if double_byte(encoding) { return push_double_byte(mut out, text, encoding)? }
+    for scalar in text.chars() { out.push_byte(character_byte(scalar, encoding)?) }
+}

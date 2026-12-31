@@ -1,0 +1,95 @@
+namespace tds
+
+// Echo of a server-side SELECT @P1 AS sample prepare. SQL Server 17
+// returns metadata without data rows, then status 0 and ordinal 0.
+priv const PREPARE_METADATA: str = "810100000000002100260406730061006d0070006c006500ff1100c1000000000000000000"
+priv const PREPARE_INTEGER: str = "ac0000000100000000000026040401000000"
+
+priv fn prepared_fixture(move signature: PreparedSignature) -> PreparedStatement from {} fails { Error } {
+    let output = OutputParameter { ordinal: 0, column: .{ name: "", sql_type: .Int, nullable: true }, value: .Int(0x04030201) }
+    accept_prepared(move signature, .{ result: .{ return_status: .Some(0) }, outputs: [move output] })?
+}
+
+test "prepared statement RPC IDs and metadata agree with a SQL Server 17 prepare reply" {
+    let signature = prepared_signature([.Int])?
+    let request = encode_prepare("SELECT @P1 AS sample", signature, 0)?
+    let prepare = reply_bytes([
+        expected_headers(.Auto), "ffff0b000000", "0001260400",
+        "0000e7401f00000000000e00400050003100200069006e007400",
+        "0000e7401f00000000002800530045004c0045004300540020004000500031002000410053002000730061006d0070006c006500",
+    ])?
+    assert std.slice.eq<u8>(request.payload.view_of(), prepare)
+    let reply = reply_bytes([PREPARE_METADATA, "7900000000", PREPARE_INTEGER, FIXTURE_DONEPROC])?
+    let decoded = decode_procedure(reply, .Rpc, request.expected)?
+    assert !decoded.reply.failed && decoded.reply.result.sets.len() == 1
+    let received = ProcedureResult { result: move decoded.reply.result, outputs: move decoded.outputs }
+    let statement = accept_prepared(move signature, received)?
+    let execute = encode_prepared(statement, [.Int(42)], 0)?
+    let expected = reply_bytes([expected_headers(.Auto), "ffff0c00000000002604040100000000002604042a000000"])?
+    assert std.slice.eq<u8>(execute.view_of(), expected)
+    let release = encode_unprepare(statement, 0)
+    assert std.slice.eq<u8>(release.view_of(), reply_bytes([expected_headers(.Auto), "ffff0f000000000026040401000000"])?)
+}
+
+test "prepared execution keeps MAX widths and preserves the transaction across typed NULL and data" {
+    let signature = prepared_signature([.Text, .Binary], codepage_options())?
+    assert prepared_declarations(signature)? == "@P1 varchar(max),@P2 varbinary(max)"
+    let statement = prepared_fixture(move signature)?
+    let descriptor_id: u64 = 0x0123456789abcdef
+    let first = encode_prepared(statement, [.Text("€"), .Binary([])], descriptor_id)?
+    let expected = reply_bytes([
+        expected_headers(.Pinned), "ffff0c000000000026040401020304",
+        "0000a7ffff0904d000340100000000000000010000008000000000",
+        "0000a5ffff000000000000000000000000",
+    ])?
+    assert std.slice.eq<u8>(first.view_of(), expected)
+    let second = encode_prepared(statement, [.Null(.Text), .Null(.Binary)], descriptor_id)?
+    let nulls = reply_bytes([
+        expected_headers(.Pinned), "ffff0c000000000026040401020304",
+        "0000a7ffff0904d00034ffffffffffffffff0000a5ffffffffffffffffffff",
+    ])?
+    assert std.slice.eq<u8>(second.view_of(), nulls)
+    let release = encode_unprepare(statement, descriptor_id)
+    assert std.slice.eq<u8>(release.view_of(), reply_bytes([expected_headers(.Pinned), "ffff0f000000000026040401020304"])?)
+}
+
+test "prepared signature freezes scalar dimensions and validates every actual parameter before writing" {
+    assert (try prepared_signature(Vec.filled<SqlType>(MAX_PARAMETERS + 1, .Int))) is .Err(.Limit(_))
+    assert (try prepared_signature([.LegacyText])) is .Err(.Unsupported(_))
+    assert (try prepared_signature([.Text], .{ send_string_parameters_as_unicode: false })) is .Err(.Value(_))
+    assert (try prepared_signature([.Json])) is .Err(.Unsupported(_))
+    assert (try prepared_signature([SqlType.vector(1)?])) is .Err(.Unsupported(_))
+    let decimal = SqlType.Decimal { precision: 38, scale: 7 }
+    let signature = prepared_signature([.Text, .Time(5), decimal])?
+    assert prepared_declarations(signature)? == "@P1 nvarchar(max),@P2 time(5),@P3 decimal(38,7)"
+    assert (try encode_prepare("X\0Y", signature, 0)) is .Err(.Value(_))
+    let statement = prepared_fixture(move signature)?
+    let mismatch = SqlType.Decimal { precision: 38, scale: 6 }
+    assert (try encode_prepared(statement, [], 0)) is .Err(.Value(_))
+    assert (try encode_prepared(statement, [.Text(""), .Null(.Time(5)), .Null(mismatch)], 0)) is .Err(.Value(_))
+    assert (try encode_prepared(statement, [.Text(""), .Null(.Time(7)), .Null(decimal)], 0)) is .Err(.Value(_))
+    assert (try encode_prepared(statement, [.Int(0), .Null(.Time(5)), .Null(decimal)], 0)) is .Err(.Value(_))
+    let _ = encode_prepared(statement, [.Text(""), .Null(.Time(5)), .Null(decimal)], 0)?
+}
+
+test "prepared completion requires successful status and a unique positive integer identifier" {
+    let reply = ProcedureResult { result: .{ return_status: .Some(0) }, outputs: [] }
+    assert (try prepared_id(reply)) is .Err(.Protocol(_))
+    reply.outputs.push(.{ ordinal: 0, column: .{ name: "", sql_type: .Int, nullable: true }, value: .Int(1) })
+    for invalid in [Value.Int(0), .Int(-1), .Null(.Int), .BigInt(1)] {
+        reply.outputs[0].value = invalid.clone()
+        assert (try prepared_id(reply)) is .Err(.Protocol(_))
+    }
+    reply.outputs[0].value = .Int(1)
+    reply.outputs[0].ordinal = 1
+    assert (try prepared_id(reply)) is .Err(.Protocol(_))
+    reply.outputs[0].ordinal = 0
+    reply.result.return_status = .Some(214)
+    assert (try prepared_id(reply)) is .Err(.Protocol(_))
+    reply.result.return_status = .None
+    assert (try prepared_id(reply)) is .Err(.Protocol(_))
+    reply.result.return_status = .Some(0)
+    assert prepared_id(reply)? == 1
+    reply.outputs.push(reply.outputs[0].clone())
+    assert (try prepared_id(reply)) is .Err(.Protocol(_))
+}

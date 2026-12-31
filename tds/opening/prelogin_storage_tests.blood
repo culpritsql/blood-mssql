@@ -1,0 +1,74 @@
+namespace tds
+
+// Keep measurement on wrappers so the hot codec functions can still inline.
+@budget(max_heap_allocs: 1, runtime: true)
+priv fn one_request_allocation(instance: str, offered: bool) -> bool {
+    let .Ok(request) = try encode_prelogin_with(instance, offered) else { return false }
+    let overhead = if offered { 45u64 } else { 39u64 }
+    request.len() == overhead + instance.len()
+}
+
+@budget(max_heap_allocs: 0, runtime: true)
+priv fn no_reply_allocation(body: [u8]) -> bool {
+    let .Ok(reply) = try decode_prelogin(body, true) else { return false }
+    reply.fed_auth_required == .Some(true)
+}
+
+test "PRELOGIN reserves each request once" {
+    let maximum = std.text.repeat("A", 65_490)
+    for offered in [false, true] {
+        assert one_request_allocation("", offered)
+        assert one_request_allocation("SQLSERVER", offered)
+        assert one_request_allocation(maximum, offered)
+    }
+}
+
+test "PRELOGIN accepts a complete six-entry reply without a heap allocation" {
+    let table = "00001f000601002500010200260001030027000004002700010600280001"
+    table.push("ff00000000000000000001")
+    let body = std.enc.hex_decode_vec(table)?
+    assert no_reply_allocation(body)
+}
+
+// Verify the last seven inline bytes, the transition to external storage,
+// and the last protocol-sized instance. Refill stale room before every write.
+test "PRELOGIN copies the exact instance prefix and leaves no stale bytes at either boundary" {
+    for length in [0u64, 1, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 65_490] {
+        let instance = std.text.repeat("A", length)
+        for offered in [false, true] {
+            let start = if offered { 38u64 } else { 33u64 }
+            let size = length + (if offered { 45u64 } else { 39u64 })
+            let body = std.bytes.Bytes.with_capacity(size)
+            body.resize(body.cap(), 0xab)
+            body.clear()
+            write_prelogin_request(mut body, instance, offered)
+            assert body.len() == size
+            let bytes = body.view_of()
+            assert std.bytes.load_u16_be(bytes, 11).to_u64() == start
+            assert std.bytes.load_u16_be(bytes, 13).to_u64() == length + 1
+            for i in start..(start + length) { assert bytes[i] == 65 }
+            for i in (start + length)..(start + length + 6) { assert bytes[i] == 0 }
+            if offered { assert bytes[size - 1] == 1 }
+        }
+    }
+}
+
+// Six distinct tags occupy all local slots. A seventh complete record
+// must repeat a supported tag or request an unsupported capability.
+test "O03 a seventh PRELOGIN option retains the protocol or unsupported error" {
+    let table = "000024000601002a000102002b000103002c000004002c000106002d0001"
+    table.push("00002e0000ff00000000000000000001")
+    let body = std.enc.hex_decode_vec(table)?
+    for tag in 0u16..255 {
+        body[30] = tag.to_u8()
+        let result = try decode_prelogin(body, true)
+        if tag <= 4 || tag == 6 {
+            assert result is .Err(.Protocol(_))
+        } else {
+            assert result is .Err(.Unsupported(_))
+        }
+    }
+    for end in 30u64..=35 {
+        assert (try decode_prelogin(body[0..end], true)) is .Err(.Protocol(_))
+    }
+}

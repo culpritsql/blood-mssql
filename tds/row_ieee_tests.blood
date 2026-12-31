@@ -1,0 +1,101 @@
+// Raw Value constructors permit all IEEE words. The SQL wire codec has
+// a smaller domain, so check both surfaces with the same boundary words.
+namespace tds
+
+@derive(Copy)
+priv enum FloatStorage { Real, Float, BoxedReal, BoxedFloat, Vector }
+
+priv fn is_binary32(storage: FloatStorage) -> bool {
+    storage is .Real | .BoxedReal | .Vector
+}
+
+priv fn float_cell(storage: FloatStorage, bits: u64) -> Value {
+    match storage {
+        .Real => .Real(std.f32.from_bits(bits.to_u32())),
+        .Float => .Float(std.f64.from_bits(bits)),
+        .BoxedReal => scalar_variant(0x3b, .Real(std.f32.from_bits(bits.to_u32()))),
+        .BoxedFloat => scalar_variant(0x3e, .Float(std.f64.from_bits(bits))),
+        .Vector => .Vector([1.0, std.f32.from_bits(bits.to_u32())]),
+    }
+}
+
+priv fn float_reply(storage: FloatStorage, bits: u64) -> std.bytes.Bytes {
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes([0x81, 1, 0, 0, 0, 0, 0, 0, 0])
+    // TYPE_INFO, empty column label, ROW and any container headers.
+    match storage {
+        .Real => wire.push_bytes([0x3b, 0, 0xd1]),
+        .Float => wire.push_bytes([0x3e, 0, 0xd1]),
+        .BoxedReal => wire.push_bytes([0x62, 0x49, 0x1f, 0, 0, 0, 0xd1, 6, 0, 0, 0, 0x3b, 0]),
+        .BoxedFloat => wire.push_bytes([0x62, 0x49, 0x1f, 0, 0, 0, 0xd1, 10, 0, 0, 0, 0x3e, 0]),
+        .Vector => {
+            wire.push_bytes([0xf5, 16, 0, 0, 0, 0xd1, 16, 0, 0xa9, 1, 2, 0, 0, 0, 0, 0])
+            wire.push_u32_le(0x3f800000) // first element is 1.0
+        },
+    }
+    if is_binary32(storage) { wire.push_u32_le(bits.to_u32()) } else { wire.push_u64_le(bits) }
+    wire.push_bytes([0xfd, 0, 0, 0xc1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    move wire
+}
+
+priv fn decoded_ieee_bits(value: Value) -> Option<u64> {
+    match value {
+        .Real(n) => .Some(n.to_bits().to_u64()),
+        .Float(n) => .Some(n.to_bits()),
+        .Variant { base, .. } if !base.is_empty() => decoded_ieee_bits(base.view()),
+        .Vector(elements) if elements.len() == 2 => .Some(elements[1].to_bits().to_u64()),
+        _ => .None,
+    }
+}
+
+priv fn check_float_wire(storage: FloatStorage, bits: u64, finite: bool) needs { std.test.Asserts } {
+    let row = [float_cell(storage, bits)]
+    let options = RequestOptions { native: .{ vector: true } }
+    let encoded = try encode_rpc("SELECT @P1", row, 0, options)
+    let wire = float_reply(storage, bits)
+    let decoded = try decode_reply(wire.view_of(), .Query, .{}, options.native.incoming(false))
+    if finite {
+        assert encoded.is_ok()
+        let assert .Ok(reply) = move decoded
+        let assert .Some(actual) = reply.result.into_row()
+        assert actual == row
+        // Structural equality alone cannot detect a lost sign on zero.
+        assert decoded_ieee_bits(actual[0]) == .Some(bits)
+    } else {
+        assert encoded is .Err(.Value(_))
+        assert decoded is .Err(.Protocol(_))
+    }
+}
+
+priv fn check_float_storage(storage: FloatStorage) needs { std.test.Asserts } {
+    let sign = if is_binary32(storage) { 1u64 << 31 } else { 1u64 << 63 }
+    let normal = if is_binary32(storage) { 1u64 << 23 } else { 1u64 << 52 }
+    let infinity = sign - normal
+    let words: Vec<u64> = []
+    let rows: Vec<Vec<Value>> = []
+    for high in [0u64, sign] {
+        for magnitude in [0u64, 1, normal - 1, normal, infinity - 1, infinity, infinity + 1, infinity + normal / 2, sign - 1] {
+            let bits = high + magnitude
+            check_float_wire(storage, bits, magnitude < infinity)
+            words.push(bits)
+            rows.push([.Int(1), float_cell(storage, bits)])
+        }
+    }
+    assert rows.len() == 18
+    let copies = rows.clone()
+    for i in 0..rows.len() {
+        for j in 0..rows.len() {
+            let a = words[i] % sign
+            let b = words[j] % sign
+            let expected = a <= infinity && b <= infinity && (words[i] == words[j] || (a == 0 && b == 0))
+            assert (rows[i] == rows[j]) == expected
+            assert (rows[i] == copies[j]) == expected
+        }
+    }
+}
+
+test "raw rows follow IEEE equality and only finite numbers cross the SQL wire" {
+    for storage in [FloatStorage.Real, .Float, .BoxedReal, .BoxedFloat, .Vector] {
+        check_float_storage(storage)
+    }
+}

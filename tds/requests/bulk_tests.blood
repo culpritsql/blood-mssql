@@ -1,0 +1,181 @@
+namespace tds
+
+test "MS-TDS 4.12 bulk sample has COLMETADATA, a fixed BIT row and terminal DONE" {
+    let layout = BulkLayout.new([Column {
+        name: "c1", sql_type: .Bit, nullable: true, descriptor: .{ tag: 0x32, max_bytes: 1, flags: 5 },
+    }])?
+    let packet = std.bytes.Bytes.new()
+    packet.push_bytes([7, 1, 0, 38, 0, 0, 1, 0])
+    packet.push_bytes(layout.header())
+    let row = layout.row([.Bit(false)])?
+    packet.push_bytes(row)
+    packet.push_bytes(bulk_done())
+    let expected = "0701002600000100810100000000000500320263003100d100fd000000000000000000000000"
+    assert std.enc.hex_str(packet.view_of()) == expected
+    assert (try layout.row([.Null(.Bit)])) is .Err(.Value(_))
+    assert std.enc.hex_str(layout.row([.Bit(true)])?.view_of()) == "d101"
+}
+
+test "bulk requires explicit metadata even where parameter declarations can infer storage" {
+    let int = Column { name: "i", sql_type: .Int, nullable: true }
+    assert (try BulkLayout.new([int.clone()])) is .Err(.Value(_))
+    assert (try bulk_declaration(int)) is .Err(.Value(_))
+    let wire = declared_wire(int)?
+    assert wire.tag == 0x26 && column_metadata_bytes(wire, "")? == 9
+    assert column_value_bytes(wire, .Int(-1))? == 5
+    let out = std.bytes.Bytes.new()
+    push_column_value(mut out, wire, .Int(-1))?
+    assert std.enc.hex_str(out.view_of()) == "04ffffffff"
+}
+
+priv fn bulk_column(kind: SqlType, tag: u8, width: u32) -> Column {
+    .{ name: "q", sql_type: kind, nullable: true, descriptor: .{ tag, max_bytes: width, flags: 1 } }
+}
+
+priv fn check_bulk_bytes(
+    column: Column, declaration: str, info: str, value: Value, payload: str, null_payload: str,
+) needs { std.test.Asserts } fails { Error } {
+    let layout = BulkLayout.new([column.clone()])?
+    let header = "810100000000000100${info}017100"
+    assert std.enc.hex_str(layout.header()) == header
+    assert bulk_declaration(column)? == declaration
+    let body = layout.row([value.clone()])?
+    assert std.enc.hex_str(body.view_of()) == "d1$payload"
+    let absent = layout.row([.Null(column.sql_type)])?
+    assert std.enc.hex_str(absent.view_of()) == "d1$null_payload"
+    assert std.enc.hex_str(layout.header()) == header
+}
+
+test "bulk primitive columns retain distinct nullable tags and mixed-endian payloads" {
+    check_bulk_bytes(bulk_column(.Bit, 0x68, 1), "bit", "6801", .Bit(true), "0101", "00")?
+    check_bulk_bytes(bulk_column(.TinyInt, 0x26, 1), "tinyint", "2601", .TinyInt(253), "01fd", "00")?
+    check_bulk_bytes(bulk_column(.SmallInt, 0x26, 2), "smallint", "2602", .SmallInt(-1), "02ffff", "00")?
+    check_bulk_bytes(bulk_column(.Int, 0x26, 4), "int", "2604", .Int(-42), "04d6ffffff", "00")?
+    check_bulk_bytes(bulk_column(.BigInt, 0x26, 8), "bigint", "2608", .BigInt(std.i64.MIN),
+        "080000000000000080", "00")?
+    check_bulk_bytes(bulk_column(.Real, 0x6d, 4), "real", "6d04", .Real(-1.5), "040000c0bf", "00")?
+    check_bulk_bytes(bulk_column(.Float, 0x6d, 8), "float", "6d08", .Float(2.5), "080000000000000440", "00")?
+    check_bulk_bytes(bulk_column(.SmallMoney, 0x6e, 4), "smallmoney", "6e04", .SmallMoney(-10000), "04f0d8ffff", "00")?
+    check_bulk_bytes(bulk_column(.Money, 0x6e, 8), "money", "6e08", .Money(0x0123456789abcdef),
+        "0867452301efcdab89", "00")?
+    let guid = std.Uuid.parse("00112233-4455-6677-8899-aabbccddeeff")?
+    check_bulk_bytes(bulk_column(.Guid, 0x24, 16), "uniqueidentifier", "2410", .Guid(guid),
+        "1033221100554477668899aabbccddeeff", "00")?
+    check_bulk_bytes(bulk_column(.Variant, 0x62, 8009), "sql_variant", "62491f0000",
+        scalar_variant(0x38, .Int(-42)), "060000003800d6ffffff", "00000000")?
+}
+
+test "bulk decimal capacity, calendar days, offset minutes and scaled time bytes" {
+    let amount = Value.Decimal(.{ negative: true, precision: 9, scale: 2, lo: 12345 })
+    let small = SqlType.Decimal { precision: 9, scale: 2 }
+    check_bulk_bytes(bulk_column(small, 0x6a, 17), "decimal(9,2)", "6a050902", amount, "050039300000", "00")?
+    check_bulk_bytes(bulk_column(small, 0x6c, 5), "decimal(9,2)", "6c050902", amount, "050039300000", "00")?
+    check_bulk_bytes(bulk_column(.Date, 0x28, 3), "date", "28", .Date(1), "03010000", "00")?
+    check_bulk_bytes(bulk_column(.Time(0), 0x29, 3), "time(0)", "2900", .Time { ticks: 10_000_000, scale: 0 },
+        "03010000", "00")?
+    check_bulk_bytes(bulk_column(.DateTime2(4), 0x2a, 7), "datetime2(4)", "2a04",
+        .DateTime2 { days: 13, ticks: 10_000_000, scale: 4 }, "07102700000d0000", "00")?
+    check_bulk_bytes(bulk_column(.DateTimeOffset(7), 0x2b, 10), "datetimeoffset(7)", "2b07",
+        .DateTimeOffset { days: 2, ticks: 1, scale: 7, offset_minutes: -90 }, "0a0100000000020000a6ff", "00")?
+    check_bulk_bytes(bulk_column(.SmallDateTime, 0x6f, 4), "smalldatetime", "6f04",
+        .SmallDateTime { days: 65535, minutes: 1439 }, "04ffff9f05", "00")?
+    check_bulk_bytes(bulk_column(.DateTime, 0x6f, 8), "datetime", "6f08",
+        .DateTime { days: -1, ticks: 1 }, "08ffffffff01000000", "00")?
+}
+
+priv fn bulk_text(tag: u8, width: u32, collation: [u8; 5]) -> Column {
+    let column = bulk_column(.Text, tag, width)
+    column.descriptor.collation = .Some(collation)
+    column
+}
+
+test "bulk character lengths count encoded bytes and retain exact collation bytes" {
+    let western: [u8; 5] = [9, 4, 0xd0, 0, 52]
+    let utf8: [u8; 5] = [9, 4, 0xd0, 4, 0]
+    check_bulk_bytes(bulk_text(0xaf, 2, western), "char(2)", "af02000904d00034", .Text("€ "), "02008020", "ffff")?
+    check_bulk_bytes(bulk_text(0xa7, 3, [0x19, 4, 0, 0, 0]), "varchar(3)", "a703001904000000",
+        .Text("АБВ"), "0300c0c1c2", "ffff")?
+    check_bulk_bytes(bulk_text(0xa7, 4, utf8), "varchar(4)", "a704000904d00400",
+        .Text("😀"), "0400f09f9880", "ffff")?
+    check_bulk_bytes(bulk_text(0xef, 4, western), "nchar(2)", "ef04000904d00034",
+        .Text("😀"), "04003dd800de", "ffff")?
+    check_bulk_bytes(bulk_text(0xe7, 4, western), "nvarchar(2)", "e704000904d00034",
+        .Text("a\0"), "040061000000", "ffff")?
+    check_bulk_bytes(bulk_column(.Binary, 0xad, 3), "binary(3)", "ad0300", .Binary([0, 1, 255]), "03000001ff", "ffff")?
+    check_bulk_bytes(bulk_column(.Binary, 0xa5, 8000), "varbinary(8000)", "a5401f", .Binary([]), "0000", "ffff")?
+}
+
+test "bulk MAX and XML separate NULL, empty PLP and a single nonempty chunk" {
+    let null_plp = "ffffffffffffffff"
+    check_bulk_bytes(bulk_text(0xa7, 65535, [9, 4, 0xd0, 0, 52]), "varchar(max)", "a7ffff0904d00034",
+        .Text("€"), "feffffffffffffff010000008000000000", null_plp)?
+    check_bulk_bytes(bulk_text(0xe7, 65535, [9, 4, 0xd0, 0, 52]), "nvarchar(max)", "e7ffff0904d00034",
+        .Text(""), "feffffffffffffff00000000", null_plp)?
+    check_bulk_bytes(bulk_column(.Binary, 0xa5, 65535), "varbinary(max)", "a5ffff",
+        .Binary([0, 253]), "feffffffffffffff0200000000fd00000000", null_plp)?
+    check_bulk_bytes(bulk_column(.Xml, 0xf1, 65535), "nvarchar(max)", "e7ffff0000000000",
+        .Xml("<a/>"), "feffffffffffffff080000003c0061002f003e0000000000", null_plp)?
+}
+
+test "rejected rows cannot change the bulk projection or an independently returned row" {
+    let id = bulk_column(.Int, 0x26, 4)
+    id.nullable = false
+    id.descriptor.flags = 0x0014
+    let label = bulk_text(0xa7, 2, [9, 4, 0, 0, 52])
+    label.name = "😀"
+    let layout = BulkLayout.new([id.clone(), label.clone()])?
+    let header = "8102000000000004002604017100000000000100a702000904000034023dd800de"
+    assert std.enc.hex_str(layout.header()) == header
+    let first = layout.row([.Int(1), .Text("€")])?
+    let invalid_rows: Vec<Vec<Value>> = [
+        [.Null(.Int), .Text("")], [.Int(1), .Text("ABC")], [.Int(2), .Text("😀")],
+        [.Int(3), .Binary([])], [.Int(4), .Null(.NText)],
+    ]
+    for bad in invalid_rows { assert (try layout.row(bad)) is .Err(.Value(_)) }
+    assert (try layout.row([])) is .Err(.Value(_))
+    assert (try layout.row([.Int(1)])) is .Err(.Value(_))
+    assert (try layout.row([.Int(1), .Text(""), .Text("")])) is .Err(.Value(_))
+    let last = layout.row([.Int(-1), .Null(.Text)])?
+    assert std.enc.hex_str(last.view_of()) == "d104ffffffffffff"
+    assert std.enc.hex_str(first.view_of()) == "d10401000000010080"
+    assert std.enc.hex_str(layout.header()) == header
+}
+
+test "bulk aliases, malformed metadata, forbidden flags and bad names fail at layout construction" {
+    assert (try BulkLayout.new([])) is .Err(.Value(_))
+    let column = bulk_column(.Int, 0x26, 4)
+    for id in [0x50u32, 256u32, 65_536u32] {
+        column.descriptor.user_type = id
+        assert (try BulkLayout.new([column.clone()])) is .Err(.Unsupported(_))
+    }
+    column.descriptor.user_type = 0
+    for mask in [32u16, 64u16, 128u16, 256u16, 1024u16, 2048u16, 4096u16, 8192u16] {
+        column.descriptor.flags = mask
+        assert (try BulkLayout.new([column.clone()])) is .Err(.Unsupported(_))
+    }
+    column.descriptor.flags = 12
+    assert (try BulkLayout.new([column.clone()])) is .Err(.Value(_))
+    column.descriptor.flags = 0
+    for name in ["", "A\0B", std.text.repeat("A", 129), std.text.repeat("😀", 65)] {
+        column.name = name.clone()
+        assert (try BulkLayout.new([column.clone()])) is .Err(.Value(_))
+    }
+    column.name = std.text.repeat("😀", 64)
+    assert BulkLayout.new([column.clone()])?.header().len() == 268
+    assert (try BulkLayout.new([bulk_column(.Text, 0xa7, 8)])) is .Err(.Value(_))
+    assert (try BulkLayout.new([bulk_text(0xa7, 8, [57, 4, 0, 0, 0])])) is .Err(.Unsupported(_))
+}
+
+test "bulk scalar validity and declared precision and scale are enforced before output" {
+    let number = BulkLayout.new([bulk_column(.Decimal { precision: 9, scale: 2 }, 0x6a, 5)])?
+    for d in [
+        Decimal { precision: 9, scale: 2, lo: 1_000_000_000 }, Decimal { precision: 8, scale: 2, lo: 123 },
+        Decimal { precision: 9, scale: 3, lo: 123 }, Decimal { precision: 9, scale: 2, lo: 0, negative: true },
+    ] { assert (try number.row([.Decimal(d)])) is .Err(.Value(_)) }
+    let time = BulkLayout.new([bulk_column(.Time(3), 0x29, 4)])?
+    assert (try time.row([.Time { scale: 3, ticks: 1 }])) is .Err(.Value(_))
+    assert (try time.row([.Time { scale: 3, ticks: 864_000_000_000 }])) is .Err(.Value(_))
+    assert (try time.row([.Time { scale: 4, ticks: 0 }])) is .Err(.Value(_))
+    let real = BulkLayout.new([bulk_column(.Real, 0x6d, 4)])?
+    assert (try real.row([.Real(std.f32.from_bits(0x7f800000))])) is .Err(.Value(_))
+}

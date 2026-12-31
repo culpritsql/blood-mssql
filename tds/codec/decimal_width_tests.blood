@@ -1,0 +1,122 @@
+/// MS-TDS 2.2.5.5.1.6. Metadata can reserve extra limbs. The transmitted
+/// coefficient is bounded by the declared precision independently of that room.
+namespace tds
+
+@derive(Copy)
+priv struct DecimalCase {
+    priv wire: WireType,
+    priv precision: u8,
+    priv maximum: u8,
+}
+
+priv fn decimal_cases() -> Vec<DecimalCase> fails { Error } {
+    let cases: Vec<DecimalCase> = []
+    for p in 1u64..=38 {
+        let precision = p.to_u8()
+        let maximum = expected_decimal_bytes(precision)
+        for tag in [0x6au8, 0x6cu8] {
+            for capacity in [5u8, 9u8, 13u8, 17u8] {
+                if capacity < maximum { continue }
+                let metadata: [u8; 4] = [tag, capacity, precision, 0]
+                let r = std.bytes.Reader.new(metadata)
+                cases.push(.{ wire: read_type(mut r)?, precision, maximum })
+            }
+        }
+    }
+    move cases
+}
+
+test "all decimal payload lengths obey precision even when metadata reserves extra limbs" {
+    let cases = decimal_cases()?
+    assert cases.len() == 188
+    for sample in cases {
+        let precision = sample.precision
+        let bytes: [u8; 18] = [0; 18]
+        bytes[1] = 1
+        for n in 0u64..256 {
+            bytes[0] = n.to_u8()
+            let r = std.bytes.Reader.new(bytes)
+            let result = try read_value(mut r, sample.wire)
+            let valid = n >= 5 && n <= sample.maximum && n % 4 == 1
+            if n == 0 { assert result == .Ok(.Null(.Decimal { precision, scale: 0 })) }
+            else if valid { assert result == .Ok(.Decimal(.{ precision, scale: 0, lo: 0 })) }
+            else { assert result is .Err(.Protocol(_)) }
+            assert r.pos() == (if valid { n + 1 } else { 1u64 })
+        }
+    }
+}
+
+test "every legal decimal limb count distinguishes both signs negative zero and reserved sign bytes" {
+    let examined = 0u64
+    for sample in decimal_cases()? {
+        for width in [5u8, 9u8, 13u8, 17u8] {
+            if width > sample.maximum { continue }
+            for magnitude in [0u8, 1u8] {
+                let bytes: [u8; 18] = [0; 18]
+                bytes[0] = width
+                bytes[2] = magnitude
+                for sign in 0u64..256 {
+                    bytes[1] = sign.to_u8()
+                    let r = std.bytes.Reader.new(bytes)
+                    let result = try read_value(mut r, sample.wire)
+                    if sign > 1 || (sign == 0 && magnitude == 0) {
+                        assert result is .Err(.Protocol(_))
+                    } else {
+                        let value = Decimal {
+                            precision: sample.precision, scale: 0, lo: magnitude.to_u64(), negative: sign == 0,
+                        }
+                        assert result == .Ok(.Decimal(value))
+                    }
+                    assert r.pos() == (if sign > 1 { 2u64 } else { 1 + width.to_u64() })
+                    examined += 1
+                }
+            }
+        }
+    }
+    assert examined == 380 * 2 * 256
+}
+
+priv fn check_decimal_digit_count(
+    mut out: std.bytes.Bytes, d: Decimal, digits: u64, coefficient: [u8], width: u8,
+) needs { std.test.Asserts } {
+    out.clear()
+    let encoded = try write_parameter(mut out, .Decimal(d))
+    if digits > d.precision || (d.negative && d.hi == 0 && d.lo == 0) {
+        assert encoded is .Err(.Value(_))
+        assert out.len() == 0
+        return
+    }
+    let sign = if d.negative { 0u8 } else { 1u8 }
+    let header: [u8; 6] = [0x6a, width, d.precision, d.scale, width, sign]
+    assert encoded.is_ok()
+    assert out.len() == 5 + width.to_u64()
+    assert out.view_range(0, 6) == header
+    assert out.view_range(6, out.len()) == coefficient[0..width.to_u64() - 1]
+    let r = std.bytes.Reader.new(out.view_of())
+    assert (try fixture_value(mut r)) == .Ok(.Decimal(d))
+    assert r.is_empty()
+}
+
+@tag("large")
+test "each decimal coefficient byte crosses both signs and every precision against independent digits" {
+    let widths: Vec<u8> = []
+    for p in 1u64..=38 { widths.push(expected_decimal_bytes(p.to_u8())) }
+    for index in 0u64..16 {
+        let coefficient: [u8; 16] = [0; 16]
+        for n in 0u64..256 {
+            coefficient[index] = n.to_u8()
+            let number = std.bigint.BigInt.from_u64(n).shl(index * 8)
+            let digits = number.to_str().len()
+            // Each coefficient starts with a fresh writer. Reuse its capacity across signs and precisions.
+            let out = std.bytes.Bytes.new()
+            let hi = number.shr(64).to_u64_wrapping()
+            let lo = number.to_u64_wrapping()
+            for p in 1u64..=38 {
+                for negative in [false, true] {
+                    let d = Decimal { hi, lo, negative, precision: p.to_u8(), scale: 0 }
+                    check_decimal_digit_count(mut out, d, digits, coefficient, widths[p - 1])
+                }
+            }
+        }
+    }
+}

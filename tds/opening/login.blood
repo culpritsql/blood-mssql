@@ -1,0 +1,178 @@
+/// Authentication in a previously established TDS 8.0 TLS channel.
+namespace tds
+
+/// SQL-only profile retained for callers using default connection options.
+pub struct Login {
+    pub host: view str,
+    pub user: view str,
+    pub password: view std.Redacted<str>,
+    pub database: view str,
+    pub application_name: view str,
+}
+
+/// Host names the server. Client identity is opt-in. The requested size
+/// takes effect only after negotiation, never while framing LOGIN7 itself.
+pub struct Login7 {
+    pub host: view str,
+    pub database: view str,
+    pub application_name: view str,
+    pub client_name: view str = "",
+    pub auth: Authentication,
+    pub packet_size: u16 = DEFAULT_PACKET_SIZE,
+    pub read_only: bool = false,
+    pub bulk: bool = false,
+    pub utf8: bool = false,
+    pub native: NativeTypes = .{},
+}
+
+priv const LOGIN_LIMIT: u64 = 131_071
+priv const LOGIN_FIELD_UNITS: u64 = 128
+priv const LOGIN_FIXED_BYTES: u64 = 94
+priv const LOGIN_INTERFACE: str = "blood-mssql"
+
+priv fn sql_login(login: Login) -> Login7 from { login } {
+    .{
+        host: login.host, database: login.database, application_name: login.application_name,
+        auth: .Sql { user: login.user, password: login.password },
+    }
+}
+
+priv fn check_login_field(text: str) -> u64 fails { Error } {
+    // At most three UTF-8 bytes per UTF-16 code unit. Bound the work before scanning.
+    if text.len() > LOGIN_FIELD_UNITS * 3 { fail .Limit("LOGIN7 field exceeds 128 UTF-16 units") }
+    let units = utf16_units(text)
+    if units > LOGIN_FIELD_UNITS { fail .Limit("LOGIN7 field exceeds 128 UTF-16 units") }
+    if text.contains("\0") { fail .Value("NUL in LOGIN7 field") }
+    2 * units
+}
+
+priv fn login_field_bytes(login: Login7) -> u64 fails { Error } {
+    check_packet_size(login.packet_size)?
+    let total = LOGIN_FIXED_BYTES
+    total += check_login_field(login.client_name)?
+    total += check_login_field(login.application_name)?
+    total += check_login_field(login.host)?
+    total += check_login_field(LOGIN_INTERFACE)?
+    total += check_login_field(login.database)?
+    total
+}
+
+/// Validate connection settings before obtaining any security context.
+/// Credentials and total message size still require validate_login7.
+pub fn validate_login_fields(login: Login7) fails { Error } {
+    let _ = login_field_bytes(login)?
+}
+
+priv fn login_size(login: Login7) -> u64 fails { Error } {
+    let total = authentication_bytes(login.auth)? + login_field_bytes(login)?
+    if has_login_features(login) { total += FEATURE_POINTER_BYTES + 1 } // Feature terminator
+    if login.utf8 { total += FEATURE_HEADER_BYTES + 1 }
+    if login.native.json { total += FEATURE_HEADER_BYTES + 1 }
+    if login.native.vector { total += FEATURE_HEADER_BYTES + 1 }
+    if total > LOGIN_LIMIT { fail .Limit("LOGIN7 message") }
+    total
+}
+
+/// Check fields, requested packet size and the complete 128 KiB minus one
+/// byte LOGIN7 bound before the driver opens a socket.
+pub fn validate_login7(login: Login7) fails { Error } {
+    let _ = login_size(login)?
+}
+
+/// The wire layer permits an empty SQL password or default database.
+pub fn validate_login(login: Login) fails { Error } { validate_login7(sql_login(login))? }
+
+// The owner starts with an empty buffer reserved for the entire login.
+// Initialize all 94 bytes, including every unused offset and length.
+priv fn login_header(mut out: std.bytes.Bytes, login: Login7) {
+    out.resize(LOGIN_FIXED_BYTES, 0)
+    // ALPN determines TDS 8.0. This DWORD identifies the common LOGIN7 wire layout.
+    out.put_u32_le(4, 0x74000004)
+    out.put_u32_le(8, login.packet_size.to_u32())
+    // The DUMPLOAD_OFF bit is inverted.
+    out.set(24, if login.bulk { 0xe0 } else { 0xf0 }) // USE, mandatory database, language notices
+    out.set(25, if login.auth is .Integrated { .. } { 0x83 } else { 0x03 }) // ANSI defaults
+    if login.read_only { out.set(26, 0x20) }
+    if has_login_features(login) { out.set(27, 0x10) }
+}
+
+// The offset counts bytes and the length counts UTF-16 units. Both
+// fit in a USHORT even when every short field reaches its limit.
+@inline(always)
+priv fn finish_login_field(mut out: std.bytes.Bytes, slot: u64, start: u64) {
+    out.put_u16_le(slot, start.to_u16())
+    out.put_u16_le(slot + 2, ((out.len() - start) / 2).to_u16())
+}
+
+priv fn login_field(mut out: std.bytes.Bytes, slot: u64, text: str) {
+    let start = out.len()
+    push_utf16(mut out, text)
+    finish_login_field(mut out, slot, start)
+}
+
+// MS-TDS 2.2.6.4 swaps the nibbles of each octet, then XORs it with 0xa5.
+@inline(always)
+priv fn obfuscate_login_unit(unit: u16) -> u16 {
+    let swapped = ((unit & 0x0f0f) << 4) | ((unit & 0xf0f0) >> 4)
+    swapped ^ 0xa5a5
+}
+
+// Emit only transformed words, without a plaintext UTF-16 scratch buffer.
+priv fn login_password(mut out: std.bytes.Bytes, password: std.Redacted<str>) {
+    let start = out.len()
+    for scalar in password.expose().chars() {
+        if scalar <= 0xffff {
+            out.push_u16_le(obfuscate_login_unit(scalar.to_u16()))
+        } else {
+            let (high, low) = utf16_surrogates(scalar)
+            out.push_u16_le(obfuscate_login_unit(high))
+            out.push_u16_le(obfuscate_login_unit(low))
+        }
+    }
+    finish_login_field(mut out, 44, start)
+}
+
+// Accept the empty buffer reserved by encode_login7. The caller has
+// validated the complete layout, including the credential bytes.
+priv fn write_login7(mut out: std.bytes.Bytes, login: Login7, validated_size: u64)
+    requires out.len() == 0 && out.cap() >= validated_size
+    ensures { _ => out.len() == validated_size } {
+    login_header(mut out, login)
+    login_field(mut out, 36, login.client_name)
+    if login.auth is .Sql { user, password } {
+        login_field(mut out, 40, user)
+        login_password(mut out, password)
+    }
+    login_field(mut out, 48, login.application_name)
+    login_field(mut out, 52, login.host)
+    // The slot refers to a DWORD pointer, which can address feature data
+    // even if the opaque integrated security token exceeds 64 KiB.
+    let pointer = out.len()
+    if has_login_features(login) {
+        out.put_u16_le(56, pointer.to_u16())
+        out.put_u16_le(58, FEATURE_POINTER_BYTES.to_u16())
+        out.push_u32_le(0)
+    }
+    login_field(mut out, 60, LOGIN_INTERFACE)
+    login_field(mut out, 68, login.database)
+    if login.auth is .Integrated { initial } { login_sspi(mut out, initial) }
+    if has_login_features(login) {
+        out.put_u32_le(pointer, out.len().to_u32())
+        login_features(mut out, login)
+    }
+    out.put_u32_le(0, out.len().to_u32())
+}
+
+/// Encode an unframed LOGIN7. Zeroize the returned buffer and its framed
+/// copy after use. Password obfuscation provides no secrecy.
+pub fn encode_login7(login: Login7) -> std.bytes.Bytes fails { Error } {
+    let validated_size = login_size(login)?
+    let out = std.bytes.Bytes.with_capacity(validated_size)
+    write_login7(mut out, login, validated_size)
+    out
+}
+
+/// Encode the default SQL authentication profile. Zeroize all wire copies.
+pub fn encode_login(login: Login) -> std.bytes.Bytes fails { Error } {
+    encode_login7(sql_login(login))?
+}

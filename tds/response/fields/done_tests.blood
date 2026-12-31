@@ -1,0 +1,232 @@
+/// MS-TDS 2.2.7.6-8 and 2.2.7.18. The wire-status oracle uses numeric
+/// ranges for the admissible octets, independently of the parser's masks.
+/// This client never sends a batch of RPCs, so RPCINBATCH is excluded.
+namespace tds
+
+priv const FIELD_REPLIES: [ReplyKind; 5] = [.Login, .Query, .Rpc, .Cancel, .CancelRpc]
+priv const DONE_TAGS: [u8; 3] = [0xfd, 0xfe, 0xff]
+
+@derive(Copy, Eq)
+priv enum EarlierError { None, Recoverable, Fatal }
+
+@derive(Copy)
+priv struct DoneContext {
+    priv kind: ReplyKind,
+    priv phase: ReplyPhase = .Batch,
+    priv error: EarlierError = .None,
+}
+
+// The high byte is 0 or 1. In the low byte, bits 3, 6 and 7 are absent.
+priv const DONE_MAX_HIGH_BYTE: u16 = 1
+
+priv fn known_done_low_byte(low: u16) -> bool { low < 64 && low % 16 < 8 }
+
+// Every caller classifies the status word before applying the grammar.
+priv fn expected_completion(c: DoneContext, tag: u8, word: u16) -> Option<ReplyPhase> {
+    let final = word % 2 == 0
+    let counted = word / 16 % 2 == 1
+    let attention = word / 32 % 2 == 1
+    if attention || c.kind is .Login {
+        let eligible = if attention { c.kind is .Cancel | .CancelRpc } else { c.kind is .Login }
+        if eligible && tag == 0xfd && final && !counted { return .Some(.Final) }
+        return .None
+    }
+
+    // Which completion can follow the previous token? A procedure that
+    // returns a status must close with DONEPROC. DONEINPROC always continues.
+    match tag {
+        0xfd if c.phase is .Returned => return .None,
+        0xfd if c.phase is .InProcedure && (c.kind is .Rpc | .CancelRpc) => return .None,
+        0xff if final || c.phase is .Returned => return .None,
+        _ => {},
+    }
+    if !final { return .Some(if tag == 0xff { ReplyPhase.InProcedure } else { ReplyPhase.Batch }) }
+    let success = c.error is .None && word < 256 && word % 4 < 2
+    if (c.kind is .Rpc | .CancelRpc) && success && !(c.phase is .Returned) { return .None }
+    .Some(.Final)
+}
+
+test "all 983040 DONE kind tag and status combinations enforce the initial acceptance table" {
+    let accepted = 0u64
+    for kind in FIELD_REPLIES {
+        let decoder = ReplyDecoder { kind }
+        let context = DoneContext { kind }
+        for tag in DONE_TAGS {
+            let completion: Completion = match tag {
+                0xfd => .Statement,
+                0xfe => .Procedure,
+                _ => .InProcedure,
+            }
+            let reserved = (DONE_MAX_HIGH_BYTE + 1) * 256
+            for word in 0u16..reserved {
+                let result = try validate_done(decoder, completion, word)
+                if known_done_low_byte(word % 256) && expected_completion(context, tag, word).is_some() {
+                    assert result.is_ok()
+                    accepted += 1
+                } else {
+                    assert result is .Err(.Protocol(_))
+                }
+            }
+            // Every larger word contains a reserved high bit, regardless of its low byte.
+            for word in reserved..=std.u16.MAX {
+                assert (try validate_done(decoder, completion, word)) is .Err(.Protocol(_))
+            }
+        }
+    }
+    // Login, Query, Rpc, Cancel and CancelRpc respectively.
+    assert accepted == 8 + 80 + 72 + 88 + 80
+}
+
+priv fn done_count_fixture(count: u64) -> (u64, [u8; 14]) {
+    let token: [u8; 14] = [0, 0, 0, 0xcd, 0xab, 0, 0, 0, 0, 0, 0, 0, 0, 0x79]
+    for i in 0u64..8 { token[5 + i] = (count >> (8 * i)).to_u8() }
+    (count, token)
+}
+
+priv fn check_done_effects(
+    mut decoder: ReplyDecoder, context: DoneContext, tag: u8, word: u16, fixtures: [(u64, [u8; 14])],
+) -> u64 needs { std.test.Asserts } {
+    let accepted = 0u64
+    let expected = expected_completion(context, tag, word)
+    for (count, template) in fixtures {
+        // Restore each field that a DONE can change. No result set is open.
+        decoder.phase = context.phase
+        decoder.reply.result.counts.clear()
+        decoder.reply.attention_ack = false
+        decoder.reply.failed = !(context.error is .None)
+        decoder.reply.fatal = context.error is .Fatal
+        let token = template
+        token[0] = tag
+        token[1] = word.to_u8()
+        token[2] = (word / 256).to_u8()
+        let reader = std.bytes.Reader.new(token)
+        let result = try read_reply_token(mut decoder, mut reader)
+        assert word / 256 <= DONE_MAX_HIGH_BYTE && known_done_low_byte(word % 256)
+        let .Some(next) = expected else {
+            assert result is .Err(.Protocol(_))
+            continue
+        }
+        assert result.is_ok() && reader.pos() == 13 && reader.peek_u8() is .Some(0x79)
+        assert decoder.phase == next
+        assert decoder.reply.failed == (!(context.error is .None) || word % 4 >= 2 || word >= 256)
+        assert decoder.reply.fatal == (context.error is .Fatal || word >= 256)
+        assert decoder.reply.attention_ack == (word / 32 % 2 == 1)
+        let reported = word / 16 % 2 == 1 && tag != 0xfe
+        if reported {
+            assert decoder.reply.result.counts.len() == 1 && decoder.reply.result.counts[0] == count
+        } else {
+            assert decoder.reply.result.counts.is_empty()
+        }
+        accepted += 1
+    }
+    accepted
+}
+
+test "every supported DONE bit pattern has exact effects in every active completion context" {
+    let accepted = 0u64
+    let fixtures = [done_count_fixture(0), done_count_fixture(0x8070605040302010), done_count_fixture(std.u64.MAX)]
+    for kind in FIELD_REPLIES {
+        for phase in [ReplyPhase.Batch, .InProcedure, .Returned] {
+            if kind is .Login && !(phase is .Batch) { continue }
+            for error in [EarlierError.None, .Recoverable, .Fatal] {
+                let context = DoneContext { kind, phase, error }
+                let decoder = ReplyDecoder { kind, phase }
+                decoder.reply.login_ack = kind is .Login
+                if phase is .Returned { decoder.reply.result.return_status = .Some(-1) }
+                for tag in DONE_TAGS {
+                    for mask in 0u64..64 {
+                        let word = (mask % 8 + 16 * (mask / 8 % 4) + 256 * (mask / 32)).to_u16()
+                        accepted += check_done_effects(mut decoder, context, tag, word, fixtures)
+                    }
+                }
+            }
+        }
+    }
+    // 13 kind/phase pairs × 3 histories × 3 tags × 64 patterns × 3 counts.
+    assert accepted == 6768
+}
+
+test "no prefix shorter than thirteen bytes applies a DONE status or count" {
+    for kind in FIELD_REPLIES {
+        for tag in DONE_TAGS {
+            let token: [u8; 13] = [tag, 0x13, 1, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]
+            for cut in 0u64..13 {
+                let decoder = ReplyDecoder { kind }
+                let reader = std.bytes.Reader.new(token[0..cut])
+                assert (try read_reply_token(mut decoder, mut reader)) is .Err(.Protocol(_))
+                assert reader.pos() <= cut && decoder.phase is .Batch
+                assert !decoder.reply.failed && !decoder.reply.fatal && decoder.reply.result.counts.is_empty()
+            }
+        }
+    }
+}
+
+test "every CurCmd is opaque and leaves the entire DONE count intact" {
+    let token: [u8; 13] = [0xfd, 0x10, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 0xff]
+    let decoder = ReplyDecoder { kind: .Query }
+    for n in 0u64..65536 {
+        token[3] = n.to_u8()
+        token[4] = (n / 256).to_u8()
+        let reader = std.bytes.Reader.new(token)
+        read_reply_token(mut decoder, mut reader)?
+        assert reader.is_empty() && decoder.phase is .Final
+        assert !decoder.reply.failed && !decoder.reply.attention_ack
+        assert decoder.reply.result.counts.len() == 1 && decoder.reply.result.counts[0] == 0xff07060504030201
+        // This stand-alone DONE changes only the phase and the count list.
+        decoder.phase = .Batch
+        decoder.reply.result.counts.clear()
+    }
+}
+
+// SQL Server 2025, SQLBatch INSERT in a user transaction. The AFTER trigger
+// runs SET NOCOUNT OFF and writes one audit row. The parent INSERT resumes
+// with DONE and no intervening DONEPROC or RETURNSTATUS.
+test "SQL Server trigger counts survive every split and are withheld in a cancellation race" {
+    let wire = reply_bytes([
+        "ff0100ba000000000000000000",
+        "ff1100c3000100000000000000",
+        "fd1000c3000100000000000000",
+    ])?
+    assert wire.len() == 39
+    for kind in [ReplyKind.Query, .Cancel] {
+        let expected = Reply {}
+        if kind is .Query { expected.result.counts = [1, 1] }
+        let decoded = try decode_reply(wire, kind)
+        assert decoded is .Ok(reply) && same_terminal(reply, expected)
+        for cut in 0..=wire.len() {
+            let stream = ReplyStream.new(.Query)?
+            stream.push(wire[0..cut])?
+            assert stream.next()?.is_none()
+            if kind is .Cancel { stream.interrupt()? }
+            stream.push(wire[cut..])?
+            assert stream.next()?.is_none()
+            assert same_terminal(stream.finish()?, expected)
+        }
+    }
+}
+
+test "trigger completion is specific to batches and preserves status and attention barriers" {
+    // Distinct counts make their order observable. A parent statement with
+    // MORE can be followed by a result set in the same SQL batch.
+    let inner = "ff110012340200000000000000"
+    let parent = "fd110034120300000000000000"
+    let batch = checked_reply([inner.clone(), parent.clone(), FIXTURE_INT, "d12a000000", FIXTURE_FINAL], .Query)?
+    assert batch.result.counts == [2, 3] && batch.result.sets.len() == 1
+    assert batch.result.sets[0].rows == [[Value.Int(42)]]
+    for kind in [ReplyKind.Query, .Cancel] {
+        expect_protocol_error([inner.clone(), FIXTURE_STATUS, FIXTURE_FINAL], kind)?
+        expect_protocol_error([inner.clone(), parent.clone()], kind)?
+    }
+    for kind in [ReplyKind.Rpc, .CancelRpc] {
+        // Neither a later outer status nor a server error permits a DONE
+        // in place of the procedure's own completion.
+        let ordinary = reply_bytes([inner.clone(), parent.clone(), FIXTURE_STATUS, FIXTURE_DONEPROC])?
+        let failed = reply_bytes([inner.clone(), "fd020000000000000000000000"])?
+        assert (try decode_reply(ordinary, kind)) is .Err(.Protocol(_))
+        assert (try decode_reply(failed, kind)) is .Err(.Protocol(_))
+    }
+    for kind in [ReplyKind.Cancel, .CancelRpc] {
+        let ack = checked_reply([inner.clone(), FIXTURE_ATTENTION], kind)?
+        assert ack.attention_ack && ack.result.counts.is_empty()
+    }
+}

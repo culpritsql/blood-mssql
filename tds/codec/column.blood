@@ -1,0 +1,87 @@
+/// Extended TYPE_INFO and the optional legacy table name, MS-TDS 2.2.7.4.
+/// Only variable-length metadata needs storage apart from the row decoder.
+namespace tds
+
+priv const COLUMN_NULLABLE: u16 = 0x0001
+priv const COLUMN_CLR: u16 = 0x0100
+priv const COLUMN_UPDATEABILITY: u16 = 0x000C
+
+priv const MAX_TABLE_PARTS: u8 = 4
+priv const MAX_VARIANT_BYTES: u32 = 8009
+
+priv fn read_column_type(mut r: std.bytes.Reader, mut extra: Option<std.Box<ColumnMetadata>>, fixed_clr: bool)
+    -> WireType fails { Error } {
+    extra = .None
+    let .Some(tag) = r.peek_u8() else { fail .Protocol("missing column type") }
+    if fixed_clr && tag != TYPE_UDT { fail .Protocol("fixed CLR flag on non-UDT") }
+    if !(tag is TYPE_IMAGE | TYPE_TEXT | TYPE_NTEXT | TYPE_VARIANT | TYPE_UDT | TYPE_XML) { return read_type(mut r)? }
+    let _ = read_u8(mut r)?
+    match tag {
+        TYPE_IMAGE | TYPE_TEXT | TYPE_NTEXT => read_legacy_type(mut r, tag, mut extra)?,
+        TYPE_UDT => read_udt_type(mut r, fixed_clr, mut extra)?,
+        TYPE_XML => read_xml_type(mut r, mut extra)?,
+        _ => {
+            let width = read_u32(mut r)?
+            if width > MAX_VARIANT_BYTES { fail .Protocol("invalid sql_variant capacity") }
+            .{ sql_type: .Variant, tag, width }
+        },
+    }
+}
+
+priv fn read_long_name(mut r: std.bytes.Reader) -> str from {} fails { Error } {
+    let units = read_u16(mut r)?
+    read_utf16(mut r, units.to_u64())?
+}
+
+priv fn read_xml_type(mut r: std.bytes.Reader, mut extra: Option<std.Box<ColumnMetadata>>)
+    -> WireType fails { Error } {
+    let schema_present = read_u8(mut r)?
+    if schema_present > 1 { fail .Protocol("invalid XML schema flag") }
+    if schema_present == 1 {
+        let database = read_short_text(mut r)?
+        let schema = read_short_text(mut r)?
+        let collection = read_long_name(mut r)?
+        extra = .Some(std.Box.new(ColumnMetadata.XmlSchema { database, schema, collection }))
+    }
+    .{ sql_type: .Xml, tag: TYPE_XML, width: MAX_DATA_MARKER.to_u32(), format: .Data(.Utf16) }
+}
+
+priv fn read_udt_type(mut r: std.bytes.Reader, fixed_clr: bool, mut extra: Option<std.Box<ColumnMetadata>>)
+    -> WireType fails { Error } {
+    let width = read_u16(mut r)?.to_u32()
+    if width == MAX_DATA_MARKER {
+        if fixed_clr { fail .Protocol("fixed UDT without a size") }
+    } else if width == 0 || width > SHORT_DATA_BYTES {
+        fail .Protocol("invalid UDT capacity")
+    }
+    let database = read_short_text(mut r)?
+    let schema = read_short_text(mut r)?
+    let name = read_short_text(mut r)?
+    let assembly = read_long_name(mut r)?
+    extra = .Some(std.Box.new(ColumnMetadata.Udt { database, schema, name, assembly }))
+    .{ sql_type: .Udt, tag: TYPE_UDT, width, format: .Data(.Binary), fixed_clr }
+}
+
+priv fn read_legacy_type(mut r: std.bytes.Reader, tag: u8, mut extra: Option<std.Box<ColumnMetadata>>)
+    -> WireType fails { Error } {
+    let width = read_u32(mut r)?
+    if width > 0x7fff_ffff { fail .Protocol("invalid legacy LOB capacity") }
+    let wire = WireType { sql_type: .Image, tag, width, format: .Data(.Binary) }
+    if tag != TYPE_IMAGE {
+        let collation = read_collation(mut r)?
+        wire.collation = .Some(collation)
+        wire.format = .Data(text_encoding(tag, collation)?)
+        wire.sql_type = if tag == TYPE_NTEXT { SqlType.NText } else { SqlType.LegacyText }
+    }
+    let count = read_u8(mut r)?
+    if count > MAX_TABLE_PARTS { fail .Protocol("too many table name parts") }
+    let table = read_table_parts(mut r, count)?
+    extra = .Some(std.Box.new(ColumnMetadata.Legacy { table: move table }))
+    wire
+}
+
+priv fn read_table_parts(mut r: std.bytes.Reader, count: u8) -> Vec<str> from {} fails { Error } {
+    let parts = Vec.with_capacity<str>(count.to_u64())
+    for _ in 0..count.to_u64() { parts.push(read_long_name(mut r)?) }
+    move parts
+}

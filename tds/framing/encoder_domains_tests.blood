@@ -1,0 +1,123 @@
+/// W01/W02. Inspect the encoder's output without invoking the packet
+/// reader or its arithmetic. The oracle walks declared lengths, requiring
+/// a partition of the input with precisely one terminal packet.
+namespace tds
+
+@derive(Copy)
+priv struct FrameExample {
+    priv kind: PacketKind,
+    priv tag: u8,
+}
+
+priv const OUTGOING_KINDS: [FrameExample; 9] = [
+    .{ kind: .Batch, tag: 1 }, .{ kind: .Rpc, tag: 3 }, .{ kind: .Response, tag: 4 },
+    .{ kind: .Attention, tag: 6 }, .{ kind: .Login, tag: 16 }, .{ kind: .Prelogin, tag: 18 },
+    .{ kind: .Transaction, tag: 14 }, .{ kind: .Sspi, tag: 17 }, .{ kind: .Bulk, tag: 7 },
+]
+
+priv fn matches_packets(wire: [u8], data: [u8], maximum: u64, tag: u8) -> bool {
+    let source = 0u64
+    let at = 0u64
+    let id = 1u8
+    while at < wire.len() {
+        if wire.len() - at < 8 || wire[at] != tag || wire[at + 6] != id ||
+            wire[at + 4] != 0 || wire[at + 5] != 0 || wire[at + 7] != 0 { return false }
+        let length = 256 * wire[at + 2].to_u64() + wire[at + 3].to_u64()
+        if length < 8 || length > maximum || length > wire.len() - at || length - 8 > data.len() - source {
+            return false
+        }
+        let after = source + (length - 8)
+        if !std.bytes.eq(wire[at + 8..at + length], data[source..after]) { return false }
+        if after == data.len() { return wire[at + 1] == 1 && at + length == wire.len() }
+        if length != maximum || wire[at + 1] != 0 { return false }
+        id = if id == 255 { 0u8 } else { id + 1 }
+        source = after
+        at += length
+    }
+    false
+}
+
+priv fn patterned_message(n: u64) -> Vec<u8> {
+    let data = Vec.with_capacity<u8>(n)
+    for i in 0..n { data.push((i % 251).to_u8()) }
+    data
+}
+
+priv fn frame_example_matches(example: FrameExample, data: [u8], maximum: u16) -> bool {
+    let result = try frame(example.kind, data, maximum)
+    let opening = example.kind is .Login | .Prelogin | .Sspi
+    if (opening && maximum > 4096) || (example.kind == .Attention && !data.is_empty()) {
+        return result is .Err(.Value(_))
+    }
+    let .Ok(wire) = result else { return false }
+    matches_packets(wire, data, maximum.to_u64(), example.tag)
+}
+
+@timeout(ms: 30000)
+test "W01 W02 all packet tags and all lengths through two full minimum packets plus one byte" {
+    let data = patterned_message(1009)
+    for example in OUTGOING_KINDS {
+        for n in 0..=data.len() {
+            assert frame_example_matches(example, data[0..n], 512)
+        }
+    }
+}
+
+test "W01 W02 all packet tags around wider packet boundaries and opening restrictions" {
+    let data = patterned_message(65519)
+    for maximum in [513u16, 4096, 4097, 32767] {
+        let c = maximum.to_u64() - 8
+        for n in [0u64, 1, c - 1, c, c + 1, 2 * c - 1, 2 * c, 2 * c + 1] {
+            for example in OUTGOING_KINDS {
+                assert frame_example_matches(example, data[0..n], maximum)
+            }
+        }
+    }
+}
+
+test "W01 W02 the independent packet walk detects header, data and wraparound mutations" {
+    let data = patterned_message(257 * 504)
+    let wire = frame(.Rpc, data, 512)?
+    assert matches_packets(wire, data, 512, 3)
+    for offset in [0u64, 1, 2, 3, 4, 5, 6, 7, 8, 511, 512 + 8, 255 * 512 + 6, 256 * 512 + 1] {
+        let saved = wire.byte(offset)
+        wire.set(offset, saved ^ 1)
+        assert !matches_packets(wire, data, 512, 3)
+        wire.set(offset, saved)
+    }
+    assert matches_packets(wire, data, 512, 3)
+    wire.push_byte(0)
+    assert !matches_packets(wire, data, 512, 3)
+}
+
+@tag("large")
+test "W01 W02 invalid parameters take precedence over message size" {
+    let overflow = std.bytes.Bytes.zeroed(MAX_MESSAGE_BYTES + 1)
+    for opening in [PacketKind.Prelogin, .Login, .Sspi] {
+        assert (try frame(opening, overflow, 32768)) is .Err(.Value("packet size outside the TDS range"))
+        assert (try frame(opening, overflow, 4097)) is .Err(.Value("packet size before negotiation"))
+        assert (try frame(opening, overflow, 4096)) is .Err(.Limit("message payload"))
+    }
+    assert (try frame(.Attention, overflow, 511)) is .Err(.Value("packet size outside the TDS range"))
+    assert (try frame(.Attention, overflow, 512)) is .Err(.Value("ATTENTION carries no data"))
+    assert (try frame(.Batch, overflow, 512)) is .Err(.Limit("message payload"))
+}
+
+@tag("large")
+test "W01 W02 every packet preserves both edges through the largest message" {
+    let data = std.bytes.Bytes.zeroed(MAX_MESSAGE_BYTES)
+    for maximum in [512u16, 4096, 32767] {
+        let capacity = maximum.to_u64() - 8
+        let index = 0u64
+        let first = 0u64
+        while first < data.len() {
+            let end = std.num.min(first + capacity, data.len())
+            data.set(first, (index % 251).to_u8())
+            data.set(end - 1, (255 - index % 241).to_u8())
+            first = end
+            index += 1
+        }
+        let wire = frame(.Batch, data, maximum)?
+        assert matches_packets(wire, data, maximum.to_u64(), 1)
+    }
+}

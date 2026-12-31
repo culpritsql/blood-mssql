@@ -1,0 +1,126 @@
+/// Independent COLMETADATA, ROW and NBCROW witnesses with variable TYPE_INFO
+/// and payload headers. The final INT detects reads past any prior field.
+namespace tds
+
+priv fn extended_stream_batch() -> Vec<u8> fails { std.Malformed } {
+    reply_bytes([
+        "810700",
+        "000000000100f10101640001730001006300017800",
+        "000000000101f0020001640001730001750001006100017500",
+        "00000000010023080000000904d00034020100640001007400017400",
+        "00000000010063080000000904d0003400016e00",
+        "00000000010022080000000101006900016900",
+        "00000000010062491f0000017600",
+        "00000000000038017a00",
+        "d1",
+        "feffffffffffffff010000003d03000000d800de00000000",
+        "020000000000000002000000fdd100000000",
+        "10000102030405060708090a0b0c0d0e0f08070605040302010100000080",
+        "10000102030405060708090a0b0c0d0e0f0807060504030201020000004100",
+        "10000102030405060708090a0b0c0d0e0f08070605040302010200000000ff",
+        "060000003800d6ffffff",
+        "2a000000",
+        "d1ffffffffffffffffffffffffffffffff000000000000002a000000",
+        "d23f2a000000",
+        FIXTURE_FINAL,
+    ])?
+}
+
+priv fn check_extended_columns(columns: [Column]) needs { std.test.Asserts } {
+    assert columns.len() == 7
+    let names = ["x", "u", "t", "n", "i", "v", "z"]
+    let logical = [SqlType.Xml, .Udt, .LegacyText, .NText, .Image, .Variant, .Int]
+    let tags = [0xf1u8, 0xf0, 0x23, 0x63, 0x22, 0x62, 0x38]
+    let widths = [65535u32, 2, 8, 8, 8, 8009, 4]
+    for i in 0u64..7 {
+        let c = columns[i]
+        assert c.name == names[i] && c.sql_type == logical[i] && c.nullable == (i < 6)
+        assert c.descriptor.tag == tags[i] && c.descriptor.max_bytes == widths[i]
+        assert c.descriptor.flags == (if i == 1 { 257u16 } else if i == 6 { 0u16 } else { 1u16 })
+        assert c.descriptor.user_type == 0
+        if i == 2 || i == 3 {
+            assert c.descriptor.collation == .Some([9, 4, 208, 0, 52])
+        } else {
+            assert c.descriptor.collation.is_none()
+        }
+    }
+    assert columns[0].extra is .Some(xml) && xml.view() == .XmlSchema { database: "d", schema: "s", collection: "c" }
+    assert columns[1].extra is .Some(udt) && udt.view() == .Udt { database: "d", schema: "s", name: "u", assembly: "a" }
+    assert columns[2].extra is .Some(text) && text.view() == .Legacy { table: ["d", "t"] }
+    assert columns[3].extra is .Some(ntext) && ntext.view() == .Legacy { table: [] }
+    assert columns[4].extra is .Some(image) && image.view() == .Legacy { table: ["i"] }
+    assert columns[5].extra.is_none() && columns[6].extra.is_none()
+}
+
+test "all extended metadata and value splits preserve CLR schema and legacy LOB sidecars and owned sql_variant" {
+    let body = extended_stream_batch()?
+    agree_at_each_cut(body, .Query)?
+    let stream = ReplyStream.new(.Query)?
+    let events = Vec.new<ReplyEvent>()
+    for byte in body { collect_events(mut stream, mut events, [byte])? }
+    assert same_terminal(stream.finish()?, Reply {})
+    assert events.len() == 5 && events[4] == .EndSet(.None)
+    let .Metadata(columns) = events[0] else { fail Error.Protocol("missing metadata") }
+    check_extended_columns(columns)
+    let variant = Value.Variant { base: std.Box.new(Value.Int(-42)), tag: 0x38, max_bytes: 0, collation: .None }
+    assert events[1] == .Row([
+        .Xml("😀"), .Udt([0xfd, 0xd1]), .LegacyText("€"), .NText("A"), .Image([0, 255]), move variant, .Int(42),
+    ])
+    assert events[2] == .Row([
+        .Null(.Xml), .Null(.Udt), .Null(.LegacyText), .Null(.NText), .Null(.Image), .Null(.Variant), .Int(42),
+    ])
+    assert events[2] == events[3]
+}
+
+priv fn udt_column(user: u32, fixed: bool) -> Vec<u8> fails { std.Malformed } {
+    let body: Vec<u8> = [0x81, 1, 0]
+    body.push_u32_le(user)
+    body.push_u16_le(if fixed { 0x101 } else { 1 })
+    let _ = body.push_hex_decoded("f0020001640001730001750001006100017500")?
+    move body
+}
+
+test "UDT metadata requires a zero UserType in either CLR length mode" {
+    let users: Vec<u32> = [0, 80, 255, std.u32.MAX]
+    for bit in 0u64..32 { users.push(1u32 << bit.to_u32()) }
+    for fixed in [false, true] {
+        for user in users {
+            let metadata = udt_column(user, fixed)?
+            let stream = ReplyStream.new(.Query)?
+            stream.push(metadata)?
+            let result = try stream.next()
+            if user == 0 {
+                assert result is .Ok(.Some(.Metadata(_)))
+            } else {
+                assert result is .Err(ReplyFailure { cause: .Protocol(_), .. })
+            }
+        }
+    }
+}
+
+test "a fixed CLR column narrows the PLP payload to its declared width for both total forms" {
+    for fixed in [false, true] {
+        for known in [false, true] {
+            for length in 0u64..4 {
+                let stream = ReplyStream.new(.Query)?
+                stream.push(udt_column(0, fixed)?)?
+                assert stream.next()? is .Some(.Metadata(_))
+                let row: Vec<u8> = [0xd1]
+                row.push_u64_le(if known { length } else { std.u64.MAX - 1 })
+                let bytes = Vec.filled<u8>(length, 0xfd)
+                if length > 0 {
+                    row.push_u32_le(length.to_u32())
+                    row.push_bytes(bytes)
+                }
+                row.push_u32_le(0)
+                stream.push(row)?
+                let result = try stream.next()
+                if length > 2 || (fixed && length != 2) {
+                    assert result is .Err(ReplyFailure { cause: .Protocol(_), .. })
+                } else {
+                    assert result == .Ok(.Some(.Row([.Udt(move bytes)])))
+                }
+            }
+        }
+    }
+}

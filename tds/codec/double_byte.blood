@@ -1,0 +1,111 @@
+/// Microsoft CP932, CP936, CP949 and CP950. Tables are immutable and
+/// indexed by the high byte, then by a four-digit word at the low byte.
+/// The ASCII fast path handles NUL before the missing-word sentinel.
+namespace tds
+
+priv fn double_byte(encoding: DataEncoding) -> bool {
+    encoding is .Windows932 | .Windows936 | .Windows949 | .Windows950
+}
+
+priv fn page_entry(row: [u8], low: u8) -> u16 {
+    if row.is_empty() { return 0 }
+    let start = low.to_u64() * 4
+    let value = 0u16
+    for digit in row[start..(start + 4)] {
+        let .Some(nibble) = std.enc.hex_nibble(digit) else { return 0 }
+        value = (value << 4) | nibble.to_u16()
+    }
+    value
+}
+
+priv fn decoded_word(encoding: DataEncoding, high: u8, low: u8) -> u16 {
+    let index = high.to_u64()
+    match encoding {
+        .Windows932 => page_entry(CP932_DECODE[index], low),
+        .Windows936 => page_entry(CP936_DECODE[index], low),
+        .Windows949 => page_entry(CP949_DECODE[index], low),
+        .Windows950 => page_entry(CP950_DECODE[index], low),
+        _ => 0,
+    }
+}
+
+// The lead byte has already been consumed. Preserve an ASCII trail for
+// the next character, including NUL and delimiters. A non-ASCII trail
+// belongs to this malformed sequence and consumes one replacement with it.
+priv fn malformed_double_byte(bytes: [u8], mut cursor: u64, invalid: InvalidText = .Reject)
+    -> u32 fails { Error } requires cursor <= bytes.len {
+    if invalid is .Reject {
+        if cursor == bytes.len() { fail .Protocol("truncated double-byte VARCHAR") }
+        fail .Protocol("undefined double-byte VARCHAR character")
+    }
+    if cursor < bytes.len() && bytes[cursor] >= 128 { cursor += 1 }
+    REPLACEMENT_CHARACTER
+}
+
+priv fn next_character(bytes: [u8], mut cursor: u64, encoding: DataEncoding, invalid: InvalidText = .Reject)
+    -> u32 fails { Error }
+    requires cursor < bytes.len {
+    let first = bytes[cursor]
+    cursor += 1
+    if first < 128 { return first.to_u32() }
+    let single = decoded_word(encoding, 0, first)
+    if single != 0 { return single.to_u32() }
+    if cursor < bytes.len() {
+        let scalar = decoded_word(encoding, first, bytes[cursor])
+        if scalar != 0 {
+            cursor += 1
+            return scalar.to_u32()
+        }
+    }
+    malformed_double_byte(bytes, mut cursor, invalid)?
+}
+
+priv fn double_byte_size(bytes: [u8], encoding: DataEncoding, invalid: InvalidText = .Reject) -> u64 fails { Error } {
+    if bytes.len() > MAX_MESSAGE_BYTES { fail .Limit("VARCHAR field") }
+    let size = 0u64
+    let cursor = 0u64
+    while cursor < bytes.len() {
+        let scalar = next_character(bytes, mut cursor, encoding, invalid)?
+        size += if scalar < 128 { 1u64 } else if scalar < 0x800 { 2u64 } else { 3u64 }
+    }
+    size
+}
+
+priv fn decode_double_byte(bytes: [u8], encoding: DataEncoding, invalid: InvalidText = .Reject)
+    -> str from {} fails { Error } {
+    let text = page_text(double_byte_size(bytes, encoding, invalid)?)
+    let cursor = 0u64
+    while cursor < bytes.len() { append_page_scalar(mut text, next_character(bytes, mut cursor, encoding, invalid)?) }
+    finish_page_text(move text)?
+}
+
+priv fn encoded_word(encoding: DataEncoding, scalar: u32) -> u16 fails { Error } {
+    if scalar < 128 { return scalar.to_u16() }
+    if scalar > 0xffff { fail .Value("character outside column code page") }
+    let index = (scalar >> 8).to_u64()
+    let low = (scalar & 255).to_u8()
+    let code = match encoding {
+        .Windows932 => page_entry(CP932_ENCODE[index], low),
+        .Windows936 => page_entry(CP936_ENCODE[index], low),
+        .Windows949 => page_entry(CP949_ENCODE[index], low),
+        .Windows950 => page_entry(CP950_ENCODE[index], low),
+        _ => 0u16,
+    }
+    if code == 0 { fail .Value("character outside column code page") }
+    code
+}
+
+priv fn encoded_double_byte_size(text: str, encoding: DataEncoding) -> u64 fails { Error } {
+    let size = 0u64
+    for scalar in text.chars() {
+        size += if encoded_word(encoding, scalar)? < 256 { 1u64 } else { 2u64 }
+    }
+    size
+}
+
+priv fn push_double_byte(mut out: std.bytes.Bytes, text: str, encoding: DataEncoding) fails { Error } {
+    for scalar in text.chars() {
+        let code = encoded_word(encoding, scalar)?
+        if code < 256 { out.push_byte(code.to_u8()) } else { out.push_u16_be(code) }
+    }
+}

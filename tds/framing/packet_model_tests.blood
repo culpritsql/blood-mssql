@@ -1,0 +1,301 @@
+/// W02. Exact stream-prefix model. The first message is "abc" over two
+/// packets, followed by "d", then a header claiming 513 bytes. That header
+/// must fail at size 512 and wait for its body at 1024. Every possible chunk
+/// boundary, read point, size selection and EOF is offered.
+namespace tds
+
+priv const FRAME_STREAM: [u8; 36] = [
+    4, 0, 0, 9, 0x11, 0x22, 255, 0, 97,
+    4, 1, 0, 10, 0x11, 0x22, 0, 0, 98, 99,
+    4, 1, 0, 9, 0x11, 0x22, 1, 0, 100,
+    4, 1, 2, 1, 0x11, 0x22, 1, 0,
+]
+
+@derive(Copy, Eq, Hash)
+priv enum StreamEnd { Open, Clean, Truncated, Malformed }
+
+@derive(Copy, Eq, Hash)
+priv struct PacketView {
+    priv fed: u64 = 0,
+    priv consumed: u64 = 0,
+    priv size: u16 = 0,
+    priv prefix: u8 = 0,
+    priv end: StreamEnd = .Open,
+}
+
+@derive(Copy, Eq, Show)
+priv enum PacketAction { Feed(u64), Read(u16), Eof, Quiet }
+
+@derive(Copy, Eq)
+priv enum PacketEvent { Queued, Waiting, First, Second, End, Failure, Quiet, Unexpected }
+
+@derive(Copy)
+priv struct PacketStep {
+    priv view: PacketView,
+    priv event: PacketEvent,
+}
+
+@derive(Copy)
+priv struct PacketModel {}
+
+priv fn PacketView.at_boundary(s: PacketView) -> bool {
+    s.fed == s.consumed && s.consumed != 9
+}
+
+// Use known positions in the independent byte vector. No production decoder,
+// length math or header predicates are used to compute an expected outcome.
+priv fn expected_read(s: PacketView, size: u16) -> Option<PacketStep> {
+    if s.size != 0 && size != s.size { return .None }
+    let next = s
+    if s.consumed < 19 && s.fed >= 19 {
+        return .Some(.{ view: .{ fed: s.fed, consumed: 19 }, event: .First })
+    }
+    if s.consumed == 19 && s.fed >= 28 {
+        return .Some(.{ view: .{ fed: s.fed, consumed: 28 }, event: .Second })
+    }
+    if !s.at_boundary() { next.size = size }
+    if s.consumed == 28 && s.fed == 36 && size == 512 {
+        next.end = .Malformed
+        return .Some(.{ view: next, event: .Failure })
+    }
+    if s.fed >= 9 && s.fed < 19 {
+        next.consumed = 9
+        next.prefix = 97
+    }
+    .Some(.{ view: next, event: .Waiting })
+}
+
+priv fn expected_packet_step(s: PacketView, action: PacketAction) -> Option<PacketStep> {
+    if s.end != .Open {
+        if action == .Quiet { return .Some(.{ view: s, event: .Quiet }) }
+        return .None
+    }
+    let next = s
+    match action {
+        .Feed(n) => {
+            if n == 0 || s.fed + n > FRAME_STREAM.len() { return .None }
+            next.fed += n
+            .Some(.{ view: next, event: .Queued })
+        },
+        .Read(size) => expected_read(s, size),
+        .Eof => {
+            next.end = if s.at_boundary() { .Clean } else { .Truncated }
+            .Some(.{ view: next, event: if s.at_boundary() { .End } else { .Failure } })
+        },
+        .Quiet => .None,
+    }
+}
+
+impl verify.Model<PacketView, PacketAction> for PacketModel {
+    fn init(_model: Self, mut out: Vec<PacketView>) { out.push(.{}) }
+
+    fn actions(_model: Self, s: PacketView, mut out: Vec<PacketAction>) {
+        if s.end != .Open {
+            out.push(.Quiet)
+            return
+        }
+        for n in 1..=(FRAME_STREAM.len() - s.fed) { out.push(.Feed(n)) }
+        if s.size != 1024 { out.push(.Read(512)) }
+        if s.size != 512 { out.push(.Read(1024)) }
+        out.push(.Eof)
+    }
+
+    fn step(_model: Self, s: PacketView, action: PacketAction) -> Option<PacketView> {
+        let .Some(step) = expected_packet_step(s, action) else { return .None }
+        .Some(step.view)
+    }
+
+    fn check(_model: Self, s: PacketView, mut broken: Vec<verify.FailureId>) {
+        if s.consumed > s.fed || s.fed > FRAME_STREAM.len() || !(s.consumed is 0 | 9 | 19 | 28) {
+            broken.push(verify.FailureId.invariant("cursor", .Custom("bounds")))
+        }
+        if (s.consumed == 9) != (s.prefix == 97) || (s.consumed == 9 && s.size == 0) {
+            broken.push(verify.FailureId.invariant("partial", .Custom("lost prefix or size")))
+        }
+        if s.end == .Clean && !s.at_boundary() {
+            broken.push(verify.FailureId.invariant("EOF", .Custom("false completion")))
+        }
+    }
+}
+
+impl verify.Named<PacketAction> for PacketModel {
+    fn action_name(_model: Self, action: PacketAction) -> str { std.text.show(action) }
+}
+
+@derive(Copy, Eq)
+priv enum PacketPredicate { FirstReady, FirstSettled, SecondReady, SecondSettled }
+
+@derive(Copy, Eq)
+priv enum PacketFairness { Read }
+
+impl verify.Temporal<PacketView, PacketAction, PacketPredicate, PacketFairness> for PacketModel {
+    fn holds(_model: Self, pred: PacketPredicate, s: PacketView) -> bool {
+        match pred {
+            .FirstReady => s.fed >= 19 && s.consumed < 19,
+            .FirstSettled => s.consumed >= 19 || s.end == .Truncated,
+            .SecondReady => s.fed >= 28 && s.consumed < 28,
+            .SecondSettled => s.consumed >= 28 || s.end == .Truncated,
+        }
+    }
+
+    fn law(_model: Self, action: PacketAction) -> Option<PacketFairness> {
+        if action is .Read(_) { .Some(.Read) } else { .None }
+    }
+
+    fn properties(
+        _model: Self, mut props: Vec<verify.Property<PacketPredicate>>,
+        mut fair: Vec<verify.Fairness<PacketFairness>>,
+    ) {
+        props.push(.LeadsTo { trigger: .FirstReady, response: .FirstSettled })
+        props.push(.LeadsTo { trigger: .SecondReady, response: .SecondSettled })
+        fair.push(.Weak { law: .Read })
+    }
+}
+
+// The implementation adapter supplies only the chosen bytes, the packet size,
+// and the caller's terminal lifecycle. All parsing is done by MessageReader.
+priv struct ReaderProbe {
+    priv reader: MessageReader,
+    priv fed: u64 = 0,
+    priv end: StreamEnd = .Open,
+    priv event: PacketEvent = .Quiet,
+    priv early_publish: bool = false,
+}
+
+priv fn ReaderProbe.read(mut p: ReaderProbe, size: u16) -> PacketEvent fails { verify.Refused } {
+    match (try p.reader.next(size)) {
+        .Err(.Value(_)) => fail verify.Refused {},
+        .Err(.Protocol(_)) => {
+            p.end = .Malformed
+            .Failure
+        },
+        .Err(_) => .Unexpected,
+        .Ok(.None) => if p.early_publish && !p.reader.payload.is_empty() { .First } else { .Waiting },
+        .Ok(.Some(bytes)) => {
+            if std.bytes.eq(bytes, "abc") { return .First }
+            if std.bytes.eq(bytes, "d") { return .Second }
+            .Unexpected
+        },
+    }
+}
+
+priv fn ReaderProbe.eof(mut p: ReaderProbe) -> PacketEvent {
+    match (try p.reader.finish()) {
+        .Ok(_) => {
+            p.end = .Clean
+            .End
+        },
+        .Err(.Protocol(_)) => {
+            p.end = .Truncated
+            .Failure
+        },
+        .Err(_) => .Unexpected,
+    }
+}
+
+impl verify.Sut<PacketView, PacketAction> for ReaderProbe {
+    fn reset(mut p: Self) { p = .{ reader: MessageReader.new(), early_publish: p.early_publish } }
+
+    fn apply(mut p: Self, action: PacketAction) fails { verify.Refused } {
+        if p.end != .Open {
+            if action != .Quiet { fail verify.Refused {} }
+            p.event = .Quiet
+            return
+        }
+        p.event = match action {
+            .Feed(n) => {
+                if n == 0 || n > FRAME_STREAM.len() - p.fed { fail verify.Refused {} }
+                let end = p.fed + n
+                if (try p.reader.push(FRAME_STREAM[p.fed..end])).is_err() { fail verify.Refused {} }
+                p.fed = end
+                .Queued
+            },
+            .Read(size) => p.read(size)?,
+            .Eof => p.eof(),
+            .Quiet => fail verify.Refused {},
+        }
+    }
+
+    fn observe(p: Self) -> PacketView {
+        let consumed = p.fed - (p.reader.queue.len() - p.reader.head)
+        let prefix: u8 = match p.reader.payload.len() {
+            0 => 0,
+            1 => p.reader.payload.byte(0),
+            _ => 255,
+        }
+        .{ fed: p.fed, consumed, size: p.reader.packet_size, prefix, end: p.end }
+    }
+}
+
+// Snapshot all logical buffer contents, including the consumed prefix still
+// retained before compaction. Capacity and the last output have no semantics.
+priv struct ReaderSnapshot {
+    priv reader: MessageReader,
+    priv fed: u64,
+    priv end: StreamEnd,
+}
+
+impl std.Eq for ReaderSnapshot {
+    fn eq(a: ReaderSnapshot, b: ReaderSnapshot) -> bool {
+        a.fed == b.fed && a.end == b.end &&
+            a.reader.head == b.reader.head && a.reader.packet_size == b.reader.packet_size &&
+            a.reader.streaming == b.reader.streaming &&
+            std.bytes.eq(a.reader.queue.view_of(), b.reader.queue.view_of()) &&
+            std.bytes.eq(a.reader.payload.view_of(), b.reader.payload.view_of())
+    }
+}
+
+impl verify.Snapshot<ReaderSnapshot> for ReaderProbe {
+    fn save(p: Self) -> ReaderSnapshot {
+        .{ reader: p.reader.clone(), fed: p.fed, end: p.end }
+    }
+
+    fn restore(mut p: Self, move snap: ReaderSnapshot) {
+        let ReaderSnapshot { reader, fed, end } = move snap
+        p.reader = move reader
+        p.fed = fed
+        p.end = end
+        p.event = .Quiet
+    }
+}
+
+priv fn packet_output_matches(before: PacketView, action: PacketAction, p: ReaderProbe) -> bool {
+    let .Some(step) = expected_packet_step(before, action) else { return false }
+    p.event == step.event && p.reader.is_idle() == step.view.at_boundary()
+}
+
+test "W02 exact framing, EOF, size negotiation, output refinement and early-publication mutation" {
+    let spec = verify.spec<PacketModel, PacketView, PacketAction>(PacketModel {})
+    let graph = spec.try_explore(.{ name: "W02", deadlock: true })
+    graph.verdict.assert_proved()
+    assert graph.space.is_exhausted()
+    assert graph.verdict is .Proved { stats: .Graph { states: 485, edges: 3990, depth: 7, .. } }
+    let complete = false
+    let partial = false
+    let malformed = false
+    let waiting = false
+    for i in 0..graph.space.states_len() {
+        let .Some(s) = graph.space.get_cloned(i) else { continue }
+        if s.end == .Clean && s.consumed == 28 { complete = true }
+        if s.end == .Truncated && s.consumed == 9 { partial = true }
+        if s.end == .Malformed && s.size == 512 { malformed = true }
+        if s.end == .Open && s.fed == 36 && s.consumed == 28 && s.size == 1024 { waiting = true }
+    }
+    assert complete && partial && malformed && waiting
+    spec.try_liveness(graph.space, .{ name: "W02" }).assert_proved()
+
+    let probe = ReaderProbe { reader: MessageReader.new() }
+    spec.try_conform(graph.space, mut probe, .{ name: "W02" }).assert_proved()
+    let proof = spec.try_refine_out(
+        graph.space, mut probe, .{ name: "W02" },
+        { state: PacketView => state }, packet_output_matches,
+    )
+    proof.assert_proved()
+    assert proof is .Proved { stats: .Graph { states: 800, edges: 5875, depth: 7, .. } }
+    probe.early_publish = true
+    let mutant = spec.try_refine_out(
+        graph.space, mut probe, .{ name: "W02 mutation" },
+        { state: PacketView => state }, packet_output_matches,
+    )
+    verify.breaks("publish before EOM", mutant, kind: .Some(.ConformOutput)).assert_caught()
+}

@@ -1,0 +1,60 @@
+/// Independent server packets. The second PLP chunk's four-byte length
+/// straddles the negotiated packet boundary. Its data look like token tags.
+namespace tds
+
+priv fn packetized_output() -> Vec<u8> fails { std.Malformed } {
+    let packets = reply_bytes([
+        "0400020000330100", FIXTURE_INT, "d12a000000", "ff1100c1000100000000000000", "79ffffffff",
+        RETURN_INT_TWO, "ac0100024000620001000000000000a5ffff", "a001000000000000", "9e010000",
+    ])?
+    packets.push_bytes(Vec.filled<u8>(414, 0x7f))
+    packets.push_bytes(reply_bytes(["0200", "0401001d00330200", "0000fdac00000000", FIXTURE_DONEPROC])?)
+    move packets
+}
+
+priv fn check_fragmented_output(
+    body: [u8], expected: ProcedureOutputs, data: [u8],
+) needs { std.test.Asserts } fails { ReplyFailure } {
+    let result = decode_procedure(body, .Rpc, expected)?
+    assert !result.reply.failed && result.reply.result.return_status == .Some(-1)
+    assert result.reply.result.sets[0].rows == [[Value.Int(42)]] && result.reply.result.counts == [1]
+    assert result.outputs.len() == 2 && result.outputs[1].value == .Int(-2)
+    assert result.outputs[0].value is .Binary(bytes) && std.bytes.eq(bytes, data)
+    let race = decode_procedure(body, .CancelRpc, expected)?
+    assert race.outputs.is_empty() && race.reply.result == QueryResult {} && !race.reply.attention_ack
+}
+
+test "all transport cuts preserve PLP output lengths split across packets and a separate attention boundary" {
+    let request = encode_procedure("p", mixed_procedure_inputs(), 0x0123_4567_89ab_cdef)?
+    let framed = frame(.Rpc, request.payload.view_of(), 512)?
+    request.payload.zeroize()
+    let expected = reply_bytes([
+        "0301004b00000100", expected_headers(.Pinned), "010070000000", "0000260404feffffff",
+        "024000620001a5ffff", "ffffffffffffffff", "02400069000126040407000000",
+    ])?
+    assert std.bytes.eq(framed.view_of(), expected)
+    framed.zeroize()
+    let wire = packetized_output()?
+    assert wire.len() == 541
+    let data = Vec.filled<u8>(414, 0x7f)
+    data.push_bytes([0xfd, 0xac])
+    let ack = reply_bytes(["0401001500330100", FIXTURE_ATTENTION])?
+    for cut in 0..=wire.len() {
+        let reader = MessageReader.new()
+        reader.push(wire[0..cut])?
+        if cut < wire.len() {
+            assert reader.next(512)?.is_none()
+            if cut != 0 { assert (try reader.finish()) is .Err(.Protocol(_)) }
+        }
+        reader.push(wire[cut..])?
+        reader.push(ack)?
+        let .Some(reply) = reader.next(512)? else { fail Error.Protocol("lost output message") }
+        assert !reader.is_idle()
+        check_fragmented_output(reply.view_of(), request.expected, data)?
+        let .Some(last) = reader.next(512)? else { fail Error.Protocol("lost acknowledgment") }
+        let terminal = decode_procedure(last.view_of(), .CancelRpc, request.expected)?
+        assert terminal.reply.attention_ack && terminal.outputs.is_empty()
+        assert reader.next(512)?.is_none()
+        reader.finish()?
+    }
+}

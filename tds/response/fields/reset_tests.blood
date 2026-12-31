@@ -1,0 +1,109 @@
+namespace tds
+
+priv const FIXTURE_RESET: str = "e30300120000"
+priv const RESET_DATABASE: str = "e305000101410000"
+priv const RESET_LANGUAGE: str = "e305000201420000"
+priv const RESET_COLLATION: str = "e3080007050904d0003400"
+
+test "only a complete reset response can authorize use of the new environment" {
+    let changes: Vec<Change> = [.Database("A"), .Language("B"), .Collation([9, 4, 208, 0, 52])]
+    let tokens: Vec<str> = [FIXTURE_INFO, RESET_DATABASE, FIXTURE_RESET, RESET_LANGUAGE, RESET_COLLATION, FIXTURE_FINAL]
+    let body = reply_bytes(tokens)?
+    for cut in 0..body.len() {
+        assert (try decode_reset(body[0..cut])).is_err()
+    }
+    let reply = decode_reset(body)?
+    assert !reply.failed && !reply.fatal && reply.server_error.is_none()
+    assert reply.changes == changes
+    assert reply.result.sets.is_empty() && reply.result.counts.is_empty()
+    body.push(0)
+    assert (try decode_reset(body)).is_err()
+}
+
+test "ordinary responses cannot consume the reset acknowledgement" {
+    let body = reply_bytes([FIXTURE_RESET, FIXTURE_FINAL])?
+    for kind in FIELD_REPLIES {
+        assert (try decode_reply(body, kind)) is .Err(.Unsupported(_))
+    }
+    assert (try decode_login(body, .{})) is .Err(ReplyFailure { cause: .Unsupported(_), .. })
+}
+
+test "reset excludes all data, transaction changes, login tokens and ambiguous acknowledgements" {
+    assert (try decode_reset(reply_bytes([FIXTURE_FINAL])?)).is_err()
+    let illegal: Vec<str> = [
+        FIXTURE_INT, FIXTURE_STATUS, FIXTURE_ORDER, FIXTURE_BEGIN, FIXTURE_COMMIT,
+        FIXTURE_ROLLBACK, FIXTURE_PACKET_SIZE, FIXTURE_ACK, FIXTURE_RESET,
+        "d1", "d2", "e30000", "e302001200", "e3040012000000", "e30600010141000000",
+    ]
+    for token in illegal {
+        assert (try decode_reset(reply_bytes([token.clone(), FIXTURE_RESET, FIXTURE_FINAL])?)).is_err()
+        assert (try decode_reset(reply_bytes([FIXTURE_RESET, token.clone(), FIXTURE_FINAL])?)).is_err()
+    }
+    for suffix in [FIXTURE_DONEPROC, FIXTURE_ATTENTION, FIXTURE_NESTED_STATUS, "ff000000000000000000000000"] {
+        assert (try decode_reset(reply_bytes([FIXTURE_RESET, suffix.clone()])?)).is_err()
+    }
+}
+
+test "reset rejection keeps the first validated diagnostic even if a later token is damaged" {
+    for ack in ["", FIXTURE_RESET] {
+        let reply = decode_reset(reply_bytes([ack.clone(), FIXTURE_ERROR, FIXTURE_FINAL])?)?
+        assert reply.failed && !reply.fatal
+        assert reply.server_error is .Some(message) && message.number == 2627
+        let broken = reply_bytes([ack.clone(), FIXTURE_INFO, FIXTURE_ERROR, FIXTURE_FATAL, "aa010000"])?
+        let assert .Err(failure) = try decode_reset(broken)
+        assert failure.server is .Some(diagnostic) && diagnostic.number == 2627
+    }
+}
+
+test "the reset acknowledgement uses one change slot independent of its position" {
+    let change = reply_bytes([RESET_DATABASE])?
+    let ack = reply_bytes([FIXTURE_RESET])?
+    let done = reply_bytes([FIXTURE_FINAL])?
+    for at in [0u64, 128, 255, 256] {
+        for count in [255u64, 256] {
+            if at > count { continue }
+            let body = Vec.with_capacity<u8>(count * change.len() + ack.len() + done.len())
+            for i in 0..count + 1 {
+                if i == at { body.push_bytes(ack) } else { body.push_bytes(change) }
+            }
+            body.push_bytes(done)
+            let result = try decode_reset(body)
+            if count == 256 {
+                assert result is .Err(ReplyFailure { cause: .Limit(_), .. })
+            } else {
+                let assert .Ok(accepted) = move result
+                assert accepted.changes.len() == 255 && !accepted.failed
+            }
+        }
+    }
+}
+
+test "reset accepts only the unique pair of empty values and exact three-byte length" {
+    let body = reply_bytes([FIXTURE_RESET, FIXTURE_FINAL])?
+    for word in 0u64..65536 {
+        std.bytes.store_u16_le_slice(mut body, 1, word.to_u16())
+        assert (try decode_reset(body)).is_ok() == (word == 3)
+    }
+    std.bytes.store_u16_le_slice(mut body, 1, 3)
+    for pair in 0u64..65536 {
+        std.bytes.store_u16_le_slice(mut body, 4, pair.to_u16())
+        assert reset_acknowledged(body[3..6]) == (pair == 0)
+    }
+}
+
+@timeout(ms: 120000)
+test "reset accepts four terminal DONE status words and requires acknowledgement on success" {
+    let body = reply_bytes([FIXTURE_RESET, FIXTURE_FINAL])?
+    for word in 0u64..65536 {
+        std.bytes.store_u16_le_slice(mut body, 7, word.to_u16())
+        let result = try decode_reset(body)
+        let failed = word is 2 | 256 | 258
+        if word == 0 || failed {
+            let assert .Ok(reply) = move result
+            assert reply.failed == failed && reply.fatal == (word >= 256)
+        } else {
+            assert result is .Err(_)
+        }
+        assert ((try decode_reset(body[6..])) is .Ok(_)) == failed
+    }
+}

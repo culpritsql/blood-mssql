@@ -1,0 +1,108 @@
+/// MS-TDS 2.2.6.1 BulkLoadBCP. The driver owns INSERT BULK, packetization
+/// and the connection. Each call here constructs at most one token.
+namespace tds
+
+@derive(Copy)
+priv struct BulkField {
+    priv wire: WireType,
+    priv target: SqlType,
+    priv nullable: bool,
+    priv flags: u16,
+}
+
+/// A checked, ordered projection. The layout owns its encoded metadata
+/// independently of the source columns and never retains row values.
+pub struct BulkLayout {
+    priv fields: Vec<BulkField>,
+    priv metadata: std.bytes.Bytes,
+}
+
+// Computed, ODBC, sparse, encrypted, reserved and hidden.
+priv const BULK_UNSUPPORTED_FLAGS: u16 = 0x3ce0
+priv const BULK_CASE_AND_UPDATEABILITY: u16 = 0x000e
+
+priv fn bulk_wire(column: Column) -> WireType fails { Error } {
+    if column.name.is_empty() { fail .Value("missing bulk column name") }
+    let d = column.descriptor
+    if (d.flags & BULK_UNSUPPORTED_FLAGS) != 0 { fail .Unsupported("bulk column flags") }
+    if (d.flags & COLUMN_UPDATEABILITY) == COLUMN_UPDATEABILITY { fail .Value("invalid column updateability") }
+    if d.user_type != 0 && !system_vector(column.sql_type, d.user_type) {
+        fail .Unsupported("user type in bulk column")
+    }
+    if (d.flags & COLUMN_CLR) != 0 && column.sql_type != .Udt { fail .Unsupported("unexpected CLR flag") }
+    match column.sql_type {
+        .LegacyText => legacy_storage(column, TYPE_TEXT, TYPE_VARCHAR)?,
+        .NText => legacy_storage(column, TYPE_NTEXT, TYPE_NVARCHAR)?,
+        .Image => legacy_storage(column, TYPE_IMAGE, TYPE_VARBINARY)?,
+        .Udt => udt_storage(column)?,
+        _ => ordinary_storage(column)?,
+    }
+}
+
+/// SQL type specification only. The driver handles identifier quoting
+/// and any COLLATE clause from its separately validated catalog lookup.
+pub fn bulk_declaration(column: Column, native: NativeTypes = .{}) -> str from {} fails { Error } {
+    require_native_type(native, column.sql_type)?
+    let wire = bulk_wire(column)?
+    let width = wire.width
+    let sql = ""
+    match wire.tag {
+        0xaf => push_sized_type(mut sql, "char", width),
+        0xa7 if uses_plp(wire) => return "varchar(max)",
+        0xa7 => push_sized_type(mut sql, "varchar", width),
+        0xef => push_sized_type(mut sql, "nchar", width / 2),
+        0xe7 if uses_plp(wire) => return "nvarchar(max)",
+        0xe7 => push_sized_type(mut sql, "nvarchar", width / 2),
+        0xad => push_sized_type(mut sql, "binary", width),
+        0xa5 if uses_plp(wire) => return "varbinary(max)",
+        0xa5 => push_sized_type(mut sql, "varbinary", width),
+        _ => push_parameter_declaration(mut sql, wire)?,
+    }
+    move sql
+}
+
+/// Validate the entire header before any request is sent.
+pub fn BulkLayout.new(columns: [Column], native: NativeTypes = .{}) -> BulkLayout from {} fails { Error } {
+    if columns.is_empty() { fail .Value("empty bulk projection") }
+    if columns.len() > MAX_COLUMNS { fail .Limit("bulk columns") }
+    let fields = Vec.with_capacity<BulkField>(columns.len())
+    let size = 3u64
+    for column in columns {
+        require_native_type(native, column.sql_type)?
+        let wire = bulk_wire(column)?
+        let flags = (column.descriptor.flags & BULK_CASE_AND_UPDATEABILITY) |
+            (if column.nullable { COLUMN_NULLABLE } else { 0u16 })
+        size = cell_end(size, column_metadata_bytes(wire, column.name)?)?
+        fields.push(.{ wire, target: column.sql_type, nullable: column.nullable, flags })
+    }
+    let metadata = std.bytes.Bytes.with_capacity(size)
+    metadata.push_byte(0x81)
+    metadata.push_u16_le(columns.len().to_u16())
+    for i in 0..fields.len() {
+        push_column_metadata(mut metadata, fields[i].wire, fields[i].flags, columns[i].name)?
+    }
+    if metadata.len() != size { fail .Protocol("incorrect bulk metadata length") }
+    .{ fields: move fields, metadata: move metadata }
+}
+
+/// COLMETADATA at the start of the bulk stream.
+pub fn BulkLayout.header(layout: BulkLayout) -> [u8] from { layout } {
+    layout.metadata.view_of()
+}
+
+/// One ROW token. No part of a rejected row escapes to the packet writer.
+pub fn BulkLayout.row(layout: BulkLayout, values: [Value]) -> std.bytes.Bytes from {} fails { Error } {
+    check_bulk_width(layout.fields.len(), values.len())?
+    let fields = layout.fields.view_of()
+    let cells = Vec.with_capacity<CellPlan>(values.len())
+    let size = plan_bulk_row(fields, values, mut cells)?
+    let out = std.bytes.Bytes.with_capacity(size)
+    errdefer out.zeroize()
+    push_bulk_row(mut out, fields, values, cells)?
+    move out
+}
+
+/// Terminal DONE with status, CurCmd and row count cleared.
+pub fn bulk_done() -> [u8; 13] {
+    [0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}

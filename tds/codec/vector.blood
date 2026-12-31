@@ -1,0 +1,81 @@
+/// MS-TDS 2.2.5.5.7. VECTORSUPPORT version 1 admits a dense float32 vector.
+/// The layout version, feature version and dimension type are independent.
+namespace tds
+
+priv const VECTOR_DENSE: u8 = 0xa9
+priv const VECTOR_LAYOUT: u8 = 1
+priv const VECTOR_FLOAT32: u8 = 0
+
+// SQL Server 2025 uses this otherwise reserved UserType for VECTOR.
+priv const VECTOR_USER_TYPE: u32 = 255
+
+priv fn system_vector(kind: SqlType, user_type: u32) -> bool {
+    user_type == VECTOR_USER_TYPE && kind is .Vector(_)
+}
+
+priv fn vector_width(dimensions: VectorDimensions) -> u32 {
+    VECTOR_HEADER_BYTES.to_u32() + VECTOR_ELEMENT_BYTES.to_u32() * dimensions.get().to_u32()
+}
+
+priv fn vector_wire(dimensions: VectorDimensions) -> WireType {
+    .{ sql_type: .Vector(dimensions), tag: TYPE_VECTOR, width: vector_width(dimensions), format: .Data(.Binary) }
+}
+
+priv fn read_vector_type(mut r: std.bytes.Reader) -> WireType fails { Error } {
+    let width = read_u16(mut r)?
+    let dimension_type = read_u8(mut r)?
+    if dimension_type != VECTOR_FLOAT32 { fail .Protocol("unnegotiated vector dimension type") }
+    if width <= VECTOR_HEADER_BYTES || width > SHORT_DATA_BYTES { fail .Protocol("invalid vector width") }
+    let bytes = width - VECTOR_HEADER_BYTES
+    if bytes % VECTOR_ELEMENT_BYTES != 0 { fail .Protocol("partial vector dimension") }
+    let count = bytes / VECTOR_ELEMENT_BYTES
+    let dimensions = try { VectorDimensions.new(count)? } catch {
+        _ => fail Error.Protocol("invalid vector dimensions")
+    }
+    vector_wire(dimensions)
+}
+
+// Check the complete header before allocating. MS-TDS requires writers to
+// zero the reserved bytes and recommends that readers ignore those bytes.
+priv fn check_vector_header(bytes: [u8], dimensions: VectorDimensions) fails { Error } {
+    if bytes.len() != vector_width(dimensions) { fail .Protocol("incorrect vector length") }
+    if bytes[0] != VECTOR_DENSE || bytes[1] != VECTOR_LAYOUT { fail .Protocol("invalid vector layout") }
+    if std.bytes.load_u16_le(bytes, 2) != dimensions.get() || bytes[4] != VECTOR_FLOAT32 {
+        fail .Protocol("vector header disagrees with metadata")
+    }
+}
+
+priv fn decode_vector(bytes: [u8], dimensions: VectorDimensions) -> Value from {} fails { Error } {
+    check_vector_header(bytes, dimensions)?
+    let count = dimensions.get().to_u64()
+    let elements = Vec.with_capacity<f32>(count)
+    for i in 0..count {
+        let start = VECTOR_HEADER_BYTES.to_u64() + VECTOR_ELEMENT_BYTES.to_u64() * i
+        let element = std.f32.from_bits(std.bytes.load_u32_le(bytes, start))
+        if !element.is_finite() { fail .Protocol("non-finite vector element") }
+        elements.push(element)
+    }
+    .Vector(move elements)
+}
+
+priv fn vector_dimensions(elements: [f32]) -> VectorDimensions fails { Error } {
+    if elements.len() > MAX_VECTOR_DIMENSIONS { fail .Value("oversize vector") }
+    let dimensions = VectorDimensions.new(elements.len().to_u16())?
+    check_vector_elements(elements)?
+    dimensions
+}
+
+priv fn check_vector_elements(elements: [f32]) fails { Error } {
+    for element in elements {
+        if !element.is_finite() { fail .Value("non-finite vector element") }
+    }
+}
+
+priv fn push_vector(mut out: std.bytes.Bytes, elements: [f32]) {
+    out.push_byte(VECTOR_DENSE)
+    out.push_byte(VECTOR_LAYOUT)
+    out.push_u16_le(elements.len().to_u16())
+    // The low octet is the dimension type. All three reserved octets must be zero.
+    out.push_u32_le(VECTOR_FLOAT32.to_u32())
+    for element in elements { out.push_u32_le(element.to_bits()) }
+}

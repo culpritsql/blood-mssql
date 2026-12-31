@@ -1,0 +1,145 @@
+/// MS-TDS 2.2.5.2.3. Reassemble a complete byte sequence before decoding characters.
+/// Chunk boundaries need not coincide with a code unit or a Unicode scalar.
+namespace tds
+
+priv const PLP_NULL: u64 = 0xffff_ffff_ffff_ffff
+priv const PLP_UNKNOWN: u64 = 0xffff_ffff_ffff_fffe
+
+priv fn read_data(
+    mut r: std.bytes.Reader, wire: WireType, encoding: DataEncoding, decoding: TextDecoding = .{},
+) -> Value from {} fails { Error } {
+    if uses_plp(wire) { return read_plp(mut r, wire, encoding, decoding)? }
+    if wire.sql_type is .Image | .LegacyText | .NText { return read_legacy(mut r, wire, encoding, decoding)? }
+    let length = read_u16(mut r)?
+    if length == 0xffff { return .Null(wire.sql_type) }
+    if encoding is .RowVersion && length != 8 { fail .Protocol("invalid rowversion length") }
+    if length > wire.width { fail .Protocol("data exceeds column width") }
+    let bytes = read_span(mut r, length.to_u64())?
+    if wire.sql_type is .Vector(dimensions) { return decode_vector(bytes, dimensions)? }
+    decode_data(bytes, encoding, decoding)?
+}
+
+priv fn decode_data(bytes: [u8], encoding: DataEncoding, decoding: TextDecoding = .{}) -> Value from {} fails { Error } {
+    if encoding is .Binary | .RowVersion { return .Binary(bytes.to_vec()) }
+    .Text(decode_text(bytes, encoding, decoding)?)
+}
+
+priv fn decode_text(bytes: [u8], encoding: DataEncoding, decoding: TextDecoding = .{}) -> str from {} fails { Error } {
+    match encoding {
+        .Binary | .RowVersion => fail .Protocol("binary text encoding"),
+        .Utf16 => decode_utf16(bytes, decoding.utf16)?,
+        .Windows1252 => std.text.from_windows_1252(bytes),
+        .Utf8 if decoding.code_page == .Replace => std.text.from_utf8_lossy(bytes),
+        .Utf8 => {
+            try { std.text.from_utf8_slice(bytes)? } catch {
+                std.Malformed { .. } => fail Error.Protocol("invalid UTF-8 in VARCHAR")
+            }
+        },
+        _ => {
+            // All supported legacy code pages map ASCII bytes to themselves.
+            if bytes.len() <= MAX_MESSAGE_BYTES && std.bytes.is_ascii(bytes) {
+                return std.text.from_utf8_lossy(bytes)
+            }
+            if double_byte(encoding) { return decode_double_byte(bytes, encoding, decoding.code_page)? }
+            decode_single_byte(bytes, encoding, decoding.code_page)?
+        }
+    }
+}
+
+// ROW and NBCROW carry a text pointer and an eight-byte timestamp before
+// each non-NULL legacy LOB. Neither is part of the application value.
+@inline(always)
+priv fn read_legacy_span(mut r: std.bytes.Reader, width: u32) -> Option<[u8]> from { r } fails { Error } {
+    let pointer = read_u8(mut r)?
+    if pointer == 0 { return .None }
+    let _ = read_span(mut r, pointer.to_u64() + 8)?
+    let length = read_u32(mut r)?
+    check_legacy_length(length, width)?
+    .Some(read_span(mut r, length.to_u64())?)
+}
+
+priv fn read_legacy(
+    mut r: std.bytes.Reader, wire: WireType, encoding: DataEncoding, decoding: TextDecoding = .{},
+) -> Value from {} fails { Error } {
+    let .Some(bytes) = read_legacy_span(mut r, wire.width)? else { return .Null(wire.sql_type) }
+    match wire.sql_type {
+        .Image => .Image(bytes.to_vec()),
+        .LegacyText => .LegacyText(decode_text(bytes, encoding, decoding)?),
+        .NText => .NText(decode_utf16(bytes, decoding.utf16)?),
+        _ => fail .Protocol("unexpected legacy LOB type"),
+    }
+}
+
+@derive(Eq)
+priv struct Plp {
+    priv total: u64,
+    priv capacity: u64 = MAX_MESSAGE_BYTES,
+    priv payload: Vec<u8> = [],
+}
+
+priv fn read_plp(
+    mut r: std.bytes.Reader, wire: WireType, encoding: DataEncoding, decoding: TextDecoding = .{},
+) -> Value from {} fails { Error } {
+    let .Some(stream) = start_plp(mut r)? else { return .Null(wire.sql_type) }
+    if wire.sql_type == .Udt && wire.width != MAX_DATA_MARKER {
+        stream.capacity = wire.width.to_u64()
+        if stream.total != PLP_UNKNOWN && stream.total > stream.capacity { fail .Protocol("UDT exceeds capacity") }
+    }
+    while read_plp_chunk(mut r, mut stream)? {}
+    match wire.sql_type {
+        .Binary => .Binary(stream.payload),
+        .Udt => {
+            if wire.fixed_clr && stream.payload.len() != wire.width { fail .Protocol("invalid fixed UDT length") }
+            .Udt(stream.payload)
+        },
+        .Xml => .Xml(decode_utf16(stream.payload)?),
+        .Json if encoding == .Utf16 => .Json(decode_utf16(stream.payload)?),
+        .Json => .Json(decode_json(stream.payload)?),
+        _ if encoding == .Utf8 && decoding.code_page == .Reject => {
+            let Plp { payload, .. } = move stream
+            finish_plp_utf8(move payload)?
+        },
+        _ => decode_data(stream.payload, encoding, decoding)?,
+    }
+}
+
+// A full buffer can become a string without copying. A fragmented
+// value may have spare capacity that the returned string would retain.
+priv fn finish_plp_utf8(move payload: Vec<u8>) -> Value from {} fails { Error } {
+    if payload.cap() != payload.len() { return decode_data(payload, .Utf8)? }
+    try { .Text(std.bytes.Bytes.from_vec(move payload).into_str()?) } catch {
+        std.Malformed { .. } => fail .Protocol("invalid UTF-8 in VARCHAR")
+    }
+}
+
+priv fn start_plp(mut r: std.bytes.Reader) -> Option<Plp> from {} fails { Error } {
+    let total = read_u64(mut r)?
+    if total == PLP_NULL { return .None }
+    if total != PLP_UNKNOWN && total > MAX_MESSAGE_BYTES { fail .Limit("PLP total") }
+    // Never allocate from an untrusted hint. Only complete chunks grow the buffer.
+    .Some(.{ total })
+}
+
+/// Borrow one complete PLP payload. Only a validated terminator returns an
+/// empty span. The four-byte count is consumed before checking the payload.
+@inline(always)
+priv fn read_plp_piece(mut r: std.bytes.Reader, total: u64, capacity: u64, received: u64)
+    -> [u8] from { r } fails { Error } {
+    let length = read_u32(mut r)?.to_u64()
+    if length == 0 {
+        if total != PLP_UNKNOWN && received != total { fail .Protocol("short PLP data") }
+    } else {
+        if received > MAX_MESSAGE_BYTES || length > MAX_MESSAGE_BYTES - received { fail .Limit("PLP chunk") }
+        if received + length > total { fail .Protocol("excess PLP data") }
+        if received + length > capacity { fail .Protocol("UDT exceeds capacity") }
+    }
+    read_span(mut r, length)?
+}
+
+/// Never publish bytes from a malformed or incomplete chunk.
+priv fn read_plp_chunk(mut r: std.bytes.Reader, mut stream: Plp) -> bool fails { Error } {
+    let piece = read_plp_piece(mut r, stream.total, stream.capacity, stream.payload.len())?
+    if piece.is_empty() { return false }
+    stream.payload.push_bytes(piece)
+    true
+}

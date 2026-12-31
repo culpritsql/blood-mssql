@@ -1,0 +1,121 @@
+/// A checked cell size includes length markers and PLP termination. It owns
+/// no payload and can be retained while a complete row is being admitted.
+namespace tds
+
+@derive(Copy)
+priv struct CellPlan {
+    priv payload: u64 = 0,
+    priv size: u64,
+    priv variant: Option<VariantInstance> = .None,
+}
+
+priv fn null_cell(wire: WireType) -> CellPlan fails { Error } {
+    if wire.format is .Fixed { fail .Value("NULL in fixed-width scalar") }
+    if uses_plp(wire) { return CellPlan { size: 8 } }
+    if wire.sql_type == .Variant { return CellPlan { size: 4 } }
+    if wire.format is .Data(_) { return CellPlan { size: 2 } }
+    .{ size: 1 }
+}
+
+priv fn scalar_cell(wire: WireType) -> CellPlan {
+    let length = wire.width.to_u64()
+    .{ payload: length, size: if wire.format is .Fixed { length } else { 1 + length } }
+}
+
+priv fn variant_cell(instance: VariantInstance) -> CellPlan {
+    .{ payload: instance.length, size: 4 + instance.length, variant: .Some(instance) }
+}
+
+priv fn data_framing(plp: bool, length: u64) -> u64 {
+    if !plp { return 2 }
+    // A total and a terminator. Only a nonempty payload has a chunk length.
+    if length == 0 { 12 } else { 16 }
+}
+
+priv fn data_cell(wire: WireType, encoding: DataEncoding, target: SqlType, value: Value) -> CellPlan fails { Error } {
+    let plp = uses_plp(wire)
+    let width = if plp { MAX_MESSAGE_BYTES.to_u32() } else { wire.width }
+    let length = match value {
+        .Text(text) if target == .Text => encoded_text_bytes(text, encoding, width)?,
+        .LegacyText(text) if target == .LegacyText => encoded_text_bytes(text, encoding, width)?,
+        .NText(text) if target == .NText => encoded_text_bytes(text, encoding, width)?,
+        .Xml(text) if target == .Xml => text_bytes(text)?,
+        .Json(text) if target == .Json => encoded_text_bytes(text, encoding, width)?,
+        .Vector(elements) => {
+            let .Vector(dimensions) = target else { fail .Value("data type disagrees with column") }
+            if elements.len() != dimensions.get() { fail .Value("vector dimensions disagree with column") }
+            check_vector_elements(elements)?
+            vector_width(dimensions).to_u64()
+        },
+        .Binary(bytes) if target == .Binary => bytes.len(),
+        .Image(bytes) if target == .Image => bytes.len(),
+        .Udt(bytes) if target == .Udt => bytes.len(),
+        _ => fail .Value("data type disagrees with column"),
+    }
+    if !plp {
+        if target == .Udt && wire.fixed_clr && length != width { fail .Value("wrong fixed CLR size") }
+        if length > width { fail .Value("data exceeds column width") }
+    }
+    let framing = data_framing(plp, length)
+    if plp && length > MAX_MESSAGE_BYTES - framing { fail .Limit("PLP value length") }
+    .{ payload: length, size: framing + length }
+}
+
+priv fn plan_cell(wire: WireType, value: Value) -> CellPlan fails { Error } {
+    plan_typed_cell(wire, wire.sql_type, value)?
+}
+
+// A bulk destination may require binary or character storage for another
+// nominal type. Preserve the destination type even for a typed NULL.
+priv fn plan_typed_cell(wire: WireType, target: SqlType, value: Value) -> CellPlan fails { Error } {
+    if value is .Null(kind) {
+        if kind != target { fail .Value("NULL type disagrees with column") }
+        return null_cell(wire)?
+    }
+    if wire.format is .Data(encoding) { return data_cell(wire, encoding, target, value)? }
+    if value is .Variant { base, tag, max_bytes, collation } {
+        if wire.sql_type != .Variant { fail .Value("unexpected sql_variant") }
+        let variant = variant_instance(base, tag, max_bytes, collation)?
+        if variant.length > wire.width { fail .Value("sql_variant exceeds column width") }
+        return variant_cell(variant)
+    }
+    if scalar_type(value)? != wire.sql_type { fail .Value("scalar type disagrees with column") }
+    scalar_cell(wire)
+}
+
+priv fn column_value_bytes(wire: WireType, value: Value) -> u64 fails { Error } {
+    plan_cell(wire, value)?.size
+}
+
+priv fn cell_end(start: u64, size: u64) -> u64 fails { Error } {
+    if size > MAX_MESSAGE_BYTES || start > MAX_MESSAGE_BYTES - size { fail .Limit("row length") }
+    start + size
+}
+
+priv fn push_cell(mut out: std.bytes.Bytes, wire: WireType, value: Value,
+                  cell: CellPlan, total: PlpTotal = .Known) fails { Error } {
+    let end = cell_end(out.len(), cell.size)?
+    push_value_length(mut out, wire, cell.payload, value is .Null(_), total)
+    match value {
+        .Null(_) => {},
+        .Text(text) | .LegacyText(text) | .NText(text) | .Json(text) => {
+            let .Data(encoding) = wire.format else { fail .Value("missing text encoding") }
+            push_encoded_text(mut out, text, encoding)?
+        },
+        .Xml(text) => push_utf16(mut out, text),
+        .Vector(elements) => push_vector(mut out, elements),
+        .Binary(bytes) | .Image(bytes) | .Udt(bytes) => out.push_bytes(bytes),
+        .Variant { base, tag, collation, .. } => {
+            let .Some(instance) = cell.variant else { fail .Value("missing variant instance") }
+            push_variant_header(mut out, instance)
+            push_variant_data(mut out, base.view(), tag, collation)?
+        },
+        _ => push_scalar(mut out, value)?,
+    }
+    finish_value(mut out, wire, value is .Null(_))
+    if out.len() != end { fail .Protocol("incorrect encoded cell length") }
+}
+
+priv fn push_column_value(mut out: std.bytes.Bytes, wire: WireType, value: Value) fails { Error } {
+    push_cell(mut out, wire, value, plan_cell(wire, value)?)?
+}

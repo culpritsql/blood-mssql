@@ -1,0 +1,115 @@
+/// MS-TDS 2.2.5.1.2 and 2.2.7. Check pairing within the field boundary.
+/// Only ERROR and INFO display text permits replacement. The oracle
+/// computes scalar values arithmetically.
+namespace tds
+
+@derive(Copy, Eq)
+priv enum TextSlot {
+    ColumnName, Program,
+    ErrorMessage, ErrorServer, ErrorProcedure, InfoMessage, InfoServer, InfoProcedure,
+    Database, PreviousDatabase, Language, PreviousLanguage,
+}
+
+priv fn text_prefix(slot: TextSlot) -> str {
+    match slot {
+        .ColumnName => "8101000000000000003802",
+        .Program => "ad0e00017400000402",
+        .ErrorMessage => "aa120001000000010a0200",
+        .ErrorServer => "aa120001000000010a000002",
+        .ErrorProcedure => "aa120001000000010a00000002",
+        .InfoMessage => "ab120001000000010a0200",
+        .InfoServer => "ab120001000000010a000002",
+        .InfoProcedure => "ab120001000000010a00000002",
+        .Database => "e307000102",
+        .PreviousDatabase => "e309000101730002",
+        .Language => "e307000202",
+        .PreviousLanguage => "e309000201730002",
+    }
+}
+
+priv fn text_suffix(slot: TextSlot) -> str {
+    match slot {
+        .ColumnName | .PreviousDatabase | .PreviousLanguage => "",
+        .Program => "11000001",
+        .ErrorMessage | .InfoMessage => "000000000000",
+        .ErrorServer | .InfoServer => "0000000000",
+        .ErrorProcedure | .InfoProcedure => "00000000",
+        .Database | .Language => "00",
+    }
+}
+
+priv fn expected_pair(a: u32, b: u32, display: bool) -> Option<str> {
+    let text = ""
+    if a >= 0xd800 && a <= 0xdbff && b >= 0xdc00 && b <= 0xdfff {
+        std.text.push_scalar(mut text, 0x10000 + (a - 0xd800) * 1024 + (b - 0xdc00))
+    } else {
+        for unit in [a, b] {
+            let orphan = unit >= 0xd800 && unit <= 0xdfff
+            if orphan && !display { return .None }
+            std.text.push_scalar(mut text, if orphan { 0xfffd } else { unit })
+        }
+    }
+    .Some(move text)
+}
+
+priv fn correct_text(reply: Reply, slot: TextSlot, text: str) -> bool {
+    match slot {
+        .ColumnName => reply.result.sets[0].columns[0].name == text,
+        .Program => reply.login_ack,
+        .ErrorMessage => reply.server_error is .Some(m) && m.message == text,
+        .ErrorServer => reply.server_error is .Some(m) && m.server == text,
+        .ErrorProcedure => reply.server_error is .Some(m) && m.procedure == text,
+        .InfoMessage => reply.result.messages[0].message == text,
+        .InfoServer => reply.result.messages[0].server == text,
+        .InfoProcedure => reply.result.messages[0].procedure == text,
+        .Database => reply.changes[0] is .Database(name) && name == text,
+        .PreviousDatabase => reply.changes[0] == .Database("s"),
+        .Language => reply.changes[0] is .Language(name) && name == text,
+        .PreviousLanguage => reply.changes[0] == .Language("s"),
+    }
+}
+
+test "all two-unit surrogate boundary pairs in twelve response text fields validate in isolation" {
+    let letters: [u32; 9] = [0, 65, 0xd7ff, 0xd800, 0xdbff, 0xdc00, 0xdfff, 0xe000, 0xffff]
+    let valid = 0u64
+    for slot in [
+        TextSlot.ColumnName, .Program, .ErrorMessage, .ErrorServer, .ErrorProcedure,
+        .InfoMessage, .InfoServer, .InfoProcedure, .Database, .PreviousDatabase, .Language, .PreviousLanguage,
+    ] {
+        let kind: ReplyKind = if slot == .Program { .Login } else { .Query }
+        for a in letters {
+            for b in letters {
+                let body = reply_bytes([text_prefix(slot)])?
+                body.push_u16_le(a.to_u16())
+                body.push_u16_le(b.to_u16())
+                let _ = body.push_hex_decoded(text_suffix(slot))?
+                let _ = body.push_hex_decoded(FIXTURE_FINAL)?
+                let outcome = try decode_reply_detailed(body, kind)
+                if expected_pair(a, b, slot is .ErrorMessage | .InfoMessage) is .Some(text) {
+                    assert outcome is .Ok(reply) && correct_text(reply, slot, text)
+                    valid += 1
+                } else {
+                    assert outcome is .Err(ReplyFailure { cause: .Protocol(_), server: .None })
+                }
+            }
+        }
+    }
+    assert valid == 10 * (5 * 5 + 2 * 2) + 2 * 9 * 9
+}
+
+test "all column name lengths consume exactly the UTF-16 field before a row" {
+    for units in 0u64..256 {
+        let body = reply_bytes(["81010000000000000038"])?
+        body.push(units.to_u8())
+        for _ in 0..units { body.push_bytes([0x03, 0x26]) }
+        let partial = std.bytes.Reader.new(body[0..body.len() - 1])
+        let decoder = ReplyDecoder { kind: .Query }
+        assert (try read_reply_token(mut decoder, mut partial)) is .Err(.Protocol(_))
+        assert decoder.pending.set.columns.is_empty() && decoder.pending.wire.is_empty()
+        let _ = body.push_hex_decoded("d12a000000")?
+        let _ = body.push_hex_decoded(FIXTURE_FINAL)?
+        let result = decode_reply(body, .Query)?
+        let set = result.result.sets[0]
+        assert set.columns[0].name == std.text.repeat("☃", units) && set.rows == [[Value.Int(42)]]
+    }
+}

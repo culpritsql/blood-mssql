@@ -1,0 +1,106 @@
+namespace tds
+
+test "XML parameters use PLP for typed NULL, empty text and nonempty UTF-16LE" {
+    check_parameter(.Null(.Xml), "xml", "f100ffffffffffffffff")?
+    check_parameter(.Xml(""), "xml", "f100000000000000000000000000")?
+    check_parameter(.Xml("<a/>"), "xml", "f1000800000000000000080000003c0061002f003e0000000000")?
+    check_wire_value("f100feffffffffffffff010000003d03000000d800de00000000", .Xml("😀"))?
+    reject_wire_value("f1000100000000000000010000004100000000")?
+    reject_wire_value("f10002000000000000000200000000d800000000")?
+    reject_wire_value("f102")?
+}
+
+test "legacy ROW data excludes pointers and timestamps and separates empty from NULL" {
+    check_wire_value("22020000000000", .Null(.Image))?
+    check_wire_value("22020000000001aa010203040506070800000000", .Image([]))?
+    check_wire_value("22020000000002aabb01020304050607080200000000ff", .Image([0, 0xff]))?
+    check_wire_value("23020000000904d000340000", .Null(.LegacyText))?
+    check_wire_value("23020000000904d000340001aa0102030405060708020000008081", .LegacyText("€\u{81}"))?
+    check_wire_value("63040000000904d000340000", .Null(.NText))?
+    check_wire_value("63040000000904d000340001aa0102030405060708040000003dd800de", .NText("😀"))?
+    reject_wire_value("22020000000001aa010203040506070803000000010203")?
+    reject_wire_value("22020000000001aa0102030405060708ffffffff")?
+    reject_wire_value("63040000000904d000340001aa01020304050607080100000001")?
+    reject_wire_value("63040000000904d000340001aa01020304050607080200000000d8")?
+    reject_wire_value("22ffffffff00")?
+}
+
+test "all legacy pointer lengths select their exact body window or a one-byte NULL" {
+    let wire = WireType { sql_type: .Image, tag: 0x22, width: 65535, format: .Data(.Binary) }
+    let field = std.bytes.Bytes.new()
+    for n in 0u64..256 {
+        field.clear()
+        field.push_byte(n.to_u8())
+        if n != 0 {
+            field.resize(1 + n + 8, 0x81)
+            field.push_u32_le(2)
+            field.push_bytes([0, 0xff])
+        }
+        let length = field.len()
+        let known = if n == 0 { 1u64 } else { n + 13 }
+        field.push_byte(0xfd)
+        assert value_window(field.view_of()[0..known - 1], wire)? == .None
+        assert value_window(field.view_of()[0..known], wire)? == .Some(length)
+        let r = std.bytes.Reader.new(field.view_of())
+        let value = read_value(mut r, wire)?
+        if n == 0 { assert value == Value.Null(.Image) }
+        else { assert value == Value.Image([0, 0xff]) }
+        assert r.pos() == length && r.peek_u8() == .Some(0xfd)
+    }
+}
+
+test "over-budget legacy declarations fail before requesting their data" {
+    let wire = WireType { sql_type: .Image, tag: 0x22, width: 0x7fff_ffff, format: .Data(.Binary) }
+    let field: [u8; 14] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1]
+    let r = std.bytes.Reader.new(field)
+    assert (try value_window(field, wire)) is .Err(.Limit(_))
+    assert (try read_value(mut r, wire)) is .Err(.Limit(_))
+    assert r.pos() == field.len()
+}
+
+test "UDT values are opaque, including empty and split PLP data" {
+    check_wire_value("f002000000000000ffffffffffffffff", .Null(.Udt))?
+    check_wire_value("f002000000000000000000000000000000000000", .Udt([]))?
+    check_wire_value("f0ffff0000000000feffffffffffffff010000000001000000ff00000000", .Udt([0, 0xff]))?
+    reject_wire_value("f00200000000000003000000000000000300000001020300000000")?
+    reject_wire_value("f002000000000000feffffffffffffff020000000102010000000300000000")?
+}
+
+test "fixed UDTs check exact lengths for known and unknown totals across every short partition" {
+    let payload: [u8; 6] = [0xff, 0, 0xdc, 0xfd, 0x81, 0x23]
+    let field = std.bytes.Bytes.new()
+    for length in 0u64..=6 {
+        let partitions = if length == 0 { 1u64 } else { 1u64 << (length - 1) }
+        for fixed in [false, true] {
+            let wire = WireType { sql_type: .Udt, tag: 0xf0, width: 4, format: .Data(.Binary), fixed_clr: fixed }
+            for hint in [length, std.u64.MAX - 1] {
+                for mask in 0u64..partitions {
+                    field.clear()
+                    field.push_u64_le(hint)
+                    append_partition(mut field, payload[0..length], mask)
+                    let r = std.bytes.Reader.new(field.view_of())
+                    let decoded = try read_value(mut r, wire)
+                    if length > 4 || (fixed && length != 4) {
+                        assert decoded is .Err(.Protocol(_)) && r.pos() < field.len()
+                    } else {
+                        let assert .Ok(.Udt(bytes)) = decoded
+                        assert bytes.view_of() == payload[0..length]
+                        assert r.remaining() == 1 && r.peek_u8() == .Some(0xfd)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "legacy and CLR result values cannot silently become RPC parameters" {
+    let values: Vec<Value> = [
+        .NText("a"), .LegacyText("b"), .Image([]), .Udt([]),
+        .Null(.NText), .Null(.LegacyText), .Null(.Image), .Null(.Udt),
+    ]
+    for value in values {
+        let out = std.bytes.Bytes.new()
+        assert (try write_parameter(mut out, value)) is .Err(.Unsupported(_))
+        assert out.len() == 0
+    }
+}

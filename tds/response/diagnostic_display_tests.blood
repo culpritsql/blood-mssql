@@ -1,0 +1,132 @@
+// SQL Server can truncate a value inside diagnostic display text, even
+// when the query's UTF-16 input contains only valid supplementary scalars.
+namespace tds
+
+// Error 245 at line 17. A high surrogate separates 'A' from the 'B' suffix.
+priv const SPLIT_CONVERSION: str = "aa1800f50000000110030041003dd8420001530001500011000000"
+priv const FAILED_STATEMENT: str = "fd020000000000000000000000"
+// PRINT stops immediately after a high surrogate. A complete row follows it.
+priv const SPLIT_PRINT: str = "ab1200000000000100020041003dd8000011000000"
+priv const PRINT_ROW: str = "81010000000000000038016900d101000000fd100000000100000000000000"
+
+priv fn conversion_diagnostic() -> ServerMessage {
+    .{ number: 245, state: 1, severity: 16, message: "A�B", server: "S", procedure: "P", line: 17 }
+}
+
+priv fn check_display_reply(reply: Reply, failed: bool) needs { std.test.Asserts } {
+    assert reply.failed == failed && !reply.fatal && !reply.attention_ack
+    if failed {
+        assert reply.server_error == .Some(conversion_diagnostic())
+        assert reply.result == QueryResult {}
+    } else {
+        assert reply.server_error.is_none()
+        let print = ServerMessage { number: 0, state: 1, severity: 0, message: "A�", server: "", procedure: "", line: 17 }
+        assert reply.result.messages == [print]
+        assert reply.result.counts == [1]
+    }
+}
+
+test "diagnostic display handles a split pair before a suffix and at the end of PRINT" {
+    for failed in [false, true] {
+        let wire = if failed { reply_bytes([SPLIT_CONVERSION, FAILED_STATEMENT])? } else { reply_bytes([SPLIT_PRINT, PRINT_ROW])? }
+        for policy in [InvalidText.Reject, .Replace] {
+            let decoding = TextDecoding { utf16: policy }
+            let reference = decode_reply_detailed(wire, .Query, decoding)?
+            check_display_reply(reference, failed)
+            let sets = std.mem.take(mut reference.result.sets)
+            if failed { assert sets.is_empty() } else {
+                assert sets.len() == 1 && sets[0].rows == [[Value.Int(1)]]
+            }
+            for cut in 0..=wire.len() {
+                let stream = ReplyStream.new(.Query, decoding)?
+                let events: Vec<ReplyEvent> = []
+                collect_events(mut stream, mut events, wire[0..cut])?
+                assert stream.server_error().is_some() == (failed && cut >= 27)
+                collect_events(mut stream, mut events, wire[cut..])?
+                assert matches_events(events, sets)
+                assert same_terminal(stream.finish()?, reference)
+            }
+        }
+    }
+}
+
+test "diagnostic display keeps both names strict and does not publish an incomplete record" {
+    // All strict fields have exactly one declared UTF-16 unit. Inject both
+    // surrogate classes without changing the enclosing token length.
+    for field in [18u64, 21] {
+        for high in [0xd8u8, 0xdc] {
+            let wire = reply_bytes([SPLIT_CONVERSION, FAILED_STATEMENT])?
+            wire[field + 1] = high
+            for tag in [0xaau8, 0xab] {
+                wire[0] = tag
+                wire[8] = 6
+                assert (try decode_reply_detailed(wire, .Query, .{ utf16: .Replace }))
+                    is .Err(ReplyFailure { cause: .Protocol(_), server: .None })
+            }
+        }
+    }
+    let diagnostic = reply_bytes([SPLIT_CONVERSION])?
+    for cut in 0..diagnostic.len() {
+        let partial = diagnostic[0..cut]
+        assert (try decode_reply_detailed(partial, .Query)) is .Err(ReplyFailure { cause: .Protocol(_), server: .None })
+        let stream = ReplyStream.new(.Query)?
+        stream.push(partial)?
+        assert stream.next()?.is_none() && stream.server_error().is_none()
+        assert (try stream.finish()) is .Err(ReplyFailure { cause: .Protocol(_), server: .None })
+    }
+    for tail in ["", "fd0200", "aa0000"] {
+        let wire = reply_bytes([SPLIT_CONVERSION, tail.clone()])?
+        let assert .Err(error) = try decode_reply_detailed(wire, .Query)
+        assert error.cause is .Protocol(_) && error.server == .Some(conversion_diagnostic())
+    }
+}
+
+priv fn display_header(width: u64) -> Vec<u8> {
+    let body = Vec.with_capacity<u8>(18 + 4 * width)
+    body.push(0xaa)
+    body.push_u16_le((14 + width * 4).to_u16())
+    body.push_bytes([245, 0, 0, 0, 1, 6])
+    body.push_u16_le((2 * width).to_u16())
+    move body
+}
+
+priv fn check_display_block(
+    mut decoder: ReplyDecoder, mut body: Vec<u8>, expected: ServerMessage,
+) needs { std.test.Asserts } {
+    body.push_bytes([0, 0, 17, 0, 0, 0, 0xfd])
+    check_message_token(mut decoder, body, true, expected)
+    body[0] = 0xab
+    check_message_token(mut decoder, body, true, expected)
+    body[0] = 0xaa
+}
+
+test "every UTF-16 unit in diagnostic display preserves its scalar or yields one replacement" {
+    // Separate units by a BMP scalar so that no two surrogates can pair.
+    // Two 128-unit blocks cover the local buffer and, combined, the heap path.
+    let small = display_header(64)
+    let large = display_header(128)
+    let header = small.len()
+    let local = ReplyDecoder { kind: .Query }
+    let heap = ReplyDecoder { kind: .Query }
+    let expected = ServerMessage { number: 245, state: 1, severity: 6, message: "", server: "", procedure: "", line: 17 }
+    let pair = expected.clone()
+    for block in 0u32..512 {
+        large.truncate(header)
+        pair.message = ""
+        for half in 0u32..2 {
+            small.truncate(header)
+            expected.message = ""
+            let first = 128 * block + 64 * half
+            for unit in first..first + 64 {
+                small.push_u16_le(unit.to_u16())
+                small.push_u16_le(0x2603)
+                std.text.push_scalar(mut expected.message, if unit >= 0xd800 && unit <= 0xdfff { 0xfffd } else { unit })
+                expected.message.push("☃")
+            }
+            large.push_bytes(small[header..])
+            pair.message.push(expected.message)
+            check_display_block(mut local, mut small, expected)
+        }
+        check_display_block(mut heap, mut large, pair)
+    }
+}

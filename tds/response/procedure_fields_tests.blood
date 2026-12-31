@@ -1,0 +1,185 @@
+namespace tds
+
+test "all 625 declaration and return witness pairs require a matching logical SQL type" {
+    let samples = procedure_witnesses()?
+    let accepted = 0u64
+    for sample in samples {
+        let request = typed_request(sample)?
+        for actual in samples {
+            let bytes = reply_bytes([FIXTURE_STATUS, "ac01000240006f0001000000000000"])?
+            bytes.push_bytes(actual.wire)
+            let _ = bytes.push_hex_decoded(FIXTURE_DONEPROC)?
+            let result = try decode_procedure(bytes, .Rpc, request.expected)
+            if actual.sql_type != sample.sql_type {
+                assert result is .Err(ReplyFailure { cause: .Protocol(_), server: .None })
+            } else {
+                let .Ok(call) = result else { fail Error.Protocol("lost output") }
+                assert call.outputs.len() == 1
+                let output = call.outputs[0]
+                assert output.ordinal == 1 && output.column.name == "@o"
+                assert output.column.sql_type == sample.sql_type && output.column.descriptor.tag == actual.wire[0]
+                assert output.value == actual.value
+                accepted += 1
+            }
+        }
+    }
+    // Nineteen singletons and three examples each of Text and Binary.
+    assert samples.len() == 25 && accepted == 19 + 2 * 3 * 3
+}
+
+test "every output ordinal resolves to its original RPC slot and matching name" {
+    let request = encode_procedure("p", mixed_procedure_inputs(), 0)?
+    let token = reply_bytes([RETURN_INT_TWO])?
+    let accepted = 0u64
+    for ordinal in 0u64..65536 {
+        token[1] = ordinal.to_u8()
+        token[2] = (ordinal / 256).to_u8()
+        let r = std.bytes.Reader.new(token[1..])
+        let values = ReturnValues { slots: Vec.filled<Option<OutputParameter>>(3, .None) }
+        let verdict = try read_return_value(mut r, request.expected, mut values, .{})
+        if ordinal == 2 {
+            assert verdict.is_ok() && r.is_empty()
+            assert values.slots[2] is .Some(output) && output.value == .Int(-2)
+            accepted += 1
+        } else {
+            assert verdict is .Err(.Protocol(_))
+            assert values.received == 0 && values.previous.is_none()
+        }
+    }
+    assert accepted == 1
+}
+
+test "every RETURNVALUE flags word distinguishes encrypted reserved and updateability combinations" {
+    let accepted = 0u64
+    let encrypted = 0u64
+    for flags in 0u64..65536 {
+        let verdict = try check_output_flags(flags.to_u16())
+        if flags / 2048 % 2 == 1 {
+            assert verdict is .Err(.Unsupported(_))
+            encrypted += 1
+        } else if flags >= 64 || flags / 4 % 4 == 3 {
+            assert verdict is .Err(.Protocol(_))
+        } else {
+            assert verdict.is_ok()
+            accepted += 1
+        }
+    }
+    assert accepted == 48 && encrypted == 32768
+}
+
+test "every RETURNVALUE status and short name length validates before committing an output" {
+    let request = encode_procedure("p", mixed_procedure_inputs(), 0)?
+    for offset in [3u64, 8u64] {
+        let token = reply_bytes([RETURN_INT_TWO])?
+        let expected = token[offset]
+        for value in 0u64..256 {
+            token[offset] = value.to_u8()
+            let r = std.bytes.Reader.new(token[1..])
+            let values = ReturnValues { slots: Vec.filled<Option<OutputParameter>>(3, .None) }
+            let verdict = try read_return_value(mut r, request.expected, mut values, .{})
+            if value == expected {
+                assert verdict.is_ok() && values.received == 1
+            } else {
+                assert verdict is .Err(.Protocol(_))
+                assert values.slots[2].is_none() && values.received == 0
+            }
+        }
+    }
+}
+
+test "return metadata rejects altered encoding storage capacity scale and nullable promises" {
+    let columns = [
+        Column { name: "@o", sql_type: .Text, nullable: true },
+        Column { name: "@o", sql_type: .Time(3), nullable: true },
+        Column { name: "@o", sql_type: .Decimal { precision: 6, scale: 3 }, nullable: true },
+        Column { name: "@o", sql_type: .Int, nullable: false },
+    ]
+    let mismatches = [
+        "a702000904d0003402004100", "29040401000000", "6a050604050100000000", "260400",
+    ]
+    for i in 0..columns.len() {
+        let column = columns[i]
+        let initial: Value = if column.nullable { .Null(column.sql_type) } else { .Int(0) }
+        let request = encode_procedure("p", [.Output { column: column.clone(), initial }], 0)?
+        let body = reply_bytes([FIXTURE_STATUS, "ac00000240006f0001000000000000", mismatches[i].clone(), FIXTURE_DONEPROC])?
+        assert (try decode_procedure(body, .Rpc, request.expected)) is .Err(ReplyFailure { cause: .Protocol(_), .. })
+    }
+    let narrow = Column {
+        name: "@o", sql_type: .Binary, nullable: true, descriptor: .{ tag: 0xa5, max_bytes: 2 },
+    }
+    let request = encode_procedure("p", [.Output { column: narrow, initial: .Null(.Binary) }], 0)?
+    for wire in ["a503000100aa", "ad02000100aa", "a5ffffffffffffffffffff"] {
+        let body = reply_bytes([FIXTURE_STATUS, "ac00000240006f0001000000000000", wire.clone(), FIXTURE_DONEPROC])?
+        assert (try decode_procedure(body, .Rpc, request.expected)) is .Err(ReplyFailure { cause: .Protocol(_), .. })
+    }
+}
+
+test "RETURNVALUE user types distinguish aliases reserved identifiers and binary rowversion" {
+    let contract = encode_procedure("p", [integer_output("@o")], 0)?
+    let payload = reply_bytes([FIXTURE_STATUS, "ac00000240004f00010000000000002604041a000000", FIXTURE_DONEPROC])?
+    let accepted = 0u64
+    for code in 0u64..260 {
+        let user: u32 = match code {
+            257 => 0x7fff_ffff,
+            258 => 0x8000_0000,
+            259 => 0xffff_ffff,
+            _ => code.to_u32(),
+        }
+        for i in 0u64..4 { payload[14 + i] = (user >> (8 * i).to_u8()).to_u8() }
+        let verdict = try decode_procedure(payload, .Rpc, contract.expected)
+        if user == 0 || user >= 256 {
+            let .Ok(reply) = verdict else { fail Error.Protocol("refused alias") }
+            let output = reply.outputs[0]
+            assert output.column.descriptor.user_type == user && output.value == .Int(26)
+            assert output.column.name == "@O"
+            accepted += 1
+        } else {
+            assert verdict is .Err(ReplyFailure { cause: .Protocol(_), server: .None })
+        }
+    }
+    assert accepted == 5
+    let binary = encode_procedure("p", [binary_output("@o")], 0)?
+    for width in [7u8, 8u8, 9u8] {
+        for size in [7u8, 8u8, 9u8] {
+            let bytes = reply_bytes([FIXTURE_STATUS, "ac00000240006f0001500000000000a5"])?
+            bytes.push_bytes([width, 0, size, 0])
+            bytes.push_bytes(Vec.filled<u8>(size.to_u64(), 0xaa))
+            let _ = bytes.push_hex_decoded(FIXTURE_DONEPROC)?
+            let result = try decode_procedure(bytes, .Rpc, binary.expected)
+            if width == 8 && size == 8 {
+                let .Ok(received) = result else { fail Error.Protocol("lost rowversion") }
+                assert received.outputs[0].column.descriptor.user_type == 80
+                assert received.outputs[0].value == .Binary(Vec.filled<u8>(8, 0xaa))
+            } else { assert result is .Err(ReplyFailure { cause: .Protocol(_), .. }) }
+        }
+    }
+}
+
+priv const INTEGER_RETURN_TOKEN: str = "ac000002400069000100000000000026040405000000"
+
+test "only the RPC declaring an output may consume RETURNVALUE even after a retained diagnostic" {
+    let call = encode_procedure("p", [integer_output("@i")], 0)?
+    let empty = encode_procedure("p", [], 0)?
+    let bytes = reply_bytes([FIXTURE_STATUS, INTEGER_RETURN_TOKEN, FIXTURE_DONEPROC])?
+    for kind in [ReplyKind.Query, .Cancel, .Login] {
+        assert (try decode_procedure(bytes, kind, call.expected)) is .Err(ReplyFailure { cause: .Value(_), server: .None })
+    }
+    for kind in [ReplyKind.Rpc, .CancelRpc] {
+        assert (try decode_procedure(bytes, kind, empty.expected)) is .Err(ReplyFailure { cause: .Protocol(_), server: .None })
+        let prefix = reply_bytes([FIXTURE_STATUS, FIXTURE_ERROR])?
+        let token = reply_bytes([INTEGER_RETURN_TOKEN])?
+        for length in 0..token.len() {
+            let partial = prefix.clone()
+            partial.push_bytes(token[0..length])
+            let .Err(error) = try decode_procedure(partial, kind, call.expected) else {
+                fail Error.Protocol("accepted a partial failed result")
+            }
+            assert error.cause is .Protocol(_) && error.server == first_error_value(.Recoverable)
+        }
+        let late = reply_bytes([FIXTURE_STATUS, FIXTURE_ERROR, INTEGER_RETURN_TOKEN, INTEGER_RETURN_TOKEN, FIXTURE_DONEPROC])?
+        let .Err(duplicate) = try decode_procedure(late, kind, call.expected) else {
+            fail Error.Protocol("accepted a duplicate after error")
+        }
+        assert duplicate.cause is .Protocol(_) && duplicate.server == first_error_value(.Recoverable)
+    }
+}

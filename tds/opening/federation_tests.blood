@@ -1,0 +1,89 @@
+// O03. A server may omit a capability even when the client offered it.
+// The codec reports absence separately so the driver can decide disclosure.
+namespace tds
+
+test "O03 every server flag has one capability or a typed rejection in both profiles" {
+    let absent = std.enc.hex_decode_vec("0000060006ff110000010000")?
+    for offered in [false, true] {
+        assert decode_prelogin(absent, offered)?.fed_auth_required is .None
+    }
+    let body = std.enc.hex_decode_vec("00000b00060600110001ff11000001000000")?
+    for flag in 0..=255 {
+        body[17] = flag.to_u8()
+        assert (try decode_prelogin(body, false)) is .Err(.Unsupported(_))
+        if flag < 2 {
+            assert decode_prelogin(body, true)?.fed_auth_required == .Some(flag == 1)
+        } else {
+            assert (try decode_prelogin(body, true)) is .Err(.Protocol(_))
+        }
+    }
+    body[17] = 0
+    for token in 5..255 {
+        if token == 6 { continue }
+        body[5] = token.to_u8()
+        assert (try decode_prelogin(body, true)) is .Err(.Unsupported(_))
+    }
+}
+
+test "O03 FEDAUTHREQUIRED cannot borrow unrelated bytes or survive a malformed option" {
+    for hex in [
+        "00000b00060600110000ff110000010000", // Present with zero width
+        "00000b00060600110002ff1100000100000100", // Two bytes
+        "000010000606001600010600170001ff1100000100000101", // Duplicate true
+        "00000b00060600100001ff110000010000", // VERSION overlap
+        "00000b00060600120001ff1100000100000001", // Gap
+        "000010000606001600010200170001ff1100000100000101", // Subsequent mismatch
+    ] {
+        let reply = std.enc.hex_decode_vec(hex)?
+        assert (try decode_prelogin(reply, true)) is .Err(.Protocol(_))
+    }
+}
+
+// Vary every position of the flag byte in the data sequence independently
+// of its table entry. The other fields retain table order in this family.
+@timeout(ms: 30000)
+test "O03 both echo values survive every offered option table order and flag position" {
+    let cases = 0u64
+    for table in option_orders([1, 2, 3, 4, 6], true) {
+        if !table.contains(6) { continue }
+        let offset = 5 * (table.index_of(6)? + 1) + 2
+        let others: Vec<u8> = [0]
+        for tag in table {
+            if tag != 6 { others.push(tag) }
+        }
+        for index in 0..=others.len() {
+            let data = others.clone()
+            data.insert(index, 6)?
+            let reply = arranged_options(table.view_of(), data.view_of())
+            let position = reply[offset].to_u64()
+            for flag in 0..=1 {
+                reply[position] = flag.to_u8()
+                assert decode_prelogin(reply, true)?.fed_auth_required == .Some(flag == 1)
+                cases += 1
+            }
+        }
+    }
+    assert cases == 2740
+}
+
+test "O03 the longest portable instance leaves every PRELOGIN boundary representable" {
+    for bad in ["a\0b", "a\tb", "a\nb", "a\x7fb", "Ł"] {
+        assert (try validate_instance(bad)) is .Err(.Value(_))
+        assert (try encode_prelogin_with(bad, true)) is .Err(.Value(_))
+    }
+    let name = std.text.repeat(" ~", 32745)
+    validate_instance(name)?
+    let body = encode_prelogin_with(name, true)?
+    assert body.len() == 65535
+    assert std.bytes.load_u16_be(body, 11) == 38
+    assert std.bytes.load_u16_be(body, 13) == 65491
+    assert std.bytes.load_u16_be(body, 16) == 65529
+    assert std.bytes.load_u16_be(body, 21) == 65533
+    assert std.bytes.load_u16_be(body, 26) == 65534
+    assert body.byte(65527) == 0x7e && body.byte(65528) == 0 && body.byte(65534) == 1
+    name.push("x")
+    assert (try validate_instance(name)) is .Err(.Limit(_))
+    for offered in [false, true] {
+        assert (try encode_prelogin_with(name, offered)) is .Err(.Limit(_))
+    }
+}

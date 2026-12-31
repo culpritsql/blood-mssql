@@ -1,0 +1,168 @@
+/// Exhaust the one-byte decimal and temporal metadata domains independently of
+/// the scalar model. The type must hold every coefficient in the declared range.
+namespace tds
+
+priv fn expected_decimal_bytes(p: u8) -> u8 {
+    // Decimal digits required by the largest coefficient in each SQL precision.
+    let magnitude = std.bigint.BigInt.from_u64(10).pow(p.to_u32()).sub(std.bigint.BigInt.one())
+    (1 + 4 * ((magnitude.bit_len() + 31) / 32)).to_u8()
+}
+
+test "all 65536 precision and scale pairs enforce SQL bounds for NUMERIC and DECIMAL" {
+    let accepted = 0u64
+    for p in 0u64..256 {
+        let precision = p.to_u8()
+        let width = if p > 0 && p <= 38 { expected_decimal_bytes(precision) } else { 17u8 }
+        for tag in [0x6au8, 0x6cu8] {
+            for s in 0u64..256 {
+                let scale = s.to_u8()
+                let bytes: [u8; 4] = [tag, width, precision, scale]
+                let r = std.bytes.Reader.new(bytes)
+                if p > 0 && p <= 38 && s <= p {
+                    let wire = read_type(mut r)?
+                    assert wire.sql_type == SqlType.Decimal { precision, scale }
+                    assert wire.width == width && r.is_empty()
+                    accepted += 1
+                } else {
+                    assert (try read_type(mut r)) is .Err(.Protocol(_))
+                }
+            }
+        }
+    }
+    assert accepted == 2 * 779
+}
+
+test "every decimal capacity can hold at least the declared precision in complete limbs" {
+    for p in 1u64..=38 {
+        let precision = p.to_u8()
+        let minimum = expected_decimal_bytes(precision)
+        for tag in [0x6au8, 0x6cu8] {
+            for n in 0u64..256 {
+                let bytes: [u8; 4] = [tag, n.to_u8(), precision, 0]
+                let r = std.bytes.Reader.new(bytes)
+                if n >= minimum && n <= 17 && n % 4 == 1 {
+                    let assert .Ok(wire) = try read_type(mut r)
+                    assert wire.width == n && r.is_empty()
+                    assert wire.sql_type == SqlType.Decimal { precision, scale: 0 }
+                } else {
+                    assert (try read_type(mut r)) is .Err(.Protocol(_))
+                }
+            }
+        }
+    }
+}
+
+test "every temporal metadata and length byte obeys the scale and nullable rules" {
+    for tag in [0x29u8, 0x2au8, 0x2bu8] {
+        let extra = if tag == 0x29 { 0u64 } else if tag == 0x2a { 3u64 } else { 5u64 }
+        for n in 0u64..256 {
+            let scale = n.to_u8()
+            let meta: [u8; 2] = [tag, scale]
+            let header = std.bytes.Reader.new(meta)
+            if n > 7 {
+                assert (try read_type(mut header)) is .Err(.Protocol(_))
+                continue
+            }
+            let wire = read_type(mut header)?
+            let max_units = std.bigint.BigInt.from_u64(86_400).mul(std.bigint.BigInt.from_u64(10).pow(n.to_u32()))
+            let expected = (max_units.bit_len() + 7) / 8 + extra
+            assert wire.width == expected
+            for length in 0u64..256 {
+                let body: [u8; 11] = [length.to_u8(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                let r = std.bytes.Reader.new(body)
+                if length == 0 {
+                    assert read_value(mut r, wire)? == Value.Null(wire.sql_type)
+                } else if length == expected {
+                    assert !(read_value(mut r, wire)? is .Null(_))
+                } else {
+                    assert (try read_value(mut r, wire)) is .Err(.Protocol(_))
+                }
+                assert r.pos() == (if length == expected { 1 + length } else { 1u64 })
+            }
+        }
+    }
+}
+
+test "all signed minute offsets in the SQL range survive both wire directions" {
+    for i in 0u64..=1680 {
+        let offset_minutes = (i.to_i64() - 840).to_i16()
+        assert round_trip_value(.DateTimeOffset { days: 738_944, ticks: 0, scale: 0, offset_minutes })
+    }
+}
+
+priv fn check_data_width(input: [u8], width: u16, tag: u8, accepted: bool)
+    needs { std.test.Asserts } fails { Error }
+{
+    let r = std.bytes.Reader.new(input)
+    if !accepted {
+        let assert .Err(.Protocol(_)) = try read_type(mut r)
+        return
+    }
+    let wire = read_type(mut r)?
+    assert wire.width == width
+    if tag is 0xa5 | 0xad {
+        assert wire.sql_type is .Binary
+        assert r.pos() == 3
+    } else {
+        assert wire.sql_type is .Text
+        assert r.pos() == 8
+    }
+}
+
+test "every short binary and character declaration width obeys capacity, Unicode and MAX rules" {
+    for tag in [0xa5u8, 0xa7u8, 0xadu8, 0xafu8, 0xe7u8, 0xefu8] {
+        let unicode = tag == 0xe7 || tag == 0xef
+        let variable = tag == 0xa5 || tag == 0xa7 || tag == 0xe7
+        let input: [u8; 8] = [tag, 0, 0, 9, 4, 0xd0, 0, 52]
+        // A bounded width is measured in bytes. UTF-16 requires whole units.
+        for n in 0u16..=8000 {
+            std.bytes.store_u16_le_slice(mut input, 1, n)
+            check_data_width(input, n, tag, !unicode || n % 2 == 0)?
+        }
+        // The entire gap before MAX is invalid for every declaration.
+        for n in 8001u16..65535 {
+            std.bytes.store_u16_le_slice(mut input, 1, n)
+            let r = std.bytes.Reader.new(input)
+            let assert .Err(.Protocol(_)) = try read_type(mut r)
+        }
+        std.bytes.store_u16_le_slice(mut input, 1, 0xffff)
+        check_data_width(input, 0xffff, tag, variable)?
+    }
+}
+
+test "all SQL sort IDs give precedence to explicit code pages and reject contradictory UTF8 flags" {
+    for n in 0u64..256 {
+        let sort = n.to_u8()
+        for info in [0x00d0_0409u32, 0x00d0_0411u32, 0x04d0_0409u32] {
+            let code = try varchar_encoding(info, sort)
+            if info == 0x04d0_0409 && sort == 0 {
+                assert code == .Ok(.Utf8)
+            } else if info == 0x00d0_0409 && sort == 0 {
+                assert code == .Ok(.Windows1252)
+            } else if info == 0x00d0_0411 && sort == 0 {
+                assert code == .Ok(.Windows932)
+            } else if info != 0x04d0_0409 && expected_sort(n) is .Some(expected) {
+                assert code == .Ok(expected)
+            } else {
+                assert code is .Err(.Unsupported(_))
+            }
+        }
+    }
+}
+
+test "DATE requires either no payload or exactly three bytes" {
+    let meta: [u8; 1] = [0x28]
+    let header = std.bytes.Reader.new(meta)
+    let wire = read_type(mut header)?
+    for n in 0u64..256 {
+        let body: [u8; 4] = [n.to_u8(), 1, 0, 0]
+        let r = std.bytes.Reader.new(body)
+        let result = try read_value(mut r, wire)
+        match n {
+            0 => assert result == .Ok(.Null(.Date)),
+            3 => assert result == .Ok(.Date(1)),
+            _ => assert result is .Err(.Protocol(_)),
+        }
+        assert r.pos() == (if n == 3 { 4u64 } else { 1u64 })
+    }
+}

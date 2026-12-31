@@ -1,0 +1,121 @@
+/// Check the cursor and error precedence at the allocating reader's
+/// transition boundary. Received length need not own an actual allocation.
+namespace tds
+
+priv fn expected_piece_error(total: u64, capacity: u64, received: u64, length: u64) -> Option<Error> {
+    if length == 0 {
+        if total == std.u64.MAX - 1 || received == total { return .None }
+        return .Some(.Protocol("short PLP data"))
+    }
+    if received > 16_777_216 || received + length > 16_777_216 { return .Some(.Limit("PLP chunk")) }
+    if received + length > total { return .Some(.Protocol("excess PLP data")) }
+    if received + length > capacity { return .Some(.Protocol("UDT exceeds capacity")) }
+    if length > 3 { return .Some(.Protocol("truncated field")) }
+    .None
+}
+
+priv fn check_piece(r: std.bytes.Reader, total: u64, capacity: u64, used: u64, size: u64)
+    needs { std.test.Asserts }
+{
+    let cursor = r
+    let expected = expected_piece_error(total, capacity, used, size)
+    let result = try read_plp_piece(mut cursor, total, capacity, used)
+    if expected is .Some(problem) {
+        assert result is .Err(actual) && actual == problem
+        assert cursor.pos() == 5
+    } else {
+        let assert .Ok(payload) = result
+        let sent: [u8; 3] = [0x80, 0, 0xfe]
+        assert payload == sent[..size]
+        assert cursor.pos() == 5 + size
+    }
+}
+
+test "PLP chunks respect error precedence across u64 counters and u32 count boundaries" {
+    let count = 0u64
+    for size in [0u64, 1, 2, 3, 4, 65535, 16_777_215, 16_777_216, 16_777_217, 0xffff_ffff] {
+        let field = std.bytes.Bytes.new()
+        field.push_byte(0x24)
+        frame_number(mut field, size, 4)
+        field.push_bytes([0x80, 0, 0xfe])
+        let r = std.bytes.Reader.new(field.view_of())
+        assert r.skip(1).is_some()
+        for total in [0u64, 1, 2, 3, 16_777_215, 16_777_216, 16_777_217, std.u64.MAX - 1, std.u64.MAX] {
+            for capacity in [0u64, 1, 2, 3, 16_777_215, 16_777_216, std.u64.MAX] {
+                for used in [0u64, 1, 16_777_214, 16_777_215, 16_777_216, 16_777_217, std.u64.MAX] {
+                    check_piece(r, total, capacity, used, size)
+                    count += 1
+                }
+            }
+        }
+    }
+    assert count == 4410
+}
+
+priv fn check_chunk_append(field: [u8], prefix: Vec<u8>, bytes: [u8], prepared: bool)
+    needs { std.test.Asserts } fails { Error }
+{
+    let next = bytes.len() + prefix.len()
+    let stream = Plp { total: std.u64.MAX - 1, capacity: next, payload: prefix.clone() }
+    if prepared { stream.payload.reserve(bytes.len() + 1) }
+    let r = std.bytes.Reader.new(field)
+    assert read_plp_chunk(mut r, mut stream)?
+    assert stream.payload.len() == next && r.pos() == bytes.len() + 4
+    assert chunk_matches(stream, prefix, bytes)
+    assert (try read_plp_chunk(mut r, mut stream)) == .Err(.Protocol("UDT exceeds capacity"))
+    assert chunk_matches(stream, prefix, bytes) && r.peek_u8() == .Some(0xfd)
+}
+
+// Both the successful append and the rejected excess chunk must leave
+// exactly the declared stream state, including the original prefix.
+priv fn chunk_matches(stream: Plp, prefix: [u8], bytes: [u8]) -> bool {
+    let next = prefix.len() + bytes.len()
+    stream.total == std.u64.MAX - 1 && stream.capacity == next && stream.payload.len() == next &&
+        std.bytes.eq(stream.payload[..prefix.len()], prefix) && std.bytes.eq(stream.payload[prefix.len()..], bytes)
+}
+
+test "PLP append preserves every byte across short writes growth and cumulative capacity failure" {
+    let bytes = Vec.from_fn<u8>(257, { i => ((i * 197 + 13) % 256).to_u8() })
+    let prefixes: Vec<Vec<u8>> = []
+    for used in [0u64, 1, 15, 16, 17, 63] {
+        prefixes.push(Vec.from_fn<u8>(used, { i => (i + 1).to_u8() }))
+    }
+    let field = std.bytes.Bytes.new()
+    for size in 1u64..=bytes.len() {
+        let chunk = bytes[..size]
+        field.clear()
+        frame_number(mut field, size, 4)
+        field.push_bytes(chunk)
+        field.push_bytes([1, 0, 0, 0, 0xfd])
+        for prefix in prefixes {
+            check_chunk_append(field.view_of(), prefix, chunk, false)?
+            check_chunk_append(field.view_of(), prefix, chunk, true)?
+        }
+    }
+}
+
+// Fill to the actual capacity returned by this engine. Allocation rounding
+// differs between guard mode, native release builds and the VM.
+priv fn check_utf8_transfer(full: bool, final: u8) needs { std.test.Asserts } {
+    let bytes = Vec.with_capacity<u8>(128)
+    let target = if full { bytes.cap() } else { 96u64 }
+    for _ in 0u64..target - 4 { bytes.push(65) }
+    bytes.push_bytes([0xf0, 0x9f, 0x98, final])
+    assert (bytes.cap() == bytes.len()) == full
+    let expected = bytes.clone()
+    let result = try finish_plp_utf8(move bytes)
+    if final < 0x80 || final > 0xbf {
+        assert result == .Err(.Protocol("invalid UTF-8 in VARCHAR"))
+    } else {
+        let assert .Ok(.Text(text)) = result
+        let value: [u8] = text
+        assert std.bytes.eq(value, expected.view_of())
+    }
+}
+
+test "full and spare PLP buffers validate every UTF8 tail before publishing text" {
+    for octet in 0u64..256 {
+        check_utf8_transfer(false, octet.to_u8())
+        check_utf8_transfer(true, octet.to_u8())
+    }
+}

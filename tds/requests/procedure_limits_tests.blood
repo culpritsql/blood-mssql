@@ -1,0 +1,155 @@
+/// Request bounds are checked before emission. No parameter name can
+/// collide with an RPC batch separator or a second named binding.
+namespace tds
+
+test "procedure and argument names count UTF-16 units including supplementary pairs" {
+    for units in 2u64..=524 {
+        let (name, bytes) = mixed_rpc_text("", units)
+        let result = try encode_procedure(name, [], 0)
+        if units > 523 {
+            assert result is .Err(.Limit(_))
+        } else {
+            let .Ok(request) = result else { fail Error.Value("refused procedure name") }
+            let payload = request.payload.view_of()
+            assert std.bytes.load_u16_le(payload, 22) == units
+            assert std.bytes.eq(payload[24..payload.len()-2], bytes)
+        }
+    }
+    for units in 3u64..=129 {
+        let (name, bytes) = mixed_rpc_text("@", units)
+        let param = ProcedureParam.Input { name, value: .TinyInt(1) }
+        let result = try encode_procedure("p", [move param], 0)
+        if units == 129 {
+            assert result is .Err(.Value(_))
+        } else {
+            let .Ok(request) = result else { fail Error.Value("refused argument name") }
+            let payload = request.payload.view_of()
+            assert payload[28] == units && std.bytes.eq(payload[29..29+bytes.len()], bytes)
+            assert payload[29 + bytes.len()] == 0
+        }
+    }
+}
+
+test "empty NUL duplicate ambiguous or misordered procedure bindings fail before emission" {
+    for name in ["", "  ", "x\0y"] { assert (try encode_procedure(name, [], 0)) is .Err(.Value(_)) }
+    for name in ["p", "@", "@a\0b"] {
+        let invalid = ProcedureParam.Input { name: name.clone(), value: .Int(0) }
+        assert (try encode_procedure("p", [move invalid], 0)) is .Err(.Value(_))
+    }
+    let input = ProcedureParam.Input { name: "@x", value: .TinyInt(1) }
+    for second in [
+        ProcedureParam.Input { name: "@x", value: .TinyInt(2) },
+        .Input { name: "", value: .TinyInt(2) },
+        .Table { name: "@X", table: tiny_table() },
+        .Output { column: .{ name: "@X", sql_type: .Int, nullable: true }, initial: .Null(.Int) },
+    ] {
+        assert (try encode_procedure("p", [input.clone(), second.clone()], 0)) is .Err(.Value(_))
+    }
+    for column in [
+        Column { name: "", sql_type: .Int, nullable: true },
+        Column { name: "@p", sql_type: .Int, nullable: false },
+        Column { name: "@p", sql_type: .TinyInt, nullable: true },
+    ] {
+        let param = ProcedureParam.Output { column: column.clone(), initial: .Null(.Int) }
+        assert (try encode_procedure("p", [move param], 0)) is .Err(.Value(_))
+    }
+}
+
+test "all TVP widths through 1025 preserve the cumulative row and cell guards" {
+    let table = TableParameter { columns: [], rows: [[]] }
+    let accepted = 0u64
+    for width in 0u64..=1025 {
+        if width > 0 { table.columns.push(Column { name: "", sql_type: .Int, nullable: true }) }
+        for height in [99999u64, 100000u64] {
+            for available in [width, width + 1, (if width == 0 { 0u64 } else { width - 1 })] {
+                let budget = ProcedureBudget { rows: height, cells: 1000000 - available }
+                let outcome = try charge_table_shape(mut budget, table)
+                if width == 0 {
+                    assert outcome is .Err(.Value(_))
+                } else if width == 1025 || height == 100000 || available < width {
+                    assert outcome is .Err(.Limit(_))
+                } else {
+                    assert outcome.is_ok()
+                    assert budget.rows == 100000 && budget.cells == 1000000 - available + width
+                    accepted += 1
+                    continue
+                }
+                assert budget.rows == height && budget.cells == 1000000 - available
+            }
+        }
+    }
+    assert accepted == 2048
+}
+
+// The complete input-only call needs its argument vector and payload.
+@budget(max_heap_allocs: 2, runtime: true)
+priv fn measured_inputs(params: [ProcedureParam]) -> ProcedureRequest from {} fails { Error } {
+    encode_procedure("p", params, 0)?
+}
+
+test "the named RPC procedure limit is independent of the two sp_executesql slots" {
+    let params = Vec.filled<ProcedureParam>(2100, .Input { name: "", value: .TinyInt(1) })
+    let request = measured_inputs(params)?
+    assert request.payload.len() == 28 + 2100 * 6
+    assert request.expected.count == 0 && request.expected.slots.cap() == 0
+    params[2099] = .Output { column: .{ name: "@x", sql_type: .Int, nullable: true }, initial: .Null(.Int) }
+    let mixed = encode_procedure("p", params, 0)?
+    assert mixed.expected.count == 1 && mixed.expected.slots.len() == 2100
+    for i in 0..2099 { assert mixed.expected.slots[i].is_none() }
+    assert mixed.expected.slots[2099] is .Some(column) && column.name == "@x"
+    params.push(.Input { name: "", value: .TinyInt(2) })
+    assert (try encode_procedure("p", params, 0)) is .Err(.Limit(_))
+}
+
+test "TVP requires a valid positional layout and refuses malformed data in a later row" {
+    let table = tiny_table()
+    for bad in [
+        Vec.new<Value>(), [Value.TinyInt(2), .TinyInt(3)], [Value.Null(.TinyInt)], [Value.SmallInt(2)],
+    ] {
+        let trial = table.clone()
+        trial.rows.push(bad.clone())
+        assert (try encode_procedure("p", [.Table { name: "", table: move trial }], 0)) is .Err(.Value(_))
+    }
+    for flags in [1u16, 0x0200, 0x0800, 0xffff] {
+        let trial = table.clone()
+        trial.columns[0].descriptor = .{ flags, tag: 0x26, max_bytes: 1 }
+        assert (try encode_procedure("p", [.Table { name: "", table: move trial }], 0)) is .Err(.Value(_))
+    }
+    let fixed = table.clone()
+    fixed.columns[0].descriptor = .{ tag: 0x30, max_bytes: 1 }
+    assert (try encode_procedure("p", [.Table { name: "", table: move fixed }], 0)) is .Err(.Value(_))
+    table.rows.clear()
+    let empty = encode_procedure("p", [.Table { name: "", table: table.clone() }], 0)?
+    let payload = empty.payload.view_of()
+    assert std.bytes.eq(payload[payload.len()-3..], [0, 0, 0])
+    table.type_name = ""
+    assert (try encode_procedure("p", [.Table { name: "", table: table.clone() }], 0)) is .Err(.Value(_))
+    table.schema = ""
+    table.columns.clear()
+    assert (try encode_procedure("p", [.Table { name: "", table: move table }], 0)) is .Err(.Value(_))
+}
+
+priv fn binary_table_arg(size: u64) -> ProcedureParam {
+    let column = Column {
+        name: "v", sql_type: .Binary, nullable: false, descriptor: .{ tag: 0xa5, max_bytes: 65535 },
+    }
+    let table = TableParameter { columns: [move column], rows: [[.Binary(Vec.filled<u8>(size, 0xee))]] }
+    .Table { name: "", table }
+}
+
+@tag("large")
+@timeout(ms: 20000)
+test "a maximum TVP allocates one payload and the first excess byte fails before allocation" {
+    // Headers 22, procedure 6, argument 2, TVP 8, column 10, row 1, PLP 16.
+    let within = binary_table_arg(16_777_216 - 65)
+    let before = std.perf.heap_bytes()
+    let request = encode_procedure("p", [move within], 0)?
+    let used = std.perf.heap_bytes() - before
+    assert used <= 16_777_216 + REQUEST_METADATA_ALLOWANCE
+    assert request.payload.len() == 16_777_216 && request.payload.cap() == request.payload.len()
+    request.payload.zeroize()
+    let above = binary_table_arg(16_777_216 - 64)
+    let rejected = std.perf.heap_bytes()
+    assert (try encode_procedure("p", [move above], 0)) is .Err(.Limit(_))
+    assert std.perf.heap_bytes() - rejected <= REQUEST_METADATA_ALLOWANCE
+}

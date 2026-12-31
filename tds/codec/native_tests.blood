@@ -1,0 +1,159 @@
+namespace tds
+
+test "JSON parameters and results use a bare tag and strict UTF-8 across every PLP cut" {
+    let source = "{\"s\":\"Ł 🦁\"}"
+    check_parameter(.Json(source.clone()), "json", "f40f000000000000000f0000007b2273223a22c58120f09fa681227d00000000")?
+    check_parameter(.Null(.Json), "json", "f4ffffffffffffffff")?
+    let bytes: [u8] = source
+    for total in [bytes.len(), std.u64.MAX - 1] {
+        for cut in 1u64..bytes.len() {
+            let frame = std.bytes.Bytes.new()
+            frame.push_byte(0xf4)
+            frame.push_u64_le(total)
+            frame.push_u32_le(cut.to_u32())
+            frame.push_bytes(bytes[..cut])
+            frame.push_u32_le((bytes.len() - cut).to_u32())
+            frame.push_bytes(bytes[cut..])
+            frame.push_u32_le(0)
+            check_wire_value(std.enc.hex_str(frame.view_of()), .Json(source.clone()))?
+        }
+    }
+}
+
+test "neither text replacement policy repairs malformed JSON" {
+    for hex in [
+        "f4feffffffffffffff01000000f0030000009f418000000000",
+        "f4020000000000000002000000c08000000000",
+        "f4020000000000000001000000ff00000000",
+    ] {
+        let bytes = std.enc.hex_decode_vec(hex)?
+        for utf16 in [InvalidText.Reject, .Replace] {
+            for code_page in [InvalidText.Reject, .Replace] {
+                let r = std.bytes.Reader.new(bytes)
+                let wire = read_type(mut r)?
+                assert (try read_value(mut r, wire, .{ utf16, code_page })) is .Err(.Protocol(_))
+            }
+        }
+    }
+}
+
+test "every VECTOR width and every dimension-type byte have an independent metadata decision" {
+    let admitted = 0u64
+    for width in 0u64..65536 {
+        let bytes = [0xf5u8, (width & 255).to_u8(), (width >> 8).to_u8(), 0]
+        let r = std.bytes.Reader.new(bytes)
+        let result = try read_type(mut r)
+        assert r.is_empty()
+        if width >= 12 && width <= 8000 && width % 4 == 0 {
+            let assert .Ok(wire) = result
+            let assert .Vector(dimensions) = wire.sql_type
+            assert dimensions.get().to_u64() == width / 4 - 2
+            assert wire.tag == 0xf5 && wire.width == width && wire.format == .Data(.Binary)
+            assert wire.collation.is_none() && !uses_plp(wire)
+            admitted += 1
+        } else {
+            assert result is .Err(.Protocol(_))
+        }
+    }
+    assert admitted == 1998
+    for code in 1u64..256 {
+        let bytes = [0xf5u8, 12, 0, code.to_u8()]
+        let r = std.bytes.Reader.new(bytes)
+        assert (try read_type(mut r)) is .Err(.Protocol(_)) && r.is_empty()
+    }
+}
+
+test "VECTOR uses the lowest dense layout and preserves exact float32 bits including negative zero" {
+    let vector = SqlType.vector(3)?
+    check_parameter(.Null(vector), "vector(3)", "f5140000ffff")?
+    check_parameter(.Vector([1.5, -2.0, 0.0]), "vector(3)", "f51400001400a9010300000000000000c03f000000c000000000")?
+    // Reserved header bytes are ignored, including when all bits are set.
+    check_wire_value("f50c00000c00a901010000ffffff0000803f", .Vector([1.0]))?
+    let words = [
+        0u32, 0x80000000, 1, 0x80000001, 0x007fffff, 0x00800000, 0x3f800001,
+        0xbf800001, 0x7f7fffff, 0xff7fffff,
+    ]
+    for count in [1u64, 2, 3, 9, 10, 99, 100, 255, 256, 257, 999, 1000, 1997, 1998] {
+        let values = Vec.with_capacity<f32>(count)
+        for i in 0..count { values.push(std.f32.from_bits(words[i % words.len()])) }
+        let value = Value.Vector(move values)
+        assert declaration(value)? == "vector($count)"
+        let output = std.bytes.Bytes.new()
+        write_parameter(mut output, value)?
+        let field = output.view_of()
+        assert field.len() == 14 + 4 * count
+        assert field[0] == 0xf5 && field[3] == 0
+        assert std.bytes.load_u16_le(field, 1) == 8 + 4 * count
+        assert std.bytes.load_u16_le(field, 4) == 8 + 4 * count
+        assert field[6] == 0xa9 && field[7] == 1 && std.bytes.load_u16_le(field, 8) == count
+        assert std.bytes.load_u32_le(field, 10) == 0
+        let r = std.bytes.Reader.new(field)
+        let assert .Vector(decoded) = fixture_value(mut r)?
+        assert r.is_empty() && decoded.len() == count
+        for i in 0..count {
+            let expected = words[i % words.len()]
+            assert std.bytes.load_u32_le(field, 14 + 4 * i) == expected
+            assert decoded[i].to_bits() == expected
+        }
+    }
+}
+
+test "VECTOR refuses unrepresentable counts and non-finite elements before writing" {
+    for count in [0u16, 1999, 65535] { assert (try SqlType.vector(count)) is .Err(.Value(_)) }
+    reject_parameter(.Vector([]))
+    reject_parameter(.Vector(Vec.filled<f32>(1999, 0.0)))
+    let target = rpc_type(SqlType.vector(3)?, 0)?
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x55)
+    for bits in [0x7f800000u32, 0xff800000, 0x7fc00000, 0xff800001] {
+        for at in 0u64..3 {
+            let elements = Vec.filled<f32>(3, 1.0)
+            elements[at] = std.f32.from_bits(bits)
+            let value = Value.Vector(move elements)
+            reject_parameter(value)
+            assert (try push_column_value(mut out, target, value)) is .Err(.Value(_))
+            let bytes = std.enc.hex_decode_vec("f51400001400a9010300000000000000803f0000803f0000803f")?
+            std.bytes.store_u32_le_slice(mut bytes, 14 + 4 * at, bits)
+            let r = std.bytes.Reader.new(bytes)
+            assert (try fixture_value(mut r)) is .Err(.Protocol(_))
+        }
+    }
+    assert (try push_column_value(mut out, target, .Null(SqlType.vector(2)?))) is .Err(.Value(_))
+    assert (try push_column_value(mut out, target, .Vector([1.0, 2.0]))) is .Err(.Value(_))
+    let nonfinite = Value.Vector([std.f32.from_bits(0x7f800000)])
+    assert (try push_column_value(mut out, target, nonfinite)) == .Err(.Value("vector dimensions disagree with column"))
+    let binary = rpc_type(.Binary, 0)?
+    assert (try push_column_value(mut out, binary, nonfinite)) == .Err(.Value("data type disagrees with column"))
+    assert out.view_of() == [0x55u8]
+}
+
+test "VECTOR checks the field length and every header component against metadata" {
+    for index in [4u64, 5, 6, 7, 8, 9, 10] {
+        let bytes = std.enc.hex_decode_vec("f50c00000c00a9010100000000000000803f")?
+        let expected = bytes[index]
+        for octet in 0u64..256 {
+            if octet == expected { continue }
+            bytes[index] = octet.to_u8()
+            let r = std.bytes.Reader.new(bytes)
+            assert (try fixture_value(mut r)) is .Err(.Protocol(_))
+            assert r.pos() <= bytes.len()
+        }
+    }
+}
+
+test "native payloads cannot masquerade as sql_variant base values" {
+    for target in [Value.Json("{}"), .Vector([0.0])] {
+        let tag = if target is .Json(_) { 0xf4u8 } else { 0xf5u8 }
+        reject_parameter(.Variant { base: std.Box.new(target.clone()), tag, max_bytes: 0, collation: .None })
+        let bytes = [0x62u8, 0x49, 0x1f, 0, 0, 2, 0, 0, 0, tag, 0]
+        let r = std.bytes.Reader.new(bytes)
+        assert (try fixture_value(mut r)).is_err()
+    }
+}
+
+test "vector dimensions display a decimal count independent of their compact storage" {
+    for count in 1u64..=1998 {
+        let dimensions = VectorDimensions.new(count.to_u16())?
+        assert std.text.show(dimensions) == "$count"
+    }
+}

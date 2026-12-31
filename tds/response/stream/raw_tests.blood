@@ -1,0 +1,87 @@
+/// Read the same logical document with a surrogate pair across two ROW
+/// tokens. The test owns the payloads and cuts independently of the parser.
+namespace tds
+
+priv fn raw_document(info: str, high: str, low: str) -> Vec<u8> from {} fails { std.Malformed } {
+    reply_bytes([
+        "810100000000000100", info.clone(), "017600d1", high.clone(), "d200", low.clone(), FIXTURE_FINAL,
+    ])?
+}
+
+priv fn check_raw_document(body: [u8], original: SqlType, legacy: bool)
+    needs { std.test.Asserts } fails { ReplyFailure }
+{
+    assert (try decode_reply(body, .Query)) is .Err(.Protocol(_))
+    for lossy in [InvalidText.Reject, .Replace] {
+        let options = TextDecoding { utf16: lossy, code_page: lossy }
+        for cut in 0..=body.len() {
+            let stream = ReplyStream.raw(.Query, options)?
+            let events = Vec.new<ReplyEvent>()
+            collect_events(mut stream, mut events, body[..cut])?
+            collect_events(mut stream, mut events, body[cut..])?
+            let final = stream.finish()?
+            assert !final.failed && !final.attention_ack && final.result.sets.is_empty()
+            assert events.len() == 4 && events[3] == .EndSet(.None)
+            let assert .Metadata(columns) = events[0]
+            assert columns.len() == 1 && columns[0].name == "v" && columns[0].sql_type == original
+            if legacy {
+                assert events[1] == .Row([.Image([0x3d,0xd8])]) && events[2] == .Row([.Image([0,0xde])])
+            } else {
+                assert events[1] == .Row([.Binary([0x3d,0xd8])]) && events[2] == .Row([.Binary([0,0xde])])
+            }
+        }
+    }
+}
+
+test "raw document fragments retain both surrogate halves across short PLP and legacy packet boundaries" {
+    let high = "02003dd8"
+    let low = "020000de"
+    for info in ["e710000904d00034", "ef02000904d00034"] {
+        let short = raw_document(info, high, low)?
+        check_raw_document(short, .Text, false)?
+    }
+    let plp = raw_document(
+        "e7ffff0904d00034", "0200000000000000010000003d01000000d800000000", "feffffffffffffff0200000000de00000000",
+    )?
+    check_raw_document(plp, .Text, false)?
+    let lob = raw_document(
+        "63100000000904d0003400", "01aa0102030405060708020000003dd8", "02aabb00112233445566770200000000de",
+    )?
+    check_raw_document(lob, .NText, true)?
+}
+
+test "raw values leave narrow bytes and binary payloads intact, including NULL and zero length" {
+    for info in ["a710000904d00400", "af10000904d00400", "a51000", "ad1000"] {
+        let data = reply_bytes([
+            "810100000000000100", info.clone(), "017600d1040061e28262d10000d1ffffd201", FIXTURE_FINAL,
+        ])?
+        let stream = ReplyStream.raw(.Query)?
+        let events: Vec<ReplyEvent> = []
+        for i in 0..data.len() { collect_events(mut stream, mut events, data[i..i+1])? }
+        let terminal = stream.finish()?
+        assert !terminal.failed && events.len() == 6
+        assert events[1] == .Row([.Binary([0x61,0xe2,0x82,0x62])]) && events[2] == .Row([.Binary([])])
+        assert events[3] == .Row([.Null(.Binary)]) && events[4] == events[3]
+    }
+}
+
+test "raw mode validates the original field envelope and never relaxes rowversion lengths" {
+    for kind in [ReplyKind.Login, .Cancel, .CancelRpc] { assert (try ReplyStream.raw(kind)).is_err() }
+    let malformed = [
+        reply_bytes(["810100000000000100e702000904d00034017600d104003dd800de", FIXTURE_FINAL])?,
+        reply_bytes(["810100500000000100ad0800017600d1010000", FIXTURE_FINAL])?,
+        reply_bytes(["810100000000000100e7ffff0904d00034017600d10300000000000000020000003dd800000000", FIXTURE_FINAL])?,
+        reply_bytes(["81010000000000010063020000000904d0003400017600d101aa010203040506070803000000123456", FIXTURE_FINAL])?,
+    ]
+    for bytes in malformed {
+        for stop in 0u64..3 {
+            let stream = ReplyStream.raw(.Query)?
+            stream.push(bytes)?
+            let .Some(.Metadata(_)) = stream.next()? else { assert false; return }
+            if stop == 1 { stream.discard_events() }
+            if stop == 2 { stream.interrupt()? }
+            assert (try stream.next()) is .Err(ReplyFailure { cause: .Protocol(_), .. })
+            assert (try stream.finish()).is_err()
+        }
+    }
+}

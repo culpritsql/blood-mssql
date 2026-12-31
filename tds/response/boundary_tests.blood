@@ -1,0 +1,159 @@
+namespace tds
+
+priv fn nullable_columns(width: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = [0x81]
+    bytes.push_u16_le(width.to_u16())
+    let column: [u8; 9] = [0, 0, 0, 0, 1, 0, 0x26, 4, 0]
+    for _ in 0..width { bytes.push_bytes(column) }
+    move bytes
+}
+
+// Build the bitmap by accumulating powers of two independently of the
+// decoder's indexing. Each non-null field carries its ordinal as a sentinel.
+priv fn matching_rows(nulls: [bool]) -> bool {
+    let body = nullable_columns(nulls.len())
+    let expected: Vec<Value> = []
+    let payload: Vec<u8> = []
+    let bitmap: Vec<u8> = []
+    let byte: u16 = 0
+    let weight: u16 = 1
+    body.push(0xd1)
+    for i in 0..nulls.len() {
+        if nulls[i] {
+            body.push(0)
+            byte += weight
+            expected.push(.Null(.Int))
+        } else {
+            body.push(4)
+            body.push_u32_le(i.to_u32())
+            payload.push(4)
+            payload.push_u32_le(i.to_u32())
+            expected.push(.Int(i.to_i32()))
+        }
+        weight *= 2
+        if weight == 256 {
+            bitmap.push(byte.to_u8())
+            byte = 0
+            weight = 1
+        }
+    }
+    if weight > 1 { bitmap.push(byte.to_u8()) }
+    body.push(0xd2)
+    body.push_bytes(bitmap)
+    body.push_bytes(payload)
+    if (try body.push_hex_decoded(FIXTURE_FINAL)).is_err() { return false }
+    let .Ok(reply) = try decode_reply(body, .Query) else { return false }
+    if reply.failed || reply.result.sets.len() != 1 { return false }
+    let set = reply.result.sets[0]
+    set.columns.len() == nulls.len() && set.rows.len() == 2 && set.rows[0] == expected && set.rows[1] == expected
+}
+
+test "NBCROW and ROW agree for every single null across byte boundaries" {
+    let widths: [u64; 7] = [1, 7, 8, 9, 15, 16, 17]
+    for width in widths {
+        assert matching_rows(Vec.filled<bool>(width, false))
+        assert matching_rows(Vec.filled<bool>(width, true))
+        for column in 0..width {
+            let nulls = Vec.filled<bool>(width, false)
+            nulls[column] = true
+            assert matching_rows(nulls)
+        }
+    }
+}
+
+@tag("seed")
+test "generated sparse and dense NBCROW preserve ordinal values" (seed: u64) {
+    verify.property(seed: seed, trials: 32) { mut tape =>
+        let width = tape.pick(96) + 1
+        let nulls: Vec<bool> = []
+        for _ in 0..width { nulls.push(tape.bool()) }
+        matching_rows(nulls)
+    }
+}
+
+@tag("seed")
+test "generated RPC sequences preserve full width count order and NOCOUNT" (seed: u64) {
+    verify.property(seed: seed, trials: 64) { mut tape =>
+        let body: Vec<u8> = []
+        let expected: Vec<u64> = []
+        let statements = tape.pick(32) + 1
+        for _ in 0..statements {
+            let count = if tape.bool() { tape.draw<u64>() } else { 0 }
+            let valid = tape.bool()
+            body.push(0xff)
+            body.push_u16_le(if valid { 17 } else { 1 })
+            body.push_u16_le(tape.draw<u16>())
+            body.push_u64_le(count)
+            if valid { expected.push(count) }
+        }
+        body.push(0x79)
+        body.push_u32_le(0xffffffff)
+        body.push(0xfe)
+        body.push_u16_le(16)
+        body.push_u16_le(0)
+        body.push_u64_le(tape.draw<u64>())
+        let .Ok(reply) = try decode_reply(body, .Query) else { return false }
+        !reply.failed && reply.result.counts == expected && reply.result.return_status == .Some(-1)
+    }
+}
+
+test "rowversion needs binary metadata and eight bytes for each present value" {
+    let header = "810100500000000000ad080000"
+    let reply = checked_reply([header.clone(), "d108000102030405060708", FIXTURE_FINAL], .Query)?
+    assert reply.result.sets[0].rows == [[Value.Binary([1, 2, 3, 4, 5, 6, 7, 8])]]
+    expect_protocol_error([header, "d1070001020304050607", FIXTURE_FINAL], .Query)?
+    expect_protocol_error(["810100500000000000ad070000", FIXTURE_FINAL], .Query)?
+    let nullable = checked_reply(["810100500000000100a5080000", "d1ffff", FIXTURE_FINAL], .Query)?
+    assert nullable.result.sets[0].rows == [[Value.Null(.Binary)]]
+}
+
+test "column cap applies before allocating result storage" {
+    let exact = nullable_columns(MAX_COLUMNS)
+    let _ = exact.push_hex_decoded(FIXTURE_FINAL)?
+    let reply = decode_reply(exact, .Query)?
+    assert reply.result.sets[0].columns.len() == MAX_COLUMNS
+    let wide: Vec<u8> = [0x81]
+    wide.push_u16_le((MAX_COLUMNS + 1).to_u16())
+    assert (try decode_reply(wide, .Query)) is .Err(.Limit(_))
+}
+
+// The VM cannot materialize the full 16 MiB response. Exercise this allocation
+// on the native runners while retaining all smaller boundary cases in the VM.
+@tag("large")
+test "message cap applies before parsing any tokens" {
+    let oversized = std.bytes.Bytes.zeroed(MAX_MESSAGE_BYTES + 1)
+    assert (try decode_reply(oversized, .Query)) is .Err(.Limit(_))
+}
+
+test "global row and cell counters refuse one more row before consuming its fields" {
+    for row_bound in [true, false] {
+        let decoder = ReplyDecoder {
+            kind: .Query,
+            rows: if row_bound { MAX_ROWS - 1 } else { 0 },
+            cells: if row_bound { 0 } else { MAX_CELLS - 1 },
+        }
+        let bytes = reply_bytes([FIXTURE_INT, "d101000000", "fd010000000000000000000000", FIXTURE_INT, "d1"])?
+        let r = std.bytes.Reader.new(bytes)
+        for _ in 0..4 { read_reply_token(mut decoder, mut r)? }
+        assert decoder.reply.result.sets.len() == 1
+        assert (try read_reply_token(mut decoder, mut r)) is .Err(.Limit(_))
+    }
+}
+
+priv fn check_repeated_token_limit(token: str, limit: u64) needs { std.test.Asserts } fails { Error, std.Malformed } {
+    let body: Vec<u8> = []
+    for _ in 0..limit { let _ = body.push_hex_decoded(token)? }
+    let exact = body.clone()
+    let _ = exact.push_hex_decoded(FIXTURE_FINAL)?
+    let _ = decode_reply(exact, .Query)?
+    let _ = body.push_hex_decoded(token)?
+    let _ = body.push_hex_decoded(FIXTURE_FINAL)?
+    assert (try decode_reply(body, .Query)) is .Err(.Limit(_))
+}
+
+test "diagnostics changes counts and even empty sets are bounded per reply" {
+    check_repeated_token_limit(FIXTURE_ERROR, MAX_DIAGNOSTICS)?
+    check_repeated_token_limit("e305000201650000", MAX_CHANGES)?
+    check_repeated_token_limit("fd110000000000000000000000", MAX_COUNTS)?
+    check_repeated_token_limit("8101000000000000003800fd010000000000000000000000", MAX_RESULT_SETS)?
+}

@@ -1,0 +1,46 @@
+/// The destination retains its application type. INSERT BULK and COLMETADATA
+/// use the same physical transfer type. Metadata names never enter the SQL.
+namespace tds
+
+priv fn legacy_storage(column: Column, expected: u8, storage: u8) -> WireType fails { Error } {
+    let d = column.descriptor
+    if d.tag != expected || d.max_bytes == 0 || d.max_bytes > 0x7fff_ffff {
+        fail .Value("invalid legacy bulk descriptor")
+    }
+    if column.extra is .Some(extra) && (extra.is_empty() || !(extra.view() is .Legacy { .. })) {
+        fail .Value("inconsistent legacy bulk metadata")
+    }
+    let kind = if storage == TYPE_VARBINARY { SqlType.Binary } else { SqlType.Text }
+    declared_data_type(kind, .{ tag: storage, max_bytes: MAX_DATA_MARKER.to_u32(), collation: d.collation })?
+}
+
+priv fn udt_storage(column: Column) -> WireType fails { Error } {
+    let d = column.descriptor
+    let fixed = (d.flags & COLUMN_CLR) != 0
+    if d.tag != TYPE_UDT || (fixed && d.max_bytes == MAX_DATA_MARKER) {
+        fail .Value("invalid CLR bulk descriptor")
+    }
+    if column.extra is .Some(extra) && (extra.is_empty() || !(extra.view() is .Udt { .. })) {
+        fail .Value("inconsistent CLR bulk metadata")
+    }
+    let wire = declared_data_type(.Binary, .{ tag: TYPE_VARBINARY, ..d })?
+    WireType { fixed_clr: fixed, ..wire }
+}
+
+priv fn ordinary_storage(column: Column) -> WireType fails { Error } {
+    let wire = explicit_wire(column.sql_type, column.descriptor)?
+    if wire.sql_type == .Xml {
+        if column.extra is .Some(extra) && (extra.is_empty() || !(extra.view() is .XmlSchema { .. })) {
+            fail .Value("inconsistent XML metadata")
+        }
+        // SQL Server admits XML through Unicode bulk storage.
+        return WireType { tag: TYPE_NVARCHAR, ..wire }
+    }
+    if column.extra.is_some() { fail .Unsupported("extended bulk column metadata") }
+    // SQL Server 2025 rejects the native UTF-8 JSON tag for BulkLoadBCP.
+    // The destination stays JSON. Only the transfer column is NVARCHAR(MAX).
+    if wire.sql_type == .Json {
+        return WireType { sql_type: .Text, tag: TYPE_NVARCHAR, format: .Data(.Utf16), ..wire }
+    }
+    wire
+}

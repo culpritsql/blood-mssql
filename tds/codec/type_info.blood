@@ -1,0 +1,195 @@
+/// MS-TDS 2.2.5.4 and 2.2.5.6. A descriptor belongs to one column or RPC parameter.
+namespace tds
+
+priv const MAX_DATA_MARKER: u16 = 0xffff
+
+@derive(Copy, Eq)
+priv enum DataEncoding {
+    Binary, RowVersion, Utf16, Windows1252, Utf8,
+    Windows1250, Windows1251, Windows1253, Windows1254, Windows1255, Windows1256,
+    Windows1257, Windows1258, Windows874, Oem437, Oem850,
+    Windows932, Windows936, Windows949, Windows950,
+}
+
+@derive(Copy, Eq)
+priv enum ValueFormat { Fixed, Nullable, Data(DataEncoding) }
+
+@derive(Copy, Eq)
+priv struct WireType {
+    priv sql_type: SqlType,
+    priv tag: u8,
+    priv width: u32,
+    priv format: ValueFormat = .Nullable,
+    priv collation: Option<[u8; 5]> = .None,
+    priv fixed_clr: bool = false,
+}
+
+priv fn column_descriptor(wire: WireType, user_type: u32, flags: u16) -> ColumnDescriptor {
+    .{ tag: wire.tag, max_bytes: wire.width, collation: wire.collation, user_type, flags }
+}
+
+/// MS-TDS 2.2.5.5.1.2. The timestamp user type narrows BINARY or VARBINARY
+/// to an opaque eight-byte sequence, even when the column admits NULL.
+priv fn rowversion_type(wire: WireType) -> WireType fails { Error } {
+    if wire.sql_type != .Binary || wire.width != 8 { fail .Protocol("invalid rowversion metadata") }
+    WireType { format: .Data(.RowVersion), ..wire }
+}
+
+priv fn read_type(mut r: std.bytes.Reader) -> WireType fails { Error } {
+    let tag = read_u8(mut r)?
+    match tag {
+        TYPE_GUID | TYPE_INTN | TYPE_BITN | TYPE_FLOATN | TYPE_MONEYN | TYPE_DATETIMEN =>
+            read_nullable_type(mut r, tag)?,
+        TYPE_DATE => .{ sql_type: .Date, tag, width: 3 },
+        TYPE_JSON => json_wire(),
+        TYPE_VECTOR => read_vector_type(mut r)?,
+        TYPE_TIME | TYPE_DATETIME2 | TYPE_DATETIMEOFFSET => read_scaled_type(mut r, tag)?,
+        TYPE_DECIMAL | TYPE_NUMERIC => read_decimal_type(mut r, tag)?,
+        TYPE_VARBINARY | TYPE_VARCHAR | TYPE_BINARY | TYPE_CHAR | TYPE_NVARCHAR | TYPE_NCHAR =>
+            read_data_type(mut r, tag)?,
+        _ => fixed_wire(tag)?,
+    }
+}
+
+priv fn fixed_type(sql_type: SqlType, tag: u8, width: u16) -> WireType {
+    .{ sql_type, tag, width: width.to_u32(), format: .Fixed }
+}
+
+priv fn fixed_wire(tag: u8) -> WireType fails { Error } {
+    match tag {
+        TYPE_TINYINT => fixed_type(.TinyInt, tag, 1),
+        TYPE_BIT => fixed_type(.Bit, tag, 1),
+        TYPE_SMALLINT => fixed_type(.SmallInt, tag, 2),
+        TYPE_INT => fixed_type(.Int, tag, 4),
+        TYPE_SMALLDATETIME => fixed_type(.SmallDateTime, tag, 4),
+        TYPE_REAL => fixed_type(.Real, tag, 4),
+        TYPE_MONEY => fixed_type(.Money, tag, 8),
+        TYPE_DATETIME => fixed_type(.DateTime, tag, 8),
+        TYPE_FLOAT => fixed_type(.Float, tag, 8),
+        TYPE_SMALLMONEY => fixed_type(.SmallMoney, tag, 4),
+        TYPE_BIGINT => fixed_type(.BigInt, tag, 8),
+        _ => fail .Unsupported("TDS value type"),
+    }
+}
+
+priv fn read_nullable_type(mut r: std.bytes.Reader, tag: u8) -> WireType fails { Error } {
+    let width = read_u8(mut r)?
+    let sql_type: SqlType = match (tag, width) {
+        (TYPE_GUID, 16) => .Guid,
+        (TYPE_INTN, 1) => .TinyInt,
+        (TYPE_INTN, 2) => .SmallInt,
+        (TYPE_INTN, 4) => .Int,
+        (TYPE_INTN, 8) => .BigInt,
+        (TYPE_BITN, 1) => .Bit,
+        (TYPE_FLOATN, 4) => .Real,
+        (TYPE_FLOATN, 8) => .Float,
+        (TYPE_MONEYN, 4) => .SmallMoney,
+        (TYPE_MONEYN, 8) => .Money,
+        (TYPE_DATETIMEN, 4) => .SmallDateTime,
+        (TYPE_DATETIMEN, 8) => .DateTime,
+        _ => fail .Protocol("invalid nullable type width"),
+    }
+    WireType { sql_type, tag, width: width.to_u32() }
+}
+
+priv fn read_data_type(mut r: std.bytes.Reader, tag: u8) -> WireType fails { Error } {
+    let width = read_u16(mut r)?.to_u32()
+    if width == MAX_DATA_MARKER {
+        if tag != TYPE_VARBINARY && tag != TYPE_VARCHAR && tag != TYPE_NVARCHAR {
+            fail .Protocol("MAX length on fixed character or binary column")
+        }
+    } else if width > SHORT_DATA_BYTES {
+        fail .Protocol("invalid character or binary type width")
+    }
+    if tag == TYPE_VARBINARY || tag == TYPE_BINARY {
+        return WireType { sql_type: .Binary, tag, width, format: .Data(.Binary) }
+    }
+    let collation = read_collation(mut r)?
+    let encoding = text_encoding(tag, collation)?
+    if encoding is .Utf16 && width != MAX_DATA_MARKER && width % 2 != 0 {
+        fail .Protocol("odd Unicode type width")
+    }
+    WireType { sql_type: .Text, tag, width, format: .Data(encoding), collation: .Some(collation) }
+}
+
+priv fn read_collation(mut r: std.bytes.Reader) -> [u8; 5] fails { Error } {
+    let bytes = read_span(mut r, 5)?
+    [bytes[0], bytes[1], bytes[2], bytes[3], bytes[4]]
+}
+
+priv fn text_encoding(tag: u8, collation: [u8; 5]) -> DataEncoding fails { Error } {
+    if tag is TYPE_NVARCHAR | TYPE_NCHAR | TYPE_NTEXT { return .Utf16 }
+    let c = Collation.from_bytes(collation)
+    varchar_encoding(c.info, c.sort_id)?
+}
+
+priv fn collation_locale(info: u32) -> u32 { info & 0x000f_ffff }
+
+/// MS-TDS 2.2.5.1.2. A nonzero SQL sort ID takes precedence over the locale.
+/// A sort ID and the UTF-8 flag cannot both designate an encoding.
+priv fn varchar_encoding(info: u32, sort_id: u8) -> DataEncoding fails { Error } {
+    if (info & COLLATION_UTF8) != 0 {
+        if sort_id != 0 { fail .Unsupported("UTF-8 flag on SQL collation") }
+        return .Utf8
+    }
+    if sort_id != 0 { return sort_encoding(sort_id)? }
+    // Alternate Windows sort IDs occupy the high four LCID bits. Admit
+    // only documented combinations, never an arbitrary masked alias.
+    match collation_locale(info) {
+        0x0405 | 0x040e | 0x0415 | 0x0418 | 0x041a | 0x041b | 0x041c | 0x0424 |
+        0x0442 | 0x081a | 0x101a | 0x141a | 0x181a | 0x1040e => .Windows1250,
+        0x0402 | 0x0419 | 0x0422 | 0x0423 | 0x0428 | 0x042f | 0x043f | 0x0440 |
+        0x0444 | 0x0450 | 0x046d | 0x0485 | 0x082c | 0x0843 | 0x0850 | 0x0c1a |
+        0x1c1a | 0x201a => .Windows1251,
+        0x0403 | 0x0406 | 0x0407 | 0x0409 | 0x040a | 0x040b | 0x040c | 0x040f |
+        0x0410 | 0x0413 | 0x0414 | 0x0416 | 0x0417 | 0x041d | 0x0421 | 0x042b |
+        0x042d | 0x042e | 0x0432 | 0x0434 | 0x0435 | 0x0436 | 0x0437 | 0x0438 |
+        0x043b | 0x043e | 0x0441 | 0x0452 | 0x0456 | 0x045d | 0x045e | 0x0462 |
+        0x0464 | 0x0468 | 0x046a | 0x046b | 0x046c | 0x046e | 0x046f | 0x0470 |
+        0x0478 | 0x047a | 0x047c | 0x047e | 0x0482 | 0x0483 | 0x0484 | 0x0486 |
+        0x0487 | 0x0488 | 0x0807 | 0x0809 | 0x080a | 0x080c | 0x0810 | 0x0813 |
+        0x0814 | 0x0816 | 0x081d | 0x082e | 0x083b | 0x083c | 0x083e | 0x085d |
+        0x085f | 0x086b | 0x0c07 | 0x0c09 | 0x0c0a | 0x0c0c | 0x0c3b | 0x0c6b |
+        0x1007 | 0x1009 | 0x100a | 0x100c | 0x103b | 0x1407 | 0x1409 | 0x140a |
+        0x140c | 0x143b | 0x1809 | 0x180a | 0x180c | 0x183b | 0x1c09 | 0x1c0a |
+        0x1c3b | 0x2009 | 0x200a | 0x203b | 0x2409 | 0x240a | 0x243b | 0x2809 |
+        0x280a | 0x2c09 | 0x2c0a | 0x3009 | 0x300a | 0x3409 | 0x340a | 0x380a |
+        0x3c0a | 0x4009 | 0x400a | 0x4409 | 0x440a | 0x4809 | 0x480a | 0x4c0a |
+        0x500a | 0x540a | 0x10407 | 0x10437 => .Windows1252,
+        0x0408 => .Windows1253,
+        0x041f | 0x042c | 0x0443 => .Windows1254,
+        0x040d => .Windows1255,
+        0x0401 | 0x0420 | 0x0429 | 0x0480 | 0x048c | 0x0801 | 0x0c01 | 0x1001 |
+        0x1401 | 0x1801 | 0x1c01 | 0x2001 | 0x2401 | 0x2801 | 0x2c01 | 0x3001 |
+        0x3401 | 0x3801 | 0x3c01 | 0x4001 => .Windows1256,
+        0x0425 | 0x0426 | 0x0427 | 0x0827 => .Windows1257,
+        0x042a => .Windows1258,
+        0x041e => .Windows874,
+        // Japanese_Unicode collations still advertise 0x10411 on SQL Server.
+        0x0411 | 0x10411 | 0x40411 => .Windows932,
+        0x0804 | 0x1004 | 0x20804 | 0x21004 | 0x50804 | 0x51004 => .Windows936,
+        0x0412 => .Windows949,
+        0x0404 | 0x0c04 | 0x1404 | 0x21404 | 0x30404 | 0x40404 | 0x40c04 | 0x41404 => .Windows950,
+        _ => fail .Unsupported("VARCHAR locale"),
+    }
+}
+
+priv fn sort_encoding(id: u8) -> DataEncoding fails { Error } {
+    if id >= 30 && id <= 35 { return .Oem437 }
+    if (id >= 40 && id <= 45) || id == 49 || (id >= 55 && id <= 61) { return .Oem850 }
+    if (id >= 50 && id <= 54) || (id >= 71 && id <= 75) ||
+        (id >= 183 && id <= 186) || (id >= 210 && id <= 217) { return .Windows1252 }
+    if id >= 80 && id <= 98 { return .Windows1250 }
+    if id >= 104 && id <= 108 { return .Windows1251 }
+    if (id >= 112 && id <= 114) || id is 120 | 121 | 122 | 124 { return .Windows1253 }
+    if id >= 128 && id <= 130 { return .Windows1254 }
+    if id >= 136 && id <= 138 { return .Windows1255 }
+    if id >= 144 && id <= 146 { return .Windows1256 }
+    if id >= 152 && id <= 160 { return .Windows1257 }
+    if id is 192 | 193 | 200 { return .Windows932 }
+    if id is 194 | 195 | 201 { return .Windows949 }
+    if id is 196 | 197 | 202 { return .Windows950 }
+    if id is 198 | 199 | 203 { return .Windows936 }
+    if id >= 204 && id <= 206 { return .Windows874 }
+    fail .Unsupported("VARCHAR sort order")
+}

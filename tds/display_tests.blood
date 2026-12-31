@@ -1,0 +1,135 @@
+namespace tds
+
+// Appending the role and label to a reserved buffer needs no temporary
+// strings or copies of a table, column or nested value.
+@budget(max_heap_allocs: 0, runtime: true)
+priv fn append_parameter_display(param: ProcedureParam, mut out: str) {
+    std.Show.show(param, mut out)
+}
+
+// Check the public formatter through values and both scalar RPC roles. Even a
+// mismatched output declaration must not force inspection of an initial value.
+priv fn require_value_display(label: str, move argument: Value) needs { std.test.Asserts } {
+    assert std.text.show(argument) == label
+    assert value_label(argument) == label
+    let input = ProcedureParam.Input { name: "@private", value: argument.clone() }
+    let shown = std.text.with_capacity(64)
+    append_parameter_display(input, mut shown)
+    assert shown == "Input($label)"
+    let output = ProcedureParam.Output {
+        column: .{ name: "@private", sql_type: .Int, nullable: false }, initial: move argument,
+    }
+    append_parameter_display(output, mut shown)
+    assert shown == "Input($label)Output($label)"
+}
+
+priv fn require_same_label(label: str, move first: Value, move second: Value) needs { std.test.Asserts } {
+    require_value_display(label, move first)
+    require_value_display(label, move second)
+}
+
+test "all value tags display independently of scalar data and invalid encodings" {
+    require_same_label("Bit", .Bit(false), .Bit(true))
+    require_same_label("TinyInt", .TinyInt(0), .TinyInt(255))
+    require_same_label("SmallInt", .SmallInt(-321), .SmallInt(200))
+    require_same_label("Int", .Int(0), .Int(-451))
+    require_same_label("BigInt", .BigInt(-1), .BigInt(std.i64.MAX))
+    require_same_label("Real", .Real(1.0), .Real(std.f32.from_bits(0x7fc00000)))
+    require_same_label("Float", .Float(-4.75), .Float(std.f64.from_bits(0xfff0000000000000)))
+    require_same_label("Text", .Text(""), .Text("private\nvalue\0🦊"))
+    require_same_label("Binary", .Binary([]), .Binary([0xff, 0x7f]))
+    require_same_label("Guid", .Guid(std.Uuid.nil()), .Guid(.{ hi: 1, lo: 2 }))
+    require_same_label("Decimal", .Decimal(.{ lo: 1, precision: 9, scale: 2 }),
+        .Decimal(.{ negative: true, hi: 1, lo: 0, precision: 0, scale: 255 }))
+    require_same_label("Date", .Date(1), .Date(std.u32.MAX))
+    require_same_label("Time", .Time { ticks: 0, scale: 0 }, .Time { ticks: std.u64.MAX, scale: 255 })
+    require_same_label("DateTime2", .DateTime2 { days: 1, ticks: 2, scale: 7 },
+        .DateTime2 { days: std.u32.MAX, ticks: 0, scale: 8 })
+    require_same_label("DateTimeOffset", .DateTimeOffset { days: 2, ticks: 0, scale: 7, offset_minutes: 0 },
+        .DateTimeOffset { days: 0, ticks: 1, scale: 0, offset_minutes: -841 })
+    require_same_label("SmallMoney", .SmallMoney(99), .SmallMoney(-99))
+    require_same_label("Money", .Money(-17), .Money(9))
+    require_same_label("SmallDateTime", .SmallDateTime { days: 0, minutes: 0 },
+        .SmallDateTime { days: 1, minutes: 1440 })
+    require_same_label("DateTime", .DateTime { days: 0, ticks: 0 }, .DateTime { days: -2, ticks: std.u32.MAX })
+    require_same_label("Xml", .Xml("<x/>"), .Xml("<private"))
+    require_same_label("LegacyText", .LegacyText(""), .LegacyText("private"))
+    require_same_label("NText", .NText(""), .NText("private"))
+    require_same_label("Image", .Image([]), .Image([0xfe, 0xff]))
+    require_same_label("Udt", .Udt([]), .Udt([0x41]))
+    let variant = Value.Variant { base: std.Box.new(Value.Int(-42)), tag: 0x38, max_bytes: 0, collation: .None }
+    require_same_label("Variant", variant.clone(), .Variant {
+        base: std.Box.new(move variant), tag: 0xff, max_bytes: 65535, collation: .Some([1, 2, 3, 4, 5]),
+    })
+    require_same_label("Json", .Json("{}"), .Json("private"))
+    require_same_label("Vector", .Vector([1.0, -3.0]), .Vector([]))
+}
+
+test "NULL display hides all logical types and malformed declarations" {
+    let kinds: [SqlType; 27] = [
+        .Bit, .TinyInt, .SmallInt, .Int, .BigInt, .Real, .Float, .Text, .Binary, .Guid,
+        .Decimal { precision: 38, scale: 38 }, .Date, .Time(0), .DateTime2(1), .DateTimeOffset(7),
+        .SmallMoney, .Money, .SmallDateTime, .DateTime, .Xml, .LegacyText, .NText, .Image,
+        .Udt, .Variant, .Json, SqlType.vector(MAX_VECTOR_DIMENSIONS)?,
+    ]
+    for kind in kinds { require_value_display("Null", .Null(kind)) }
+    require_same_label("Null", .Null(.Decimal { precision: 0, scale: 255 }), .Null(.Time(8)))
+}
+
+@derive(Show)
+priv struct ParameterBundle {
+    priv bindings: Vec<Value>,
+    priv params: Vec<ProcedureParam>,
+}
+
+test "a derived display cannot traverse table rows declarations or parameter names" {
+    let column = Column {
+        name: "@private", sql_type: .Xml, nullable: true,
+        extra: .Some(std.Box.new(ColumnMetadata.XmlSchema {
+            database: "private-db", schema: "private-schema", collection: "private-collection",
+        })),
+    }
+    let params = ParameterBundle {
+        bindings: [.Text("private"), .Null(.Json), .Binary([0xff])],
+        params: [
+            .Input { name: "@private", value: .Real(1.25) },
+            .Output { column: column.clone(), initial: .Xml("<private/>") },
+            .Table { name: "@private", table: .{
+                schema: "private-name", type_name: "private-type", columns: [move column],
+                rows: [[.Xml("<private/>")]],
+            } },
+        ],
+    }
+    let single = std.text.with_capacity(32)
+    append_parameter_display(params.params[2], mut single)
+    assert single == "Table"
+    let shown = "pre "
+    std.Show.show(params, mut shown)
+    let wanted = "pre ParameterBundle { bindings: [Text, Null, Binary], params: [Input(Real), Output(Xml), Table] }"
+    assert shown == wanted
+}
+
+// A type-only display must never hide a regression in the diagnostic
+// detail available to callers pattern-matching the original error.
+priv fn wire_error_omits(error: Error, markers: [str]) -> bool {
+    let detail = match error {
+        .Value(text) => text,
+        .Limit(text) => text,
+        .Unsupported(text) => text,
+        .Protocol(text) => text,
+    }
+    let display = std.text.show(error)
+    for marker in markers {
+        if detail.contains(marker) || display.contains(marker) { return false }
+    }
+    true
+}
+
+test "wire diagnostics check the actual cause as well as its redacted display" {
+    for unsafe_detail in [Error.Value("before hidden"), .Limit("hidden"), .Unsupported("hidden tag"), .Protocol("x\0hidden")] {
+        assert !std.text.show(unsafe_detail).contains("hidden")
+        assert !wire_error_omits(unsafe_detail, ["unrelated", "hidden"])
+    }
+    assert wire_error_omits(.Limit("argument count"), ["private"])
+    assert !wire_error_omits(.Limit("argument count"), ["Limit"])
+}

@@ -1,0 +1,169 @@
+namespace tds
+
+@derive(Copy, Eq)
+priv enum RowPhase { Empty, Metadata, Ordered, Rows }
+
+priv struct PendingRows {
+    priv phase: RowPhase = .Empty,
+    priv wire: Vec<WireType> = [],
+    priv set: RowSet = .{ columns: [] },
+}
+
+priv const MIN_COLUMN_BYTES: u64 = 8
+priv const USER_TYPE_ROWVERSION: u32 = 0x50
+priv const MAX_RESERVED_USER_TYPE: u32 = 0xFF
+// Bit 9 is FRESERVEDBIT padding. MS-TDS 2.2.5.1 requires readers to ignore it.
+priv const COLUMN_RESERVED: u16 = 0x10C0
+priv const COLUMN_SPARSE: u16 = 0x0400
+priv const COLUMN_ENCRYPTED: u16 = 0x0800
+priv const COLUMN_NULLABILITY_UNKNOWN: u16 = 0x8000
+
+priv fn require_metadata(decoder: ReplyDecoder, sets: u64) fails { Error } {
+    if decoder.kind == .Login || decoder.phase == .Returned || decoder.pending.phase != .Empty {
+        fail .Protocol("misplaced COLMETADATA")
+    }
+    if sets >= MAX_RESULT_SETS { fail .Limit("result sets") }
+}
+
+priv fn check_column_count(width: u64) fails { Error } {
+    if width == 0 || width == 0xFFFF { fail .Protocol("missing column definitions") }
+    if width > MAX_COLUMNS { fail .Limit("result columns") }
+}
+
+priv fn begin_rows(mut decoder: ReplyDecoder, mut r: std.bytes.Reader) fails { Error } {
+    require_metadata(decoder, decoder.reply.result.sets.len())?
+    let width = read_u16(mut r)?.to_u64()
+    check_column_count(width)?
+    if width > r.remaining() / MIN_COLUMN_BYTES { fail .Protocol("truncated column definitions") }
+    decoder.pending.phase = .Metadata
+    decoder.pending.wire.reserve(width)
+    decoder.pending.set.columns.reserve(width)
+    for _ in 0..width { read_column(mut decoder.pending, mut r, decoder.native)? }
+}
+
+priv fn check_column_flags(flags: u16) fails { Error } {
+    if (flags & COLUMN_RESERVED) != 0 || (flags & COLUMN_UPDATEABILITY) == COLUMN_UPDATEABILITY {
+        fail .Protocol("invalid column flags")
+    }
+    if (flags & (COLUMN_SPARSE | COLUMN_ENCRYPTED)) != 0 {
+        fail .Unsupported("extended column metadata")
+    }
+}
+
+// Without VECTORSUPPORT, SQL Server 2025 retains VECTOR's UserType
+// on an ordinary Unicode MAX column. Keep its transmitted text type.
+priv fn vector_text_fallback(wire: WireType) -> bool {
+    if wire.sql_type != .Text || wire.width != MAX_DATA_MARKER { return false }
+    match wire.tag {
+        TYPE_NVARCHAR => wire.format is .Data(.Utf16),
+        TYPE_VARCHAR => wire.format is .Data(.Utf8),
+        _ => false,
+    }
+}
+
+priv fn resolve_user_type(wire: WireType, user_type: u32, vector_negotiated: bool) -> WireType fails { Error } {
+    if user_type == 0 { return wire }
+    if wire.sql_type is .Udt { fail .Protocol("nonzero UDT user type") }
+    // Ordinary alias IDs above 255 carry their base TYPE_INFO directly.
+    if user_type > MAX_RESERVED_USER_TYPE { return wire }
+    if system_vector(wire.sql_type, user_type) { return wire }
+    if user_type == VECTOR_USER_TYPE && !vector_negotiated && vector_text_fallback(wire) { return wire }
+    if user_type == USER_TYPE_ROWVERSION { return rowversion_type(wire)? }
+    fail .Protocol("reserved column user type")
+}
+
+priv fn read_column(
+    mut pending: PendingRows, mut r: std.bytes.Reader, native: IncomingTypes = .{},
+) fails { Error } {
+    let user_type = read_u32(mut r)?
+    let flags = read_u16(mut r)?
+    check_column_flags(flags)?
+    let extra: Option<std.Box<ColumnMetadata>> = .None
+    let wire = read_column_type(mut r, mut extra, (flags & COLUMN_CLR) != 0)?
+    wire = resolve_incoming_type(wire, user_type, native)?
+    let name = read_short_text(mut r)?
+    let nullable = (flags & (COLUMN_NULLABLE | COLUMN_NULLABILITY_UNKNOWN)) != 0
+    let descriptor = column_descriptor(wire, user_type, flags)
+    pending.set.columns.push(Column { name, sql_type: wire.sql_type, nullable, descriptor, extra })
+    pending.wire.push(move wire)
+}
+
+priv fn accept_order(mut pending: PendingRows, mut r: std.bytes.Reader) fails { Error } {
+    if pending.phase != .Metadata { fail .Protocol("misplaced ORDER") }
+    let width = pending.wire.len()
+    // An ORDER BY expression need not appear in the projection. SQL Server
+    // sends zero for such a key, so the list can be wider than the row.
+    if r.is_empty() || r.remaining() % 2 != 0 {
+        fail .Protocol("invalid ORDER length")
+    }
+    while !r.is_empty() {
+        let ordinal = read_u16(mut r)?.to_u64()
+        if ordinal > width { fail .Protocol("invalid ORDER ordinal") }
+    }
+    pending.phase = .Ordered
+}
+
+@derive(Copy)
+priv struct RowLimits {
+    priv rows: u64 = MAX_ROWS,
+    priv cells: u64 = MAX_CELLS,
+}
+
+priv fn check_row_budget(decoder: ReplyDecoder, limits: RowLimits) fails { Error } {
+    if decoder.pending.phase == .Empty { fail .Protocol("row without column definitions") }
+    if decoder.rows >= limits.rows { fail .Limit("result rows") }
+    if decoder.cells > limits.cells || decoder.pending.wire.len() > limits.cells - decoder.cells {
+        fail .Limit("result cells")
+    }
+}
+
+priv fn accept_row(
+    mut decoder: ReplyDecoder, mut r: std.bytes.Reader, compressed: bool, limits: RowLimits = .{},
+) fails { Error } {
+    check_row_budget(decoder, limits)?
+    let retain = publish_events(decoder)
+    let row = consume_row(mut decoder, mut r, compressed, retain)?
+    if retain { decoder.pending.set.rows.push(move row) }
+}
+
+// A batch visitor can take ownership of the row directly, even when an
+// earlier statement failed. Every consumer pays the same cumulative budget.
+priv fn consume_row(
+    mut decoder: ReplyDecoder, mut r: std.bytes.Reader, compressed: bool, retain: bool,
+) -> Vec<Value> from {} fails { Error } {
+    let row = read_row(decoder.pending, mut r, compressed, retain, decoder.decoding)?
+    decoder.rows += 1
+    decoder.cells += decoder.pending.wire.len()
+    decoder.pending.phase = .Rows
+    move row
+}
+
+priv fn omitted_column(data: [u8], bitmap: u64, i: u64) -> bool {
+    (data[bitmap + i / 8] & (1u8 << (i % 8).to_u8())) != 0
+}
+
+// MS-TDS 2.2.7.15. A set bit omits the entire field, including its length.
+// A bookmark keeps the bitmap available while the main cursor consumes values.
+priv fn read_row(
+    pending: PendingRows, mut r: std.bytes.Reader, compressed: bool, retain: bool, decoding: TextDecoding = .{},
+) -> Vec<Value> from {} fails { Error } {
+    let width = pending.wire.len()
+    let bitmap = r.pos()
+    if compressed {
+        let _ = read_span(mut r, (width + 7) / 8)?
+    }
+    let row = Vec.with_capacity<Value>(if retain { width } else { 0 })
+    for i in 0..width {
+        let omitted = compressed && omitted_column(r.view_of(), bitmap, i)
+        let value: Value = if omitted {
+            .Null(pending.wire[i].sql_type)
+        } else {
+            read_value(mut r, pending.wire[i], decoding)?
+        }
+        if value is .Null(_) && (!pending.set.columns[i].nullable || (compressed && !omitted)) {
+            fail .Protocol("unexpected SQL NULL")
+        }
+        if retain { row.push(move value) }
+    }
+    move row
+}

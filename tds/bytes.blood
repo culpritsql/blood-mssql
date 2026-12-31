@@ -1,0 +1,150 @@
+/// Checked reads within a complete TDS payload. Incomplete packet framing is handled separately.
+namespace tds
+
+priv fn read_u8(mut r: std.bytes.Reader) -> u8 fails { Error } {
+    let .Some(n) = r.u8() else { fail .Protocol("truncated byte") }
+    n
+}
+
+priv fn read_u16(mut r: std.bytes.Reader) -> u16 fails { Error } {
+    let .Some(n) = r.u16_le() else { fail .Protocol("truncated unsigned short") }
+    n
+}
+
+priv fn read_u32(mut r: std.bytes.Reader) -> u32 fails { Error } {
+    let .Some(n) = r.u32_le() else { fail .Protocol("truncated unsigned integer") }
+    n
+}
+
+priv fn read_u64(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    let .Some(n) = r.u64_le() else { fail .Protocol("truncated unsigned long") }
+    n
+}
+
+priv fn read_span(mut r: std.bytes.Reader, n: u64) -> [u8] from { r } fails { Error } {
+    let .Some(bytes) = r.take(n) else { fail .Protocol("truncated field") }
+    bytes
+}
+
+priv fn read_short_text(mut r: std.bytes.Reader) -> str from {} fails { Error } {
+    let units = read_u8(mut r)?
+    read_utf16(mut r, units.to_u64())?
+}
+
+priv fn read_utf16(mut r: std.bytes.Reader, units: u64) -> str from {} fails { Error } {
+    if units == 0 { return "" }
+    if units > r.remaining() / 2 { fail .Protocol("truncated UTF-16 field") }
+    let bytes = read_span(mut r, units * 2)?
+    decode_utf16(bytes)?
+}
+
+priv fn decode_utf16(bytes: [u8], invalid: InvalidText = .Reject) -> str from {} fails { Error } {
+    if bytes.len() % 2 != 0 { fail .Protocol("odd UTF-16 byte length") }
+    if bytes.len() > MAX_MESSAGE_BYTES { fail .Limit("UTF-16 field") }
+    let count = bytes.len() / 2
+    // A SQL Server identifier fits in 256 bytes of local storage.
+    let local = [0u16; 128]
+    if count <= local.len() {
+        return decode_utf16_units(bytes, mut local[..count], invalid)?
+    }
+    let units = Vec.filled<u16>(count, 0)
+    decode_utf16_units(bytes, mut units, invalid)?
+}
+
+priv fn decode_utf16_units(bytes: [u8], mut units: [u16], invalid: InvalidText) -> str from {} fails { Error } {
+    for i in 0..units.len() {
+        units[i] = std.bytes.load_u16_le(bytes, i * 2)
+    }
+    if invalid == .Replace { return std.utf16.utf16_to_utf8_lossy(units) }
+    try { std.utf16.utf16_to_utf8_strict(units)? } catch {
+        std.Malformed { .. } => fail Error.Protocol("unpaired UTF-16 surrogate")
+    }
+}
+
+// RFC 2781 section 2.1. Called only for a supplementary scalar.
+@inline(always)
+priv fn utf16_surrogates(scalar: u32) -> (u16, u16) {
+    let pair = scalar - 0x10000
+    (0xd800 | (pair >> 10).to_u16(), 0xdc00 | (pair & 0x3ff).to_u16())
+}
+
+priv const UTF16_LANES: u64 = 16
+priv const UTF8_PREFIX_MASK: u8 = 0xc0
+priv const UTF8_CONTINUATION: u8 = 0x80
+priv const UTF8_FOUR_BYTE: u8 = 0xf0
+
+@inline
+priv fn can_widen_utf16(text: str) -> bool {
+    text.len() >= UTF16_LANES && std.text.is_ascii(text)
+}
+
+// A partial final block overlaps the preceding one. Both writes use the
+// same source offset as the destination unit, so every repeated byte agrees.
+priv fn push_ascii_utf16(mut out: std.bytes.Bytes, text: [u8]) {
+    let start = out.len()
+    let end = start + text.len() * 2
+    out.resize(end, 0)
+    let bytes = out.slice_mut(start, end)
+    let last = text.len() - UTF16_LANES
+    for i in 0..((text.len() + UTF16_LANES - 1) / UTF16_LANES) {
+        let offset = i * UTF16_LANES
+        let pos = if offset < last { offset } else { last }
+        let lanes = std.simd.u8x16.load(text, pos)
+        std.simd.i16x16.store(std.simd.i16x16.widen_u8(lanes), mut bytes, pos * 2)
+    }
+}
+
+priv fn push_utf16(mut out: std.bytes.Bytes, text: str) {
+    if can_widen_utf16(text) {
+        push_ascii_utf16(mut out, text)
+        return
+    }
+    // RFC 2781 section 2.1. Emit into the destination, so a long request
+    // never needs a second buffer sized from the UTF-8 input.
+    for scalar in text.chars() {
+        if scalar <= 0xffff {
+            out.push_u16_le(scalar.to_u16())
+        } else {
+            let (high, low) = utf16_surrogates(scalar)
+            out.push_u16_le(high)
+            out.push_u16_le(low)
+        }
+    }
+}
+
+/// Number of 16-bit code units, including both halves of a supplementary scalar.
+priv fn utf16_units(text: str) -> u64 {
+    if can_widen_utf16(text) { return text.len() }
+    // Each UTF-8 lead contributes one unit, plus one for a four-byte
+    // scalar. Continuations contribute zero even across block boundaries.
+    let input: [u8] = text
+    let count = 0u64
+    let pos = 0u64
+    while pos < input.len() {
+        if input.len() - pos >= UTF16_LANES {
+            let bytes = std.simd.u8x16.load(input, pos)
+            let continuation = (bytes & std.simd.u8x16.splat(UTF8_PREFIX_MASK)) == std.simd.u8x16.splat(UTF8_CONTINUATION)
+            let leads = std.simd.u8x16.select(continuation, std.simd.u8x16.splat(0), std.simd.u8x16.splat(1))
+            let pairs = bytes >= std.simd.u8x16.splat(UTF8_FOUR_BYTE)
+            let units = std.simd.u8x16.select(pairs, std.simd.u8x16.splat(2), leads)
+            count += std.simd.u8x16.reduce_add(units).to_u64()
+            pos += UTF16_LANES
+        } else {
+            let b = input[pos]
+            count += if (b & UTF8_PREFIX_MASK) == UTF8_CONTINUATION { 0u64 } else if b >= UTF8_FOUR_BYTE { 2u64 } else { 1u64 }
+            pos += 1
+        }
+    }
+    count
+}
+
+// Each UTF-16 code unit accounts for at most three UTF-8 bytes.
+// Reject oversized inputs before scanning for zeroes or counting units.
+priv fn check_text_budget(text: str) fails { Error } {
+    if text.len() > (MAX_MESSAGE_BYTES / 2) * 3 { fail .Limit("text parameter") }
+}
+
+priv fn text_bytes(text: str) -> u64 fails { Error } {
+    check_text_budget(text)?
+    utf16_units(text) * 2
+}

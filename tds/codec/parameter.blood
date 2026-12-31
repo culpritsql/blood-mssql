@@ -1,0 +1,173 @@
+/// A single type choice drives both the SQL declaration and the RPC bytes.
+namespace tds
+
+// A plan stores the selected wire representation and the charged cell.
+// The caller owns the payload. Prefixes go directly into the final buffer.
+priv struct ParameterPlan {
+    priv wire: WireType,
+    priv cell: CellPlan,
+    priv size: u64,
+}
+
+priv fn parameter_layout(wire: WireType, cell: CellPlan) -> ParameterPlan {
+    .{ wire, cell, size: type_info_bytes(wire) + cell.size }
+}
+
+priv fn variable_parameter(kind: SqlType, length: u64) -> ParameterPlan fails { Error } {
+    let wire = rpc_type(kind, length)?
+    let size = length + data_framing(uses_plp(wire), length)
+    parameter_layout(wire, .{ payload: length, size })
+}
+
+priv fn plan_text_parameter(text: str) -> ParameterPlan from {} fails { Error } {
+    variable_parameter(.Text, text_bytes(text)?)?
+}
+
+priv fn plan_parameter(value: Value) -> ParameterPlan from {} fails { Error } {
+    match value {
+        .Null(kind) => {
+            let wire = rpc_type(kind, 0)?
+            return parameter_layout(wire, null_cell(wire)?)
+        },
+        .Text(text) => return plan_text_parameter(text)?,
+        .Binary(bytes) => return variable_parameter(.Binary, bytes.len())?,
+        .Xml(text) => return variable_parameter(.Xml, text_bytes(text)?)?,
+        .Json(text) => return variable_parameter(.Json, text.len())?,
+        .Vector(elements) => {
+            let count = vector_dimensions(elements)?
+            return variable_parameter(.Vector(count), vector_width(count).to_u64())?
+        },
+        .LegacyText(_) | .NText(_) | .Image(_) | .Udt(_) => fail .Unsupported("result-only parameter type"),
+        .Variant { base, tag, max_bytes, collation } =>
+            return plan_variant(base, tag, max_bytes, collation)?,
+        _ => {},
+    }
+    let wire = rpc_type(scalar_type(value)?, 0)?
+    parameter_layout(wire, scalar_cell(wire))
+}
+
+priv fn scalar_type(value: Value) -> SqlType fails { Error } {
+    if !valid_scalar(value) { fail .Value("invalid scalar parameter") }
+    match value {
+        .Bit(_) => .Bit,
+        .TinyInt(_) => .TinyInt,
+        .SmallInt(_) => .SmallInt,
+        .Int(_) => .Int,
+        .BigInt(_) => .BigInt,
+        .Real(_) => .Real,
+        .Float(_) => .Float,
+        .SmallMoney(_) => .SmallMoney,
+        .Money(_) => .Money,
+        .Guid(_) => .Guid,
+        .SmallDateTime { .. } => .SmallDateTime,
+        .DateTime { .. } => .DateTime,
+        .Date(_) => .Date,
+        .Time { scale, .. } => .Time(scale),
+        .DateTime2 { scale, .. } => .DateTime2(scale),
+        .DateTimeOffset { scale, .. } => .DateTimeOffset(scale),
+        .Decimal(d) => .Decimal { precision: d.precision, scale: d.scale },
+        _ => fail .Value("expected a non-NULL scalar"),
+    }
+}
+
+priv fn rpc_type(sql_type: SqlType, data_bytes: u64) -> WireType fails { Error } {
+    if data_bytes > MAX_MESSAGE_BYTES { fail .Limit("parameter length") }
+    let width = if data_bytes > SHORT_DATA_BYTES { MAX_DATA_MARKER.to_u32() } else { SHORT_DATA_BYTES.to_u32() }
+    match sql_type {
+        .Text => .{ sql_type, tag: TYPE_NVARCHAR, width, format: .Data(.Utf16) },
+        .Binary => .{ sql_type, tag: TYPE_VARBINARY, width, format: .Data(.Binary) },
+        .Xml => .{ sql_type, tag: TYPE_XML, width: MAX_DATA_MARKER.to_u32(), format: .Data(.Utf16) },
+        .Variant => .{ sql_type, tag: TYPE_VARIANT, width: MAX_VARIANT_BYTES },
+        .Json => json_wire(),
+        .Vector(dimensions) => vector_wire(dimensions),
+        .LegacyText | .NText | .Image | .Udt => fail .Unsupported("result-only parameter type"),
+        .Bit => .{ sql_type, tag: TYPE_BITN, width: 1 },
+        .TinyInt => .{ sql_type, tag: TYPE_INTN, width: 1 },
+        .SmallInt => .{ sql_type, tag: TYPE_INTN, width: 2 },
+        .Int => .{ sql_type, tag: TYPE_INTN, width: 4 },
+        .BigInt => .{ sql_type, tag: TYPE_INTN, width: 8 },
+        .Real => .{ sql_type, tag: TYPE_FLOATN, width: 4 },
+        .Float => .{ sql_type, tag: TYPE_FLOATN, width: 8 },
+        .SmallMoney => .{ sql_type, tag: TYPE_MONEYN, width: 4 },
+        .Money => .{ sql_type, tag: TYPE_MONEYN, width: 8 },
+        .Guid => .{ sql_type, tag: TYPE_GUID, width: 16 },
+        .SmallDateTime => .{ sql_type, tag: TYPE_DATETIMEN, width: 4 },
+        .DateTime => .{ sql_type, tag: TYPE_DATETIMEN, width: 8 },
+        .Date => .{ sql_type, tag: TYPE_DATE, width: 3 },
+        .Time(s) | .DateTime2(s) | .DateTimeOffset(s) if s > MAX_TIME_SCALE => fail .Value("invalid time scale"),
+        .Time(s) => scaled_type(TYPE_TIME, s)?,
+        .DateTime2(s) => scaled_type(TYPE_DATETIME2, s)?,
+        .DateTimeOffset(s) => scaled_type(TYPE_DATETIMEOFFSET, s)?,
+        .Decimal { precision, scale } => {
+            if !valid_precision(precision, scale) { fail .Value("invalid decimal precision or scale") }
+            .{ sql_type, tag: TYPE_DECIMAL, width: decimal_width(precision).to_u32() }
+        },
+    }
+}
+
+priv fn push_type_info(mut header: std.bytes.Bytes, wire: WireType) {
+    header.push_byte(wire.tag)
+    if wire.format is .Fixed { return }
+    match wire.sql_type {
+        .Xml if wire.tag == TYPE_XML => header.push_byte(0),
+        .Variant => header.push_u32_le(wire.width),
+        .Text | .Xml => {
+            header.push_u16_le(wire.width.to_u16())
+            if wire.collation is .Some(bytes) { header.push_bytes(bytes) }
+            else { header.push_bytes([0, 0, 0, 0, 0]) }
+        },
+        .Binary => header.push_u16_le(wire.width.to_u16()),
+        .Date | .Json => {},
+        .Vector(_) => {
+            header.push_u16_le(wire.width.to_u16())
+            header.push_byte(VECTOR_FLOAT32)
+        },
+        .Time(s) | .DateTime2(s) | .DateTimeOffset(s) => header.push_byte(s),
+        .Decimal { precision, scale } => {
+            header.push_byte(wire.width.to_u8())
+            header.push_byte(precision)
+            header.push_byte(scale)
+        },
+        _ => header.push_byte(wire.width.to_u8()),
+    }
+}
+
+@derive(Copy)
+priv enum PlpTotal { Known, Unknown }
+
+priv fn push_value_length(mut header: std.bytes.Bytes, wire: WireType, length: u64, is_null: bool,
+                          total: PlpTotal = .Known) {
+    if wire.format is .Fixed { return }
+    if uses_plp(wire) {
+        let hint = if total is .Unknown { PLP_UNKNOWN } else { length }
+        header.push_u64_le(if is_null { PLP_NULL } else { hint })
+        if length > 0 { header.push_u32_le(length.to_u32()) }
+    } else if wire.sql_type == .Variant {
+        header.push_u32_le(length.to_u32())
+    } else if wire.format is .Data(_) {
+        header.push_u16_le(if is_null { 0xffffu16 } else { length.to_u16() })
+    } else {
+        header.push_byte(length.to_u8())
+    }
+}
+
+priv fn parameter_end(start: u64, plan: ParameterPlan) -> u64 fails { Error } {
+    if plan.size > MAX_MESSAGE_BYTES || start > MAX_MESSAGE_BYTES - plan.size { fail .Limit("RPC length") }
+    start + plan.size
+}
+
+priv fn finish_value(mut out: std.bytes.Bytes, wire: WireType, is_null: bool) {
+    if !is_null && uses_plp(wire) { out.push_u32_le(0) }
+}
+
+priv fn write_planned_text(mut out: std.bytes.Bytes, plan: ParameterPlan, text: str) {
+    push_type_info(mut out, plan.wire)
+    push_value_length(mut out, plan.wire, plan.cell.payload, false)
+    push_utf16(mut out, text)
+    finish_value(mut out, plan.wire, false)
+}
+
+priv fn write_planned_parameter(mut out: std.bytes.Bytes, plan: ParameterPlan, value: Value) fails { Error } {
+    push_type_info(mut out, plan.wire)
+    push_cell(mut out, plan.wire, value, plan.cell)?
+}

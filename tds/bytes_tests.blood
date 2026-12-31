@@ -1,0 +1,107 @@
+namespace tds
+
+test "unaligned unsigned fields are little endian and leave the next byte untouched" {
+    let input: [u8; 16] = [
+        0xd1, 0x34, 0x12, 0xef, 0xcd, 0xab, 0x89,
+        0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x81, 0x42,
+    ]
+    let r = std.bytes.Reader.new(input)
+    assert read_u8(mut r)? == 0xd1
+    assert read_u16(mut r)? == 0x1234
+    assert read_u32(mut r)? == 0x89ab_cdef
+    assert read_u64(mut r)? == 0x8102_0304_0506_0708
+    assert read_span(mut r, 1)?[0] == 0x42
+    assert r.is_empty()
+    assert read_span(mut r, 0)?.len() == 0
+}
+
+test "all truncated integer widths and oversized spans fail without advancing" {
+    let input: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    for end in 1u64..=input.len() {
+        let r = std.bytes.Reader.new(input[0..end])
+        let _ = read_u8(mut r)?
+        if end == 1 {
+            assert (try { let _ = read_u8(mut r)?; false } catch { e => e is .Protocol(_) })
+        }
+        if end <= 2 {
+            assert (try { let _ = read_u16(mut r)?; false } catch { e => e is .Protocol(_) })
+        }
+        if end <= 4 {
+            assert (try { let _ = read_u32(mut r)?; false } catch { e => e is .Protocol(_) })
+        }
+        assert (try { let _ = read_u64(mut r)?; false } catch { e => e is .Protocol(_) })
+        assert (try { let _ = read_span(mut r, end)?; false } catch { e => e is .Protocol(_) })
+        assert (try { let _ = read_span(mut r, std.u64.MAX)?; false } catch { e => e is .Protocol(_) })
+        assert (try { let _ = read_utf16(mut r, std.u64.MAX)?; false } catch { e => e is .Protocol(_) })
+        assert r.pos() == 1
+    }
+}
+
+test "empty UTF-16 fields consume only their length prefix even at end of input" {
+    let input: [u8; 6] = [0xaa, 0, 1, 0x41, 0, 0]
+    let r = std.bytes.Reader.new(input)
+    assert read_u8(mut r)? == 0xaa
+    assert read_utf16(mut r, 0)? == ""
+    assert r.pos() == 1
+    assert read_short_text(mut r)? == ""
+    assert r.pos() == 2
+    assert read_short_text(mut r)? == "A"
+    assert read_short_text(mut r)? == ""
+    assert read_utf16(mut r, 0)? == ""
+    assert r.pos() == input.len()
+    assert (try { let _ = read_short_text(mut r)?; false } catch { e => e is .Protocol(_) })
+    assert r.pos() == input.len()
+}
+
+test "UTF-16LE counts code units and preserves zero and a supplementary character" {
+    let text = "A\0Ș😀"
+    let bytes: [u8; 10] = [65, 0, 0, 0, 0x18, 2, 0x3d, 0xd8, 0, 0xde]
+    let out = std.bytes.Bytes.new()
+    push_utf16(mut out, text)
+    assert utf16_units(text) == 5
+    assert out.view_of() == bytes[..]
+    let r = std.bytes.Reader.new(bytes)
+    assert read_utf16(mut r, 0)? == ""
+    assert read_utf16(mut r, 3)? == "A\0Ș"
+    assert read_utf16(mut r, 2)? == "😀"
+    assert r.is_empty()
+}
+
+test "UTF-16 rejects odd byte lengths and every malformed surrogate position" {
+    let invalid: Vec<Vec<u8>> = [
+        [0], [1, 2, 3], [0, 0xd8], [0xff, 0xdb], [0, 0xdc], [0xff, 0xdf],
+        [0, 0xd8, 0, 0xd8], [0, 0xdc, 0, 0xd8], [0, 0xd8, 65, 0], [65, 0, 0, 0xdc],
+    ]
+    for input in invalid {
+        assert (try { let _ = decode_utf16(input.view_of())?; false } catch { e => e is .Protocol(_) })
+    }
+}
+
+// The high byte alone identifies each UTF-16 surrogate class.
+priv fn well_paired(input: [u8]) -> bool {
+    if input.len() % 2 != 0 { return false }
+    let expect_low = false
+    for i in 0u64..(input.len() / 2) {
+        let high_byte = input[i * 2 + 1]
+        if expect_low != (high_byte >= 0xdc && high_byte <= 0xdf) { return false }
+        expect_low = high_byte >= 0xd8 && high_byte <= 0xdb
+    }
+    !expect_low
+}
+
+@tag("fuzz")
+test "arbitrary accepted UTF-16 decodes losslessly" (seed: u64, mut tape: std.Tape) {
+    let bytes: Vec<u8> = []
+    for _ in 0u64..tape.pick(129) { bytes.push(tape.pick(256).to_u8()) }
+    let decoded: Option<str> = try { .Some(decode_utf16(bytes.view_of())?) } catch {
+        Error.Protocol(_) => .None,
+        other => fail other,
+    }
+    assert (decoded is .Some(_)) == well_paired(bytes.view_of())
+    if decoded is .Some(text) {
+        let out = std.bytes.Bytes.new()
+        push_utf16(mut out, text)
+        assert utf16_units(text) == bytes.len() / 2
+        assert out.view_of() == bytes.view_of()
+    }
+}

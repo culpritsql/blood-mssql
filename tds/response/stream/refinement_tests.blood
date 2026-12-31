@@ -1,0 +1,178 @@
+namespace tds
+
+@derive(Copy, Eq)
+priv enum StreamMutation { None, EarlyRow, CancelledCount }
+
+priv struct EventProbe {
+    priv stream: Option<ReplyStream> = .None,
+    priv output: StreamOutput = .Quiet,
+    priv mutation: StreamMutation = .None,
+}
+
+priv fn observe_stream_read(mut stream: ReplyStream, mutation: StreamMutation) -> StreamOutput {
+    let .Ok(event) = try stream.next() else { return .Unexpected }
+    match event {
+        .None => if mutation is .EarlyRow && stream.received == 30 { .Row } else { .Waiting },
+        .Some(.Metadata(columns)) => {
+            if columns == [Column {
+                name: "", sql_type: .Binary, nullable: false, descriptor: .{ tag: 0xa5, max_bytes: 65535 },
+            }] { .Metadata } else { .Unexpected }
+        },
+        .Some(.Row(values)) => if values == [Value.Binary([0xfd])] { .Row } else { .Unexpected },
+        .Some(.EndSet(.Some(1))) => .EndSet,
+        _ => .Unexpected,
+    }
+}
+
+priv fn observe_stream_eom(move stream: ReplyStream, mutation: StreamMutation) -> StreamOutput {
+    match (try stream.finish()) {
+        .Err(failure) => {
+            if failure.server.is_none() && failure.cause is .Protocol(_) { .Rejected } else { .Unexpected }
+        },
+        .Ok(reply) => {
+            if same_terminal(reply, Reply {}) {
+                if mutation is .CancelledCount { .Completed } else { .Cancelled }
+            } else if same_terminal(reply, Reply { result: .{ counts: [1] } }) {
+                .Completed
+            } else {
+                .Unexpected
+            }
+        },
+    }
+}
+
+impl verify.Sut<EventCursor, StreamCall> for EventProbe {
+    fn reset(mut p: Self) {
+        p.stream = (try ReplyStream.new(.Query)).ok()
+        p.output = .Quiet
+    }
+
+    fn apply(mut p: Self, action: StreamCall) fails { verify.Refused } {
+        p.output = .Quiet
+        if action is .Rest {
+            if p.stream.is_none() { return }
+            fail verify.Refused {}
+        }
+        if action is .Feed(n) && p.stream is .Some(s) && (n == 0 || n > STREAM_TRACE.len() - s.received) {
+            fail verify.Refused {}
+        }
+        let .Some(stream) = p.stream.take() else { fail verify.Refused {} }
+        match action {
+            .Feed(n) => {
+                let from = stream.received
+                if (try stream.push(STREAM_TRACE[from..from+n])).is_err() { fail verify.Refused {} }
+            },
+            .Read => p.output = observe_stream_read(mut stream, p.mutation),
+            .Interrupt => if (try stream.interrupt()).is_err() { fail verify.Refused {} },
+            .Eom => {
+                p.output = observe_stream_eom(move stream, p.mutation)
+                return
+            },
+            .Rest => fail verify.Refused {},
+        }
+        p.stream = .Some(move stream)
+    }
+
+    fn observe(p: Self) -> EventCursor {
+        let .Some(stream) = p.stream else { return .{ closed: true } }
+        let unread = stream.queue.len() - stream.head
+        .{ fed: stream.received, consumed: stream.received - unread, interrupted: stream.decoder.kind is .Cancel }
+    }
+}
+
+// Every live edge checks the fixed query settings in event_output_matches.
+// Compare the changing state, including unread scanner targets and bytes
+// retained before compaction.
+priv struct EventSnapshot {
+    priv decoder: ReplyDecoder,
+    priv queue: std.bytes.Bytes,
+    priv head: u64,
+    priv received: u64,
+    priv sets: u64,
+    priv scan: TokenScan,
+    priv failure: Option<Error>,
+}
+
+impl std.Eq for EventSnapshot {
+    fn eq(a: EventSnapshot, b: EventSnapshot) -> bool {
+        if a.received != b.received || a.head != b.head || a.sets != b.sets { return false }
+        if a.scan != b.scan || a.failure != b.failure { return false }
+        let x = a.decoder
+        let y = b.decoder
+        x.kind == y.kind && x.phase == y.phase && x.rows == y.rows && x.cells == y.cells
+            && x.diagnostics == y.diagnostics && x.pending.phase == y.pending.phase
+            && std.bytes.eq(a.queue.view_of(), b.queue.view_of())
+            && x.pending.wire == y.pending.wire && x.pending.set == y.pending.set
+            && same_terminal(x.reply, y.reply)
+    }
+}
+
+impl verify.Snapshot<Option<EventSnapshot>> for EventProbe {
+    fn save(p: Self) -> Option<EventSnapshot> {
+        let .Some(s) = p.stream else { return .None }
+        .Some(.{
+            decoder: s.decoder.clone(), queue: s.queue.clone(), head: s.head,
+            received: s.received, sets: s.sets, scan: s.scan, failure: s.failure.clone(),
+        })
+    }
+
+    fn restore(mut p: Self, move saved: Option<EventSnapshot>) {
+        p.output = .Quiet
+        let .Some(s) = move saved else { p.stream = .None; return }
+        p.stream = .Some(.{
+            decoder: move s.decoder, queue: move s.queue, head: s.head,
+            received: s.received, sets: s.sets, scan: s.scan, failure: move s.failure,
+        })
+    }
+}
+
+priv fn event_output_matches(s: EventCursor, a: StreamCall, p: EventProbe) -> bool {
+    let .Some(step) = expected_stream_step(s, a) else { return false }
+    if p.stream is .Some(stream) {
+        let decoder = stream.decoder
+        if stream.procedure.is_some() || decoder.raw || decoder.discard_events { return false }
+        if decoder.native != NO_NATIVE_TYPES { return false }
+        if !(decoder.decoding.utf16 is .Reject && decoder.decoding.code_page is .Reject) { return false }
+        if !decoder.pending.set.rows.is_empty() || !decoder.reply.result.sets.is_empty() { return false }
+    }
+    step.output == p.output
+}
+
+test "weakly fair reads settle each fully fed stream" {
+    let spec = verify.spec<EventModel, EventCursor, StreamCall>(EventModel {})
+    let graph = spec.try_explore(.{ name: "stream cursor", deadlock: true })
+    graph.verdict.assert_proved()
+    assert graph.space.is_exhausted()
+    assert graph.verdict is .Proved { stats: .Graph { states: 185, edges: 3707, depth: 5, .. } }
+    spec.try_liveness(graph.space, .{ name: "stream consumption" }).assert_proved()
+}
+
+priv fn check_stream_refinement(mutations: [StreamMutation]) needs { std.test.Asserts } {
+    let spec = verify.spec<EventModel, EventCursor, StreamCall>(EventModel {})
+    let graph = spec.try_explore(.{ name: "stream cursor", deadlock: true })
+    // Mutations change the probe only. Each gets the same complete abstract graph.
+    for mutation in mutations {
+        graph.verdict.assert_proved()
+        let probe = EventProbe { mutation }
+        let proof = spec.try_refine_out(
+            graph.space, mut probe, .{ name: "stream events" },
+            { state: EventCursor => state }, event_output_matches,
+        )
+        if mutation is .None {
+            proof.assert_proved()
+            assert proof is .Proved { stats: .Graph { states: 597, edges: 10641, depth: 5, .. } }
+        } else {
+            let label = if mutation is .EarlyRow { "publish before PLP termination" } else { "leak cancelled count" }
+            verify.breaks(label, proof, kind: .Some(.ConformOutput)).assert_caught()
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "all push read interrupt and finish histories on a PLP result refine provisional and terminal outputs" {
+    check_stream_refinement([.None])
+}
+
+test "PLP output refinement catches early rows and counts retained after interruption" {
+    check_stream_refinement([.EarlyRow, .CancelledCount])
+}

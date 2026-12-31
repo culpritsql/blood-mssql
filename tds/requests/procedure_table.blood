@@ -1,0 +1,75 @@
+/// MS-TDS 2.2.5.5.5. Each table uses explicit positional metadata. The
+/// server sees neither the database name nor individual column labels.
+namespace tds
+
+priv const TVP_TAG: u8 = 0xf3
+priv const TVP_ROW: u8 = 1
+priv const TVP_END: u8 = 0
+
+priv fn charge_table_shape(mut budget: ProcedureBudget, table: TableParameter) fails { Error } {
+    let width = table.columns.len()
+    let height = table.rows.len()
+    if width == 0 { fail .Value("empty table schema") }
+    if width > MAX_TVP_COLUMNS { fail .Limit("table columns") }
+    if height > MAX_ROWS - budget.rows { fail .Limit("table rows") }
+    if height > (MAX_CELLS - budget.cells) / width { fail .Limit("table cells") }
+    budget.rows += height
+    budget.cells += width * height
+}
+
+// Reuse the allocation but rebuild the metadata. Keeping old fields
+// would let a narrower table inherit a previous table's wire types.
+priv fn table_declarations(mut types: Vec<WireType>, columns: [Column]) fails { Error } {
+    types.clear()
+    types.reserve(columns.len())
+    for column in columns { types.push(declared_parameter(column)?) }
+}
+
+priv fn charge_table_row(
+    mut budget: ProcedureBudget, columns: [Column], types: [WireType], row: [Value],
+) fails { Error } {
+    if row.len() != types.len() { fail .Value("table row width") }
+    charge_procedure(mut budget, 1)?
+    for i in 0..row.len() {
+        if !columns[i].nullable && row[i] is .Null(_) { fail .Value("NULL in required table column") }
+        charge_procedure(mut budget, column_value_bytes(types[i], row[i])?)?
+    }
+}
+
+priv fn plan_table(
+    mut budget: ProcedureBudget, table: TableParameter, mut types: Vec<WireType>, native: NativeTypes = .{},
+) fails { Error } {
+    charge_table_shape(mut budget, table)?
+    if table.type_name.is_empty() && !table.schema.is_empty() { fail .Value("missing table type name") }
+    let schema = column_name_units(table.schema)?.to_u64()
+    let name = column_name_units(table.type_name)?.to_u64()
+    // Tag, three name prefixes, column count and two terminators.
+    charge_procedure(mut budget, 8 + 2 * (schema + name))?
+    table_declarations(mut types, table.columns)?
+    for wire in types {
+        require_native_type(native, wire.sql_type)?
+        charge_procedure(mut budget, column_metadata_bytes(wire, "")?)?
+    }
+    for row in table.rows { charge_table_row(mut budget, table.columns, types, row)? }
+}
+
+priv fn push_table(mut out: std.bytes.Bytes, table: TableParameter, mut types: Vec<WireType>) fails { Error } {
+    out.push_byte(TVP_TAG)
+    out.push_byte(0)
+    out.push_byte(column_name_units(table.schema)?)
+    push_utf16(mut out, table.schema)
+    out.push_byte(column_name_units(table.type_name)?)
+    push_utf16(mut out, table.type_name)
+    out.push_u16_le(table.columns.len().to_u16())
+    table_declarations(mut types, table.columns)?
+    for i in 0..types.len() {
+        let flags: u16 = if table.columns[i].nullable { 1 } else { 0 }
+        push_column_metadata(mut out, types[i], flags, "")?
+    }
+    out.push_byte(TVP_END)
+    for row in table.rows {
+        out.push_byte(TVP_ROW)
+        for i in 0..row.len() { push_column_value(mut out, types[i], row[i])? }
+    }
+    out.push_byte(TVP_END)
+}

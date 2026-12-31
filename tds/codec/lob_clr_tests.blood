@@ -1,0 +1,87 @@
+/// MS-TDS 2.2.5.5 and 2.2.7.4. Use the actual UDT metadata decoder
+/// to choose the capacity of PLP data, including the large-type sentinel.
+namespace tds
+
+priv fn clr_wire(width: u16, fixed: bool) -> WireType needs { std.test.Asserts } fails { Error } {
+    let header: [u8; 8] = [0xf0, width.to_u8(), (width >> 8).to_u8(), 0, 0, 0, 0, 0]
+    let r = std.bytes.Reader.new(header)
+    let extra: Option<std.Box<ColumnMetadata>> = .None
+    let wire = read_column_type(mut r, mut extra, fixed)?
+    assert r.is_empty() && wire.sql_type == .Udt && wire.fixed_clr == fixed
+    assert uses_plp(wire) && wire.width == width && extra.is_some()
+    wire
+}
+
+priv fn check_clr_cell(mut field: std.bytes.Bytes, wire: WireType, payload: [u8], unknown: bool)
+    needs { std.test.Asserts }
+{
+    field.clear()
+    append_plp_frame(mut field, payload, false, unknown)
+    field.push_byte(0xfd)
+    let r = std.bytes.Reader.new(field.view_of())
+    let decoded = try read_value(mut r, wire)
+    if wire.width != 65535 && payload.len() > wire.width {
+        assert decoded is .Err(.Protocol(_))
+        assert r.pos() == (if unknown { 12u64 } else { 8u64 })
+        return
+    }
+    assert r.remaining() == 1 && r.peek_u8() == .Some(0xfd)
+    field.zeroize()
+    if wire.fixed_clr && payload.len() < wire.width {
+        assert decoded is .Err(.Protocol(_))
+    } else {
+        let assert .Ok(.Udt(bytes)) = decoded
+        assert std.bytes.eq(bytes.view_of(), payload)
+    }
+}
+
+priv fn check_clr_width(width: u64, bytes: [u8]) needs { std.test.Asserts } fails { Error } {
+    let null_field: [u8; 8] = [0xff; 8]
+    let field = std.bytes.Bytes.new()
+    for fixed in [false, true] {
+        let wire = clr_wire(width.to_u16(), fixed)?
+        let r = std.bytes.Reader.new(null_field)
+        assert read_value(mut r, wire)? == .Null(.Udt) && r.is_empty()
+        for unknown in [false, true] {
+            for size in width - 1..=width + 1 {
+                check_clr_cell(mut field, wire, bytes[..size], unknown)
+            }
+        }
+    }
+}
+
+@tag("large")
+@timeout(ms: 30000)
+test "every short CLR capacity checks NULL and both PLP totals immediately around its boundary" {
+    let bytes = Vec.from_fn<u8>(8001, { i => ((i * 193) % 256).to_u8() })
+    for width in 1u64..=8000 { check_clr_width(width, bytes)? }
+}
+
+test "CLR metadata selects hierarchyid and large storage limits for both total forms" {
+    let bytes = Vec.from_fn<u8>(65536, { i => ((i * 137 + 41) % 256).to_u8() })
+    for width in [1u64, 892, 8000] { check_clr_width(width, bytes)? }
+    let wire = clr_wire(65535, false)?
+    let field = std.bytes.Bytes.new()
+    for size in [0u64, 8001, 65534, 65535, 65536] {
+        for unknown in [false, true] { check_clr_cell(mut field, wire, bytes[..size], unknown) }
+    }
+}
+
+test "CLR oversize hints and chunk counts distinguish local limits from declaration errors" {
+    for width in [892u16, 65535] {
+        let wire = clr_wire(width, false)?
+        for size in [893u64, 16_777_216, 16_777_217, 0xffff_ffff] {
+            for unknown in [false, true] {
+                let field = std.bytes.Bytes.new()
+                field.push_u64_le(if unknown { std.u64.MAX - 1 } else { size })
+                field.push_u32_le(size.to_u32())
+                let r = std.bytes.Reader.new(field.view_of())
+                let decoded = try read_value(mut r, wire)
+                if size > 16_777_216 { assert decoded is .Err(.Limit(_)) }
+                else { assert decoded is .Err(.Protocol(_)) }
+                let before_count = !unknown && (size > 16_777_216 || width == 892)
+                assert r.pos() == (if before_count { 8u64 } else { 12u64 })
+            }
+        }
+    }
+}

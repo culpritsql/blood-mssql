@@ -1,0 +1,104 @@
+// MS-TDS 2.2.6.4 and 2.2.6.5. Fixed expected streams use synthetic
+// credentials. No production encoder supplies their lengths or payload.
+namespace tds
+
+test "O03 named PRELOGIN carries a terminated instance and advertises federated authentication" {
+    let body = encode_prelogin_with("PROBE", true)?
+    let expected = "00001f00060100250001020026000603002c000404003000010600310001ff"
+    expected.push("0001000000000150524f424500000000000001")
+    assert std.enc.hex_str(body.view_of()) == expected
+    let baseline = encode_prelogin_with("", false)?
+    assert std.enc.hex_str(baseline.view_of()) == std.enc.hex_str(encode_prelogin().view_of())
+}
+
+// Writing an already validated profile cannot require more storage.
+@budget(max_heap_allocs: 0, runtime: true)
+priv fn write_reserved_login(mut body: std.bytes.Bytes, login: Login7, checked: u64) {
+    write_login7(mut body, login, checked)
+}
+
+priv fn check_extended_login(auth: Authentication, expected: str) needs { std.test.Asserts } fails { Error } {
+    let login = Login7 {
+        host: "s", database: "Ł", application_name: "a", client_name: "C🙂",
+        auth, packet_size: 32767, read_only: true, bulk: true, utf8: true,
+    }
+    validate_login7(login)?
+    let body = encode_login7(login)?
+    defer { body.zeroize() }
+    assert std.enc.hex_str(body.view_of()) == expected
+    let checked = login_size(login)?
+    let reused = std.bytes.Bytes.with_capacity(checked + 1)
+    defer { reused.zeroize() }
+    let capacity = reused.cap()
+    reused.resize(capacity, 0xa5)
+    reused.clear()
+    write_reserved_login(mut reused, login, checked)
+    assert reused.cap() == capacity && reused.len() == checked
+    assert std.slice.eq<u8>(reused.view_of(), body.view_of())
+}
+
+test "O04 LOGIN7 SQL retains password masking alongside the UTF8_SUPPORT extension" {
+    let expected = "8f00000004000074ff7f0000000000000000000000000000e003201000000000"
+    expected.push("000000005e0003006400010066000100680001006a0001006c00040070000b00")
+    expected.push("0000000086000100000000000000000000000000000000000000000000004300")
+    expected.push("3dd842de7500a2a5610073008800000062006c006f006f0064002d006d007300")
+    expected.push("730071006c0041010a0100000001ff")
+    let password = std.Redacted.new("p")
+    check_extended_login(.Sql { user: "u", password }, expected)?
+}
+
+test "O04 LOGIN7 integrated security carries opaque bytes including NUL before the feature list" {
+    let expected = "8e00000004000074ff7f0000000000000000000000000000e083201000000000"
+    expected.push("000000005e00030000000000000000006400010066000100680004006c000b00")
+    expected.push("0000000082000100000000000000840003000000000000000000000000004300")
+    expected.push("3dd842de610073008700000062006c006f006f0064002d006d00730073007100")
+    expected.push("6c004101ee00120a0100000001ff")
+    let initial: [u8; 3] = [0xee, 0, 0x12]
+    check_extended_login(.Integrated { initial }, expected)?
+}
+
+test "O04 LOGIN7 security token uses the positive echo and UTF-16LE byte length before UTF8_SUPPORT" {
+    let expected = "9b00000004000074ff7f0000000000000000000000000000e003201000000000"
+    expected.push("000000005e00030000000000000000006400010066000100680004006c000b00")
+    expected.push("0000000082000100000000000000000000000000000000000000000000004300")
+    expected.push("3dd842de610073008400000062006c006f006f0064002d006d00730073007100")
+    expected.push("6c004101020b000000030600000054003dd842de0a0100000001ff")
+    let token = std.Redacted.new("T🙂")
+    check_extended_login(.AccessToken { token, required: true }, expected)?
+}
+
+test "O04 SSPI keeps a trailing token stream separate from a complete leading challenge" {
+    let body = std.enc.hex_decode_vec("ed0300ee0012aded00")?
+    let assert .Some(challenge) = parse_challenge(body)?
+    assert std.enc.hex_str(challenge.token) == "ee0012"
+    assert std.enc.hex_str(challenge.remaining) == "aded00"
+    let assert .Some(empty) = parse_challenge(body[0..6])?
+    assert empty.remaining.is_empty()
+    assert (try parse_challenge([0xed])) is .Err(.Protocol(_))
+    assert (try parse_challenge([0xed, 0])) is .Err(.Protocol(_))
+    assert parse_challenge([])? is .None
+}
+
+test "O04 arbitrary synthetic access token text preserves both halves of every UTF-16 unit" {
+    verify.property(seed: 82104, trials: 256) { mut tape =>
+        let text = tape.utf8(96)
+        let token = std.Redacted.new(text.clone())
+        let utf8 = tape.bool()
+        let login = Login7 {
+            host: "", database: "", application_name: "", utf8,
+            auth: .AccessToken { token, required: tape.bool() },
+        }
+        if text.is_empty() || text.contains("\0") { return (try encode_login7(login)) is .Err(.Value(_)) }
+        let .Ok(body) = try encode_login7(login) else { return false }
+        defer { body.zeroize() }
+        let units = std.utf16.utf8_to_utf16(text)
+        let count = 2 * units.len()
+        let total = 131 + count + (if utf8 { 6u64 } else { 0u64 })
+        if body.len() != total || std.bytes.load_u32_le(body, 126).to_u64() != count ||
+            std.bytes.load_u32_le(body, 121).to_u64() != count + 5 { return false }
+        for i in 0..units.len() {
+            if std.bytes.load_u16_le(body, 130 + 2 * i) != units[i] { return false }
+        }
+        token.expose() == text
+    }
+}

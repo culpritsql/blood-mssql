@@ -1,0 +1,60 @@
+namespace tds
+
+priv fn advance_reply(mut s: ReplyStream) -> Option<ReplyEvent> from {} fails { Error } {
+    let limits = RowLimits { rows: MAX_STREAM_ROWS, cells: MAX_STREAM_CELLS }
+    while s.head < s.queue.len() {
+        if s.decoder.phase == .Final { fail .Protocol("data after final DONE") }
+        let data = s.queue.view_range(s.head, s.queue.len())
+        let (end, event): (u64, Option<ReplyEvent>) = if data[0] == RETURN_VALUE_TAG &&
+            s.procedure.take() is .Some(outputs) {
+            require_return_phase(s.decoder)?
+            let state = outputs.view_of_mut()
+            let size = scan_output(mut s.scan, data, mut state[0], s.decoder.decoding)?
+            s.procedure = .Some(move outputs)
+            let .Some(end) = size else { return .None }
+            (end, .None)
+        } else {
+            let token = reply_token(data[0])?
+            let size = token_window(mut s.scan, data, token, s.decoder, s.sets, limits)?
+            let .Some(end) = size else { return .None }
+
+            // Reuse the complete grammar. A disagreement about the boundary
+            // rejects the response before either cursor or event can advance.
+            let r = std.bytes.Reader.new(data[1..end])
+            decode_token(mut s.decoder, mut r, token, limits)?
+            if !r.is_empty() { fail .Protocol("incorrect response token length") }
+            if token is .Metadata && s.decoder.raw { project_raw_column(mut s.decoder.pending) }
+            if s.procedure is .Some(outputs) { check_outer_outputs(s.decoder, outputs.view().values)? }
+            (end, take_event(mut s, token)?)
+        }
+        s.head += end
+        s.scan = TokenScan {}
+        if event.is_some() { return move event }
+    }
+    .None
+}
+
+priv fn take_event(mut s: ReplyStream, token: ReplyToken) -> Option<ReplyEvent> from {} fails { Error } {
+    let publish = publish_events(s.decoder)
+    match token {
+        .Metadata => {
+            if publish { return .Some(.Metadata(s.decoder.pending.set.columns.clone())) }
+        },
+        .Row(_) => {
+            if publish {
+                let .Some(row) = s.decoder.pending.set.rows.try_pop() else {
+                    fail .Protocol("missing decoded row")
+                }
+                return .Some(.Row(move row))
+            }
+        },
+        .Done(_) => {
+            if s.decoder.reply.result.sets.try_pop() is .Some(set) {
+                s.sets += 1
+                if publish { return .Some(.EndSet(set.row_count)) }
+            }
+        },
+        .ReturnStatus | .Sized(_) => {},
+    }
+    .None
+}

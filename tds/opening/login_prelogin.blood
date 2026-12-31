@@ -1,0 +1,192 @@
+/// MS-TDS 2.2.6.5. PRELOGIN offsets and lengths use network byte order.
+namespace tds
+
+priv const PRE_VERSION: u8 = 0
+priv const PRE_ENCRYPTION: u8 = 1
+priv const PRE_INSTANCE: u8 = 2
+priv const PRE_THREAD: u8 = 3
+priv const PRE_MARS: u8 = 4
+priv const PRE_FEDAUTH: u8 = 6
+priv const PRE_END: u8 = 0xff
+
+// Five or six five-byte options, a terminator, then the payload. Keep
+// every option boundary representable in a 16-bit offset for both profiles.
+priv const PRE_ENTRY_BYTES: u16 = 5
+priv const PRE_BASE_TABLE: u16 = 5 * PRE_ENTRY_BYTES + 1
+priv const PRE_FED_TABLE: u16 = PRE_BASE_TABLE + PRE_ENTRY_BYTES
+priv const PRE_FIXED_DATA: u16 = 6 + 1 + 1 + 4 + 1 // Includes the instance terminator
+priv const PRE_FED_OVERHEAD: u16 = PRE_FED_TABLE + PRE_FIXED_DATA + 1
+
+/// Server capability negotiation preserves the distinction between an
+/// unsupported option and an explicit negative response.
+@derive(Copy, Eq)
+pub struct PreloginReply {
+    pub fed_auth_required: Option<bool> = .None,
+}
+
+/// Portable subset of the server's multibyte encoding. An empty string
+/// selects the default instance. Endpoint discovery is a separate operation.
+pub fn validate_instance(instance: str) fails { Error } {
+    if instance.len() > (std.u16.MAX - PRE_FED_OVERHEAD).to_u64() { fail .Limit("PRELOGIN instance") }
+    for i in 0..instance.len() {
+        let byte = instance.byte(i)
+        if byte < 0x20 || byte > 0x7e { fail .Value("expected printable ASCII instance") }
+    }
+}
+
+priv fn prelogin_option(mut out: std.bytes.Bytes, mut offset: u16, token: u8, width: u16) {
+    out.push_byte(token)
+    out.push_u16_be(offset)
+    out.push_u16_be(width)
+    offset += width
+}
+
+priv fn write_prelogin_request(mut out: std.bytes.Bytes, instance: str, federated: bool) {
+    let offset = if federated { PRE_FED_TABLE } else { PRE_BASE_TABLE }
+    prelogin_option(mut out, mut offset, PRE_VERSION, 6)
+    prelogin_option(mut out, mut offset, PRE_ENCRYPTION, 1)
+    prelogin_option(mut out, mut offset, PRE_INSTANCE, instance.len().to_u16() + 1)
+    prelogin_option(mut out, mut offset, PRE_THREAD, 4)
+    prelogin_option(mut out, mut offset, PRE_MARS, 1)
+    if federated { prelogin_option(mut out, mut offset, PRE_FEDAUTH, 1) }
+    out.push_byte(PRE_END)
+    out.push_u32_be(0x00010000) // Driver version 0.1.0
+    out.push_u16_be(0) // Sub-build
+    out.push_byte(1) // ENCRYPT_ON, ignored in TDS 8.0
+    out.push_str(instance)
+    out.push_byte(0)
+    out.push_u32_be(0) // Omit thread identity
+    out.push_byte(0) // MARS off
+    if federated { out.push_byte(1) }
+}
+
+// The instance has already passed the larger, federated profile's bound.
+priv fn prelogin_request(instance: str, federated: bool) -> std.bytes.Bytes {
+    let fixed = if federated { PRE_FED_OVERHEAD } else { PRE_BASE_TABLE + PRE_FIXED_DATA }
+    let out = std.bytes.Bytes.with_capacity(fixed.to_u64() + instance.len())
+    write_prelogin_request(mut out, instance, federated)
+    out
+}
+
+/// Exchange context only. TDS 8.0 requires TLS before the first TDS byte.
+pub fn encode_prelogin() -> std.bytes.Bytes { prelogin_request("", false) }
+
+/// Request an instance and optionally advertise FEDAUTHREQUIRED support.
+pub fn encode_prelogin_with(instance: str, federated: bool) -> std.bytes.Bytes fails { Error } {
+    validate_instance(instance)?
+    prelogin_request(instance, federated)
+}
+
+@derive(Copy)
+priv struct PreloginField {
+    priv token: u8,
+    priv offset: u64,
+    priv length: u64,
+}
+
+priv fn prelogin_word(mut reader: std.bytes.Reader) -> u64 fails { Error } {
+    let .Some(n) = reader.u16_be() else { fail .Protocol("truncated PRELOGIN option") }
+    n.to_u64()
+}
+
+// A zero-length THREADID can sit inside another option without sharing
+// any bytes. Adjacent half-open ranges also leave each other intact.
+priv fn prelogin_ranges_overlap(field: PreloginField, other: PreloginField) -> bool {
+    let nonempty = field.length > 0 && other.length > 0
+    if !nonempty { return false }
+    if field.offset <= other.offset { return other.offset - field.offset < field.length }
+    field.offset - other.offset < other.length
+}
+
+priv fn PreloginField.check(field: PreloginField, previous: [PreloginField], federated: bool) fails { Error } {
+    if field.token > PRE_MARS && !(federated && field.token == PRE_FEDAUTH) {
+        fail .Unsupported("unexpected PRELOGIN feature")
+    }
+    for other in previous {
+        if other.token == field.token { fail .Protocol("duplicate PRELOGIN option") }
+        if prelogin_ranges_overlap(field, other) {
+            fail .Protocol("overlapping PRELOGIN options")
+        }
+    }
+}
+
+priv fn prelogin_options(mut reader: std.bytes.Reader, federated: bool,
+                         mut fields: [PreloginField]) -> u64 fails { Error } {
+    let count = 0u64
+    let first_data = reader.remaining()
+    loop {
+        let token = read_u8(mut reader)?
+        if count == 0 && token != PRE_VERSION { fail .Protocol("expected PRELOGIN VERSION first") }
+        if token == PRE_END { return count }
+        let field = PreloginField {
+            token,
+            offset: prelogin_word(mut reader)?,
+            length: prelogin_word(mut reader)?,
+        }
+        first_data = std.num.min(first_data, field.offset)
+        if reader.pos() >= first_data { fail .Protocol("PRELOGIN table has no room for a terminator") }
+        // Classify duplicates and unsupported tags before the storage bound.
+        field.check(fields[0..count], federated)?
+        if count == fields.len() { fail .Protocol("too many PRELOGIN options") }
+        fields[count] = field
+        count += 1
+    }
+}
+
+priv fn check_prelogin_reply(token: u8, value: [u8]) fails { Error } {
+    if token == PRE_VERSION {
+        if value.len() != 6 { fail .Protocol("invalid PRELOGIN VERSION length") }
+        return
+    }
+    if token == PRE_THREAD {
+        // MS-TDS 2.2.6.5 recommends an empty response. A peer can also
+        // supply the defined ULONG. It has no effect on the connection.
+        if !value.is_empty() && value.len() != 4 { fail .Protocol("invalid server THREADID length") }
+        return
+    }
+    if value.len() != 1 { fail .Protocol("invalid PRELOGIN flag length") }
+    if token == PRE_ENCRYPTION {
+        // This byte can neither disable TLS nor initiate a second handshake.
+        if value[0] > 3 { fail .Protocol("invalid server encryption value") }
+        return
+    }
+    if value[0] > 1 { fail .Protocol("invalid PRELOGIN flag") }
+    if value[0] != 0 {
+        if token == PRE_MARS { fail .Unsupported("MARS") }
+        fail .Protocol("server instance mismatch")
+    }
+}
+
+priv fn fed_auth_requirement(value: [u8]) -> bool fails { Error } {
+    if value.len() != 1 || value[0] > 1 { fail .Protocol("invalid FEDAUTHREQUIRED option") }
+    value[0] == 1
+}
+
+/// Decode only options offered to the peer. The caller decides whether a
+/// missing federated capability is acceptable before releasing any token.
+pub fn decode_prelogin(body: [u8], federated: bool) -> PreloginReply fails { Error } {
+    let reader = std.bytes.Reader.new(body)
+    // One slot for each supported tag, including the optional FEDAUTHREQUIRED.
+    let fields = [PreloginField { token: 0, offset: 0, length: 0 }; 6]
+    let count = prelogin_options(mut reader, federated, mut fields[0..])?
+    let reply = PreloginReply {}
+    let total = reader.pos()
+    for field in fields[0..count] {
+        let end = field.offset + field.length
+        if end > body.len() {
+            fail .Protocol("PRELOGIN offset outside data area")
+        }
+        let value = body[field.offset..end]
+        if field.token == PRE_FEDAUTH {
+            reply.fed_auth_required = .Some(fed_auth_requirement(value)?)
+        } else { check_prelogin_reply(field.token, value)? }
+        total += field.length
+    }
+    if total != body.len() { fail .Protocol("unreferenced PRELOGIN data") }
+    reply
+}
+
+/// Validate a complete baseline response. MessageReader checks packet direction.
+pub fn validate_prelogin(body: [u8]) fails { Error } {
+    let _ = decode_prelogin(body, false)?
+}

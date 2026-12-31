@@ -1,0 +1,263 @@
+/// MS-TDS 2.2.7.9. Each fixture separates the two length-prefixed fields
+/// and specifies the single observable change independent of the decoder.
+namespace tds
+
+priv struct ChangeSample {
+    priv current: str,
+    priv previous: str,
+    priv expected: Change,
+}
+
+priv fn change_sample(code: u8) -> ChangeSample fails { Error } {
+    // The last old-name byte is nonzero. Increasing the new name length
+    // cannot turn that final byte into a valid zero-length old name.
+    match code {
+        1 => .{ current: "014100", previous: "014204", expected: .Database("A") },
+        2 => .{ current: "014200", previous: "014104", expected: .Language("B") },
+        4 => .{ current: "03350031003200", previous: "043100300032003400", expected: .PacketSize(512) },
+        7 => .{ current: "050904d00034", previous: "050904d00400", expected: .Collation([9, 4, 208, 0, 52]) },
+        8 => .{ current: "081122334455667788", previous: "00", expected: .Begin(0x8877665544332211) },
+        9 => .{ current: "00", previous: "081122334455667788", expected: .Commit(0x8877665544332211) },
+        10 => .{ current: "00", previous: "081122334455667788", expected: .Rollback(0x8877665544332211) },
+        _ => fail .Unsupported("no ENVCHANGE fixture"),
+    }
+}
+
+priv fn change_bytes(code: u8, sample: ChangeSample) -> Vec<u8> fails { std.Malformed } {
+    let bytes: Vec<u8> = [0xe3, 0, 0, code]
+    let _ = bytes.push_hex_decoded(sample.current)?
+    let _ = bytes.push_hex_decoded(sample.previous)?
+    bytes[1] = (bytes.len() - 3).to_u8()
+    bytes.push(0xfd)
+    move bytes
+}
+
+priv fn check_change(
+    mut decoder: ReplyDecoder, bytes: [u8], allowed: bool, expected: Change,
+) needs { std.test.Asserts } {
+    let reader = std.bytes.Reader.new(bytes)
+    let result = try read_reply_token(mut decoder, mut reader)
+    if allowed {
+        assert result.is_ok() && reader.remaining() == 1 && reader.peek_u8() == .Some(0xfd)
+        assert decoder.reply.changes.len() == 1 && decoder.reply.changes[0] == expected
+    } else {
+        assert result is .Err(.Protocol(_))
+    }
+    // A malformed outer length can fail after a change was appended.
+    // Empty the change list after every observation, including failures.
+    decoder.reply.changes.clear()
+}
+
+test "all environment codes and reply kinds enforce the negotiated profile" {
+    let accepted = 0u64
+    for n in 0u64..256 {
+        let code = n.to_u8()
+        for kind in FIELD_REPLIES {
+            let .Ok(sample) = try change_sample(code) else {
+                let bytes: [u8; 5] = [0xe3, 1, 0, code, 0xfd]
+                let decoder = ReplyDecoder { kind }
+                let reader = std.bytes.Reader.new(bytes)
+                assert (try read_reply_token(mut decoder, mut reader)) is .Err(.Unsupported(_))
+                assert reader.pos() == 4 && decoder.reply.changes.is_empty()
+                continue
+            }
+            let allowed = match code {
+                4 => kind == .Login,
+                8 | 9 | 10 => kind != .Login,
+                _ => true,
+            }
+            let bytes = change_bytes(code, sample)?
+            let decoder = ReplyDecoder { kind }
+            check_change(mut decoder, bytes, allowed, sample.expected)
+            if allowed { accepted += 1 }
+        }
+    }
+    assert accepted == 3 * 5 + 1 + 3 * 4
+}
+
+// For one fixed body, enumerate every outer USHORT and, separately,
+// every pair of inner BYTE lengths. A following token exposes overruns.
+priv fn check_change_lengths(code: u8) needs { std.test.Asserts } fails { Error, std.Malformed } {
+    let kind: ReplyKind = if code == 4 { .Login } else { .Query }
+    let decoder = ReplyDecoder { kind }
+    let sample = change_sample(code)?
+    let bytes = change_bytes(code, sample)?
+    check_length_fields(mut decoder, mut bytes, 4 + sample.current.len() / 2, sample.expected)
+}
+
+// Borrow the frame once. The bytes after the token header and before
+// the trailing sentinel determine its only valid outer length.
+priv fn check_length_fields(
+    mut decoder: ReplyDecoder, mut bytes: [u8], previous_at: u64, expected: Change,
+) needs { std.test.Asserts } {
+    let declared = bytes.len() - 4
+    for n in 0u64..65536 {
+        std.bytes.store_u16_le_slice(mut bytes, 1, n.to_u16())
+        check_change(mut decoder, bytes, n == declared, expected)
+    }
+    std.bytes.store_u16_le_slice(mut bytes, 1, declared.to_u16())
+
+    let current = bytes[4]
+    let previous = bytes[previous_at]
+    for a in 0u64..256 {
+        bytes[4] = a.to_u8()
+        let current_matches = a == current
+        for b in 0u64..256 {
+            bytes[previous_at] = b.to_u8()
+            check_change(mut decoder, bytes, current_matches && b == previous, expected)
+        }
+    }
+}
+
+test "database ENVCHANGE exhausts declared and embedded length fields" {
+    check_change_lengths(1)?
+}
+
+test "language ENVCHANGE exhausts declared and embedded length fields" {
+    check_change_lengths(2)?
+}
+
+test "packet size ENVCHANGE exhausts declared and embedded length fields" {
+    check_change_lengths(4)?
+}
+
+test "collation ENVCHANGE exhausts declared and embedded length fields" {
+    check_change_lengths(7)?
+}
+
+test "begin ENVCHANGE exhausts declared and embedded length fields" {
+    check_change_lengths(8)?
+}
+
+test "commit ENVCHANGE exhausts declared and embedded length fields" {
+    check_change_lengths(9)?
+}
+
+test "rollback ENVCHANGE exhausts declared and embedded length fields" {
+    check_change_lengths(10)?
+}
+
+test "all decimal USHORT packet sizes enforce inclusive login limits" {
+    let accepted = 0u64
+    // The last digit changes on every step, the prefix only after a carry.
+    let prefix = ""
+    let digits: view str = "0123456789"
+    for n in 0u64..65536 {
+        let last = n % 10
+        if last == 0 && n > 0 { prefix = std.text.show(n / 10) }
+        let text = prefix.clone()
+        text.push(digits[last..last + 1])
+        let result = try parse_packet_size(text)
+        if n >= 512 && n <= 32767 {
+            assert result is .Ok(size) && size == n
+            accepted += 1
+        } else {
+            assert result is .Err(.Protocol(_))
+        }
+    }
+    assert accepted == 32256
+}
+
+test "packet size admits only decimal digits at every insertion point of 512" {
+    for at in 0u64..4 {
+        for byte in 0u64..128 {
+            let chars: [u8; 4] = [53, 49, 50, 0]
+            let i = 3u64
+            while i > at {
+                chars[i] = chars[i - 1]
+                i -= 1
+            }
+            chars[at] = byte.to_u8()
+            let text = std.text.from_utf8_slice(chars)?
+            let result = try parse_packet_size(text)
+            if byte >= 48 && byte <= 57 {
+                let expected = 0u64
+                for c in chars { expected = 10 * expected + c.to_u64() - 48 }
+                assert result is .Ok(size) && size == expected
+            } else {
+                assert result is .Err(.Protocol(_))
+            }
+        }
+    }
+}
+
+// Give every pair of byte lengths exactly the promised data. Short and long
+// descriptors must fail on their shape even when no field is truncated.
+priv fn check_binary_shapes(
+    code: u8, current_width: u64, old_width: u64, expected: Change,
+) needs { std.test.Asserts } {
+    let decoder = ReplyDecoder { kind: .Query }
+    // Header, kind, two length-prefixed 255-byte fields, then a token.
+    let bytes = [0u8; 517]
+    bytes[0] = 0xe3
+    bytes[3] = code
+    for a in 0u64..256 {
+        bytes[4] = a.to_u8()
+        let previous_at = 5 + a
+        // Grow the current field in place by one ascending byte.
+        if a > 0 { bytes[previous_at - 1] = a.to_u8() }
+        let current_matches = a == current_width
+        let body = 3 + a
+        for b in 0u64..256 {
+            let length = body + b
+            std.bytes.store_u16_le_slice(mut bytes, 1, length.to_u16())
+            bytes[previous_at] = b.to_u8()
+            let end = 3 + length
+            bytes[end] = 0xfd
+            let allowed = current_matches && (b == old_width || (code == 7 && b == 0))
+            check_change(mut decoder, bytes[0..end + 1], allowed, expected)
+            // Reuse the sentinel as the next byte of the old value.
+            bytes[end] = (255 - b).to_u8()
+        }
+    }
+}
+
+test "all complete collation lengths require five current and zero or five prior bytes" {
+    check_binary_shapes(7, 5, 5, .Collation([1, 2, 3, 4, 5]))
+}
+
+test "all complete BEGIN lengths require an eight-byte current descriptor" {
+    check_binary_shapes(8, 8, 0, .Begin(0x0807060504030201))
+}
+
+test "all complete COMMIT lengths require an eight-byte old descriptor" {
+    check_binary_shapes(9, 0, 8, .Commit(0xf8f9fafbfcfdfeff))
+}
+
+test "all complete ROLLBACK lengths require an eight-byte old descriptor" {
+    check_binary_shapes(10, 0, 8, .Rollback(0xf8f9fafbfcfdfeff))
+}
+
+priv fn name_field(c: u16) -> Vec<u8> {
+    let field = Vec.with_capacity<u8>(510)
+    for _ in 0u64..255 { field.push_u16_le(c) }
+    move field
+}
+
+priv fn check_name_shape(
+    code: u8, current: u64, previous: u64, now: [u8], old: [u8],
+) needs { std.test.Asserts } {
+    let length = 3 + 2 * (current + previous)
+    let bytes: Vec<u8> = [0xe3, length.to_u8(), (length / 256).to_u8(), code, current.to_u8()]
+    bytes.push_bytes(now[0..2 * current])
+    bytes.push(previous.to_u8())
+    bytes.push_bytes(old[0..2 * previous])
+    bytes.push(0xfd)
+    let name = std.text.repeat("A", current)
+    let expected: Change = if code == 1 { .Database(name) } else { .Language(name) }
+    let decoder = ReplyDecoder { kind: .Query }
+    check_change(mut decoder, bytes, current > 0, expected)
+}
+
+test "all current and prior environment name lengths count UTF-16 units at both boundaries" {
+    // Every test name is a prefix of one of these two maximal UTF-16 fields.
+    let now = name_field(65)
+    let old = name_field(66)
+    for code in [1u8, 2u8] {
+        for n in 0u64..256 {
+            check_name_shape(code, n, 0, now, old)
+            check_name_shape(code, n, 255, now, old)
+            if n > 0 && n < 255 { check_name_shape(code, 255, n, now, old) }
+        }
+    }
+}

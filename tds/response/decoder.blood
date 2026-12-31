@@ -1,0 +1,197 @@
+namespace tds
+
+/// Decode one complete, unframed TDS 8.0 response. Only a terminal DONE at the
+/// message boundary can publish data. Inspect failed and fatal for server errors.
+/// Cancel and CancelRpc also accept ordinary replies that raced ATTENTION.
+/// In that case attention_ack is false and the session must continue draining.
+pub fn decode_reply(
+    body: [u8], kind: ReplyKind, decoding: TextDecoding = .{}, native: IncomingTypes = .{},
+) -> Reply from {} fails { Error } {
+    try { decode_reply_detailed(body, kind, decoding, native)? } catch { failure => fail move failure.cause }
+}
+
+/// Like decode_reply, retaining the first validated server error when the
+/// complete message cannot be decoded. INFO never substitutes for ERROR.
+pub fn decode_reply_detailed(
+    body: [u8], kind: ReplyKind, decoding: TextDecoding = .{}, native: IncomingTypes = .{},
+) -> Reply from {} fails { ReplyFailure } {
+    let decoder = ReplyDecoder { kind, decoding, native }
+    try {
+        if body.len() > MAX_MESSAGE_BYTES { fail Error.Limit("response message") }
+        let r = std.bytes.Reader.new(body)
+        while !r.is_empty() { read_reply_token(mut decoder, mut r)? }
+        finish_reply(mut decoder)?
+    } catch { cause => fail ReplyFailure { cause, server: move decoder.reply.server_error } }
+}
+
+priv struct ReplyDecoder {
+    priv kind: ReplyKind,
+    priv decoding: TextDecoding = .{},
+    priv reply: Reply = .{},
+    priv pending: PendingRows = .{},
+    priv phase: ReplyPhase = .Batch,
+    priv rows: u64 = 0,
+    priv cells: u64 = 0,
+    priv diagnostics: u64 = 0,
+    priv discard_events: bool = false,
+    priv raw: bool = false,
+    priv native: IncomingTypes = .{},
+}
+
+@derive(Copy, Eq)
+priv enum ReplyPhase { Batch, InProcedure, Returned, Final }
+
+priv fn cancelling(kind: ReplyKind) -> bool { kind is .Cancel | .CancelRpc }
+
+priv fn keep_results(decoder: ReplyDecoder) -> bool {
+    !decoder.reply.failed && !cancelling(decoder.kind)
+}
+
+// Draining discards provisional delivery only. The terminal result
+// still owns statement counts, diagnostics and validated RPC outputs.
+priv fn publish_events(decoder: ReplyDecoder) -> bool {
+    !decoder.discard_events && keep_results(decoder)
+}
+
+priv fn finish_reply(mut decoder: ReplyDecoder) -> Reply from {} fails { Error } {
+    if decoder.phase != .Final { fail .Protocol("missing final DONE") }
+    if decoder.kind == .Login && !decoder.reply.failed && !decoder.reply.login_ack {
+        fail .Protocol("missing LOGINACK")
+    }
+    if !keep_results(decoder) {
+        decoder.reply.result.sets.clear()
+        decoder.reply.result.counts.clear()
+        decoder.reply.result.return_status = .None
+    }
+    std.mem.replace(mut decoder.reply, Reply {})
+}
+
+@derive(Copy)
+priv enum ReplyToken { Metadata, Row(bool), ReturnStatus, Done(Completion), Sized(SizedToken) }
+
+priv fn reply_token(tag: u8) -> ReplyToken fails { Error } {
+    match tag {
+        0x81 => .Metadata,
+        0xD1 => .Row(false),
+        0xD2 => .Row(true),
+        0x79 => .ReturnStatus,
+        0xFD => .Done(.Statement),
+        0xFE => .Done(.Procedure),
+        0xFF => .Done(.InProcedure),
+        0xA9 => .Sized(.Order),
+        0xAA => .Sized(.Error),
+        0xAB => .Sized(.Info),
+        0xAD => .Sized(.Login),
+        0xE3 => .Sized(.Environment),
+        _ => fail .Unsupported("response token")
+    }
+}
+
+priv fn read_reply_token(mut decoder: ReplyDecoder, mut r: std.bytes.Reader) fails { Error } {
+    if decoder.phase == .Final { fail .Protocol("data after final DONE") }
+    let token = reply_token(read_u8(mut r)?)?
+    decode_token(mut decoder, mut r, token, .{})?
+}
+
+priv fn decode_token(mut decoder: ReplyDecoder, mut r: std.bytes.Reader, token: ReplyToken, limits: RowLimits) fails { Error } {
+    match token {
+        .Metadata => begin_rows(mut decoder, mut r)?,
+        .Row(compressed) => accept_row(mut decoder, mut r, compressed, limits)?,
+        .ReturnStatus => accept_return_status(mut decoder, mut r)?,
+        .Done(completion) => { let _ = accept_done(mut decoder, mut r, completion)? },
+        .Sized(kind) => read_sized_token(mut decoder, mut r, kind)?,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum SizedToken { Order, Error, Info, Login, Environment }
+
+priv fn read_sized_token(mut decoder: ReplyDecoder, mut r: std.bytes.Reader, tag: SizedToken) fails { Error } {
+    if parse_sized_token(mut decoder, mut r, tag)? is .Some(diagnostic) {
+        accept_message(mut decoder, move diagnostic, tag == .Error)?
+    }
+}
+
+// Read through a bounded subcursor so a malformed length cannot borrow fields
+// from the next token or silently hide bytes between two tokens.
+priv fn sized_payload(mut r: std.bytes.Reader) -> [u8] from { r } fails { Error } {
+    let length = read_u16(mut r)?
+    read_span(mut r, length.to_u64())?
+}
+
+priv fn parse_sized_token(
+    mut decoder: ReplyDecoder, mut r: std.bytes.Reader, tag: SizedToken,
+) -> Option<ServerMessage> from {} fails { Error } {
+    let token = std.bytes.Reader.new(sized_payload(mut r)?)
+    let message: Option<ServerMessage> = .None
+    match tag {
+        .Order => accept_order(mut decoder.pending, mut token)?,
+        .Error | .Info => {
+            if decoder.diagnostics >= MAX_DIAGNOSTICS { fail .Limit("server diagnostics") }
+            message = .Some(read_server_message(mut token)?)
+        },
+        .Login => accept_login(mut decoder, mut token)?,
+        .Environment => accept_environment(mut decoder, mut token)?,
+    }
+    if !token.is_empty() { fail .Protocol("incorrect token length") }
+    move message
+}
+
+priv fn accept_login(mut decoder: ReplyDecoder, mut r: std.bytes.Reader) fails { Error } {
+    if decoder.kind != .Login || decoder.reply.login_ack {
+        fail .Protocol("unexpected LOGINACK")
+    }
+    if read_u8(mut r)? > 1 { fail .Unsupported("LOGINACK interface") }
+    // MS-TDS 1.7 establishes TDS 8.0 before LOGIN7, independently of this DWORD.
+    let _ = read_u32(mut r)?
+    let _ = read_short_text(mut r)?
+    let _ = read_u32(mut r)?
+    decoder.reply.login_ack = true
+}
+
+priv fn accept_return_status(mut decoder: ReplyDecoder, mut r: std.bytes.Reader) fails { Error } {
+    if decoder.kind == .Login || decoder.phase == .Returned || decoder.pending.phase != .Empty {
+        fail .Protocol("misplaced RETURNSTATUS")
+    }
+    let .Some(status) = r.i32_le() else { fail .Protocol("truncated RETURNSTATUS") }
+    decoder.reply.result.return_status = .Some(status)
+    decoder.phase = .Returned
+}
+
+priv const MAX_INFO_SEVERITY: u8 = 10
+priv const FATAL_SEVERITY: u8 = 20
+priv const MAX_SERVER_SEVERITY: u8 = 25
+
+priv fn accept_message(mut decoder: ReplyDecoder, move diagnostic: ServerMessage, is_error: bool) fails { Error } {
+    decoder.diagnostics += 1
+    if is_error {
+        decoder.reply.failed = true
+        if diagnostic.severity >= FATAL_SEVERITY { decoder.reply.fatal = true }
+        if decoder.reply.server_error.is_none() {
+            decoder.reply.server_error = .Some(move diagnostic)
+        }
+    } else {
+        if diagnostic.severity > MAX_INFO_SEVERITY { fail .Protocol("invalid INFO severity") }
+        decoder.reply.result.messages.push(move diagnostic)
+    }
+}
+
+priv fn read_server_message(mut r: std.bytes.Reader) -> ServerMessage from {} fails { Error } {
+    let number = read_u32(mut r)?
+    let state = read_u8(mut r)?
+    let severity = read_u8(mut r)?
+    if severity > MAX_SERVER_SEVERITY { fail .Protocol("invalid server severity") }
+    let units = read_u16(mut r)?
+    let start = r.pos()
+    let _ = read_span(mut r, units.to_u64() * 2)?
+    let end = r.pos()
+    let server = read_short_text(mut r)?
+    let procedure = read_short_text(mut r)?
+    let line = read_u32(mut r)?
+    // Wait for a complete diagnostic before allocating its largest string.
+    // SQL Server can truncate PRINT at a surrogate boundary. Only this
+    // display text replaces malformed UTF-16.
+    let bytes = r.view_of()[start..end]
+    let message = if bytes.is_empty() { "" } else { decode_utf16(bytes, .Replace)? }
+    ServerMessage { number, state, severity, message, server, procedure, line }
+}

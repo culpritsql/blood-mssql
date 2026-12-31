@@ -1,0 +1,111 @@
+/// O03. Enumerate option table order independently of payload order.
+/// VERSION anchors the table, but its six bytes can occur anywhere in the
+/// data. A zero-byte THREADID can identify any position in the data area.
+namespace tds
+
+priv fn option_orders(tokens: [u8], include_prefixes: bool) -> Vec<Vec<u8>> {
+    let orders: Vec<Vec<u8>> = []
+    let frontier: Vec<Vec<u8>> = [[]]
+    for depth in 0..=tokens.len() {
+        let next: Vec<Vec<u8>> = []
+        for prefix in frontier {
+            if include_prefixes || depth == tokens.len() { orders.push(prefix.clone()) }
+            for token in tokens {
+                if prefix.contains(token) { continue }
+                let extended = prefix.clone()
+                extended.push(token)
+                next.push(move extended)
+            }
+        }
+        frontier = move next
+    }
+    move orders
+}
+
+// All bodies here fit in one octet of offset and width. Keeping the high
+// octets zero and placing counts explicitly makes the byte order visible.
+priv fn arranged_options(table: [u8], data: [u8]) -> Vec<u8> {
+    let slots: [u64; 7] = [0; 7]
+    let end = 5 * (table.len() + 1)
+    let reply = Vec.filled<u8>(end + 1, 0)
+    reply[end] = 0xff
+    for i in 0..table.len() {
+        let slot = 5 * (i + 1)
+        slots[table[i].to_u64()] = slot
+        reply[slot] = table[i]
+    }
+    for token in data {
+        let slot = slots[token.to_u64()]
+        let start = reply.len()
+        match token {
+            0 => reply.push_bytes([17, 0, 1, 2, 0, 0]),
+            1 => reply.push(3),
+            3 => reply.push_bytes([0x12, 0x34, 0x56, 0x78]),
+            _ => reply.push(0),
+        }
+        reply[slot + 2] = start.to_u8()
+        reply[slot + 4] = (reply.len() - start).to_u8()
+    }
+    reply
+}
+
+priv fn check_ordered_reply(reply: [u8], mut seen: Set<str>) needs { std.test.Asserts } {
+    let unique = seen.insert(std.enc.hex_str(reply))
+    assert unique && (try validate_prelogin(reply)).is_ok()
+}
+
+priv fn check_empty_threads(table: [u8], index: u64, mut seen: Set<str>) needs { std.test.Asserts } {
+    let payloads: Vec<u8> = [0]
+    for token in table {
+        if token != 3 { payloads.push(token) }
+    }
+    for order in option_orders(payloads.view_of(), false) {
+        let reply = arranged_options(table, order.view_of())
+        for at in (6 + table.len() * 5)..=reply.len() {
+            reply[(index + 1) * 5 + 2] = at.to_u8()
+            check_ordered_reply(reply.view_of(), mut seen)
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "O03 exhaust every supported table and data order, including all empty THREADID positions" {
+    let tables = option_orders([1, 2, 3, 4], true)
+    assert tables.len() == 65
+    let seen = Set.new<str>()
+    let nonempty = 0u64
+    for table in tables {
+        let payloads: Vec<u8> = [0]
+        payloads.push_bytes(table.view_of())
+        for order in option_orders(payloads.view_of(), false) {
+            let reply = arranged_options(table.view_of(), order.view_of())
+            check_ordered_reply(reply.view_of(), mut seen)
+            nonempty += 1
+        }
+        for index in 0..table.len() {
+            if table[index] == 3 { check_empty_threads(table.view_of(), index, mut seen) }
+        }
+    }
+    assert nonempty == 3537 && seen.len() == 3537 + 6835
+}
+
+test "O03 a table alias, duplicate option or unclaimed data byte fails for every table order" {
+    for table in option_orders([1, 2, 3, 4], true) {
+        let payloads: Vec<u8> = [0]
+        payloads.push_bytes(table.view_of())
+        let reply = arranged_options(table.view_of(), payloads.view_of())
+        assert (try validate_prelogin(reply)).is_ok()
+        reply[2] -= 1 // the first data range now includes the terminator
+        assert (try validate_prelogin(reply)) is .Err(.Protocol(_))
+        reply[2] += 1
+        if !table.is_empty() {
+            reply[5] = 0
+            assert (try validate_prelogin(reply)) is .Err(.Protocol(_))
+            reply[5] = 0xff
+            assert (try validate_prelogin(reply)) is .Err(.Protocol(_))
+            reply[5] = table[0]
+        }
+        reply.push(0)
+        assert (try validate_prelogin(reply)) is .Err(.Protocol(_))
+    }
+}

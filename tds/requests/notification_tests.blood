@@ -1,0 +1,142 @@
+/// MS-TDS 2.2.5.3.1. Literal octets keep the length, byte order and
+/// placement oracles independent of request planning and UTF-16 helpers.
+namespace tds
+
+test "notified batch places one timed subscription after the pinned descriptor" {
+    let notice = QueryNotification { user_data: "Ł🙂", options: "N界", timeout_seconds: .Some(0x0102_0304) }
+    let payload = encode_notified_batch("SELECT N'Ω'", 0x0123_4567_89ab_cdef, notice, 512)?
+    let expected = "2e000000120000000200efcdab896745230101000000"
+    expected.push("180000000100060041013dd842de04004e004c7504030201")
+    expected.push("530045004c0045004300540020004e002700a9032700")
+    assert std.enc.hex_str(payload) == expected
+    assert payload.cap() == payload.len()
+}
+
+test "notified autocommit RPC omits timeout entirely and preserves sp_executesql positions" {
+    let notice = QueryNotification { user_data: "a", options: "q🙂" }
+    let payload = encode_notified_rpc("@P1", [.Int(0x1234_5678)], 0, notice, 512)?
+    let expected = "28000000120000000200000000000000000001000000"
+    expected.push("12000000010002006100060071003dd842de")
+    expected.push("ffff0a000000")
+    expected.push("0000e7401f00000000000600400050003100")
+    expected.push("0000e7401f00000000000e00400050003100200069006e007400")
+    expected.push("034000500031000026040478563412")
+    assert std.enc.hex_str(payload) == expected
+    assert payload.cap() == payload.len()
+}
+
+// The first packet contains exactly the headers. The next contains the
+// complete ordinary suffix and has neither a repeated header nor padding.
+priv fn check_notified_fragments(packet: [u8], tag: u8, ordinary: [u8]) needs { std.test.Asserts } {
+    let body = ordinary[22..]
+    assert packet.len() == 514 + 8 + body.len()
+    assert std.bytes.eq(packet[0..8], [tag, 0, 2, 2, 0, 0, 1, 0])
+    assert std.enc.hex_str(packet[8..30]) == "fa010000120000000200efcdab896745230101000000"
+    assert std.enc.hex_str(packet[30..44]) == "e4010000010004003dd842ded601"
+    assert std.bytes.eq(packet[44..514], std.text.repeat("Lu", 235))
+    assert std.bytes.eq(packet[514..516], [tag, 1])
+    assert std.bytes.load_u16_be(packet, 516).to_u64() == 8 + body.len()
+    assert std.bytes.eq(packet[518..522], [0, 0, 2, 0])
+    assert std.bytes.eq(packet[522..], body)
+}
+
+test "ALL_HEADERS can fill the first packet of either kind but cannot spill one byte" {
+    let descriptor = 0x0123_4567_89ab_cdefu64
+    let options = std.text.repeat("界", 235) // U+754C transmits 4c 75 each time.
+    let notice = QueryNotification { user_data: "🙂", options }
+    let sql = "SELECT N'α', @P1"
+    let batch = encode_notified_batch(sql, descriptor, notice, 514)?
+    let plain_batch = encode_batch(sql, descriptor)?
+    let batch_packets = frame(.Batch, batch.view_of(), 514)?
+    check_notified_fragments(batch_packets.view_of(), 1, plain_batch.view_of())
+    let args: Vec<Value> = [.Text("€\0")]
+    let rpc = encode_notified_rpc(sql, args, descriptor, notice, 514, codepage_options())?
+    let plain_rpc = encode_rpc(sql, args, descriptor, codepage_options())?
+    let rpc_packets = frame(.Rpc, rpc.view_of(), 514)?
+    check_notified_fragments(rpc_packets.view_of(), 3, plain_rpc.view_of())
+    // One free byte begins the body even in the middle of a UTF-16 unit.
+    let odd = encode_notified_batch("Ω", descriptor, notice, 515)?
+    let packets = frame(.Batch, odd.view_of(), 515)?
+    assert std.bytes.eq(packets.view_range(0, 8), [1, 0, 2, 3, 0, 0, 1, 0])
+    assert std.bytes.eq(packets.view_range(514, packets.len()), [0xa9, 1, 1, 0, 9, 0, 0, 2, 0, 0x03])
+    check_notification_limit(notice, 513)
+    notice.timeout_seconds = .Some(1)
+    check_notification_limit(notice, 514)
+}
+
+priv fn check_notification_limit(notice: QueryNotification, packet_size: u16) needs { std.test.Asserts } {
+    assert (try encode_notified_batch("", 0, notice, packet_size)) is .Err(.Limit(_))
+    assert (try encode_notified_rpc("", [], 0, notice, packet_size)) is .Err(.Limit(_))
+}
+
+test "timed headers can fill the minimum packet and reject one more UTF-16 unit" {
+    // Packet prefix (8), descriptor headers (22), notification framing
+    // and timer (14), then exactly 234 UTF-16 units (468).
+    let notice = QueryNotification {
+        user_data: std.text.repeat("A", 116), options: std.text.repeat("B", 118),
+        timeout_seconds: .Some(1),
+    }
+    let batch = encode_notified_batch("", 0, notice, 512)?
+    let rpc = encode_notified_rpc("", [], 0, notice, 512)?
+    assert batch.len() == 504
+    assert std.bytes.load_u32_le(batch, 0) == 504
+    assert std.bytes.load_u32_le(batch, 22) == 482
+    assert std.bytes.load_u32_le(batch, 500) == 1
+    assert std.bytes.eq(rpc.view_range(0, 504), batch.view_of())
+    assert std.bytes.eq(rpc.view_range(504, 510), [255, 255, 10, 0, 0, 0])
+    notice.options.push("x")
+    check_notification_limit(notice, 512)
+}
+
+test "notification unit budgets count both UTF-16 surrogates and accept the signed timeout maximum" {
+    let id = std.text.repeat("界", 1998)
+    id.push("🙂")
+    let notice = QueryNotification { user_data: id, options: "q", timeout_seconds: .Some(0x7fff_ffff) }
+    let exact = encode_notified_batch("", 0, notice, 4096)?
+    assert exact.len() == 4038
+    assert std.bytes.load_u16_le(exact, 28) == 4000
+    assert std.enc.hex_str(exact.view_range(4026, 4038)) == "3dd842de02007100ffffff7f"
+    notice.user_data.push("x")
+    check_notification_limit(notice, 32767)
+    // Every unit now occupies three UTF-8 bytes at the input ceiling.
+    notice.user_data = std.text.repeat("界", 2000)
+    let widest = encode_notified_batch("", 0, notice, 4096)?
+    assert widest.len() == 4038 && std.bytes.load_u16_le(widest, 28) == 4000
+}
+
+test "notification deployment length respects the largest packet and cannot wrap its byte length" {
+    // At 32767, only 32758 even payload bytes can precede the body.
+    let notice = QueryNotification { user_data: "a", options: std.text.repeat("q", 16362) }
+    let exact = encode_notified_batch("", 0, notice, 32767)?
+    assert exact.len() == 32758
+    assert std.bytes.load_u16_le(exact, 32) == 32724
+    notice.options.push("q")
+    check_notification_limit(notice, 32767)
+    let oversized = std.text.repeat("q", 32768)
+    check_notification_limit(.{ user_data: "a", options: oversized }, 32767)
+}
+
+priv fn check_notification_value_error(notice: QueryNotification, packet_size: u16 = 512) needs { std.test.Asserts } {
+    assert (try encode_notified_batch("", 0, notice, packet_size)) is .Err(.Value(_))
+    assert (try encode_notified_rpc("", [], 0, notice, packet_size)) is .Err(.Value(_))
+}
+
+test "notified requests reject invalid packet sizes, text fields and explicit timeouts" {
+    let notice = QueryNotification { user_data: "a", options: "b" }
+    check_notification_value_error(notice, 511)
+    check_notification_value_error(notice, 32768)
+    check_notification_value_error(.{ user_data: "", options: "b" })
+    check_notification_value_error(.{ user_data: "a", options: "" })
+    check_notification_value_error(.{ user_data: "a\0b", options: "c" })
+    check_notification_value_error(.{ user_data: "a", options: "b\0c" })
+    check_notification_value_error(.{ user_data: "a", options: "b", timeout_seconds: .Some(0) })
+    check_notification_value_error(.{ user_data: "a", options: "b", timeout_seconds: .Some(0x8000_0000) })
+}
+
+test "notification leaves statement and binding validation in force" {
+    let notice = QueryNotification { user_data: "a", options: "b" }
+    assert (try encode_notified_batch("X\0Y", 0, notice, 512)) is .Err(.Value(_))
+    assert (try encode_notified_rpc("X\0Y", [], 0, notice, 512)) is .Err(.Value(_))
+    assert (try encode_notified_rpc("", [.Date(3_652_059)], 0, notice, 512)) is .Err(.Value(_))
+    assert (try encode_notified_rpc("", [.Text("🙂")], 0, notice, 512, codepage_options())) is .Err(.Value(_))
+}

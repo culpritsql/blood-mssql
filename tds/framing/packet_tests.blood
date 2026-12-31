@@ -1,0 +1,189 @@
+namespace tds
+
+test "W01 known TDS request headers and header-only ATTENTION" {
+    let empty: Vec<u8> = []
+    let one: Vec<u8> = [0xaa]
+    assert std.enc.hex_str(frame(.Attention, empty, 4096)?) == "0601000800000100"
+    assert std.enc.hex_str(frame(.Batch, one, 512)?) == "0101000900000100aa"
+    assert std.enc.hex_str(frame(.Rpc, one, 32767)?) == "0301000900000100aa"
+    assert std.enc.hex_str(frame(.Login, one, 4096)?) == "1001000900000100aa"
+    assert std.enc.hex_str(frame(.Prelogin, one, 4096)?) == "1201000900000100aa"
+    assert (try frame(.Attention, one, 4096)) is .Err(.Value(_))
+    assert (try frame(.Prelogin, one, 4097)) is .Err(.Value(_))
+    assert (try frame(.Login, one, 32767)) is .Err(.Value(_))
+}
+
+test "W01 negotiated maximum distinct from actual wire size" {
+    let response: Vec<u8> = [4, 1, 0, 8, 0xff, 0xff, 0, 0]
+    let invalid: [u16; 4] = [0, 511, 32768, 65535]
+    let reader = MessageReader.new()
+    reader.push(response)?
+    for size in invalid {
+        assert (try frame(.Batch, response, size)) is .Err(.Value(_))
+        assert (try reader.next(size)) is .Err(.Value(_))
+    }
+    assert reader.next(512)? is .Some(bytes) && bytes.is_empty()
+    reader.finish()?
+}
+
+test "W01 all packet types and status bytes are handled by direction and reserved-bit semantics" {
+    let packet: [u8; 9] = [4, 1, 0, 9, 0xa5, 0xb7, 0x80, 0x99, 0x44]
+    for octet in 0..256 {
+        let reader = MessageReader.new()
+        packet[0] = octet.to_u8()
+        reader.push(packet)?
+        if octet == 4 {
+            assert reader.next(512)? is .Some(bytes) && std.enc.hex_str(bytes) == "44"
+        } else {
+            assert (try reader.next(512)) is .Err(.Protocol(_))
+        }
+    }
+    packet[0] = 4
+    for octet in 0..256 {
+        let reader = MessageReader.new()
+        packet[1] = octet.to_u8()
+        reader.push(packet)?
+        let client_only = (octet & 2) != 0 || (octet & 8) != 0 || (octet & 16) != 0
+        if client_only {
+            assert (try reader.next(512)) is .Err(.Protocol(_))
+        } else if octet % 2 == 0 {
+            assert reader.next(512)?.is_none()
+            assert (try reader.finish()) is .Err(.Protocol(_))
+        } else {
+            assert reader.next(512)? is .Some(bytes) && std.enc.hex_str(bytes) == "44"
+            reader.finish()?
+        }
+    }
+}
+
+test "W01 a header outside length bounds fails before the body is available" {
+    let packet: [u8; 8] = [4, 1, 0, 0, 0, 0, 0, 0]
+    let lengths: [u16; 10] = [0, 7, 8, 9, 511, 512, 513, 32767, 32768, 65535]
+    for length in lengths {
+        packet[2] = (length >> 8).to_u8()
+        packet[3] = (length & 255).to_u8()
+        let reader = MessageReader.new()
+        reader.push(packet)?
+        if length < 8 || length > 512 {
+            assert (try reader.next(512)) is .Err(.Protocol(_))
+        } else if length == 8 {
+            assert reader.next(512)?.is_some()
+        } else {
+            assert reader.next(512)?.is_none()
+            assert (try reader.finish()) is .Err(.Protocol(_))
+        }
+    }
+    let empty = MessageReader.new()
+    empty.push(std.enc.hex_decode_vec("0400000800000100")?)?
+    assert (try empty.next(512)) is .Err(.Protocol(_))
+}
+
+test "W01 wrapping packet numbers and full non-final client packets" {
+    let payload = Vec.filled<u8>(504 * 256 + 1, 0xdd)
+    let wire = frame(.Batch, payload, 512)?
+    assert wire.len() == 512 * 256 + 9
+    for index in 0..256 {
+        let at = index * 512
+        assert std.enc.hex_str(wire.view_range(at, at + 6)) == "010002000000"
+        assert wire.byte(at + 6).to_u64() == (index + 1) % 256
+        assert wire.byte(at + 7) == 0
+        assert wire.byte(at + 511) == 0xdd
+    }
+    assert std.enc.hex_str(wire.view_range(512 * 256, wire.len())) == "0101000900000100dd"
+    let exact = frame(.Rpc, payload[0..1008], 512)?
+    assert exact.len() == 1024
+    assert std.enc.hex_str(exact.view_range(512, 520)) == "0301020000000200"
+}
+
+test "W02 every split and EOF of two short server packets gives the same payload or a truncation" {
+    let wire = std.enc.hex_decode_vec("0400000a4050ff8011220401000b40500080334455")?
+    for cut in 0..wire.len() {
+        let reader = MessageReader.new()
+        reader.push(wire[0..cut])?
+        assert reader.next(4096)?.is_none()
+        assert reader.is_idle() == (cut == 0)
+        assert (try reader.finish()).is_ok() == (cut == 0)
+        reader.push(wire[cut..wire.len()])?
+        assert reader.next(4096)? is .Some(bytes) && std.enc.hex_str(bytes) == "1122334455"
+        assert reader.is_idle()
+        assert reader.next(4096)?.is_none()
+        reader.finish()?
+    }
+}
+
+test "W02 packet size changes between coalesced messages and never during a partial message" {
+    let reader = MessageReader.new()
+    reader.push(std.enc.hex_decode_vec("0401000900000100aa0401020100000100")?)?
+    assert reader.next(512)? is .Some(bytes) && std.enc.hex_str(bytes) == "aa"
+    assert !reader.is_idle()
+    assert reader.next(1024)?.is_none()
+    assert (try reader.next(512)) is .Err(.Value(_))
+    reader.push(Vec.filled<u8>(505, 0xbb))?
+    assert reader.next(1024)? is .Some(bytes) && bytes.len() == 505 && bytes.byte(504) == 0xbb
+    reader.finish()?
+}
+
+@tag("large")
+test "W02 enforce payload and pending byte caps independently" {
+    let payload = std.bytes.Bytes.zeroed(MAX_MESSAGE_BYTES + 1)
+    assert (try frame(.Batch, payload, 512)) is .Err(.Limit(_))
+    let wire = frame(.Response, payload.view_range(0, MAX_MESSAGE_BYTES), 512)?
+    let limit = 17_043_528u64
+    assert wire.len() == limit
+    let reader = MessageReader.new()
+    reader.push(wire)?
+    assert reader.next(512)? is .Some(bytes) && bytes.len() == MAX_MESSAGE_BYTES
+    reader.finish()?
+
+    // One more header breaks the queue limit in one push. An unread prefix
+    // counts against the same limit, even across two separate pushes.
+    wire.set((MAX_MESSAGE_BYTES / 504) * 512 + 1, 0)
+    wire.push_bytes([4, 1, 0, 8, 0, 0, 1, 0])
+    let whole = MessageReader.new()
+    assert (try whole.push(wire)) is .Err(.Limit("queued packet bytes"))
+    let queued = MessageReader.new()
+    queued.push(wire.view_range(0, 1))?
+    assert (try queued.push(wire.view_range(1, limit + 1))) is .Err(.Limit("queued packet bytes"))
+
+    // Draining consumes all packet bytes. A separate empty EOM now fits
+    // and releases the whole maximum payload without adding a payload byte.
+    reader.push(wire.view_range(0, limit))?
+    assert reader.next(512)?.is_none()
+    reader.push(wire.view_range(limit, wire.len()))?
+    assert reader.next(512)? is .Some(bytes) && bytes.len() == MAX_MESSAGE_BYTES
+    reader.finish()?
+
+    // A header promising even one more byte exceeds the payload budget
+    // before the body arrives.
+    reader.push(wire.view_range(0, limit))?
+    assert reader.next(512)?.is_none()
+    reader.push(std.enc.hex_decode_vec("0401000900000100")?)?
+    assert (try reader.next(512)) is .Err(.Limit("response message"))
+}
+
+priv fn check_fragmented_reply(payload: [u8], size: u16, chunk: u64) -> bool fails { Error } {
+    let wire = frame(.Response, payload, size)?
+    let reader = MessageReader.new()
+    let offset = 0u64
+    while offset < wire.len() {
+        let end = std.num.min(offset + chunk, wire.len())
+        reader.push(wire.view_range(offset, end))?
+        let result = reader.next(size)?
+        if end == wire.len() {
+            let .Some(bytes) = result else { return false }
+            return std.bytes.eq(bytes, payload) && reader.is_idle()
+        }
+        if result.is_some() || reader.is_idle() { return false }
+        offset = end
+    }
+    false
+}
+
+test "W02 reassembly under independent TDS packet and read sizes" {
+    verify.property(seed: 2302, trials: 256) { mut tape =>
+        let size = tape.uint_span(512, 1800).to_u16()
+        let chunk = tape.uint_span(1, 2048)
+        let bytes = tape.bytes(3072)
+        check_fragmented_reply(bytes, size, chunk) ?? false
+    }
+}

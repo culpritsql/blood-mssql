@@ -1,0 +1,188 @@
+/// MS-TDS 2.2.6.6. One named procedure, with no executable SQL wrappers.
+namespace tds
+
+priv const MAX_PROCEDURE_UNITS: u64 = 523 // 1,046 bytes in US_VARCHAR
+priv const RPC_BY_REFERENCE: u8 = 0x01
+
+@derive(Copy)
+priv struct ProcedureBudget {
+    priv bytes: u64 = 0,
+    priv rows: u64 = 0,
+    priv cells: u64 = 0,
+}
+
+priv fn charge_procedure(mut budget: ProcedureBudget, length: u64) fails { Error } {
+    if length > MAX_MESSAGE_BYTES - budget.bytes { fail .Limit("procedure payload") }
+    budget.bytes += length
+}
+
+priv enum ArgumentPlan { Input(ParameterPlan), Output(WireType), Table }
+
+priv struct ProcedurePlan {
+    priv units: u16,
+    priv budget: ProcedureBudget = .{},
+    priv expected: ProcedureOutputs,
+    priv arguments: Vec<ArgumentPlan>,
+}
+
+priv fn procedure_name_units(name: str) -> u16 fails { Error } {
+    if name.len() > 3 * MAX_PROCEDURE_UNITS { fail .Limit("procedure name") }
+    if name.contains("\0") || std.text.trim_view(name).is_empty() { fail .Value("invalid procedure name") }
+    let units = utf16_units(name)
+    if units > MAX_PROCEDURE_UNITS { fail .Limit("procedure name") }
+    units.to_u16()
+}
+
+priv fn procedure_parameter_name(param: ProcedureParam) -> view str from { param } {
+    match param {
+        .Input { name, .. } | .Table { name, .. } => name,
+        .Output { column, .. } => column.name,
+    }
+}
+
+// Passing the original field directly to the name registry lets it
+// fold a long parameter into an owned key without an intermediate copy.
+@inline(always)
+priv fn check_parameter_name(mut names: Set<str>, param: ProcedureParam, remaining: u64) -> u8 fails { Error } {
+    match param {
+        .Input { name, .. } | .Table { name, .. } => {
+            if name.is_empty() {
+                if !names.is_empty() { fail .Value("positional parameter after named parameter") }
+                return 0
+            }
+            register_parameter_name(mut names, name, remaining)?
+        },
+        .Output { column, .. } => {
+            if column.name.is_empty() { fail .Value("missing output parameter name") }
+            register_parameter_name(mut names, column.name, remaining)?
+        },
+    }
+}
+
+priv fn register_parameter_name(mut names: Set<str>, name: str, remaining: u64) -> u8 fails { Error } {
+    let units = column_name_units(name)?
+    if units < 2 || !name.starts_with("@") { fail .Value("invalid parameter name") }
+    // The first named argument ends the positional prefix. Every
+    // remaining argument needs a distinct name, or the call fails.
+    if names.is_empty() {
+        if remaining == 1 { return units }
+        names.reserve(remaining)
+    }
+    if !names.insert(std.text.ascii_lower_str(name)) { fail .Value("duplicate parameter name") }
+    units
+}
+
+priv fn declared_parameter(column: Column) -> WireType fails { Error } {
+    // Received metadata may contain identity, computed, encryption or other
+    // bits that cannot be replayed as client-supplied RPC or TVP flags.
+    let flags = column.descriptor.flags
+    if flags > 1 || (flags == 1 && !column.nullable) { fail .Value("unsupported input column flags") }
+    let wire = declared_wire(column)?
+    if wire.format is .Fixed { fail .Value("procedure parameters require variable scalar tags") }
+    wire
+}
+
+priv fn add_output(mut plan: ProcedurePlan, column: Column, initial: Value) fails { Error } {
+    let wire = declared_parameter(column)?
+    if initial is .Null(_) && !column.nullable { fail .Value("NULL output initializer") }
+    charge_procedure(mut plan.budget, type_info_bytes(wire))?
+    charge_procedure(mut plan.budget, column_value_bytes(wire, initial)?)?
+    let expected = Column {
+        name: column.name.clone(), sql_type: wire.sql_type, nullable: column.nullable,
+        descriptor: column_descriptor(wire, 0, 0),
+    }
+    plan.expected.slots.push(.Some(move expected))
+    plan.expected.count += 1
+    plan.arguments.push(.Output(wire))
+}
+
+priv fn add_argument(
+    mut plan: ProcedurePlan, param: ProcedureParam, mut table_types: Vec<WireType>, options: RequestOptions = .{},
+) fails { Error } {
+    match param {
+        .Input { value, .. } => {
+            let input = plan_bound_parameter(value, options)?
+            charge_procedure(mut plan.budget, input.size)?
+            plan.arguments.push(.Input(move input))
+        },
+        .Table { table, .. } => {
+            plan_table(mut plan.budget, table, mut table_types, options.native)?
+            plan.arguments.push(.Table)
+        },
+        .Output { column, initial } => {
+            require_native_type(options.native, column.sql_type)?
+            return add_output(mut plan, column, initial)?
+        },
+    }
+    if plan.expected.count != 0 { plan.expected.slots.push(.None) }
+}
+
+// RETURNVALUE ordinals include earlier inputs. At the first output,
+// reserve one slot per argument and mark the earlier inputs.
+@inline(always)
+priv fn prepare_output_slots(mut expected: ProcedureOutputs, arity: u64, index: u64) {
+    if expected.count != 0 { return }
+    expected.slots.reserve(arity)
+    for _ in 0..index { expected.slots.push(.None) }
+}
+
+priv fn plan_procedure(
+    name: str, params: [ProcedureParam], mut table_types: Vec<WireType>, options: RequestOptions = .{},
+) -> ProcedurePlan from {} fails { Error } {
+    if params.len() > MAX_PROCEDURE_PARAMETERS { fail .Limit("procedure parameter count") }
+    let units = procedure_name_units(name)?
+    let plan = ProcedurePlan {
+        units, arguments: Vec.with_capacity<ArgumentPlan>(params.len()),
+        expected: .{ slots: [], count: 0 },
+    }
+    // US_VARCHAR and option flags. Parameter headers are B_VARCHAR plus status.
+    charge_procedure(mut plan.budget, ALL_HEADERS_BYTES.to_u64() + 4 + 2 * units.to_u64())?
+    let names = Set.new<str>()
+    for i in 0..params.len() {
+        let length = check_parameter_name(mut names, params[i], params.len() - i)?
+        charge_procedure(mut plan.budget, 2 + 2 * length.to_u64())?
+        if params[i] is .Output { .. } { prepare_output_slots(mut plan.expected, params.len(), i) }
+        add_argument(mut plan, params[i], mut table_types, options)?
+    }
+    move plan
+}
+
+priv fn push_procedure_argument(
+    mut out: std.bytes.Bytes, param: ProcedureParam, plan: ArgumentPlan, mut table_types: Vec<WireType>,
+) fails { Error } {
+    let name = procedure_parameter_name(param)
+    out.push_byte(column_name_units(name)?)
+    push_utf16(mut out, name)
+    out.push_byte(if plan is .Output(_) { RPC_BY_REFERENCE } else { 0 })
+    match (param, plan) {
+        (.Input { value, .. }, .Input(layout)) => write_planned_parameter(mut out, layout, value)?,
+        (.Output { initial, .. }, .Output(wire)) => {
+            push_type_info(mut out, wire)
+            push_column_value(mut out, wire, initial)?
+        },
+        (.Table { table, .. }, .Table) => push_table(mut out, table, mut table_types)?,
+        _ => fail .Protocol("procedure parameter plan mismatch"),
+    }
+}
+
+/// Encode a single unframed RPC. Zeroize payload after framing and retain
+/// expected for decode_procedure, including during cancellation cleanup.
+pub fn encode_procedure(
+    name: str, params: [ProcedureParam], descriptor: u64, options: RequestOptions = .{},
+) -> ProcedureRequest from {} fails { Error } {
+    // One workspace per call. Only this table's declarations need
+    // to be live, and preflight reserves enough room for the writer.
+    let table_types = Vec.new<WireType>()
+    let plan = plan_procedure(name, params, mut table_types, options)?
+    let payload = std.bytes.Bytes.with_capacity(plan.budget.bytes)
+    errdefer { payload.zeroize() }
+    transaction_header(mut payload, descriptor)
+    payload.push_u16_le(plan.units)
+    push_utf16(mut payload, name)
+    payload.push_u16_le(0)
+    for i in 0..params.len() {
+        push_procedure_argument(mut payload, params[i], plan.arguments[i], mut table_types)?
+    }
+    if payload.len() != plan.budget.bytes { fail .Protocol("procedure payload size mismatch") }
+    ProcedureRequest { payload, expected: move plan.expected }
+}

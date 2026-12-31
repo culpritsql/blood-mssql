@@ -1,0 +1,173 @@
+/// Synthetic, unframed SQL Server 2025 replies captured with JSON and
+/// float32 VECTOR negotiated. No SQL statement or session data is needed.
+namespace tds
+
+@derive(Copy, Eq)
+priv enum NativeSample { Document, Embedding, Both, Stored, Rpc }
+
+priv fn native_reply(sample: NativeSample) -> Vec<u8> fails { std.Malformed } {
+    match sample {
+        .Document => reply_bytes([
+            "810200000000002100f4016a00000000002100f4016e00",
+            "d202feffffffffffffff0f0000007b2273223a22c58120f09fa681227d00000000",
+            "fd1000c1000100000000000000",
+        ])?,
+        .Embedding => reply_bytes([
+            "810200ff0000002100f5140000017600ff0000002100f5140000016e00",
+            "d2021400a9010300000000000000c03f000000c000000000",
+            "fd1000c1000100000000000000",
+        ])?,
+        .Both => reply_bytes([
+            "810200000000000100f4016a00ff0000000100f5140000017600",
+            "d1feffffffffffffff080000007b2273223a34327d00000000",
+            "1400a9010300000000000000c03f000000c000000000",
+            "d203fd1000c1000200000000000000",
+        ])?,
+        .Stored => reply_bytes([
+            "fd0100c6000000000000000000fd1100c3000200000000000000",
+            "810200000000000900f4016a00ff0000000900f5140000017600",
+            "d1feffffffffffffff130000007b227469746c65223a22c58120f09fa681227d00000000",
+            "1400a9010300000000000000c03f000000c000000000",
+            "d203fd1000c1000200000000000000",
+        ])?,
+        .Rpc => reply_bytes([
+            "810200000000002100f4016a00ff0000002100f5140000017600",
+            "d1feffffffffffffff0f0000007b2273223a22c58120f09fa681227d00000000",
+            "1400a9010300000000000000c03f000000c000000000",
+            "ff1100c10001000000000000007900000000fe0000e0000000000000000000",
+        ])?,
+    }
+}
+
+priv fn check_native_rows(sample: NativeSample, set: RowSet) needs { std.test.Asserts } fails { Error } {
+    let count = if sample is .Both | .Stored { 2u64 } else { 1u64 }
+    assert set.rows.len() == count && set.row_count == .Some(count)
+    assert set.columns.len() == 2 && set.rows[0].len() == 2
+    let vector = SqlType.vector(3)?
+    let first = if sample == .Embedding { vector } else { SqlType.Json }
+    let second = if sample == .Document { SqlType.Json } else { vector }
+    let flags = match sample { .Stored => 9u16, .Both => 1u16, _ => 33u16 }
+    let fields = [first, second]
+    for i in 0u64..2 {
+        let c = set.columns[i]
+        assert c.sql_type == fields[i] && c.nullable && c.extra.is_none()
+        let expected = if fields[i] == .Json {
+            ColumnDescriptor { tag: 0xf4, max_bytes: 65535, flags }
+        } else {
+            ColumnDescriptor { tag: 0xf5, max_bytes: 20, flags, user_type: 255 }
+        }
+        assert c.descriptor == expected
+    }
+    let body = match sample {
+        .Stored => "{\"title\":\"Ł 🦁\"}",
+        .Both => "{\"s\":42}",
+        _ => "{\"s\":\"Ł 🦁\"}",
+    }
+    let embedding = Value.Vector([1.5, -2.0, 0.0])
+    if first == .Json { assert set.rows[0][0] == .Json(body) }
+    else { assert set.rows[0][0] == embedding }
+    if sample is .Document | .Embedding { assert set.rows[0][1] == .Null(second) }
+    else { assert set.rows[0][1] == embedding }
+    if count == 2 { assert set.rows[1] == [Value.Null(.Json), .Null(vector)] }
+}
+
+priv fn check_native_capture(data: [u8], sample: NativeSample, kind: ReplyKind, native: IncomingTypes)
+    needs { std.test.Asserts } fails { ReplyFailure, Error }
+{
+    let reply = decode_reply_detailed(data, kind, .{}, native)?
+    let sets = std.mem.take(mut reply.result.sets)
+    assert sets.len() == 1 && !reply.failed
+    check_native_rows(sample, sets[0])?
+    if sample == .Rpc { assert reply.result.return_status == .Some(0) }
+    check_reply_splits(data, kind, reply, sets, native)?
+}
+
+priv fn reject_native_capture(data: [u8], kind: ReplyKind, native: IncomingTypes)
+    needs { std.test.Asserts } fails { ReplyFailure, Error }
+{
+    let .Err(error) = try decode_reply_detailed(data, kind, .{}, native)
+        else { fail Error.Protocol("unnegotiated metadata accepted") }
+    assert error.cause is .Protocol(_) && error.server.is_none()
+    for mode in 0u64..3 {
+        let stream = if mode == 0 { ReplyStream.raw(kind, .{}, native)? } else { ReplyStream.new(kind, .{}, native)? }
+        if mode == 1 { stream.discard_events() }
+        if mode == 2 { stream.interrupt()? }
+        stream.push(data)?
+        assert (try stream.next()) == .Err(error.clone())
+        require_stopped(move stream, error)
+    }
+}
+
+test "all four native feature combinations gate metadata before publication including drain and cancellation" {
+    let cuts = 0u64
+    for sample in [NativeSample.Document, .Embedding, .Both, .Stored, .Rpc] {
+        let data = native_reply(sample)?
+        let kind = if sample == .Rpc { ReplyKind.Rpc } else { ReplyKind.Query }
+        for json in [false, true] {
+            for vector in [false, true] {
+                let native = NativeTypes { json, vector }.incoming(true)
+                if (!json && sample != .Embedding) || (!vector && sample != .Document) {
+                    reject_native_capture(data, kind, native)?
+                } else {
+                    check_native_capture(data, sample, kind, native)?
+                    cuts += data.len() + 1
+                }
+            }
+        }
+    }
+    assert cuts == 601
+}
+
+priv fn native_output_slots() -> ProcedureOutputs fails { Error } {
+    .{ slots: [
+        .Some(.{ name: "@j", sql_type: .Json, nullable: true }),
+        .Some(.{ name: "@v", sql_type: SqlType.vector(3)?, nullable: true }),
+    ], count: 2 }
+}
+
+test "RETURNVALUE checks negotiated types before accepting an output and restores argument order" {
+    let data = reply_bytes([
+        "7900000000",
+        "ac0100024000760001ff0000000000f51400001400a9010300000000000000c03f000000c000000000",
+        "ac00000240006a0001000000000000f40200000000000000020000007b7d00000000",
+        FIXTURE_DONEPROC,
+    ])?
+    for json in [false, true] {
+        for vector in [false, true] {
+            let native = NativeTypes { json, vector }.incoming(true)
+            let expected = native_output_slots()?
+            let result = try decode_procedure(data, .Rpc, expected, .{}, native)
+            let stream = ReplyStream.for_procedure(move expected, .{}, native)
+            stream.discard_events()
+            stream.push(data)?
+            if json && vector {
+                let assert .Ok(decoded) = result
+                assert stream.next()?.is_none()
+                let terminal = stream.finish_with_outputs()?
+                assert terminal.outputs == decoded.outputs && terminal.outputs.len() == 2
+                assert terminal.outputs[0].ordinal == 0 && terminal.outputs[0].value == .Json("{}")
+                assert terminal.outputs[1].ordinal == 1 && terminal.outputs[1].value == .Vector([1.5, -2.0, 0.0])
+            } else {
+                let assert .Err(error) = result
+                assert error.cause is .Protocol(_)
+                assert (try stream.next()) == .Err(error.clone())
+                require_stopped(move stream, error)
+            }
+        }
+    }
+}
+
+test "SQL Server RPC NULL vector preserves the declared count and requires the vector acknowledgement" {
+    // Reply to a vector(3) parameter sent with USHORT length FFFF.
+    let body = reply_bytes([
+        "810100ff0000002100f5140000017600d201",
+        "ff1100c10001000000000000007900000000fe0000e0000000000000000000",
+    ])?
+    let native = NativeTypes { vector: true }.incoming(true)
+    let reply = decode_reply(body, .Rpc, .{}, native)?
+    let set = reply.result.sets[0]
+    let kind = SqlType.vector(3)?
+    assert set.columns[0].sql_type == kind && set.columns[0].descriptor.user_type == 255
+    assert set.rows == [[Value.Null(kind)]]
+    assert (try decode_reply(body, .Rpc, .{}, .{ json: .Utf8 })) is .Err(.Protocol(_))
+}

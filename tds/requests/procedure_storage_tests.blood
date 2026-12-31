@@ -1,0 +1,151 @@
+/// Exercise the boundaries where procedure planning may reserve storage.
+namespace tds
+
+@budget(max_heap_allocs: 0, runtime: true)
+priv fn terminal_name(param: ProcedureParam) -> u8 fails { Error } {
+    let names = Set.new<str>()
+    let units = check_parameter_name(mut names, param, 1)?
+    assert names.is_empty()
+    units
+}
+
+test "a first name in the last slot is validated without retaining a duplicate key" {
+    let name = "@${std.text.repeat("A", 125)}😀"
+    assert terminal_name(.Input { name: name.clone(), value: .Int(1) })? == 128
+    assert terminal_name(.Table { name: name.clone(), table: tiny_table() })? == 128
+    let output = ProcedureParam.Output {
+        column: .{ name, sql_type: .Int, nullable: true }, initial: .Null(.Int),
+    }
+    assert terminal_name(output)? == 128
+    let prefix = ProcedureParam.Input { name: "", value: .Int(1) }
+    let request = encode_procedure("p", [move prefix, move output], 0)?
+    assert request.expected.count == 1 && request.expected.slots.len() == 2
+    assert (try terminal_name(.Input { name: "short", value: .Int(0) })) is .Err(.Value(_))
+    assert (try terminal_name(.Table { name: "@x\0", table: tiny_table() })) is .Err(.Value(_))
+}
+
+test "long parameter names fold ASCII only across argument kinds and positional prefixes" {
+    let upper = "@${std.text.repeat("A", 24)}É"
+    let lower = "@${std.text.repeat("a", 24)}"
+    let positional = ProcedureParam.Input { name: "", value: .Int(1) }
+    let named = ProcedureParam.Output {
+        column: .{ name: upper, sql_type: .Int, nullable: true }, initial: .Null(.Int),
+    }
+    let duplicate = ProcedureParam.Table { name: "${lower}É", table: tiny_table() }
+    let bad = try encode_procedure("p", [positional.clone(), named.clone(), move duplicate], 0)
+    assert bad is .Err(.Value("duplicate parameter name"))
+    let other = ProcedureParam.Table { name: "${lower}é", table: tiny_table() }
+    let request = encode_procedure("p", [move positional, move named, move other], 0)?
+    assert request.expected.count == 1 && request.expected.slots.len() == 3
+}
+
+@budget(max_heap_allocs: 0, runtime: true)
+priv fn rebuild_schema(mut types: Vec<WireType>, columns: [Column]) fails { Error } {
+    table_declarations(mut types, columns)?
+}
+
+test "TVP metadata reuses reserved storage after narrowing partial failure and growth" {
+    let tiny = tiny_table()
+    let wide: Vec<Column> = [
+        .{ name: "a", sql_type: .Int, nullable: false },
+        .{ name: "b", sql_type: .SmallInt, nullable: false },
+        .{ name: "c", sql_type: .Bit, nullable: false },
+    ]
+    let types = Vec.with_capacity<WireType>(wide.len())
+    rebuild_schema(mut types, wide)?
+    assert types.len() == 3 && types[0].width == 4 && types[2].tag == 0x68
+    rebuild_schema(mut types, tiny.columns)?
+    assert types.len() == 1 && types[0].width == 1
+    let invalid = wide.clone()
+    invalid[1].descriptor.flags = 2
+    assert (try rebuild_schema(mut types, invalid)) is .Err(.Value("unsupported input column flags"))
+    assert types.len() == 1 && types[0].width == 4
+    rebuild_schema(mut types, wide)?
+    assert types.len() == 3 && types[1].width == 2 && types[2].tag == 0x68
+}
+
+// One plan vector, the payload and at most two schema allocations
+// as this fixture grows from one to two columns and then repeats.
+@budget(max_heap_allocs: 4, runtime: true)
+priv fn measured_tables(args: [ProcedureParam]) -> ProcedureRequest from {} fails { Error } {
+    encode_procedure("p", args, 0)?
+}
+
+test "a procedure replays each table's own schema after wider and narrower arguments" {
+    let mixed = ProcedureParam.Table {
+        name: "", table: .{
+            columns: [
+                .{ name: "n", sql_type: .Int, nullable: false },
+                .{ name: "s", sql_type: .Text, nullable: true },
+            ],
+            rows: [[.Int(-1), .Text("abc")], [.Int(2), .Null(.Text)]],
+        },
+    }
+    let tiny = ProcedureParam.Table { name: "", table: tiny_table() }
+    let args: Vec<ProcedureParam> = [tiny.clone(), mixed.clone(), move tiny, move mixed]
+    let all = measured_tables(args)?
+    let bytes = all.payload.view_of()
+    let header = 28u64 // ALL_HEADERS and the one-character procedure name and options.
+    let at = header
+    for arg in args {
+        let single = encode_procedure("p", [arg.clone()], 0)?
+        let payload = single.payload.view_of()
+        let next = at + payload.len() - header
+        assert std.bytes.eq(bytes[at..next], payload[header..])
+        at = next
+    }
+    assert at == bytes.len()
+}
+
+// A Blood Set has five backing buffers. Inline keys should require no
+// further heap storage, even across a full run of unique arguments.
+@budget(max_heap_allocs: 5, runtime: true)
+priv fn short_name_count(params: [ProcedureParam]) -> u64 fails { Error } {
+    let names = Set.new<str>()
+    for i in 0..params.len() {
+        let _ = check_parameter_name(mut names, params[i], params.len() - i)?
+    }
+    names.len()
+}
+
+test "short names reserve one set at the first non-positional argument" {
+    let args = Vec.with_capacity<ProcedureParam>(MAX_PROCEDURE_PARAMETERS)
+    for i in 0..MAX_PROCEDURE_PARAMETERS {
+        args.push(.Input { name: if i < 2 { "" } else { "@P$i" }, value: .Null(.Int) })
+    }
+    assert short_name_count(args)? == MAX_PROCEDURE_PARAMETERS - 2
+}
+
+test "every output subset preserves its ordinals around inputs and tables" {
+    for mask in 0u8..16u8 {
+        let params: Vec<ProcedureParam> = []
+        let declared = 0u64
+        for i in 0u64..4 {
+            let name = "@p$i"
+            if mask & (1u8 << i.to_u8()) != 0 {
+                params.push(.Output {
+                    column: .{ name, sql_type: .Int, nullable: true }, initial: .Null(.Int),
+                })
+                declared += 1
+            } else if i == 1 {
+                params.push(.Table { name, table: tiny_table() })
+            } else {
+                params.push(.Input { name, value: .Int(5) })
+            }
+        }
+        let call = encode_procedure("p", params, 0)?
+        assert call.expected.count == declared
+        if declared == 0 {
+            assert call.expected.slots.cap() == 0
+            continue
+        }
+        assert call.expected.slots.len() == params.len()
+        for i in 0..params.len() {
+            if params[i] is .Output { column, .. } {
+                assert call.expected.slots[i] is .Some(output) && output.name == column.name
+            } else {
+                assert call.expected.slots[i].is_none()
+            }
+        }
+    }
+}

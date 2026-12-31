@@ -1,0 +1,100 @@
+/// One-shot query notifications (MS-TDS 2.2.5.3.1). SQL Server owns a
+/// subscription after registration. No later statement inherits it.
+namespace tds
+
+/// User data identifies the notification. Options specify the provisioned
+/// Service Broker destination. Omit the timeout to use the server default.
+pub struct QueryNotification {
+    pub user_data: str,
+    pub options: str,
+    pub timeout_seconds: Option<u32> = .None,
+}
+
+priv const NOTIFY_HEADER_TYPE: u16 = 1
+priv const NOTIFY_FIXED_BYTES: u32 = 4 + 2 + 2 + 2
+priv const NOTIFY_TIMEOUT_BYTES: u32 = 4
+priv const NOTIFY_ID_LIMIT: u16 = 2000 * 2
+
+@derive(Copy)
+priv struct NotificationPlan {
+    priv user_bytes: u16,
+    priv option_bytes: u16,
+    priv header_bytes: u32,
+}
+
+priv fn notification_field_bytes(text: str, limit: u16) -> u16 fails { Error } {
+    if text.is_empty() { fail .Value("empty notification field") }
+    // A UTF-16 code unit accounts for at most three UTF-8 bytes.
+    if text.len() > limit.to_u64() / 2 * 3 { fail .Limit("notification field") }
+    if text.contains("\0") { fail .Value("NUL in notification field") }
+    let bytes = 2 * utf16_units(text)
+    if bytes > limit.to_u64() { fail .Limit("notification field") }
+    bytes.to_u16()
+}
+
+// A multi-packet statement must carry its complete ALL_HEADERS in packet one.
+priv fn notification_header_bytes(
+    user_bytes: u16, option_bytes: u16, timeout: Option<u32>, packet_size: u16,
+) -> u32 fails { Error } {
+    check_packet_size(packet_size)?
+    let size = NOTIFY_FIXED_BYTES + user_bytes.to_u32() + option_bytes.to_u32()
+    if timeout is .Some(seconds) {
+        if seconds == 0 || seconds > std.i32.MAX.to_u32() { fail .Value("notification timeout") }
+        size += NOTIFY_TIMEOUT_BYTES
+    }
+    if PACKET_HEADER_BYTES + (ALL_HEADERS_BYTES + size).to_u64() > packet_size.to_u64() {
+        fail .Limit("notification header exceeds first packet")
+    }
+    size
+}
+
+priv fn plan_notification(request: QueryNotification, packet_size: u16) -> NotificationPlan fails { Error } {
+    let user_bytes = notification_field_bytes(request.user_data, NOTIFY_ID_LIMIT)?
+    let option_bytes = notification_field_bytes(request.options, std.u16.MAX)?
+    let header_bytes = notification_header_bytes(user_bytes, option_bytes, request.timeout_seconds, packet_size)?
+    .{ user_bytes, option_bytes, header_bytes }
+}
+
+priv fn push_notification_headers(
+    mut out: std.bytes.Bytes, descriptor: u64, request: QueryNotification, plan: NotificationPlan,
+) {
+    start_headers(mut out, descriptor, ALL_HEADERS_BYTES + plan.header_bytes)
+    out.push_u32_le(plan.header_bytes)
+    out.push_u16_le(NOTIFY_HEADER_TYPE)
+    out.push_u16_le(plan.user_bytes)
+    push_utf16(mut out, request.user_data)
+    out.push_u16_le(plan.option_bytes)
+    push_utf16(mut out, request.options)
+    if request.timeout_seconds is .Some(seconds) { out.push_u32_le(seconds) }
+}
+
+/// Encode a SQL batch with one notification. Frame at the same packet size.
+pub fn encode_notified_batch(
+    sql: str, descriptor: u64, notification: QueryNotification, packet_size: u16,
+) -> std.bytes.Bytes fails { Error } {
+    let plan = plan_notification(notification, packet_size)?
+    let size = batch_size(sql, ALL_HEADERS_BYTES + plan.header_bytes)?
+    let out = std.bytes.Bytes.with_capacity(size)
+    push_notification_headers(mut out, descriptor, notification, plan)
+    push_utf16(mut out, sql)
+    out
+}
+
+/// Bind through sp_executesql and attach one notification to this RPC.
+/// The payload must be framed at the same negotiated packet size.
+pub fn encode_notified_rpc(
+    sql: str, params: [Value], descriptor: u64, notification: QueryNotification, packet_size: u16,
+    options: RequestOptions = .{},
+) -> std.bytes.Bytes fails { Error } {
+    let header = plan_notification(notification, packet_size)?
+    let plan = plan_rpc(sql, params, options)?
+    // The ordinary plan already includes the descriptor and RPC prefix.
+    let extra = header.header_bytes.to_u64()
+    if plan.size > MAX_MESSAGE_BYTES - extra { fail .Limit("notification RPC") }
+    let out = std.bytes.Bytes.with_capacity(plan.size + extra)
+    errdefer { out.zeroize() }
+    push_notification_headers(mut out, descriptor, notification, header)
+    push_rpc_id(mut out, SP_EXECUTESQL)
+    push_rpc_arguments(mut out, sql, params, plan)?
+    out
+}

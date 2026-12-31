@@ -1,0 +1,53 @@
+/// Mutate valid token sequences in place so generated inputs reach past the
+/// initial token into metadata, values, diagnostic lengths and completions.
+namespace tds
+
+priv fn fuzz_reply_body(kind: ReplyKind) -> Vec<u8> fails { std.Malformed } {
+    match kind {
+        .Login => reply_bytes([FIXTURE_PACKET_SIZE, FIXTURE_INFO, FIXTURE_ACK, FIXTURE_FINAL])?,
+        .Rpc | .CancelRpc => reply_bytes([
+            FIXTURE_INT, "d12a000000", "ff110000000100000000000000", FIXTURE_STATUS, FIXTURE_DONEPROC,
+        ])?,
+        .Query => reply_bytes([
+            FIXTURE_NULLABLE_INT, FIXTURE_ORDER, "d1042a000000", "d201", "ff110000000200000000000000",
+            FIXTURE_ERROR, FIXTURE_STATUS, FIXTURE_DONEPROC,
+        ])?,
+        .Cancel => reply_bytes([FIXTURE_BEGIN, FIXTURE_INT, "d12a000000", FIXTURE_ROLLBACK, FIXTURE_ATTENTION])?,
+    }
+}
+
+@tag("fuzz")
+test "mutated response tokens never publish a partial result" (seed: u64, mut tape: std.Tape) {
+    let kind = FIELD_REPLIES[seed % FIELD_REPLIES.len()]
+    let body = fuzz_reply_body(kind)?
+    let changes = tape.pick(6)
+    for _ in 0..changes {
+        let offset = tape.pick(body.len())
+        body[offset] = tape.draw<u8>()
+    }
+    if tape.bool() { body.resize_u8(tape.pick(body.len() + 1), 0) }
+    if tape.bool() { body.push_bytes(tape.bytes(24)) }
+    match try decode_reply_detailed(body, kind) {
+        .Err(error) => {
+            assert (try decode_reply(body, kind)) is .Err(cause) && cause == error.cause
+        },
+        .Ok(reply) => {
+            assert !reply.fatal || reply.failed
+            assert reply.server_error.is_none() || reply.failed
+            let draining = kind == .Cancel || kind == .CancelRpc
+            assert !reply.attention_ack || draining
+            assert kind != .Login || reply.failed || reply.login_ack
+            assert kind != .Rpc || reply.failed || reply.result.return_status.is_some()
+            if reply.failed || draining {
+                assert reply.result.sets.is_empty() && reply.result.counts.is_empty()
+                assert reply.result.return_status.is_none()
+            }
+            for set in reply.result.sets {
+                assert !set.columns.is_empty() && set.columns.len() <= MAX_COLUMNS
+                for row in set.rows { assert row.len() == set.columns.len() }
+            }
+            body.push(0)
+            assert (try decode_reply(body, kind)) is .Err(.Protocol(_))
+        },
+    }
+}

@@ -1,0 +1,104 @@
+namespace tds
+
+/// Statement is DONE, Procedure is DONEPROC and InProcedure is DONEINPROC.
+@derive(Copy, Eq, Show)
+pub enum Completion { Statement, Procedure, InProcedure }
+
+priv const DONE_MORE: u16 = 0x0001
+priv const DONE_ERROR: u16 = 0x0002
+priv const DONE_INXACT: u16 = 0x0004
+priv const DONE_COUNT: u16 = 0x0010
+priv const DONE_ATTN: u16 = 0x0020
+priv const DONE_SRVERROR: u16 = 0x0100
+
+/// One validated completion. The command field is opaque. A zero count
+/// remains distinct from an absent count. Procedure counts summarize
+/// statements and never contribute to QueryResult.counts.
+@derive(Copy, Eq, Show)
+pub struct BatchDone {
+    pub kind: Completion,
+    pub flags: u16,
+    pub command: u16,
+    pub rows: Option<u64>,
+    pub closes_set: bool,
+}
+
+pub fn BatchDone.more(done: BatchDone) -> bool { (done.flags & DONE_MORE) != 0 }
+pub fn BatchDone.failed(done: BatchDone) -> bool { (done.flags & (DONE_ERROR | DONE_SRVERROR)) != 0 }
+
+// MS-TDS 2.2.7.6-8. DONE_INXACT is advisory. Only ENVCHANGE carries a
+// transaction descriptor. RPC batches are never sent by this profile.
+priv fn validate_done(decoder: ReplyDecoder, completion: Completion, flags: u16) fails { Error } {
+    let allowed = DONE_MORE | DONE_ERROR | DONE_INXACT | DONE_COUNT | DONE_ATTN | DONE_SRVERROR
+    if (flags & allowed) != flags { fail .Protocol("unsupported DONE status") }
+    let more = (flags & DONE_MORE) != 0
+    if decoder.kind == .Login && (completion != .Statement || more || (flags & DONE_COUNT) != 0) {
+        fail .Protocol("unexpected login completion")
+    }
+    if (flags & DONE_ATTN) != 0 {
+        if !cancelling(decoder.kind) || completion != .Statement || more || (flags & DONE_COUNT) != 0 {
+            fail .Protocol("unexpected attention acknowledgment")
+        }
+        return
+    }
+    if completion == .InProcedure && !more { fail .Protocol("terminal DONEINPROC") }
+    // MS-TDS 2.2.2.5, 2.2.7.18 and 3.2.5.9. A racing ordinary response
+    // still has to finish the outer RPC. An inner EXEC status cannot do so.
+    // DONE_ATTN itself can interrupt a procedure before it returns a status.
+    let rpc = decoder.kind is .Rpc | .CancelRpc
+    let failed = decoder.reply.failed || (flags & (DONE_ERROR | DONE_SRVERROR)) != 0
+    if rpc && !more && !failed && decoder.phase != .Returned {
+        fail .Protocol("missing final RPC return status")
+    }
+    if decoder.phase == .Returned && completion != .Procedure {
+        fail .Protocol("missing DONEPROC after RETURNSTATUS")
+    }
+    // MS-TDS 2.2.7.7 normally requires another procedure completion.
+    // SQL Server can resume the parent batch with DONE after a trigger.
+    // CurCmd is opaque, so scope this exception by request kind.
+    let batch = decoder.kind is .Query | .Cancel
+    if decoder.phase == .InProcedure && completion == .Statement && !batch {
+        fail .Protocol("missing procedure completion")
+    }
+}
+
+priv fn accept_done(mut decoder: ReplyDecoder, mut r: std.bytes.Reader, completion: Completion) -> BatchDone fails { Error } {
+    let flags = read_u16(mut r)?
+    let command = read_u16(mut r)?
+    let rows = read_u64(mut r)?
+    validate_done(decoder, completion, flags)?
+    if (flags & (DONE_ERROR | DONE_SRVERROR)) != 0 { decoder.reply.failed = true }
+    if (flags & DONE_SRVERROR) != 0 { decoder.reply.fatal = true }
+    if (flags & DONE_ATTN) != 0 { decoder.reply.attention_ack = true }
+    let count = record_count(mut decoder.reply.result, completion, flags, rows)?
+    let closes_set = decoder.pending.phase != .Empty
+    if closes_set {
+        // Only the row set belongs to the result. Reuse the private wire
+        // descriptors' storage for the next projection in this message.
+        let set = std.mem.replace(mut decoder.pending.set, RowSet { columns: [] })
+        decoder.pending.wire.clear()
+        decoder.pending.phase = .Empty
+        set.row_count = count
+        decoder.reply.result.sets.push(move set)
+    }
+    decoder.phase = if (flags & DONE_MORE) == 0 {
+        .Final
+    } else if completion == .InProcedure {
+        .InProcedure
+    } else {
+        .Batch
+    }
+    .{
+        kind: completion, flags, command, closes_set,
+        rows: if (flags & DONE_COUNT) != 0 { .Some(rows) } else { .None },
+    }
+}
+
+// A DONEPROC count summarizes the procedure. Counting it would duplicate
+// statement counts already received in DONEINPROC.
+priv fn record_count(mut result: QueryResult, completion: Completion, flags: u16, rows: u64) -> Option<u64> fails { Error } {
+    if (flags & DONE_COUNT) == 0 || completion == .Procedure { return .None }
+    if result.counts.len() >= MAX_COUNTS { fail .Limit("statement counts") }
+    result.counts.push(rows)
+    .Some(rows)
+}

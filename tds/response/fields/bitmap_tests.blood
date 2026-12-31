@@ -1,0 +1,299 @@
+/// MS-TDS 2.2.7.15 and 2.2.7.20. Emit fields by repeatedly dividing a
+/// little-endian integer. The oracle never indexes a bitmap byte.
+namespace tds
+
+priv fn tiny_columns(width: u64) -> PendingRows needs { std.test.Asserts } fails { Error } {
+    let definition: [u8; 9] = [0, 0, 0, 0, 1, 0, 0x26, 1, 0]
+    let columns: Vec<u8> = [width.to_u8(), 0]
+    for _ in 0..width { columns.push_bytes(definition) }
+    let decoder = ReplyDecoder { kind: .Query }
+    let reader = std.bytes.Reader.new(columns)
+    begin_rows(mut decoder, mut reader)?
+    assert reader.is_empty()
+    assert decoder.pending.wire.len() == width && decoder.pending.set.columns.len() == width
+    move decoder.pending
+}
+
+// A present field always contains its one-based ordinal. NULL uses
+// a zero length in ROW and no field bytes at all in NBCROW.
+priv fn append_tiny_row(mut body: Vec<u8>, width: u64, bits: u64, compressed: bool) {
+    if compressed {
+        body.push(bits.to_u8())
+        if width > 8 { body.push((bits / 256).to_u8()) }
+    }
+    append_tiny_fields(mut body, 0, width, bits, compressed)
+}
+
+priv fn append_tiny_fields(
+    mut body: Vec<u8>, first: u64, width: u64, bits: u64, compressed: bool,
+) {
+    let remaining = bits
+    for i in first..first + width {
+        let missing = remaining % 2 == 1
+        remaining /= 2
+        if missing {
+            if !compressed { body.push(0) }
+        } else {
+            body.push(1)
+            body.push((i + 1).to_u8())
+        }
+    }
+}
+
+// An octet contributes independent field bytes to both representations.
+// Reuse those bytes across its 128 possible neighbours. Only the low
+// width bits select fields. Remaining bits occur in the NBCROW header.
+priv struct TinyFields {
+    priv plain: Vec<u8> = [],
+    priv compressed: Vec<u8> = [],
+}
+
+priv fn tiny_fields(first: u64, width: u64, bits: u64) -> TinyFields {
+    let fields = TinyFields {}
+    append_tiny_fields(mut fields.plain, first, width, bits, false)
+    append_tiny_fields(mut fields.compressed, first, width, bits, true)
+    move fields
+}
+
+priv fn check_bitmap(pending: PendingRows, mut reader: std.bytes.Reader, plain: [Value], width: u64, bits: u64)
+    needs { std.test.Asserts } fails { Error }
+{
+    assert read_u8(mut reader)? == 0xd2
+    let compressed = read_row(pending, mut reader, true, true)?
+    assert reader.remaining() == 1 && reader.peek_u8() is .Some(0xfd)
+    assert plain.len() == width && compressed.len() == width
+    // Each bit fixes both the SQL type and the entire value. Check the
+    // two representations against that oracle in the same pass.
+    let remaining = bits
+    let i = 0u64
+    while i < width {
+        if remaining % 2 == 1 {
+            let assert .Null(.TinyInt) = plain[i]
+            let assert .Null(.TinyInt) = compressed[i]
+        } else {
+            let assert .TinyInt(left) = plain[i]
+            let assert .TinyInt(right) = compressed[i]
+            assert left == right && left == i + 1
+        }
+        remaining /= 2
+        i += 1
+    }
+}
+
+test "all bitmap bytes match ROW at widths seven and eight" {
+    let body = Vec.with_capacity<u8>(70)
+    for width in [7u64, 8u64] {
+        let pending = tiny_columns(width)?
+        for bits in 0u64..256 {
+            body.clear()
+            append_tiny_row(mut body, width, bits, false)
+            body.push(0xd2)
+            append_tiny_row(mut body, width, bits, true)
+            body.push(0xfd)
+            let reader = std.bytes.Reader.new(body)
+            let plain = read_row(pending, mut reader, false, true)?
+            check_bitmap(pending, mut reader, plain, width, bits)?
+        }
+    }
+}
+
+// The ordinary ROW and both lengths stay fixed while padding varies.
+// Record the parser's own boundary and compare that result against the
+// ordinal oracle for every bitmap, including the ignored high bits.
+priv fn check_padding(pending: PendingRows, mut body: std.bytes.Bytes, width: u64, base: u64, bitmap_end: u64)
+    -> u64 needs { std.test.Asserts } fails { Error }
+{
+    let (plain, boundary) = {
+        let reader = std.bytes.Reader.new(body.view_of())
+        let row = read_row(pending, mut reader, false, true)?
+        let at = reader.pos()
+        // One row tag and the two bitmap octets follow the ordinary row.
+        assert at + 3 == bitmap_end
+        check_bitmap(pending, mut reader, row, width, base)?
+        (move row, at)
+    }
+    let stride = 1u64 << width
+    let bits = base + stride
+    let checked = 1u64
+    while bits < 65_536 {
+        body.set(bitmap_end - 1, (bits / 256).to_u8())
+        let reader = std.bytes.Reader.new(body.view_of())
+        assert reader.seek(boundary).is_some()
+        check_bitmap(pending, mut reader, plain, width, bits)?
+        bits += stride
+        checked += 1
+    }
+    checked
+}
+
+// Fix the pair at zero-based ordinals 7 and 8. Vary all fourteen other
+// bits, including the seven padding bits at width nine. Each partition fits
+// the VM step budget and the four disjoint partitions exhaust both octets.
+priv fn check_crossing(width: u64, pair: u64) needs { std.test.Asserts } fails { Error } {
+    let pending = tiny_columns(width)?
+    let body = std.bytes.Bytes.with_capacity(70)
+    let low = Vec.with_capacity<TinyFields>(128)
+    for lower in 0u64..128 { low.push(tiny_fields(0, 8, (pair % 2) * 128 + lower)) }
+    // Only the upper bits below width contribute fields. Higher bits
+    // are padding, so vary them on the same pair of complete rows.
+    let upper_patterns = 1u64 << (width - 9)
+    let checked = 0u64
+    for upper in 0u64..upper_patterns {
+        let high = tiny_fields(8, width - 8, upper * 2 + pair / 2)
+        // Each read must stop at the next tag, independently of the low byte.
+        high.plain.push(0xd2)
+        high.compressed.push(0xfd)
+        for lower in 0u64..128 {
+            let bits = upper * 512 + pair * 128 + lower
+            body.clear()
+            body.push_bytes(low[lower].plain)
+            body.push_bytes(high.plain)
+            body.push_u16_le(bits.to_u16())
+            let bitmap_end = body.len()
+            body.push_bytes(low[lower].compressed)
+            body.push_bytes(high.compressed)
+            checked += check_padding(pending, mut body, width, bits, bitmap_end)?
+        }
+    }
+    assert checked == 16_384
+}
+
+test "width 9 covers all bitmap patterns with ordinals 7 and 8 both present" {
+    check_crossing(9, 0)?
+}
+
+test "width 9 covers all bitmap patterns with ordinals 7 and 8 first omitted" {
+    check_crossing(9, 1)?
+}
+
+test "width 9 covers all bitmap patterns with ordinals 7 and 8 second omitted" {
+    check_crossing(9, 2)?
+}
+
+test "width 9 covers all bitmap patterns with ordinals 7 and 8 both omitted" {
+    check_crossing(9, 3)?
+}
+
+@timeout(ms: 120000)
+test "width 16 covers all bitmap patterns with ordinals 7 and 8 both present" {
+    check_crossing(16, 0)?
+}
+
+@timeout(ms: 120000)
+test "width 16 covers all bitmap patterns with ordinals 7 and 8 first omitted" {
+    check_crossing(16, 1)?
+}
+
+@timeout(ms: 120000)
+test "width 16 covers all bitmap patterns with ordinals 7 and 8 second omitted" {
+    check_crossing(16, 2)?
+}
+
+@timeout(ms: 120000)
+test "width 16 covers all bitmap patterns with ordinals 7 and 8 both omitted" {
+    check_crossing(16, 3)?
+}
+
+test "every prefix of every nine-column null pattern requires the remaining fields" {
+    let pending = tiny_columns(9)?
+    let body = Vec.with_capacity<u8>(20)
+    let checked = 0u64
+    for bits in 0u64..512 {
+        for compressed in [true, false] {
+            body.clear()
+            append_tiny_row(mut body, 9, bits, compressed)
+            for cut in 0..body.len() {
+                let reader = std.bytes.Reader.new(body[0..cut])
+                assert (try read_row(pending, mut reader, compressed, true)) is .Err(.Protocol(_))
+                // The two-byte bitmap is atomic. Every later TINYINT field
+                // consumes its length and value one octet at a time.
+                let expected = if compressed && cut < 2 { 0u64 } else { cut }
+                assert reader.pos() == expected
+                checked += 1
+            }
+        }
+    }
+    // Nine ROW lengths and two NBCROW bitmap bytes per mask. Each
+    // column is present in half the masks and adds three bytes in all.
+    assert checked == 512 * (9 + 2) + 9 * 256 * 3
+}
+
+priv fn inject_explicit_null(
+    mut output: Vec<u8>, row: [u8], field: u64, ordinal: u64,
+) needs { std.test.Asserts } {
+    assert row[field] == 1 && row[field + 1] == ordinal
+    output.clear()
+    output.push_bytes(row[..field])
+    output.push(0)
+    output.push_bytes(row[field + 2..])
+}
+
+test "all nine-column null patterns reject one contradictory field even on discarded rows" {
+    let pending = tiny_columns(9)?
+    let ordinary = Vec.with_capacity<u8>(18)
+    let nbcrow = Vec.with_capacity<u8>(20)
+    let corrupt = Vec.with_capacity<u8>(20)
+    let checked = 0u64
+    for bits in 0u64..512 {
+        ordinary.clear()
+        nbcrow.clear()
+        append_tiny_row(mut ordinary, 9, bits, false)
+        append_tiny_row(mut nbcrow, 9, bits, true)
+        let remaining = bits
+        let prior_present = 0u64
+        for i in 0u64..9 {
+            let missing = remaining % 2 == 1
+            remaining /= 2
+            pending.set.columns[i].nullable = !missing
+            // NBCROW has a two-byte bitmap and two octets per present
+            // TINYINT. Replace just one present field by an explicit NULL.
+            let field = 2 + prior_present * 2
+            if !missing { inject_explicit_null(mut corrupt, nbcrow, field, i + 1) }
+            for compressed in [true, false] {
+                if !compressed && !missing { continue }
+                // ROW has one length byte per column and a payload byte
+                // per present value. A contradictory NULL stops the row.
+                let (body, end) = if !compressed {
+                    (ordinary.view_of(), i + prior_present + 1)
+                } else if missing {
+                    (nbcrow.view_of(), field)
+                } else {
+                    (corrupt.view_of(), field + 1)
+                }
+                for retain in [true, false] {
+                    let reader = std.bytes.Reader.new(body)
+                    assert (try read_row(pending, mut reader, compressed, retain)) is .Err(.Protocol(_))
+                    assert reader.pos() == end
+                    checked += 1
+                }
+            }
+            if !missing { prior_present += 1 }
+            pending.set.columns[i].nullable = true
+        }
+    }
+    // Both retention modes, every NBCROW, and ordinary ROW when NULL.
+    assert checked == 2 * 9 * (512 + 256)
+}
+
+test "mixed ROW and NBCROW sequences preserve phase and accounting across the second bitmap byte" {
+    for kind in [ReplyKind.Query, .Rpc, .Cancel, .CancelRpc] {
+        for failed in [false, true] {
+            let decoder = ReplyDecoder { kind, pending: tiny_columns(9)? }
+            decoder.reply.failed = failed
+            for bits in [0u64, 128u64, 256u64, 384u64, 511u64] {
+                for compressed in [true, false] {
+                    let tag: u8 = if compressed { 0xd2 } else { 0xd1 }
+                    let body: Vec<u8> = [tag]
+                    append_tiny_row(mut body, 9, bits, compressed)
+                    let reader = std.bytes.Reader.new(body)
+                    read_reply_token(mut decoder, mut reader)?
+                    assert reader.is_empty() && decoder.pending.phase == .Rows
+                    assert decoder.cells == decoder.rows * 9
+                    let retained = if !failed && (kind == .Query || kind == .Rpc) { decoder.rows } else { 0u64 }
+                    assert decoder.pending.set.rows.len() == retained
+                }
+            }
+            assert decoder.rows == 10
+        }
+    }
+}

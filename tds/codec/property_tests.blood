@@ -1,0 +1,147 @@
+/// Sampled values complement the finite control models and independent byte fixtures.
+namespace tds
+
+@tag("fuzz")
+test "signed scalar, money, UUID and IEEE wire bits survive RPC decoding" (seed: u64, mut tape: std.Tape) {
+    let a = tape.draw<u64>()
+    let b = tape.draw<u64>()
+    assert round_trip_value(.Bit(tape.bool()))
+    assert round_trip_value(.TinyInt(a.to_u8()))
+    assert round_trip_value(.SmallInt(a.to_i16()))
+    assert round_trip_value(.Int(a.to_i32()))
+    assert round_trip_value(.BigInt(a.to_i64()))
+    assert round_trip_value(.SmallMoney(b.to_i32()))
+    assert round_trip_value(.Money(b.to_i64()))
+    assert round_trip_value(.Guid(.{ hi: a, lo: b }))
+    let single = std.f32.from_bits(a.to_u32())
+    let double = std.f64.from_bits(b)
+    if single.is_finite() {
+        assert round_trip_value(.Real(single))
+    } else {
+        reject_parameter(.Real(single))
+    }
+    if double.is_finite() {
+        assert round_trip_value(.Float(double))
+    } else {
+        reject_parameter(.Float(double))
+    }
+}
+
+test "negative zero, subnormal and largest finite floats retain their exact bit patterns" {
+    for bits in [0x80000000u32, 1u32, 0x7f7fffffu32, 0xff7fffffu32] {
+        let out = std.bytes.Bytes.new()
+        write_parameter(mut out, .Real(std.f32.from_bits(bits)))?
+        assert std.bytes.load_u32_le(out.view_of(), 3) == bits
+        let r = std.bytes.Reader.new(out.view_of())
+        assert fixture_value(mut r)? is .Real(v) && v.to_bits() == bits
+    }
+    for bits in [0x8000000000000000u64, 1u64, 0x7fefffffffffffffu64, 0xffefffffffffffffu64] {
+        let out = std.bytes.Bytes.new()
+        write_parameter(mut out, .Float(std.f64.from_bits(bits)))?
+        assert std.bytes.load_u64_le(out.view_of(), 3) == bits
+        let r = std.bytes.Reader.new(out.view_of())
+        assert fixture_value(mut r)? is .Float(v) && v.to_bits() == bits
+    }
+}
+
+@tag("fuzz")
+test "decimal precision follows independent base-ten digits" (seed: u64, mut tape: std.Tape) {
+    let count = tape.uint_span(1, 38)
+    let digits = ""
+    for i in 0..count {
+        let digit = if i == 0 { tape.uint_span(1, 9) } else { tape.pick(10) }
+        std.text.push_u64(mut digits, digit)
+    }
+    let magnitude = std.bigint.BigInt.parse(digits)?
+    let precision = if tape.bool() { count } else { tape.uint_span(1, 38) }
+    let value = Value.Decimal(.{
+        negative: tape.bool(),
+        hi: magnitude.shr(64).to_u64_wrapping(),
+        lo: magnitude.to_u64_wrapping(),
+        precision: precision.to_u8(),
+        scale: tape.uint_span(0, precision).to_u8(),
+    })
+    if count <= precision { assert round_trip_value(value) } else { reject_parameter(value) }
+}
+
+@tag("fuzz")
+test "temporal scales use exact integral fractions and signed offsets" (seed: u64, mut tape: std.Tape) {
+    let days = tape.uint_span(1, 3_652_057).to_u32()
+    let scale = tape.pick(8).to_u8()
+    let factor = 1u64
+    for _ in scale.to_u64()..7 { factor *= 10 }
+    let ticks = tape.pick(864_000_000_000 / factor) * factor
+    let offset_minutes = tape.int_span(-840, 840).to_i16()
+    assert round_trip_value(.Date(days))
+    assert round_trip_value(.Time { ticks, scale })
+    assert round_trip_value(.DateTime2 { days, ticks, scale })
+    assert round_trip_value(.DateTimeOffset { days, ticks, scale, offset_minutes })
+    assert round_trip_value(.SmallDateTime { days: tape.draw<u16>(), minutes: tape.pick(1440).to_u16() })
+    assert round_trip_value(.DateTime { days: tape.int_span(-53_690, 2_958_463).to_i32(), ticks: tape.pick(25_920_000).to_u32() })
+    if scale < 7 { reject_parameter(.Time { ticks: ticks + 1, scale }) }
+}
+
+priv fn plp_sample(mut tape: std.Tape, payload: [u8], expected: Value, unicode: bool) needs { std.test.Asserts } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(if unicode { 0xe7u8 } else { 0xa5u8 })
+    out.push_u16_le(0xffff)
+    if unicode { out.resize(8, 0) }
+    let hint = out.len()
+    out.push_u64_le(if tape.bool() { payload.len() } else { std.u64.MAX - 1 })
+    let start = 0u64
+    while start < payload.len() {
+        let length = tape.uint_span(1, payload.len() - start)
+        out.push_u32_le(length.to_u32())
+        out.push_bytes(payload[start..start + length])
+        start += length
+    }
+    out.push_u32_le(0)
+    out.push_byte(0xfd)
+    let r = std.bytes.Reader.new(out.view_of())
+    assert fixture_value(mut r)? == expected
+    assert r.remaining() == 1 && r.peek_u8() == .Some(0xfd)
+    out.put_u64_le(hint, payload.len() + 1)
+    let invalid = std.bytes.Reader.new(out.view_of())
+    assert (try fixture_value(mut invalid)) is .Err(.Protocol(_))
+}
+
+@tag("fuzz")
+test "random PLP partitions preserve Unicode and arbitrary binary" (seed: u64, mut tape: std.Tape) {
+    let text = tape.utf8(128)
+    let bytes = tape.bytes(256)
+    let utf16 = std.bytes.Bytes.new()
+    for unit in std.utf16.utf8_to_utf16(text) { utf16.push_u16_le(unit) }
+    assert round_trip_value(.Text(text.clone()))
+    assert round_trip_value(.Binary(bytes.clone()))
+    plp_sample(mut tape, utf16.view_of(), .Text(text), true)?
+    plp_sample(mut tape, bytes.view_of(), .Binary(bytes.clone()), false)?
+}
+
+@tag("fuzz")
+test "arbitrary metadata and payloads stay in bounds and never borrow trailing bytes" (seed: u64, mut tape: std.Tape) {
+    let input = tape.bytes(96)
+    let r = std.bytes.Reader.new(input)
+    let decoded = try fixture_value(mut r)
+    assert r.pos() <= input.len()
+    match decoded {
+        .Ok(value) => {
+            assert r.pos() > 0
+            let exact = std.bytes.Reader.new(input[0..r.pos()])
+            assert fixture_value(mut exact)? == value
+            assert exact.is_empty()
+            match value {
+                .Udt(_) | .Image(_) | .NText(_) | .LegacyText(_) |
+                    .Null(.Udt) | .Null(.Image) | .Null(.NText) | .Null(.LegacyText) => {
+                    assert (try plan_parameter(value)) is .Err(.Unsupported(_))
+                },
+                .Variant { collation, .. } => {
+                    if collation == .Some([0, 0, 0, 0, 0]) {
+                        assert (try plan_parameter(value)) is .Err(.Value(_))
+                    } else { assert round_trip_value(value) }
+                },
+                _ => assert round_trip_value(value),
+            }
+        },
+        .Err(error) => assert error is .Protocol(_) | .Unsupported(_) | .Limit(_),
+    }
+}

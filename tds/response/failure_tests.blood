@@ -1,0 +1,70 @@
+namespace tds
+
+priv fn checked_reply_failure(body: [u8], kind: ReplyKind) -> ReplyFailure from {} needs { std.test.Asserts } fails { Error } {
+    let .Err(failure) = try decode_reply_detailed(body, kind) else {
+        fail .Protocol("detailed decoder accepted an invalid fixture")
+    }
+    let .Err(cause) = try decode_reply(body, kind) else {
+        fail .Protocol("convenience decoder accepted an invalid fixture")
+    }
+    assert failure.cause == cause
+    move failure
+}
+
+test "missing DONE after ERROR retains the first diagnostic across response kinds" {
+    let payload = reply_bytes([FIXTURE_INFO, FIXTURE_ERROR, FIXTURE_FATAL])?
+    for kind in FIELD_REPLIES {
+        let failure = checked_reply_failure(payload, kind)?
+        assert failure.cause is .Protocol(_)
+        assert failure.server is .Some(message) && message.number == 2627 && message.message == "dup"
+        let safe = std.text.show(failure)
+        assert safe.contains("#2627") && !safe.contains("dup")
+    }
+}
+
+test "later malformed and unknown tokens do not erase the first server failure" {
+    for suffix in ["fd00", "abffff", "aa0f0050c300000114000000000000000000", "00", "810110"] {
+        let bytes = reply_bytes([FIXTURE_ERROR, suffix.clone()])?
+        let failure = checked_reply_failure(bytes, .Query)?
+        assert failure.server is .Some(message) && message.number == 2627
+    }
+}
+
+test "only fully validated ERROR tokens qualify as retained diagnostics" {
+    let malformed = reply_bytes(["aa0f0050c300000114000000000000000000", FIXTURE_FINAL])?
+    assert (try decode_reply_detailed(malformed, .Query)) is .Err(ReplyFailure { cause: .Protocol(_), server: .None })
+    let partial = reply_bytes([FIXTURE_INFO, FIXTURE_ERROR])?
+    for cut in 0..partial.len() {
+        assert (try decode_reply_detailed(partial[0..cut], .Query)) is .Err(ReplyFailure { server: .None, .. })
+    }
+    let complete = reply_bytes([FIXTURE_ERROR, FIXTURE_FINAL])?
+    let reply = decode_reply_detailed(complete, .Query)?
+    assert reply.failed && reply.server_error is .Some(message) && message.number == 2627
+}
+
+test "ReplyFailure formatting excludes free-form diagnostic and wire text" {
+    let failure = ReplyFailure { cause: .Protocol("sensitive"), server: .None }
+    assert !std.text.show(failure).contains("sensitive")
+}
+
+priv fn require_wire_display(move cause: Error, label: str, reason: str) needs { std.test.Asserts } {
+    let failure = ReplyFailure {
+        cause: move cause,
+        server: .Some(.{
+            number: std.u32.MAX, state: 1, severity: 20, line: 4, message: "private key",
+            server: "private host", procedure: "private procedure",
+        }),
+    }
+    let original = failure.clone()
+    assert std.text.show(failure.cause) == label
+    assert wire_error_label(failure.cause) == label
+    assert std.text.show(failure) == "$reason after server error #4294967295"
+    assert failure == original
+}
+
+test "each wire error hides supplied text without discarding server diagnostics" {
+    require_wire_display(.Protocol("private login"), "Protocol", "malformed TDS response")
+    require_wire_display(.Unsupported("private payload"), "Unsupported", "unsupported TDS response")
+    require_wire_display(.Limit("private size"), "Limit", "TDS response limit exceeded")
+    require_wire_display(.Value("private argument"), "Value", "invalid TDS response value")
+}

@@ -1,0 +1,141 @@
+namespace tds
+
+priv fn access_column(name: str) -> Column from {} {
+    .{ name: name.clone(), sql_type: .Text, nullable: true }
+}
+
+test "cell views select the first exact label and keep typed null distinct from absence" {
+    let set = RowSet {
+        columns: [access_column("É"), access_column("é"), access_column("É"), access_column("")],
+        rows: [[.Null(.Text), .Text("lower"), .Text("duplicate"), .Text("unnamed")], []],
+    }
+    assert column_index(set.columns, "É") == .Some(0)
+    assert column_index(set.columns, "é") == .Some(1)
+    assert column_index(set.columns, "") == .Some(3)
+    assert column_index(set.columns, "missing").is_none()
+    let assert .Some(first) = set.cell(0, "É")
+    assert first is .Null(.Text)
+    let assert .Some(second) = set.cell(0, "é")
+    assert second is .Text(text) && text == "lower"
+    assert set.cell(0, "missing").is_none()
+    assert set.cell(1, "é").is_none()
+    assert set.cell(std.u64.MAX, "É").is_none()
+}
+
+test "parameter views preserve argument slot, server label and the typed value" {
+    let output = OutputParameter { ordinal: 7, column: access_column("@name"), value: .Null(.Text) }
+    let complete = ProcedureResult { result: .{ return_status: .Some(0) }, outputs: [move output] }
+    assert complete.output("@NAME").is_none() && complete.output("name").is_none()
+    let assert .Some(item) = complete.output("@name")
+    assert item.column.name == "@name" && item.ordinal == 7 && item.value is .Null(.Text)
+}
+
+priv fn access_results(first_rows: u64) -> QueryResult {
+    let first = RowSet { columns: [access_column("first")], row_count: .Some(first_rows) }
+    for i in 0..first_rows {
+        first.rows.push([.Text("row $i with a value requiring owned storage")])
+    }
+    .{
+        sets: [move first, .{ columns: [access_column("last")], rows: [[.Text("after")]] }],
+        counts: [first_rows, 1],
+    }
+}
+
+test "the first set retains metadata and an empty set is never replaced with a later one" {
+    let empty = QueryResult {}
+    assert empty.into_first_result().is_none()
+    let no_rows = QueryResult {}
+    assert no_rows.into_row().is_none()
+    let multiple = access_results(0)
+    let assert .Some(first) = multiple.into_first_result()
+    assert first.columns.len() == 1 && first.columns[0].name == "first"
+    assert first.row_count == .Some(0) && first.rows.is_empty()
+    let first_empty = access_results(0)
+    assert first_empty.into_row().is_none()
+}
+
+test "a consumed reply transfers just the first row and releases all later sets" {
+    for length in [1u64, 2, 17, 257] {
+        let reply = access_results(length)
+        let assert .Some(first) = reply.into_row()
+        assert first.len() == 1
+        assert first[0] is .Text(text) && text == "row 0 with a value requiring owned storage"
+    }
+}
+
+@tag("large")
+@timeout(ms: 120000)
+test "every prefix through the maximum count list has its mathematical total" {
+    let counts = Vec.with_capacity<u64>(MAX_COUNTS)
+    for i in 0..MAX_COUNTS {
+        counts.push(1)
+        assert total_affected(counts)? == i + 1
+    }
+}
+
+test "reported counts sum exactly or reject overflow at the unsigned boundary" {
+    assert total_affected([])? == 0
+    assert total_affected([std.u64.MAX])? == std.u64.MAX
+    let counts = Vec.with_capacity<u64>(MAX_COUNTS)
+    for _ in 0..MAX_COUNTS { counts.push(1) }
+    assert total_affected(counts)? == MAX_COUNTS
+    counts[0] = std.u64.MAX - (MAX_COUNTS - 1)
+    assert total_affected(counts)? == std.u64.MAX
+    counts[0] += 1
+    assert (try total_affected(counts)).is_err()
+    assert (try total_affected([std.u64.MAX, 1, 0])).is_err()
+}
+
+test "ASCII lookup chooses the first equivalent column even before an exact match" {
+    let set = RowSet {
+        columns: [access_column("CHANGED_by"), access_column("CHANGED_BY"), access_column("É"), access_column("")],
+        rows: [[.Null(.Text), .Text("later"), .Text("accent"), .Text("unnamed")], []],
+    }
+    assert column_index(set.columns, "CHANGED_BY") == .Some(1)
+    assert column_index(set.columns, "CHANGED_BY", .AsciiInsensitive) == .Some(0)
+    assert set.cell(0, "CHANGED_BY") is .Some(v) && v is .Text(s) && s == "later"
+    assert set.cell(0, "CHANGED_BY", .AsciiInsensitive) is .Some(value) && value is .Null(.Text)
+    assert set.cell(0, "", .AsciiInsensitive) is .Some(value) && value is .Text(s) && s == "unnamed"
+    assert set.cell(0, "é", .AsciiInsensitive).is_none()
+    assert set.cell(0, "CHANGED", .AsciiInsensitive).is_none()
+    assert set.cell(1, "changed_by", .AsciiInsensitive).is_none()
+    assert set.cell(std.u64.MAX, "changed_by", .AsciiInsensitive).is_none()
+}
+
+test "ASCII name lookup preserves punctuation, delimiters and high bytes at each storage boundary" {
+    for n in [0u64, 1, 7, 8, 15, 16, 22, 23, 24, 31, 32, 63, 64, 127, 254] {
+        let upper = std.text.repeat("A", n)
+        let lower = std.text.repeat("a", n)
+        let columns = [access_column("$upper@É"), access_column("$upper[É"), access_column("$upper{É")]
+        assert column_index(columns, "$lower@É", .AsciiInsensitive) == .Some(0)
+        assert column_index(columns, "$lower`É", .AsciiInsensitive).is_none()
+        assert column_index(columns, "$lower{É", .AsciiInsensitive) == .Some(2)
+        assert column_index(columns, "$lower{é", .AsciiInsensitive).is_none()
+    }
+}
+
+priv fn ascii_fallback(byte: u64) -> Option<u64> {
+    match byte {
+        66 => .Some(1),
+        65 => .Some(2),
+        _ => .None,
+    }
+}
+
+test "every ASCII pair follows the letter-only column matching rule" {
+    let labels: Vec<str> = []
+    for byte in 0u8..128 { labels.push(std.text.from_utf8_slice([byte])?) }
+    for i in 0u64..128 {
+        let columns = [access_column(labels[i]), access_column("B"), access_column("A")]
+        for j in 0u64..128 {
+            let upper = std.num.min(i, j)
+            let lower = std.num.max(i, j)
+            let pair = upper >= 65 && upper <= 90 && lower == upper + 32
+            let exact: Option<u64> = if i == j { .Some(0) } else { ascii_fallback(j) }
+            let normalized = if j >= 97 && j <= 122 { j - 32 } else { j }
+            let folded: Option<u64> = if i == j || pair { .Some(0) } else { ascii_fallback(normalized) }
+            assert column_index(columns, labels[j]) == exact
+            assert column_index(columns, labels[j], .AsciiInsensitive) == folded
+        }
+    }
+}

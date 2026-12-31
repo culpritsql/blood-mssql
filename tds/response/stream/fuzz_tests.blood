@@ -1,0 +1,50 @@
+/// The two entry points use different framing and result ownership. On this
+/// small common domain the final structural verdict and diagnostics must agree.
+namespace tds
+
+priv fn fragmented_reply(
+    body: [u8], kind: ReplyKind, mut events: Vec<ReplyEvent>, mut tape: std.Tape,
+) -> Reply from {} fails { ReplyFailure } {
+    let stream = ReplyStream.new(kind)?
+    let at = 0u64
+    while at < body.len() {
+        let end = std.num.min(body.len(), at + 1 + tape.pick(31))
+        collect_events(mut stream, mut events, body[at..end])?
+        at = end
+    }
+    stream.finish()?
+}
+
+@tag("fuzz")
+test "mutated fragmented reply events agree with buffered completion and diagnostic ownership" (seed: u64, mut tape: std.Tape) {
+    let kinds = [ReplyKind.Query, .Rpc, .Cancel, .CancelRpc]
+    let kind = kinds[seed % 4]
+    let body = match tape.pick(3) {
+        0 => stream_complex_batch()?,
+        1 => extended_stream_batch()?,
+        _ => fuzz_reply_body(kind)?,
+    }
+    for _ in 0..tape.pick(6) {
+        let index = tape.pick(body.len())
+        body[index] = tape.draw<u8>()
+    }
+    if tape.bool() { body.resize_u8(tape.pick(body.len() + 1), 0) }
+    if tape.bool() { body.push_bytes(tape.bytes(16)) }
+
+    let events = Vec.new<ReplyEvent>()
+    let observed = try fragmented_reply(body, kind, mut events, mut tape)
+    let cancelled = kind is .Cancel | .CancelRpc
+    if cancelled { assert events.is_empty() }
+    match (try decode_reply_detailed(body, kind)) {
+        .Err(error) => {
+            let .Err(broken) = observed else { fail Error.Protocol("accepted malformed reply") }
+            assert broken.server == error.server
+        },
+        .Ok(reply) => {
+            let .Ok(terminal) = observed else { fail Error.Protocol("lost valid reply") }
+            let sets = std.mem.take(mut reply.result.sets)
+            assert same_terminal(terminal, reply)
+            if !reply.failed && !cancelled { assert matches_events(events, sets) }
+        },
+    }
+}

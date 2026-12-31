@@ -1,0 +1,134 @@
+/// Independent byte cuts through the final status, small and PLP outputs,
+/// ENVCHANGE and DONEPROC. Events remain owned after the stream ends.
+namespace tds
+
+priv fn mixed_outputs() -> ProcedureOutputs fails { Error } {
+    let request = encode_procedure("p", mixed_procedure_inputs(), 0)?
+    request.payload.zeroize()
+    move request.expected
+}
+
+priv fn mixed_stream_body() -> Vec<u8> fails { std.Malformed } {
+    // The first status belongs to an inner procedure.
+    let bytes = reply_bytes([FIXTURE_STATUS, "fe010000000000000000000000", FIXTURE_INFO])?
+    bytes.push_bytes(mixed_procedure_reply()?)
+    move bytes
+}
+
+test "all two-part named RPC fragments match the buffered reply and expose only the outer status" {
+    let expected = mixed_outputs()?
+    let body = mixed_stream_body()?
+    let reference = decode_procedure(body, .Rpc, expected)?
+    let sets = std.mem.take(mut reference.reply.result.sets)
+    assert reference.reply.result.return_status == .Some(-1) && reference.outputs.len() == 2
+    for cut in 0..=body.len() {
+        let stream = ReplyStream.for_procedure(expected.clone())
+        let events = Vec.new<ReplyEvent>()
+        collect_events(mut stream, mut events, body[0..cut])?
+        collect_events(mut stream, mut events, [])?
+        collect_events(mut stream, mut events, body[cut..])?
+        let result = stream.finish_with_outputs()?
+        assert matches_events(events, sets)
+        assert same_terminal(result.reply, reference.reply) && result.outputs == reference.outputs
+    }
+}
+
+test "every prefix of a named RPC waits for more bytes or rejects premature finalization" {
+    let expected = mixed_outputs()?
+    let body = mixed_stream_body()?
+    for cut in 0..body.len() {
+        let stream = ReplyStream.for_procedure(expected.clone())
+        let events = Vec.new<ReplyEvent>()
+        collect_events(mut stream, mut events, body[0..cut])?
+        assert stream.next()?.is_none()
+        let .Err(error) = try stream.finish_with_outputs() else { fail Error.Protocol("incomplete call") }
+        assert error.cause is .Protocol(_) && error.server.is_none()
+    }
+}
+
+test "interrupting every output fragment validates direct and raced procedure completion without publishing outputs" {
+    let expected = mixed_outputs()?
+    let race = mixed_procedure_reply()?
+    let direct = reply_bytes([FIXTURE_STATUS, RETURN_INT_TWO, FIXTURE_ATTENTION])?
+    for body in [race, direct] {
+        let reference = decode_procedure(body, .CancelRpc, expected)?
+        let stop = if reference.reply.attention_ack { body.len() - 1 } else { body.len() }
+        for cut in 0..=stop {
+            let stream = ReplyStream.for_procedure(expected.clone())
+            let events = Vec.new<ReplyEvent>()
+            collect_events(mut stream, mut events, body[0..cut])?
+            let seen = events.len()
+            stream.interrupt()?
+            stream.interrupt()?
+            collect_events(mut stream, mut events, body[cut..])?
+            let result = stream.finish_with_outputs()?
+            assert events.len() == seen
+            assert same_terminal(result.reply, reference.reply)
+            assert result.outputs.is_empty() && result.reply.result == QueryResult {}
+        }
+    }
+}
+
+test "bytewise streamed outputs preserve all 25 scalar and storage witnesses" {
+    let samples = procedure_witnesses()?
+    assert samples.len() == 25
+    for sample in samples {
+        let request = typed_request(sample)?
+        request.payload.zeroize()
+        let bytes = reply_bytes([FIXTURE_STATUS, "ac01000240006f0001000000000000"])?
+        bytes.push_bytes(sample.wire)
+        let _ = bytes.push_hex_decoded(FIXTURE_DONEPROC)?
+        let reference = decode_procedure(bytes, .Rpc, request.expected)?
+        let stream = ReplyStream.for_procedure(move request.expected)
+        for byte in bytes {
+            stream.push([byte])?
+            assert stream.next()?.is_none()
+        }
+        let terminal = stream.finish_with_outputs()?
+        assert terminal.outputs == reference.outputs && terminal.outputs[0].value == sample.value
+        assert same_terminal(terminal.reply, reference.reply)
+    }
+}
+
+test "only a declared procedure stream accepts outputs and both finalizers enforce their presence" {
+    let valid = reply_bytes([FIXTURE_STATUS, RETURN_INT_TWO, RETURN_BINARY_ONE, FIXTURE_DONEPROC])?
+    let rpc = ReplyStream.new(.Rpc)?
+    rpc.push(valid)?
+    assert (try rpc.next()) is .Err(ReplyFailure { cause: .Unsupported(_), .. })
+    let checked = ReplyStream.for_procedure(mixed_outputs()?)
+    checked.push(valid)?
+    assert checked.finish()?.result.return_status == .Some(1)
+    let missing = ReplyStream.for_procedure(mixed_outputs()?)
+    missing.push(reply_bytes([FIXTURE_STATUS, RETURN_INT_TWO, FIXTURE_DONEPROC])?)?
+    assert (try missing.finish()) is .Err(ReplyFailure { cause: .Protocol(_), .. })
+    let pending = ReplyStream.for_procedure(mixed_outputs()?)
+    pending.push(mixed_procedure_reply()?)?
+    assert (try pending.finish_with_outputs()) is .Err(ReplyFailure { cause: .Protocol(_), .. })
+    let plain = ReplyStream.new(.Rpc)?
+    plain.push(reply_bytes([FIXTURE_STATUS, FIXTURE_DONEPROC])?)?
+    let ordinary = plain.finish_with_outputs()?
+    assert ordinary.outputs.is_empty() && ordinary.reply.result.return_status == .Some(1)
+}
+
+test "late ERROR suppresses every output and survives every truncated binary output suffix" {
+    let contract = mixed_outputs()?
+    let prefix = reply_bytes([FIXTURE_STATUS, RETURN_INT_TWO, FIXTURE_ERROR])?
+    let binary = reply_bytes([RETURN_BINARY_ONE])?
+    for cut in 0..=binary.len() {
+        let stream = ReplyStream.for_procedure(contract.clone())
+        stream.push(prefix)?
+        assert stream.next()?.is_none()
+        stream.push(binary[0..cut])?
+        assert stream.next()?.is_none() && stream.server_error() == first_error_value(.Recoverable)
+        if cut < binary.len() {
+            let assert .Err(error) = try stream.finish_with_outputs()
+            assert error.cause is .Protocol(_) && error.server == first_error_value(.Recoverable)
+        } else {
+            stream.push(reply_bytes([FIXTURE_INFO, FIXTURE_DONEPROC])?)?
+            let result = stream.finish_with_outputs()?
+            assert result.outputs.is_empty() && result.reply.failed && !result.reply.fatal
+            assert result.reply.server_error == first_error_value(.Recoverable)
+            assert result.reply.result.return_status.is_none() && result.reply.result.messages.len() == 1
+        }
+    }
+}

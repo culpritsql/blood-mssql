@@ -1,0 +1,117 @@
+/// Cross-check an exact RPC frame and both fixed and nullable row forms.
+/// This wire comparison checks the bits of finite IEEE values, including the sign of zero.
+namespace tds
+
+priv fn same_scalar_bits(actual: Value, expected: Value) -> bool {
+    match (actual, expected) {
+        (.Bit(a), .Bit(b)) => a == b,
+        (.TinyInt(a), .TinyInt(b)) => a == b,
+        (.SmallInt(a), .SmallInt(b)) => a == b,
+        (.Int(a), .Int(b)) => a == b,
+        (.BigInt(a), .BigInt(b)) => a == b,
+        (.Real(a), .Real(b)) => a.to_bits() == b.to_bits(),
+        (.Float(a), .Float(b)) => a.to_bits() == b.to_bits(),
+        (.Guid(a), .Guid(b)) => a == b,
+        (.SmallMoney(a), .SmallMoney(b)) => a == b,
+        (.Money(a), .Money(b)) => a == b,
+        (.SmallDateTime { days, minutes }, .SmallDateTime { days: date, minutes: clock }) =>
+            days == date && minutes == clock,
+        _ => actual == expected,
+    }
+}
+
+// Extract the little-endian lanes independently of the integer stores
+// and loads used by the wire codec. Smaller fields use a prefix.
+priv fn reference_octets(bits: u64) -> [u8; 8] {
+    [
+        bits.to_u8(), (bits >> 8).to_u8(), (bits >> 16).to_u8(), (bits >> 24).to_u8(),
+        (bits >> 32).to_u8(), (bits >> 40).to_u8(), (bits >> 48).to_u8(), (bits >> 56).to_u8(),
+    ]
+}
+
+priv fn append_reference_le(mut out: Vec<u8>, bits: u64, width: u64) requires width <= 8 {
+    let bytes = reference_octets(bits)
+    out.push_bytes(bytes[..width])
+}
+
+// The largest payload is a GUID. Reuse both buffers across the entire
+// field domain, with room for a three-byte header and a trailing sentinel.
+priv const SCALAR_HEADER_BYTES: u64 = 3
+priv const SCALAR_MAX_PAYLOAD: u64 = 16
+priv const SCALAR_FRAME_BYTES: u64 = SCALAR_HEADER_BYTES + SCALAR_MAX_PAYLOAD + 1
+
+priv struct ScalarFrame {
+    priv expected: Vec<u8> = Vec.filled<u8>(SCALAR_FRAME_BYTES, 0),
+    priv written: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn check_scalar_payload(
+    mut frame: ScalarFrame, value: Value, tag: u8, fixed: Option<u8>, payload: [u8],
+) needs { std.test.Asserts } requires payload.len() <= SCALAR_MAX_PAYLOAD {
+    let width = payload.len().to_u8()
+    let end = SCALAR_HEADER_BYTES + payload.len()
+    frame.expected[0] = tag
+    frame.expected[1] = width
+    frame.expected.copy_from_slice(SCALAR_HEADER_BYTES, payload, 0, payload.len())
+    frame.expected[end] = 0xfd
+    check_scalar_frame(mut frame, value, fixed, end)
+}
+
+// A fixed-width sweep can keep TYPE_INFO and the final sentinel in place.
+// The fixed row reuses the length octet for its tag. Restore it before
+// comparing each nullable RPC and record.
+priv fn check_scalar_frame(
+    mut frame: ScalarFrame, value: Value, fixed: Option<u8>, end: u64,
+) needs { std.test.Asserts } {
+    frame.expected[2] = frame.expected[1]
+    frame.written.clear()
+    assert (try write_parameter(mut frame.written, value)).is_ok()
+    assert std.bytes.eq(frame.written.view_of(), frame.expected[..end])
+    let r = std.bytes.Reader.new(frame.expected[..end + 1])
+    let assert .Ok(nullable) = try fixture_value(mut r)
+    assert same_scalar_bits(nullable, value)
+    assert r.remaining() == 1
+    if fixed is .Some(code) {
+        frame.expected[2] = code
+        let bare = std.bytes.Reader.new(frame.expected[2..end + 1])
+        let assert .Ok(direct) = try fixture_value(mut bare)
+        assert same_scalar_bits(direct, value)
+        assert bare.remaining() == 1
+    }
+}
+
+priv fn check_nonfinite_frame(value: Value, fixed: u8, payload: [u8]) needs { std.test.Asserts } {
+    let width = payload.len().to_u8()
+    let both: Vec<u8> = [fixed]
+    both.push_bytes(payload)
+    both.push_bytes([0x6d, width, width])
+    both.push_bytes(payload)
+    let r = std.bytes.Reader.new(both)
+    assert (try fixture_value(mut r)) is .Err(.Protocol(_))
+    assert r.pos() == 1 + payload.len()
+    assert (try fixture_value(mut r)) is .Err(.Protocol(_))
+    assert r.is_empty()
+    reject_parameter(value)
+}
+
+test "all binary32 and binary64 signs and exponents distinguish finite values from infinities and NaNs" {
+    let frame = ScalarFrame {}
+    for width in [4u64, 8u64] {
+        let single = width == 4
+        let fixed = if single { 0x3bu8 } else { 0x3eu8 }
+        let significand = if single { 1u64 << 23 } else { 1u64 << 52 }
+        let special = if single { 255u64 } else { 2047u64 }
+        for e in 0u64..=special {
+            for sign in [0u64, 1u64] {
+                for fraction in [0u64, 1u64, significand / 2, significand - 1] {
+                    let bits = ((special + 1) * sign + e) * significand + fraction
+                    let bytes = reference_octets(bits)
+                    let value = if single { Value.Real(std.f32.from_bits(bits.to_u32())) }
+                        else { Value.Float(std.f64.from_bits(bits)) }
+                    if e == special { check_nonfinite_frame(value, fixed, bytes[..width]) }
+                    else { check_scalar_payload(mut frame, value, 0x6d, .Some(fixed), bytes[..width]) }
+                }
+            }
+        }
+    }
+}

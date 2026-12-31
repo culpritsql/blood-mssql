@@ -1,0 +1,141 @@
+/// Acknowledgments and routing apply to one negotiated LOGIN7 only.
+/// Ordinary response streams must never be able to change these settings.
+namespace tds
+
+@derive(Copy, Eq, Show)
+pub struct LoginFeatures {
+    pub access_token: bool = false,
+    pub utf8: bool = false,
+    pub native: NativeTypes = .{},
+}
+
+/// A server-proposed TCP destination. Connecting to it requires a new
+/// trust and credential decision by the caller.
+@derive(Eq, Show)
+pub struct Route {
+    pub host: str,
+    pub port: u16,
+}
+
+pub struct LoginReply {
+    pub reply: Reply,
+    pub route: Option<Route>,
+    pub utf8: bool,
+    pub native: NativeTypes = .{},
+}
+
+priv struct LoginExtensions {
+    priv requested: LoginFeatures,
+    priv acknowledged: bool = false,
+    priv token_ack: bool = false,
+    priv utf8_ack: Option<bool> = .None,
+    priv native: NativeTypes = .{},
+    priv route: Option<Route> = .None,
+}
+
+priv const FEATURE_ACK_TOKEN: u8 = 0xae
+priv const ENVIRONMENT_TOKEN: u8 = 0xe3
+priv const ENVIRONMENT_ROUTE: u8 = 20
+priv const ENVIRONMENT_PREFIX: u64 = 3
+
+// A server can omit an optional extension. An explicit acknowledgment
+// must match the one version the client offered and be unique.
+priv fn accept_native_version(mut r: std.bytes.Reader, length: u32, accepted: bool) fails { Error } {
+    if accepted || length != 1 { fail .Protocol("invalid native type acknowledgment") }
+    if read_u8(mut r)? != NATIVE_VERSION { fail .Protocol("unrequested native type version") }
+}
+
+// MS-TDS 2.2.7.11. The security-token profile never sends a nonce, so
+// its acknowledgment must be empty. Every feature must have been offered.
+priv fn read_feature_ack(mut state: LoginExtensions, mut r: std.bytes.Reader) fails { Error } {
+    if state.acknowledged { fail .Protocol("duplicate FEATUREEXTACK") }
+    state.acknowledged = true
+    loop {
+        let feature = read_u8(mut r)?
+        if feature == FEATURE_END { break }
+        let length = read_u32(mut r)?
+        if feature == FEATURE_AUTH && state.requested.access_token {
+            if state.token_ack || length != 0 { fail .Protocol("invalid FEDAUTH acknowledgment") }
+            state.token_ack = true
+        } else if feature == FEATURE_UTF8 && state.requested.utf8 {
+            if state.utf8_ack.is_some() || length != 1 { fail .Protocol("invalid UTF8_SUPPORT acknowledgment") }
+            let flag = read_u8(mut r)?
+            if flag > 1 { fail .Protocol("invalid UTF8_SUPPORT flag") }
+            state.utf8_ack = .Some(flag == 1)
+        } else if feature == FEATURE_JSON && state.requested.native.json {
+            accept_native_version(mut r, length, state.native.json)?
+            state.native.json = true
+        } else if feature == FEATURE_VECTOR && state.requested.native.vector {
+            accept_native_version(mut r, length, state.native.vector)?
+            state.native.vector = true
+        } else {
+            fail .Protocol("unrequested login feature")
+        }
+    }
+    if !state.token_ack && state.utf8_ack.is_none() && !state.native.json && !state.native.vector {
+        fail .Protocol("empty FEATUREEXTACK")
+    }
+    if state.requested.utf8 && state.utf8_ack.is_none() { fail .Protocol("omitted UTF8_SUPPORT acknowledgment") }
+}
+
+// MS-TDS 2.2.7.9. Lengths of both ENVCHANGE and its new value are
+// independent bounds. The old value is an empty US_VARBYTE.
+priv fn read_route(mut r: std.bytes.Reader) -> Route from {} fails { Error } {
+    let length = read_u16(mut r)?.to_u64()
+    let token = std.bytes.Reader.new(read_span(mut r, length)?)
+    if read_u8(mut token)? != ENVIRONMENT_ROUTE { fail .Protocol("expected routing change") }
+    let size = read_u16(mut token)?.to_u64()
+    let data = std.bytes.Reader.new(read_span(mut token, size)?)
+    if read_u8(mut data)? != 0 { fail .Protocol("non-TCP routing response") }
+    let port = read_u16(mut data)?
+    let units = read_u16(mut data)?.to_u64()
+    if port == 0 || units == 0 { fail .Protocol("empty routing destination") }
+    let host = read_utf16(mut data, units)?
+    if host.contains("\0") || !data.is_empty() || read_u16(mut token)? != 0 || !token.is_empty() {
+        fail .Protocol("invalid routing response")
+    }
+    Route { host, port }
+}
+
+priv fn routing_token(r: std.bytes.Reader) -> bool {
+    r.peek_u8() == .Some(ENVIRONMENT_TOKEN) && r.remaining() > ENVIRONMENT_PREFIX &&
+        r.view_of()[r.pos() + ENVIRONMENT_PREFIX] == ENVIRONMENT_ROUTE
+}
+
+priv fn login_token(
+    mut decoder: ReplyDecoder, mut state: LoginExtensions, mut r: std.bytes.Reader,
+) fails { Error } {
+    let ack = r.peek_u8() == .Some(FEATURE_ACK_TOKEN)
+    if !ack && !routing_token(r) {
+        read_reply_token(mut decoder, mut r)?
+        return
+    }
+    if !decoder.reply.login_ack || decoder.phase == .Final || decoder.reply.failed {
+        fail .Protocol("extension outside successful login")
+    }
+    let _ = read_u8(mut r)?
+    if ack {
+        read_feature_ack(mut state, mut r)?
+    } else {
+        if state.route.is_some() { fail .Protocol("duplicate routing destination") }
+        state.route = .Some(read_route(mut r)?)
+    }
+}
+
+/// Validate the complete login reply against the features actually sent.
+/// A failed login cannot authorize a route or an alternate encoding.
+pub fn decode_login(body: [u8], requested: LoginFeatures) -> LoginReply from {} fails { ReplyFailure } {
+    let decoder = ReplyDecoder { kind: .Login }
+    let state = LoginExtensions { requested }
+    try {
+        if body.len() > MAX_MESSAGE_BYTES { fail Error.Limit("login response") }
+        let r = std.bytes.Reader.new(body)
+        while !r.is_empty() { login_token(mut decoder, mut state, mut r)? }
+        if !decoder.reply.failed && requested.access_token && !state.token_ack {
+            fail Error.Protocol("missing FEDAUTH acknowledgment")
+        }
+        let reply = finish_reply(mut decoder)?
+        if reply.failed { return LoginReply { reply, route: .None, utf8: false } }
+        LoginReply { reply, route: move state.route, utf8: state.utf8_ack == .Some(true), native: state.native }
+    } catch { cause => fail ReplyFailure { cause, server: move decoder.reply.server_error } }
+}

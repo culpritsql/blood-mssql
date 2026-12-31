@@ -1,0 +1,122 @@
+namespace tds
+
+@derive(Eq)
+priv struct OutputSnapshot {
+    priv input: Vec<u8> = [],
+    priv observed: OutputState = .{},
+}
+
+@derive(Copy, Eq)
+priv enum OutputFault { None, KeepWireOrder, CancelledStatus, MissingDiagnostic }
+
+priv struct OutputProbe {
+    priv kind: ReplyKind,
+    priv expected: ProcedureOutputs,
+    priv snapshot: OutputSnapshot = .{},
+    priv output: Option<Result<ProcedureReply, ReplyFailure>> = .None,
+    priv fault: OutputFault = .None,
+}
+
+impl verify.Snapshot<OutputSnapshot> for OutputProbe {
+    fn save(p: Self) -> OutputSnapshot { p.snapshot.clone() }
+    fn restore(mut p: Self, move saved: OutputSnapshot) {
+        p.snapshot = move saved
+        p.output = .None
+    }
+}
+
+// Replaying the exact bytes makes a refused step leave all prior state intact.
+priv fn observe_procedure_prefix(input: [u8], p: OutputProbe) -> OutputState fails { verify.Refused } {
+    let decoder = ReplyDecoder { kind: p.kind }
+    let values = ReturnValues { slots: Vec.filled<Option<OutputParameter>>(p.expected.slots.len(), .None) }
+    let r = std.bytes.Reader.new(input)
+    while !r.is_empty() {
+        if (try procedure_token(mut r, mut decoder, p.expected, mut values)).is_err() { fail verify.Refused {} }
+    }
+    let mask = 0u8
+    for i in 0..values.slots.len() {
+        if values.slots[i].is_some() { mask |= 1u8 << i.to_u8() }
+    }
+    .{ status: decoder.reply.result.return_status.is_some(), mask }
+}
+
+priv fn probe_procedure_reply(p: OutputProbe, input: [u8]) -> Result<ProcedureReply, ReplyFailure> from {} {
+    match (try decode_procedure(input, p.kind, p.expected)) {
+        .Ok(reply) => {
+            if p.fault == .KeepWireOrder && reply.outputs.len() == 4 {
+                // A B C D -> B D A C
+                reply.outputs.swap(0, 1)
+                reply.outputs.swap(1, 3)
+                reply.outputs.swap(2, 3)
+            }
+            if p.fault == .CancelledStatus && !reply.reply.attention_ack && !reply.reply.failed {
+                reply.reply.result.return_status = .Some(1)
+            }
+            .Ok(move reply)
+        },
+        .Err(failure) => {
+            if p.fault == .MissingDiagnostic { failure.server = .None }
+            .Err(move failure)
+        },
+    }
+}
+
+impl verify.Sut<OutputState, OutputAction> for OutputProbe {
+    fn reset(mut p: Self) {
+        p.snapshot = .{}
+        p.output = .None
+    }
+
+    fn apply(mut p: Self, a: OutputAction) fails { verify.Refused } {
+        p.output = .None
+        if p.snapshot.observed.closed && a == .Rest { return }
+        if p.snapshot.observed.closed || a == .Rest { fail verify.Refused {} }
+        let input = p.snapshot.input.clone()
+        let .Ok(bytes) = try output_action_bytes(a) else { fail verify.Refused {} }
+        input.push_bytes(bytes)
+        if output_suffix(a) {
+            p.output = .Some(probe_procedure_reply(p, input))
+            p.snapshot = OutputSnapshot { observed: .{ closed: true } }
+        } else {
+            let observed = observe_procedure_prefix(input, p)?
+            p.snapshot = OutputSnapshot { input, observed }
+        }
+    }
+
+    fn observe(p: Self) -> OutputState { p.snapshot.observed }
+}
+
+priv fn procedure_output_matches(s: OutputState, a: OutputAction, p: OutputProbe) -> bool {
+    if !output_suffix(a) { return p.output.is_none() }
+    let .Some(reply) = p.output else { return false }
+    expected_procedure_result(s, a, p.kind, reply)
+}
+
+priv fn prove_output_order(kind: ReplyKind, faults: [OutputFault]) needs { std.test.Asserts } fails { Error } {
+    let spec = verify.spec<OutputModel, OutputState, OutputAction>(OutputModel {})
+    let graph = spec.try_explore(.{ name: "procedure outputs", deadlock: true })
+    graph.verdict.assert_proved()
+    assert graph.space.is_exhausted()
+    for fault in faults {
+        let probe = OutputProbe { kind, expected: procedure_contract()?, fault }
+        let proof = spec.try_refine_out(
+            graph.space, mut probe, .{ name: "output lifecycle" },
+            { state: OutputState => state }, procedure_output_matches,
+        )
+        if fault == .None {
+            proof.assert_proved()
+            assert graph.verdict is .Proved { stats: .Graph { states: 18, edges: 136, depth: 6, .. } }
+            assert proof is .Proved { stats: .Graph { states: 18, edges: 136, depth: 5, .. } }
+        } else {
+            verify.breaks("wrong procedure outcome", proof, kind: .Some(.ConformOutput)).assert_caught()
+        }
+    }
+}
+
+test "all ordered and misordered small and large procedure outputs refine seven completion classes" {
+    prove_output_order(.Rpc, [OutputFault.None, .KeepWireOrder, .MissingDiagnostic])?
+}
+
+test "interrupted output prefixes allow direct acknowledgment and validate a racing procedure" {
+    prove_output_order(.CancelRpc, [OutputFault.None, .CancelledStatus, .MissingDiagnostic])?
+}

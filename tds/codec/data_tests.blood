@@ -1,0 +1,130 @@
+/// MS-TDS 2.2.5.1.2, 2.2.5.2.3 and 2.2.5.4.3–4.
+namespace tds
+
+test "NCHAR and NVARCHAR lengths count UTF-16LE bytes including NUL and surrogate pairs" {
+    check_wire_value("ef04000904d00034040041002000", .Text("A "))?
+    check_wire_value("e7000000000000000000", .Text(""))?
+    check_parameter(.Text("A\0😀"), "nvarchar(4000)", "e7401f00000000000800410000003dd800de")?
+    for hex in [
+        "e701000000000000", "ef03000000000000", "e702000000000000010041",
+        "e702000000000000040041004200", "ef02000000000000020000d8",
+        "ef02000000000000020000dc", "efffff0000000000", "e7421f0000000000",
+    ] { reject_wire_value(hex)? }
+}
+
+test "CHAR and VARCHAR decode Windows-1252 and UTF-8 while rejecting unsupported collations" {
+    check_wire_value("af04000904d00034040080919320", .Text("€‘“ "))?
+    check_wire_value("a703000904d00000030041e900", .Text("Aé\0"))?
+    check_wire_value("a704000904d004000400f09f9880", .Text("😀"))?
+    check_wire_value("a704000904d00400ffff", .Null(.Text))?
+    reject_wire_value("a702000904d004000200c080")?
+    reject_wire_value("a703000904d004000300eda080")?
+    for hex in ["a704000000000000", "a704003904d00000", "a704000904d0002e", "a704000904d00434"] {
+        let bytes = std.enc.hex_decode_vec(hex)?
+        let r = std.bytes.Reader.new(bytes)
+        assert (try read_type(mut r)) is .Err(.Unsupported(_))
+    }
+}
+
+test "BINARY and VARBINARY preserve bytes, empty values and NULL separately" {
+    check_parameter(.Binary([0xff, 0, 0x80]), "varbinary(8000)", "a5401f0300ff0080")?
+    check_parameter(.Binary([]), "varbinary(8000)", "a5401f0000")?
+    check_wire_value("ad04000400ff000080", .Binary([0xff, 0, 0, 0x80]))?
+    check_wire_value("ad04000000", .Binary([]))?
+    check_wire_value("a500000000", .Binary([]))?
+    check_wire_value("ad0400ffff", .Null(.Binary))?
+    for hex in ["adffff", "a5411f", "ad040005000000000000", "a50400feff"] { reject_wire_value(hex)? }
+}
+
+test "timestamp user type restricts binary metadata and non-null payload to eight bytes" {
+    for tag in [0xadu8, 0xa5u8] {
+        let bytes: Vec<u8> = [tag, 8, 0, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 255, 255, 7, 0]
+        let r = std.bytes.Reader.new(bytes)
+        let wire = rowversion_type(read_type(mut r)?)?
+        assert read_value(mut r, wire)? == Value.Binary([1, 2, 3, 4, 5, 6, 7, 8])
+        assert read_value(mut r, wire)? == Value.Null(.Binary)
+        assert (try read_value(mut r, wire)) is .Err(.Protocol(_))
+    }
+    for hex in ["ad0700", "a5ffff", "7f", "e708000000000000"] {
+        let bytes = std.enc.hex_decode_vec(hex)?
+        let r = std.bytes.Reader.new(bytes)
+        assert (try rowversion_type(read_type(mut r)?)) is .Err(.Protocol(_))
+    }
+}
+
+test "PLP null, known and unknown totals, empty and multiple chunks" {
+    check_wire_value("a5ffffffffffffffffffff", .Null(.Binary))?
+    check_wire_value("e7ffff0000000000ffffffffffffffff", .Null(.Text))?
+    check_wire_value("a5ffff000000000000000000000000", .Binary([]))?
+    check_wire_value("a5fffffeffffffffffffff00000000", .Binary([]))?
+    check_wire_value("a5ffff0300000000000000020000000102010000000300000000", .Binary([1, 2, 3]))?
+    check_wire_value("a5fffffeffffffffffffff010000000102000000020300000000", .Binary([1, 2, 3]))?
+    // Split a supplementary scalar within its first code unit (UTF-16) or byte sequence (UTF-8).
+    check_wire_value("e7ffff00000000000400000000000000010000003d03000000d800de00000000", .Text("😀"))?
+    check_wire_value("a7ffff0904d00400feffffffffffffff02000000f09f02000000988000000000", .Text("😀"))?
+    check_wire_value("a7ffff0904d000340100000000000000010000008000000000", .Text("€"))?
+}
+
+test "PLP rejects mismatched sums, missing terminators, truncation and incomplete characters" {
+    for hex in [
+        "a5ffff0000000000000000", "a5ffff010000000000000000000000",
+        "a5ffff000000000000000001000000ff00000000",
+        "a5ffff01000000000000000100000001010000000200000000",
+        "a5fffffeffffffffffffff0200000001", "a5fffffeffffffffffffff0100000001",
+        "e7ffff0000000000feffffffffffffff010000004100000000",
+        "e7ffff0000000000feffffffffffffff020000003dd800000000",
+        "a7ffff0904d00400feffffffffffffff02000000f09f00000000",
+    ] { reject_wire_value(hex)? }
+}
+
+test "PLP length sentinels never size a buffer and over-budget chunks fail before payload access" {
+    for hex in [
+        "a5ffff0100000100000000", "a5fffffdffffffffffffff",
+        "a5fffffeffffffffffffffffffffff", "a5fffffeffffffffffffff01000000ff00000001",
+    ] {
+        let bytes = std.enc.hex_decode_vec(hex)?
+        let r = std.bytes.Reader.new(bytes)
+        assert (try fixture_value(mut r)) is .Err(.Limit(_))
+        assert r.is_empty()
+    }
+    // A plausible but truncated MAX-sized field remains a protocol error.
+    reject_wire_value("a5ffff000000010000000000000001")?
+}
+
+test "RPC uses PLP only above 8000 encoded bytes and writes one exact chunk" {
+    let binary = Vec.filled<u8>(8000, 0x55)
+    assert declaration(.Binary(binary.clone()))? == "varbinary(8000)"
+    binary.push(0xff)
+    let value = Value.Binary(binary)
+    assert declaration(value)? == "varbinary(max)"
+    let out = std.bytes.Bytes.new()
+    write_parameter(mut out, value)?
+    assert out.len() == 3 + 8 + 4 + 8001 + 4
+    assert std.enc.hex_str(out.view_range(0, 15)) == "a5ffff411f000000000000411f0000"
+    assert std.enc.hex_str(out.view_range(out.len() - 5, out.len())) == "ff00000000"
+    assert round_trip_value(value)
+    let text = ""
+    for _ in 0u64..2000 { text.push("😀") }
+    assert declaration(.Text(text.clone()))? == "nvarchar(4000)"
+    text.push("X")
+    assert declaration(.Text(text.clone()))? == "nvarchar(max)"
+    out.clear()
+    write_text_parameter(mut out, text)?
+    assert out.len() == 8 + 8 + 4 + 8002 + 4
+    assert std.enc.hex_str(out.view_range(0, 20)) == "e7ffff0000000000421f000000000000421f0000"
+    assert std.enc.hex_str(out.view_range(out.len() - 6, out.len())) == "580000000000"
+    assert round_trip_value(.Text(text))
+}
+
+@tag("large")
+test "RPC budget includes the prefix and PLP terminator and failure leaves prior bytes intact" {
+    let out = std.bytes.Bytes.zeroed(MAX_MESSAGE_BYTES - 8020)
+    let data = Value.Binary(Vec.filled<u8>(8001, 0xff))
+    write_parameter(mut out, data)?
+    assert out.len() == MAX_MESSAGE_BYTES
+    assert (try write_parameter(mut out, .Null(.Int))) is .Err(.Limit(_))
+    assert out.len() == MAX_MESSAGE_BYTES
+    out.truncate(MAX_MESSAGE_BYTES - 8019)
+    assert (try write_parameter(mut out, data)) is .Err(.Limit(_))
+    assert out.len() == MAX_MESSAGE_BYTES - 8019
+}

@@ -1,0 +1,74 @@
+/// Local transaction manager requests, MS-TDS 2.2.6.9. Only one transaction
+/// may be active. A rollback to a savepoint keeps the current descriptor.
+namespace tds
+
+@derive(Copy, Eq, Show)
+pub enum IsolationLevel {
+    Current, ReadUncommitted, ReadCommitted, RepeatableRead, Serializable, Snapshot,
+}
+
+@derive(Copy)
+pub enum TransactionRequest {
+    Begin(IsolationLevel), Commit, Rollback, Save(view str), RollbackTo(view str),
+}
+
+priv const TM_BEGIN: u16 = 5
+priv const TM_COMMIT: u16 = 7
+priv const TM_ROLLBACK: u16 = 8
+priv const TM_SAVE: u16 = 9
+priv const MAX_SAVEPOINT_UNITS: u64 = 32
+priv const NO_CHAIN: u8 = 0
+
+priv fn isolation_code(level: IsolationLevel) -> u8 {
+    match level {
+        .Current => 0,
+        .ReadUncommitted => 1,
+        .ReadCommitted => 2,
+        .RepeatableRead => 3,
+        .Serializable => 4,
+        .Snapshot => 5,
+    }
+}
+
+priv fn savepoint_name(mut out: std.bytes.Bytes, name: str) fails { Error } {
+    if name.is_empty() { fail .Value("empty savepoint name") }
+    if name.len() > MAX_SAVEPOINT_UNITS * 3 || utf16_units(name) > MAX_SAVEPOINT_UNITS {
+        fail .Limit("savepoint exceeds 32 UTF-16 units")
+    }
+    if name.contains("\0") { fail .Value("NUL in savepoint name") }
+    let at = out.len()
+    out.push_byte(0)
+    push_utf16(mut out, name)
+    // B_VARBYTE counts bytes, unlike B_VARCHAR's character count.
+    out.set(at, (out.len() - at - 1).to_u8())
+}
+
+/// The transaction descriptor is zero exactly for Begin. Never chain a
+/// second transaction to a commit or rollback whose reply could be lost.
+pub fn encode_transaction(request: TransactionRequest, descriptor: u64) -> std.bytes.Bytes fails { Error } {
+    if (request is .Begin(_)) != (descriptor == 0) { fail .Value("wrong transaction descriptor") }
+    let out = std.bytes.Bytes.with_capacity(ALL_HEADERS_BYTES.to_u64() + 4 + 2 * MAX_SAVEPOINT_UNITS)
+    transaction_header(mut out, descriptor)
+    match request {
+        .Begin(level) => {
+            out.push_u16_le(TM_BEGIN)
+            out.push_byte(isolation_code(level))
+            out.push_byte(0)
+        }
+        .Commit | .Rollback => {
+            out.push_u16_le(if request is .Commit { TM_COMMIT } else { TM_ROLLBACK })
+            out.push_byte(0)
+            out.push_byte(NO_CHAIN)
+        }
+        .Save(name) => {
+            out.push_u16_le(TM_SAVE)
+            savepoint_name(mut out, name)?
+        }
+        .RollbackTo(name) => {
+            out.push_u16_le(TM_ROLLBACK)
+            savepoint_name(mut out, name)?
+            out.push_byte(NO_CHAIN)
+        }
+    }
+    out
+}

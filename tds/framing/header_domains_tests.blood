@@ -1,0 +1,99 @@
+/// W01. Factor the server header into its meaningful decisions and fields
+/// that carry no sequencing authority. All bounds below come from MS-TDS
+/// 2.2.3.1 and this client's rule against empty continuations.
+namespace tds
+
+@derive(Copy, Eq)
+priv enum HeaderDecision { Reject, More(u64), End(u64), Unexpected }
+
+priv fn observed_header(wire: [u8], maximum: u16) -> HeaderDecision {
+    match (try response_header(wire, maximum)) {
+        .Err(.Protocol(_)) => .Reject,
+        .Err(_) => .Unexpected,
+        .Ok(header) => if header.eom { .End(header.length) } else { .More(header.length) },
+    }
+}
+
+// 0x04, 0x20, 0x40 and 0x80 are reserved. Enumerating low five bits
+// avoids using the set of forbidden flags from the implementation.
+priv fn direction_and_status(kind: u8, status: u8) -> HeaderDecision {
+    if kind != 4 { return .Reject }
+    match status % 32 {
+        0 | 4 => .More(9),
+        1 | 5 => .End(9),
+        _ => .Reject,
+    }
+}
+
+@timeout(ms: 30000)
+test "W01 exhaust type by status, packet ID by window, and every server process ID" {
+    let terminal = 0u64
+    let partial = 0u64
+    for high in 0u16..256 {
+        for low in 0u16..256 {
+            let a = high.to_u8()
+            let b = low.to_u8()
+            let flags: [u8; 8] = [a, b, 0, 9, 0, 0, 1, 0]
+            let decision = observed_header(flags, 512)
+            assert decision == direction_and_status(a, b)
+            if decision == .End(9) { terminal += 1 }
+            if decision == .More(9) { partial += 1 }
+            // One projection spans all values of SPID and another spans
+            // all ID/window pairs. These columns vary together.
+            let ignored: [u8; 8] = [4, 0xe5, 0, 9, b, a, a, b]
+            assert observed_header(ignored, 512) == .End(9)
+        }
+    }
+    assert terminal == 16 && partial == 16
+}
+
+@timeout(ms: 30000)
+test "W01 exhaust both length octets and every cut between a legal maximum and its successor" {
+    let accepted = 0u64
+    for length in 0u64..65536 {
+        let wire: [u8; 8] = [4, 1, (length / 256).to_u8(), (length % 256).to_u8(), 0, 0, 0, 0]
+        let last = observed_header(wire, 32767)
+        wire[1] = 0
+        let more = observed_header(wire, 32767)
+        if length >= 8 && length <= 32767 {
+            assert last == .End(length)
+            assert more == if length == 8 { HeaderDecision.Reject } else { HeaderDecision.More(length) }
+            accepted += 1
+        } else {
+            assert last == .Reject && more == .Reject
+        }
+        if length >= 512 && length <= 32767 {
+            assert observed_header(wire, length.to_u16()) == .More(length)
+        }
+        if length >= 513 && length <= 32768 {
+            assert observed_header(wire, (length - 1).to_u16()) == .Reject
+        }
+    }
+    assert accepted == 32760
+}
+
+@timeout(ms: 30000)
+test "W01 negotiated and opening packet size admission over every u16" {
+    let reader = MessageReader.new()
+    let opening = 0u64
+    let negotiated = 0u64
+    for n in 0u64..65536 {
+        let size = n.to_u16()
+        let call = try reader.next(size)
+        let batch = try frame(.Batch, [], size)
+        let login = try frame(.Login, [], size)
+        if n >= 512 && n <= 32767 {
+            assert call is .Ok(.None) && batch is .Ok(bytes) && bytes.len() == 8
+            negotiated += 1
+        } else {
+            assert call is .Err(.Value(_)) && batch is .Err(.Value(_))
+        }
+        if n >= 512 && n <= 4096 {
+            assert login is .Ok(bytes) && bytes.len() == 8
+            opening += 1
+        } else {
+            assert login is .Err(.Value(_))
+        }
+    }
+    assert reader.is_idle() && opening == 3585 && negotiated == 32256
+}

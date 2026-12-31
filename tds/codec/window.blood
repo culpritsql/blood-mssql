@@ -1,0 +1,97 @@
+/// Only length prefixes are read here. Full decoding and semantic checks
+/// happen once a complete field is available. The outer cursor owns PLP.
+namespace tds
+
+priv fn type_window(data: [u8]) -> Option<u64> fails { Error } {
+    if data.is_empty() { return .None }
+    match data[0] {
+        TYPE_DATE | TYPE_JSON => .Some(1),
+        TYPE_GUID | TYPE_INTN | TYPE_BITN | TYPE_FLOATN | TYPE_MONEYN | TYPE_DATETIMEN |
+        TYPE_TIME | TYPE_DATETIME2 | TYPE_DATETIMEOFFSET => .Some(2),
+        TYPE_VARBINARY | TYPE_BINARY => .Some(3),
+        TYPE_DECIMAL | TYPE_NUMERIC | TYPE_VECTOR => .Some(4),
+        TYPE_VARIANT => .Some(5),
+        TYPE_VARCHAR | TYPE_CHAR | TYPE_NVARCHAR | TYPE_NCHAR => .Some(8),
+        TYPE_UDT => name_window(data, 3, 3, 1),
+        TYPE_XML => {
+            if data.len() < 2 { return .None }
+            match data[1] {
+                0 => .Some(2),
+                1 => name_window(data, 2, 2, 1),
+                _ => fail .Protocol("invalid XML schema flag"),
+            }
+        },
+        TYPE_IMAGE | TYPE_TEXT | TYPE_NTEXT => {
+            let at = if data[0] == TYPE_IMAGE { 5u64 } else { 10u64 }
+            if data.len() <= at { return .None }
+            if data[at] > MAX_TABLE_PARTS { fail .Protocol("too many table name parts") }
+            name_window(data, at + 1, 0, data[at])
+        },
+        tag => {
+            let _ = fixed_wire(tag)?
+            .Some(1)
+        },
+    }
+}
+
+// At most four 16-bit character counts and eleven fixed header bytes.
+priv fn name_window(data: [u8], start: u64, short_names: u8, long_names: u8) -> Option<u64> {
+    let at = start
+    for _ in 0..short_names.to_u64() {
+        if data.len() <= at { return .None }
+        at += 1 + 2 * data[at].to_u64()
+    }
+    for _ in 0..long_names.to_u64() {
+        if data.len() < at + 2 { return .None }
+        at += 2 + 2 * std.bytes.load_u16_le(data, at).to_u64()
+    }
+    .Some(at)
+}
+
+priv fn uses_plp(wire: WireType) -> bool {
+    match wire.sql_type {
+        .Xml | .Udt | .Json => true,
+        .Text | .Binary => wire.width == MAX_DATA_MARKER,
+        _ => false,
+    }
+}
+
+@inline(always)
+priv fn value_window(data: [u8], wire: WireType) -> Option<u64> fails { Error } {
+    if uses_plp(wire) { fail .Protocol("PLP requires a chunk cursor") }
+    if wire.sql_type is .Variant {
+        if data.len() < 4 { return .None }
+        let length = std.bytes.load_u32_le(data, 0)
+        check_variant_length(length, wire.width)?
+        return .Some(4 + length.to_u64())
+    }
+    if wire.sql_type is .LegacyText | .NText | .Image {
+        if data.is_empty() { return .None }
+        if data[0] == 0 { return .Some(1) }
+        let at = 1 + data[0].to_u64() + 8
+        if data.len() < at + 4 { return .None }
+        let length = std.bytes.load_u32_le(data, at)
+        check_legacy_length(length, wire.width)?
+        return .Some(at + 4 + length.to_u64())
+    }
+    match wire.format {
+        .Fixed => .Some(wire.width.to_u64()),
+        .Nullable => if data.is_empty() { .None } else { .Some(1 + data[0].to_u64()) },
+        .Data(_) => {
+            if data.len() < 2 { return .None }
+            let length = std.bytes.load_u16_le(data, 0)
+            if length == 0xffff { return .Some(2) }
+            if length > wire.width { fail .Protocol("data exceeds column width") }
+            .Some(2 + length.to_u64())
+        },
+    }
+}
+
+priv fn check_variant_length(length: u32, capacity: u32) fails { Error } {
+    if length > MAX_VARIANT_BYTES || length > capacity { fail .Protocol("oversize sql_variant") }
+}
+
+priv fn check_legacy_length(length: u32, capacity: u32) fails { Error } {
+    if length > capacity { fail .Protocol("oversize legacy LOB") }
+    if length > MAX_MESSAGE_BYTES { fail .Limit("legacy LOB") }
+}

@@ -1,0 +1,63 @@
+/// The reset flag authorizes exactly one extra ENVCHANGE in the reply.
+/// No other response decoder acquires that authority.
+namespace tds
+
+priv const RESET_ACKNOWLEDGEMENT: u8 = 18
+
+priv fn reset_acknowledged(payload: [u8]) -> bool {
+    payload.len() == 3 && payload[0] == RESET_ACKNOWLEDGEMENT && payload[1] == 0 && payload[2] == 0
+}
+
+priv fn reset_environment(
+    mut decoder: ReplyDecoder, mut r: std.bytes.Reader, acknowledged: bool,
+) -> bool fails { Error } {
+    // The acknowledgement consumes one slot but does not mutate the session.
+    let available = if acknowledged { MAX_CHANGES - 1 } else { MAX_CHANGES }
+    if decoder.reply.changes.len() >= available { fail .Limit("environment changes") }
+    let payload = sized_payload(mut r)?
+    if reset_acknowledged(payload) {
+        if acknowledged { fail .Protocol("duplicate reset acknowledgement") }
+        return true
+    }
+    let token = std.bytes.Reader.new(payload)
+    match token.peek_u8() {
+        .Some(1) | .Some(2) | .Some(7) => accept_environment(mut decoder, mut token)?,
+        _ => fail .Protocol("unexpected reset environment change"),
+    }
+    if !token.is_empty() { fail .Protocol("incorrect token length") }
+    acknowledged
+}
+
+priv fn reset_token(
+    mut decoder: ReplyDecoder, mut r: std.bytes.Reader, acknowledged: bool,
+) -> bool fails { Error } {
+    if decoder.phase == .Final { fail .Protocol("data after reset completion") }
+    match reply_token(read_u8(mut r)?)? {
+        .Sized(.Environment) => return reset_environment(mut decoder, mut r, acknowledged)?,
+        .Sized(.Info) => read_sized_token(mut decoder, mut r, .Info)?,
+        .Sized(.Error) => read_sized_token(mut decoder, mut r, .Error)?,
+        .Done(.Statement) => {
+            let done = accept_done(mut decoder, mut r, .Statement)?
+            if done.more() || done.rows.is_some() || (done.flags & DONE_INXACT) != 0 {
+                fail .Protocol("unexpected reset completion")
+            }
+        },
+        _ => fail .Protocol("unexpected reset token"),
+    }
+    acknowledged
+}
+
+/// Decode a reset followed by a single SET statement. Only a successful
+/// reply proves acknowledgement. A server rejection may precede it.
+pub fn decode_reset(body: [u8]) -> Reply from {} fails { ReplyFailure } {
+    let decoder = ReplyDecoder { kind: .Query }
+    try {
+        if body.len() > MAX_MESSAGE_BYTES { fail Error.Limit("reset response") }
+        let r = std.bytes.Reader.new(body)
+        let acknowledged = false
+        while !r.is_empty() { acknowledged = reset_token(mut decoder, mut r, acknowledged)? }
+        let reply = finish_reply(mut decoder)?
+        if !reply.failed && !acknowledged { fail Error.Protocol("missing reset acknowledgement") }
+        move reply
+    } catch { cause => fail ReplyFailure { cause, server: move decoder.reply.server_error } }
+}

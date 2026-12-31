@@ -1,0 +1,119 @@
+/// Reading starts after a sentinel. The metadata scanner sees only the
+/// suffix, while the actual Reader retains its original nonzero cursor.
+namespace tds
+
+priv fn check_type_prefixes(hex: str, known: u64, clr: bool, expected: SqlType, plp: bool)
+    -> Column needs { std.test.Asserts } fails { Error, std.Malformed } {
+    let bytes = std.enc.hex_decode_vec("81${hex}fd")?
+    let length = bytes.len() - 2
+    for cut in 0u64..=length {
+        let window = type_window(bytes[1..cut + 1])?
+        if cut < known { assert window.is_none() }
+        else { assert window == .Some(length) }
+        if cut == length { break }
+        let partial = std.bytes.Reader.new(bytes[0..cut + 1])
+        let ignored: Option<std.Box<ColumnMetadata>> = .None
+        let _ = read_u8(mut partial)?
+        assert (try read_column_type(mut partial, mut ignored, clr)) is .Err(.Protocol(_))
+        assert partial.pos() <= cut + 1 && ignored.is_none()
+    }
+    let r = std.bytes.Reader.new(bytes)
+    let _ = read_u8(mut r)?
+    let extra: Option<std.Box<ColumnMetadata>> = .None
+    let wire = read_column_type(mut r, mut extra, clr)?
+    assert wire.sql_type == expected && wire.fixed_clr == clr && uses_plp(wire) == plp
+    assert r.pos() == length + 1 && r.peek_u8() == .Some(0xfd)
+    let descriptor = column_descriptor(wire, 0, if clr { 0x0101u16 } else { 1u16 })
+    .{ name: "test", sql_type: wire.sql_type, nullable: true, descriptor, extra }
+}
+
+test "schema, assembly and legacy table names belong to the result column after source release" {
+    let simple = check_type_prefixes("f100", 2, false, .Xml, true)?
+    assert simple.extra.is_none()
+    let xml = check_type_prefixes("f10101440001730002003dd800de", 10, false, .Xml, true)?
+    let assert .Some(schema) = xml.extra
+    assert schema.view() == ColumnMetadata.XmlSchema { database: "D", schema: "s", collection: "😀" }
+    let udt = check_type_prefixes("f0020001440001730001540001004100", 14, true, .Udt, true)?
+    let copy = udt.clone()
+    assert copy == udt
+    let assert .Some(metadata) = copy.extra
+    assert metadata.view() == ColumnMetadata.Udt { database: "D", schema: "s", name: "T", assembly: "A" }
+    assert copy.descriptor.max_bytes == 2 && copy.descriptor.flags == 0x0101
+    let legacy = check_type_prefixes("23ffffff7f0904d000340201006400020074007800", 17, false, .LegacyText, false)?
+    let assert .Some(parts) = legacy.extra
+    assert parts.view() == ColumnMetadata.Legacy { table: ["d", "tx"] }
+    assert legacy.descriptor.collation == .Some([9, 4, 0xd0, 0, 52])
+    assert legacy.descriptor.max_bytes == 0x7fff_ffff
+    let ntext = check_type_prefixes("63feffff7f0904d0003400", 11, false, .NText, false)?
+    assert ntext.descriptor.max_bytes == 0x7fff_fffe
+    let image = check_type_prefixes("22ffff000000", 6, false, .Image, false)?
+    assert image.descriptor.max_bytes == 65535 && image.descriptor.collation.is_none()
+    let variant = check_type_prefixes("62491f0000", 1, false, .Variant, false)?
+    assert variant.descriptor.max_bytes == 8009 && variant.extra.is_none()
+}
+
+test "physical descriptors retain tag, capacity, alias and independent column flags" {
+    let column = check_type_prefixes("e704000904d00034", 1, false, .Text, false)?
+    assert column.extra.is_none()
+    assert column.descriptor.tag == 0xe7 && column.descriptor.max_bytes == 4
+    assert column.descriptor.collation == .Some([9, 4, 0xd0, 0, 52])
+    assert std.text.show(column).contains("collation=0904d00034")
+    let wire = declared_wire(column)?
+    for flag in 0u32..65536 {
+        let d = column_descriptor(wire, 0x1234_5678, flag.to_u16())
+        assert d.identity() == (flag / 16 % 2 == 1)
+        assert d.computed() == (flag / 32 % 2 == 1)
+        assert d.user_type == 0x1234_5678 && d.flags == flag && d.tag == 0xe7
+    }
+}
+
+test "all XML schema and legacy table count octets agree on full and partial metadata" {
+    for n in 0u16..256 {
+        let xml: [u8; 6] = [0xf1, n.to_u8(), 0, 0, 0, 0]
+        let legacy: [u8; 14] = [0x22, 1, 0, 0, 0, n.to_u8(), 0, 0, 0, 0, 0, 0, 0, 0]
+        let extra: Option<std.Box<ColumnMetadata>> = .None
+        let x = std.bytes.Reader.new(xml)
+        let y = std.bytes.Reader.new(legacy)
+        if n <= 1 {
+            let size = if n == 0 { 2u64 } else { 6u64 }
+            assert type_window(xml)? == .Some(size)
+            assert read_column_type(mut x, mut extra, false)?.sql_type == .Xml
+            assert x.pos() == size && extra.is_some() == (n == 1)
+        } else {
+            assert (try type_window(xml)) is .Err(.Protocol(_))
+            assert (try read_column_type(mut x, mut extra, false)) is .Err(.Protocol(_))
+        }
+        if n <= 4 {
+            let size = 6 + 2 * n.to_u64()
+            assert type_window(legacy)? == .Some(size)
+            assert read_column_type(mut y, mut extra, false)?.sql_type == .Image
+            assert y.pos() == size && extra.is_some()
+        } else {
+            assert (try type_window(legacy)) is .Err(.Protocol(_))
+            assert (try read_column_type(mut y, mut extra, false)) is .Err(.Protocol(_))
+        }
+    }
+}
+
+@tag("large")
+test "all UDT widths distinguish exact fixed declarations and large variable storage" {
+    let header: [u8; 8] = [0xf0, 0, 0, 0, 0, 0, 0, 0]
+    let accepted = 0u64
+    for n in 0u32..65536 {
+        header[1] = n.to_u8()
+        header[2] = (n >> 8).to_u8()
+        for fixed in [false, true] {
+            let r = std.bytes.Reader.new(header)
+            let extra: Option<std.Box<ColumnMetadata>> = .None
+            let result = try read_column_type(mut r, mut extra, fixed)
+            if (n >= 1 && n <= 8000) || (!fixed && n == 65535) {
+                let assert .Ok(wire) = result
+                assert wire.width == n && wire.fixed_clr == fixed && uses_plp(wire) && r.is_empty()
+                accepted += 1
+            } else {
+                assert result is .Err(.Protocol(_)) && r.pos() == 3 && extra.is_none()
+            }
+        }
+    }
+    assert accepted == 16001
+}

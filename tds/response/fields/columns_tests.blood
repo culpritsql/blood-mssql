@@ -1,0 +1,153 @@
+/// MS-TDS 2.2.5.1 and 2.2.7.4. Enumerate complete 16-bit field domains
+/// against an independent classification by octet and field position.
+namespace tds
+
+test "every COLMETADATA flag word classifies padding, reserved fields, extensions and nullability" {
+    let accepted = 0u64
+    let extensions = 0u64
+    let pending = PendingRows {}
+    let bytes: [u8; 11] = [0, 0, 0, 0, 0, 0, 0x38, 1, 0x69, 0, 0xd1]
+    for word in 0u64..65536 {
+        let low = word % 256
+        let high = word / 256
+        bytes[4] = low.to_u8()
+        bytes[5] = high.to_u8()
+        let reader = std.bytes.Reader.new(bytes)
+        let result = try read_column(mut pending, mut reader)
+        let invalid_update = low / 4 % 4 == 3
+        let reserved = low >= 64 || high / 16 % 2 == 1
+        // High octet bit 1 is padding. Sparse and encrypted columns
+        // remain unsupported. The fixed CLR flag is illegal on INT.
+        let extended = high / 4 % 4 != 0
+        if invalid_update || reserved {
+            assert result is .Err(.Protocol(_))
+        } else if extended {
+            assert result is .Err(.Unsupported(_))
+            extensions += 1
+        } else if high % 2 == 1 {
+            assert result is .Err(.Protocol(_))
+        } else {
+            assert result.is_ok()
+            let nullable = low % 2 == 1 || high >= 128
+            assert pending.set.columns == [Column {
+                name: "i", sql_type: .Int, nullable, descriptor: .{ tag: 0x38, max_bytes: 4, flags: word.to_u16() },
+            }]
+            assert pending.wire.len() == 1 && reader.peek_u8() == .Some(0xd1)
+            pending.wire.clear()
+            pending.set.columns.clear()
+            accepted += 1
+            continue
+        }
+        assert reader.pos() == 6 && pending.wire.is_empty() && pending.set.columns.is_empty()
+    }
+    // Eight unconstrained bits and three admissible updateability values.
+    assert accepted == 256 * 3 && extensions == 256 * 3 * 6
+}
+
+priv fn check_user_type(
+    mut pending: PendingRows, bytes: [u8], id: u64, integer: bool, timestamp: bool,
+) needs { std.test.Asserts } {
+    let reader = std.bytes.Reader.new(bytes)
+    pending.wire.clear()
+    pending.set.columns.clear()
+    assert (try read_column(mut pending, mut reader)).is_ok()
+    assert pending.wire.len() == 1 && pending.set.columns.len() == 1
+    assert pending.set.columns[0].descriptor.user_type == id
+    if integer {
+        assert pending.set.columns[0].sql_type is .Int
+        assert reader.pos() == 8
+    } else {
+        assert pending.set.columns[0].sql_type is .Binary
+        assert reader.pos() == 10
+    }
+    assert (pending.wire[0].format is .Data(.RowVersion)) == timestamp
+}
+
+priv fn check_reserved_id(mut pending: PendingRows, bytes: [u8]) needs { std.test.Asserts } {
+    let reader = std.bytes.Reader.new(bytes)
+    pending.wire.clear()
+    pending.set.columns.clear()
+    assert (try read_column(mut pending, mut reader)) is .Err(.Protocol(_))
+    assert pending.wire.is_empty() && pending.set.columns.is_empty()
+}
+
+priv fn accepted_user_types(tag: u8, width: u8) -> u64 needs { std.test.Asserts } {
+    // All low words with high zero, all nonzero high words over 0x0050,
+    // and u32.MAX. An alias ending in 0x0050 must keep its ordinary type.
+    let accepted = 0u64
+    let pending = PendingRows {}
+    let integer = tag == 0x38
+    let timestamp_allowed = !integer && width == 8
+    let bytes: [u8; 11] = [0, 0, 0, 0, 1, 0, tag, width, 0, 0, 0xd1]
+    // With high word zero, the reserved IDs fit in the first byte.
+    for low in 0u64..256 {
+        bytes[0] = low.to_u8()
+        let timestamp = low == 80 && timestamp_allowed
+        if low != 0 && !timestamp {
+            check_reserved_id(mut pending, bytes)
+        } else {
+            check_user_type(mut pending, bytes, low, integer, timestamp)
+            accepted += 1
+        }
+    }
+    for low in 256u64..65_536 {
+        std.bytes.store_u16_le_slice(mut bytes, 0, low.to_u16())
+        check_user_type(mut pending, bytes, low, integer, false)
+        accepted += 1
+    }
+    std.bytes.store_u32_le_slice(mut bytes, 0, std.u32.MAX)
+    check_user_type(mut pending, bytes, std.u32.MAX.to_u64(), integer, false)
+    accepted += 1
+    bytes[0] = 80
+    bytes[1] = 0
+    for high in 1u64..65_536 {
+        std.bytes.store_u16_le_slice(mut bytes, 2, high.to_u16())
+        check_user_type(mut pending, bytes, high * 65_536 + 80, integer, false)
+        accepted += 1
+    }
+    accepted
+}
+
+// Every type rejects 255 reserved IDs except the two eight-byte binary
+// forms, which admit exactly one additional ID for timestamp.
+@timeout(ms: 120000)
+test "all UserType word slices distinguish INT aliases and reserved IDs" {
+    assert accepted_user_types(0x38, 0) == 131072 - 255
+}
+
+@timeout(ms: 120000)
+test "all UserType word slices exclude timestamp on short BINARY" {
+    assert accepted_user_types(0xad, 7) == 131072 - 255
+}
+
+@timeout(ms: 120000)
+test "all UserType word slices recognize timestamp on BINARY(8)" {
+    assert accepted_user_types(0xad, 8) == 131072 - 254
+}
+
+@timeout(ms: 120000)
+test "all UserType word slices recognize nullable timestamp on VARBINARY(8)" {
+    assert accepted_user_types(0xa5, 8) == 131072 - 254
+}
+
+test "all COLMETADATA counts reject missing definitions before materializing any columns" {
+    let limits = 0u64
+    // Every failure leaves pending metadata empty for the next definition.
+    let decoder = ReplyDecoder { kind: .Query }
+    for count in 0u64..65536 {
+        let bytes: [u8; 2] = [count.to_u8(), (count / 256).to_u8()]
+        let reader = std.bytes.Reader.new(bytes)
+        let result = try begin_rows(mut decoder, mut reader)
+        if count >= 4097 && count < 65535 {
+            assert result is .Err(.Limit(_))
+            limits += 1
+        } else {
+            // Zero and NoMetaData are illegal. All remaining counts promise
+            // at least one column, and this input contains no definition.
+            assert result is .Err(.Protocol(_))
+        }
+        assert reader.is_empty() && decoder.pending.phase == .Empty
+        assert decoder.pending.wire.is_empty() && decoder.pending.set.columns.is_empty()
+    }
+    assert limits == 65535 - 4097
+}

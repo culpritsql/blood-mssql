@@ -1,0 +1,251 @@
+/// Exact model of PLP totals, byte budgets and terminators (MS-TDS 2.2.5.2.3).
+/// Every chunk partition of up to four bytes, every truncated prefix, plus
+/// extreme lengths. The model uses sums, the decoder checks remaining room.
+namespace tds
+
+priv const MODEL_PLP_CAP: u64 = 16_777_216
+priv const MODEL_PLP_UNKNOWN: u64 = std.u64.MAX - 1
+priv const MODEL_PLP_BYTES: u64 = 4
+
+@derive(Copy, Eq, Hash, Show)
+priv enum PlpPhase { Header, Open, Null, Complete, Malformed, TooLarge, Unexpected }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct PlpState {
+    priv phase: PlpPhase,
+    priv total: u64 = 0,
+    priv used: u64 = 0,
+}
+
+@derive(Copy, Eq, Show)
+priv enum PlpInput {
+    Total(u64),
+    Chunk { length: u32, supplied: u64 },
+    Cut(u64),
+    Idle,
+}
+
+@derive(Copy)
+priv struct PlpSpec {}
+
+priv fn chunk_inputs(used: u64, mut out: Vec<PlpInput>) {
+    for length in 0u64..=MODEL_PLP_BYTES {
+        for supplied in 0u64..=std.num.min(length, MODEL_PLP_BYTES - used) {
+            out.push(.Chunk { length: length.to_u32(), supplied })
+        }
+    }
+    out.push(.Chunk { length: 16_777_216, supplied: 0 })
+    out.push(.Chunk { length: std.u32.MAX, supplied: 0 })
+    for n in 0u64..4 { out.push(.Cut(n)) }
+}
+
+priv fn plp_total_spec(total: u64) -> PlpState {
+    if total == std.u64.MAX { return .{ phase: .Null } }
+    if total <= MODEL_PLP_CAP || total == MODEL_PLP_UNKNOWN { return .{ phase: .Open, total } }
+    .{ phase: .TooLarge }
+}
+
+priv fn plp_chunk_spec(s: PlpState, length: u32, supplied: u64) -> PlpState {
+    if length == 0 && (s.total == MODEL_PLP_UNKNOWN || s.used == s.total) {
+        return .{ phase: .Complete, ..s }
+    }
+    let next = s.used + length.to_u64()
+    if next > MODEL_PLP_CAP { return .{ phase: .TooLarge, ..s } }
+    if length == 0 || next > s.total || supplied != length { return .{ phase: .Malformed, ..s } }
+    .{ used: next, ..s }
+}
+
+impl verify.Model<PlpState, PlpInput> for PlpSpec {
+    fn init(_spec: Self, mut out: Vec<PlpState>) { out.push(.{ phase: .Header }) }
+
+    fn actions(_spec: Self, s: PlpState, mut out: Vec<PlpInput>) {
+        match s.phase {
+            .Header => {
+                for n in 0u64..=MODEL_PLP_BYTES { out.push(.Total(n)) }
+                for n in [MODEL_PLP_CAP, MODEL_PLP_CAP + 1, std.u64.MAX - 2, MODEL_PLP_UNKNOWN, std.u64.MAX] {
+                    out.push(.Total(n))
+                }
+                for n in 0u64..8 { out.push(.Cut(n)) }
+                out.push(.Chunk { length: 0, supplied: 0 })
+            },
+            .Open => {
+                chunk_inputs(s.used, mut out)
+                out.push(.Total(1))
+            },
+            _ => {
+                out.push(.Idle)
+                out.push(.Chunk { length: 1, supplied: 1 })
+            },
+        }
+    }
+
+    fn step(_spec: Self, s: PlpState, a: PlpInput) -> Option<PlpState> {
+        match (s.phase, a) {
+            (.Header, .Total(n)) => .Some(plp_total_spec(n)),
+            (.Open, .Chunk { length, supplied }) if s.used + supplied <= MODEL_PLP_BYTES => {
+                .Some(plp_chunk_spec(s, length, supplied))
+            },
+            (.Header, .Cut(_)) => .Some(.{ phase: .Malformed, ..s }),
+            (.Open, .Cut(n)) if n < 4 => .Some(.{ phase: .Malformed, ..s }),
+            (_, .Idle) if !(s.phase is .Header | .Open) => .Some(s),
+            _ => .None,
+        }
+    }
+
+    fn check(_spec: Self, s: PlpState, mut broken: Vec<verify.FailureId>) {
+        if s.phase is .Unexpected || s.used > MODEL_PLP_BYTES || s.used > s.total {
+            broken.push(verify.FailureId.invariant("chunk", .Custom("invalid length state")))
+        }
+        if s.phase is .Complete && s.total != MODEL_PLP_UNKNOWN && s.total != s.used {
+            broken.push(verify.FailureId.invariant("finish", .Custom("incomplete PLP published")))
+        }
+    }
+}
+
+impl verify.Named<PlpInput> for PlpSpec {
+    fn action_name(_spec: Self, a: PlpInput) -> str {
+        match a { .Total(_) => "total", .Chunk { .. } => "chunk", .Cut(_) => "cut", .Idle => "idle" }
+    }
+}
+
+impl verify.Temporal<PlpState, PlpInput, bool, bool> for PlpSpec {
+    fn holds(_spec: Self, _pred: bool, s: PlpState) -> bool { !(s.phase is .Header | .Open) }
+    fn properties(_spec: Self, mut props: Vec<verify.Property<bool>>, mut _fair: Vec<verify.Fairness<bool>>) {
+        props.push(.EventuallyAlways { pred: true })
+    }
+}
+
+@derive(Eq)
+priv struct PlpSnapshot {
+    priv phase: PlpPhase = .Header,
+    priv stream: Plp = .{ total: 0 },
+}
+
+priv struct PlpProbe {
+    priv current: PlpSnapshot = .{},
+    priv consumed: u64 = 0,
+    priv skip_total_check: bool = false,
+    priv overread: bool = false,
+}
+
+priv fn plp_input_bytes(a: PlpInput, used: u64) -> std.bytes.Bytes {
+    let input = std.bytes.Bytes.new()
+    match a {
+        .Total(total) => {
+            input.push_u64_le(total)
+            input.push_byte(0xfd)
+        },
+        .Cut(count) => input.resize(count, 0xff),
+        .Chunk { length, supplied } => {
+            input.push_u32_le(length)
+            for i in 0..supplied { input.push_byte((used + i + 1).to_u8()) }
+            if supplied == length { input.push_byte(0xfd) }
+        },
+        .Idle => {},
+    }
+    input
+}
+
+priv fn apply_plp_input(mut probe: PlpProbe, mut r: std.bytes.Reader) -> PlpPhase fails { Error } {
+    if probe.current.phase is .Header {
+        let .Some(stream) = start_plp(mut r)? else { return .Null }
+        probe.current.stream = stream
+        return .Open
+    }
+    // A deliberate mutant forgets the known length on the terminator.
+    if probe.skip_total_check && r.remaining() >= 4 && std.bytes.load_u32_le(r.view_of(), 0) == 0 {
+        let _ = read_u32(mut r)?
+        return .Complete
+    }
+    if read_plp_chunk(mut r, mut probe.current.stream)? { .Open } else { .Complete }
+}
+
+impl verify.Sut<PlpState, PlpInput> for PlpProbe {
+    fn reset(mut probe: Self) { probe.current = PlpSnapshot {} }
+    fn observe(probe: Self) -> PlpState {
+        .{ phase: probe.current.phase, total: probe.current.stream.total, used: probe.current.stream.payload.len() }
+    }
+
+    fn apply(mut probe: Self, a: PlpInput) fails { verify.Refused } {
+        probe.consumed = 0
+        match probe.current.phase {
+            .Header => if !(a is .Total(_) | .Cut(_)) { fail verify.Refused {} },
+            .Open => match a {
+                .Cut(n) if n < 4 => {},
+                .Chunk { supplied, .. } if supplied <= MODEL_PLP_BYTES - probe.current.stream.payload.len() => {},
+                _ => fail verify.Refused {},
+            },
+            _ => {
+                if a is .Idle { return }
+                fail verify.Refused {}
+            },
+        }
+        let bytes = plp_input_bytes(a, probe.current.stream.payload.len())
+        let r = std.bytes.Reader.new(bytes.view_of())
+        let phase = try { apply_plp_input(mut probe, mut r)? } catch {
+            Error.Protocol(_) => PlpPhase.Malformed,
+            Error.Limit(_) => PlpPhase.TooLarge,
+            Error.Value(_) | Error.Unsupported(_) => PlpPhase.Unexpected,
+        }
+        if probe.overread && phase is .Complete { let _ = r.u8() }
+        probe.current.phase = phase
+        probe.consumed = r.pos()
+    }
+}
+
+impl verify.Snapshot<PlpSnapshot> for PlpProbe {
+    fn save(probe: Self) -> PlpSnapshot { probe.current.clone() }
+    fn restore(mut probe: Self, move snap: PlpSnapshot) { probe.current = snap }
+}
+
+// Cursor movement and stored bytes are observable even when the stream fails.
+priv fn plp_output(s: PlpState, a: PlpInput, probe: PlpProbe) -> bool {
+    if probe.current.stream.payload.len() < s.used { return false }
+    let expected = match a {
+        .Total(_) => 8u64,
+        .Chunk { .. } => 4 + probe.current.stream.payload.len() - s.used,
+        .Cut(_) | .Idle => 0u64,
+    }
+    if probe.consumed != expected { return false }
+    for i in 0..probe.current.stream.payload.len() {
+        if probe.current.stream.payload[i] != i + 1 { return false }
+    }
+    true
+}
+
+test "PLP exact exploration, termination, decoder conformance and output refinement" {
+    let spec = verify.spec<PlpSpec, PlpState, PlpInput>(PlpSpec {})
+    let graph = spec.try_explore(name: "plp", deadlock: true)
+    graph.verdict.assert_proved()
+    assert graph.space.is_exhausted()
+    assert graph.verdict is .Proved { stats: .Graph { states: 87, edges: 529, depth: 4, folded: 0, .. } }
+    let phases: Vec<PlpPhase> = []
+    for i in 0..graph.space.states_len() {
+        let .Some(s) = graph.space.get_cloned(i) else {
+            assert false
+            return
+        }
+        if !phases.contains(s.phase) { phases.push(s.phase) }
+    }
+    for phase in [PlpPhase.Open, .Null, .Complete, .Malformed, .TooLarge] { assert phases.contains(phase) }
+    spec.try_liveness(graph.space, name: "plp").assert_proved()
+    let probe = PlpProbe {}
+    spec.try_conform(graph.space, mut probe, name: "plp").assert_proved()
+    let proof = spec.try_refine_out(
+        graph.space, mut probe, .{ name: "plp" },
+        { state: PlpState => state },
+        { state: PlpState, input: PlpInput, p: PlpProbe => plp_output(state, input, p) },
+    )
+    proof.assert_proved()
+    assert proof is .Proved { stats: .Graph { states: 87, edges: 529, depth: 3, .. } }
+    let mutant = PlpProbe { skip_total_check: true }
+    let rejected = spec.try_conform(graph.space, mut mutant, name: "plp short total")
+    verify.breaks("missing PLP sum", rejected, op: .Some("chunk"), kind: .Some(.ConformDrift)).assert_caught()
+    let overread = PlpProbe { overread: true }
+    let cursor = spec.try_refine_out(
+        graph.space, mut overread, .{ name: "plp cursor" },
+        { state: PlpState => state },
+        { state: PlpState, input: PlpInput, p: PlpProbe => plp_output(state, input, p) },
+    )
+    verify.breaks("extra byte", cursor, op: .Some("chunk"), kind: .Some(.ConformOutput)).assert_caught()
+}

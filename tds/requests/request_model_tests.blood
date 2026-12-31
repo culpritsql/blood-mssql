@@ -1,0 +1,221 @@
+/// Q01 and Q02. One invocation has exactly one observable result, either
+/// a complete framed request or a typed rejection. There is no socket here.
+namespace tds
+
+@derive(Copy, Eq, Hash)
+priv enum RequestState { Ready, Batch, Rpc, Invalid, Limit, Unexpected }
+
+@derive(Copy, Eq, Show)
+priv enum RequestAction { Submit(DescriptorCase, Submission), Rest }
+
+@derive(Copy)
+priv struct RequestModel {}
+
+priv const REQUEST_ARGUMENTS: [ArgumentCase; 25] = [
+    .Bit, .Tiny, .Small, .Int, .Big, .Real, .Float, .Text, .Bytes, .Guid, .Decimal, .Date, .Time,
+    .DateTime2, .Offset, .SmallMoney, .Money, .SmallDateTime, .DateTime, .EmptyText, .EmptyBytes,
+    .NullText, .NullBytes, .BadDate, .BadNull,
+]
+
+priv fn expected_request(submission: Submission) -> RequestState {
+    match submission {
+        .EmptyBatch | .UnicodeBatch => .Batch,
+        .BadBatch | .BadSql => .Invalid,
+        .Excess => .Limit,
+        .One(.BadDate | .BadNull) => .Invalid,
+        .Two(.BadDate | .BadNull, _) | .Two(_, .BadDate | .BadNull) => .Invalid,
+        .NoBindings | .One(_) | .Two(_, _) => .Rpc,
+    }
+}
+
+impl verify.Named<RequestAction> for RequestModel {
+    fn action_name(_m: Self, a: RequestAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<RequestState, RequestAction> for RequestModel {
+    fn init(_m: Self, mut out: Vec<RequestState>) { out.push(.Ready) }
+
+    fn actions(_m: Self, state: RequestState, mut out: Vec<RequestAction>) {
+        out.push(.Rest)
+        if state != .Ready {
+            // A second submission cannot replace a completed result.
+            out.push(.Submit(.Auto, .EmptyBatch))
+            return
+        }
+        let pairs: [ArgumentCase; 9] = [
+            .Int, .Text, .Bytes, .Decimal, .EmptyText, .NullText, .NullBytes, .BadDate, .BadNull,
+        ]
+        for descriptor in [DescriptorCase.Auto, .Pinned, .Maximum] {
+            for s in [Submission.EmptyBatch, .UnicodeBatch, .BadBatch, .NoBindings, .BadSql, .Excess] {
+                out.push(.Submit(descriptor, s))
+            }
+            for a in REQUEST_ARGUMENTS { out.push(.Submit(descriptor, .One(a))) }
+            for a in pairs {
+                for b in pairs { out.push(.Submit(descriptor, .Two(a, b))) }
+            }
+        }
+    }
+
+    fn step(_m: Self, state: RequestState, a: RequestAction) -> Option<RequestState> {
+        if state == .Ready {
+            let .Submit(_, s) = a else { return .None }
+            return .Some(expected_request(s))
+        }
+        if a == .Rest { .Some(state) } else { .None }
+    }
+
+    fn check(_m: Self, state: RequestState, mut broken: Vec<verify.FailureId>) {
+        if state == .Unexpected {
+            broken.push(verify.FailureId.invariant("submission", .Custom("unknown output")))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum RequestMutation { None, LoseDescriptor, SwapArguments, WidthInCharacters, PublishPrefix, DiscloseSql }
+
+priv fn submit_request(
+    d: DescriptorCase, s: Submission, mutation: RequestMutation,
+) -> std.bytes.Bytes fails { Error } {
+    let descriptor = if mutation == .LoseDescriptor { 0u64 } else { submitted_descriptor(d) }
+    let input = s
+    if mutation == .SwapArguments && s is .Two(a, b) { input = .Two(b, a) }
+    let (sql, params) = request_inputs(input)
+    let batch = s is .EmptyBatch | .UnicodeBatch | .BadBatch
+    let body = try {
+        if batch { encode_batch(sql, descriptor)? } else { encode_rpc(sql, params, descriptor)? }
+    } catch { reason => {
+        if mutation == .DiscloseSql && reason is .Value(_) { fail Error.Value(sql) }
+        if mutation != .PublishPrefix || params.len() < 2 || !(reason is .Value(_)) { fail reason }
+        // Model a caller incorrectly publishing a valid prefix after a late failure.
+        encode_rpc(sql, params[0..params.len() - 1], descriptor)?
+    } }
+    defer body.zeroize()
+    if mutation == .WidthInCharacters && !batch {
+        // After ALL_HEADERS, ProcID/options, empty name, status and tag.
+        let width_offset = 22u64 + 6 + 3
+        body.put_u16_le(width_offset, 4000)
+    }
+    frame(if batch { .Batch } else { .Rpc }, body.view_of(), 512)?
+}
+
+priv struct RequestProbe {
+    priv state: RequestState = .Ready,
+    priv output: Option<Result<std.bytes.Bytes, Error>> = .None,
+    priv mutation: RequestMutation = .None,
+}
+
+priv fn request_observation(result: Result<std.bytes.Bytes, Error>) -> RequestState {
+    match result {
+        .Ok(bytes) if !bytes.is_empty() => match bytes.byte(0) {
+            1 => .Batch,
+            3 => .Rpc,
+            _ => .Unexpected,
+        },
+        .Err(.Value(_)) => .Invalid,
+        .Err(.Limit(_)) => .Limit,
+        _ => .Unexpected,
+    }
+}
+
+impl verify.Sut<RequestState, RequestAction> for RequestProbe {
+    fn reset(mut p: Self) { p = .{ mutation: p.mutation } }
+
+    fn apply(mut p: Self, action: RequestAction) fails { verify.Refused } {
+        if p.state != .Ready {
+            if action != .Rest { fail verify.Refused {} }
+            p.output = .None
+            return
+        }
+        let .Submit(d, s) = action else { fail verify.Refused {} }
+        let result = try submit_request(d, s, p.mutation)
+        p.state = request_observation(result)
+        p.output = .Some(move result)
+    }
+
+    fn observe(p: Self) -> RequestState { p.state }
+}
+
+// The only continuation is quiescence. It cannot consult the previous
+// output. The immutable mutation selector is fixed for the full execution.
+impl verify.Snapshot<RequestState> for RequestProbe {
+    fn save(p: Self) -> RequestState { p.state }
+    fn restore(mut p: Self, move saved: RequestState) { p = .{ state: saved, mutation: p.mutation } }
+}
+
+priv fn safe_request_failure(reason: Error) -> bool {
+    wire_error_omits(reason, ["private", "SELECT", "x'"])
+}
+
+priv fn request_output_matches(_prior: RequestState, a: RequestAction, p: RequestProbe) -> bool {
+    let .Submit(d, s) = a else { return p.output.is_none() }
+    let .Some(result) = p.output else { return false }
+    match result {
+        .Ok(packet) => exact_request(packet.view_of(), d, s),
+        .Err(reason) => safe_request_failure(reason),
+    }
+}
+
+// Each of three descriptors sees six fixed requests, 25 single argument
+// choices, and every ordered pair from nine representative choices.
+@timeout(ms: 30000)
+test "Q01 Q02 exact descriptor, SQL, metadata, value and rejection outputs" {
+    let spec = verify.spec<RequestModel, RequestState, RequestAction>(RequestModel {})
+    let graph = spec.try_explore(.{ name: "Q01 Q02", deadlock: true })
+    graph.verdict.assert_proved()
+    assert graph.space.is_exhausted()
+    assert graph.verdict is .Proved { stats: .Graph { states: 5, edges: 340, depth: 2, .. } }
+    let probe = RequestProbe {}
+    spec.try_conform(graph.space, mut probe, .{ name: "request result" }).assert_proved()
+    let proof = spec.try_refine_out(
+        graph.space, mut probe, .{ name: "request bytes" },
+        { state: RequestState => state }, request_output_matches,
+    )
+    proof.assert_proved()
+    assert proof is .Proved { stats: .Graph { states: 5, edges: 340, depth: 1, .. } }
+    for mutation in [
+        RequestMutation.LoseDescriptor, .SwapArguments, .WidthInCharacters, .PublishPrefix, .DiscloseSql,
+    ] {
+        probe.mutation = mutation
+        let result = spec.try_refine_out(
+            graph.space, mut probe, .{ name: "altered request" },
+            { state: RequestState => state }, request_output_matches,
+        )
+        let kind: verify.FailureKind = if mutation == .PublishPrefix { .ConformDrift } else { .ConformOutput }
+        verify.breaks("request mutation", result, kind: .Some(kind)).assert_caught()
+    }
+}
+
+// The larger Cartesian product exercises every ordered pair directly,
+// including the less common time, money and decimal metadata combinations.
+@timeout(ms: 30000)
+test "Q02 exhaust every ordered pair of 25 argument fixtures under all three descriptors" {
+    let sent = 0u64
+    let rejected = 0u64
+    for first in REQUEST_ARGUMENTS {
+        for second in REQUEST_ARGUMENTS {
+            let input = Submission.Two(first, second)
+            let expected = expected_request(input)
+            // The descriptor changes only ALL_HEADERS. Build the independent
+            // SQL, declarations and values once for this ordered pair.
+            let tail = if expected == .Rpc { std.enc.hex_decode_vec(expected_rpc_tail(input))? } else { [] }
+            for d in [DescriptorCase.Auto, .Pinned, .Maximum] {
+                let result = try submit_request(d, input, .None)
+                assert request_observation(result) == expected
+                match move result {
+                    .Ok(bytes) => {
+                        let assert .Some(actual) = request_tail(bytes.view_of(), d, input)
+                        assert std.bytes.eq(actual, tail)
+                        sent += 1
+                    },
+                    .Err(reason) => {
+                        assert safe_request_failure(reason)
+                        rejected += 1
+                    },
+                }
+            }
+        }
+    }
+    assert sent == 3 * 23 * 23
+    assert rejected == 3 * (25 * 25 - 23 * 23)
+}

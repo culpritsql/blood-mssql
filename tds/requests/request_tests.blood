@@ -1,0 +1,148 @@
+namespace tds
+
+test "Q01 SQLBatch matches MS-TDS 4.6 text and lengths with the autocommit header of 2.2.5.3.2" {
+    let sql = "\nselect 'foo' as 'bar'\n        "
+    let wire = frame(.Batch, encode_batch(sql, 0)?, 4096)?
+    // Section 4.6 shows a different descriptor and zero outstanding requests.
+    // The non-MARS autocommit header uses descriptor zero, outstanding one.
+    let expected = "0101005c0000010016000000120000000200000000000000000001000000"
+    expected.push("0a00730065006c006500630074002000270066006f006f0027002000610073002000")
+    expected.push("270062006100720027000a0020002000200020002000200020002000")
+    assert std.enc.hex_str(wire) == expected
+}
+
+test "Q01 Q03 SQLBatch preserves all eight descriptor bytes and supplementary text" {
+    let batch = encode_batch("A🙂", 0x8877665544332211)?
+    assert std.enc.hex_str(batch) == "1600000012000000020011223344556677880100000041003dd842de"
+}
+
+@tag("large")
+test "Q01 batch budget includes ALL_HEADERS in addition to the UTF-16 payload" {
+    let statement = std.text.repeat("A", (MAX_MESSAGE_BYTES - 22) / 2)
+    assert encode_batch(statement, 0)?.len() == MAX_MESSAGE_BYTES
+    statement.push("B")
+    assert (try encode_batch(statement, 0)) is .Err(.Limit(_))
+}
+
+test "Q02 repeated placeholder is a single named parameter after two positional arguments" {
+    let params: Vec<Value> = [.Int(-314)]
+    let body = encode_rpc("select @P1+@P1", params, 0x8877665544332211)?
+    let expected = "16000000120000000200112233445566778801000000ffff0a000000"
+    expected.push("0000e7401f00000000001c00730065006c0065006300740020004000500031002b00400050003100")
+    expected.push("0000e7401f00000000000e00400050003100200069006e007400")
+    expected.push("0340005000310000260404c6feffff")
+    assert std.enc.hex_str(body) == expected
+}
+
+test "Q02 out-of-order SQL positions keep quotes, NUL and non-BMP characters solely in the value" {
+    let params: Vec<Value> = [.Int(123), .Text("x';--\0😀")]
+    let body = encode_rpc("SELECT @P2,@P1", params, 0)?
+    let expected = "16000000120000000200000000000000000001000000ffff0a000000"
+    expected.push("0000e7401f00000000001c00530045004c0045004300540020004000500032002c00400050003100")
+    expected.push("0000e7401f00000000003400400050003100200069006e0074002c004000500032002000")
+    expected.push("6e007600610072006300680061007200280034003000300030002900")
+    expected.push("03400050003100002604047b000000")
+    expected.push("0340005000320000e7401f00000000001000780027003b002d002d0000003dd800de")
+    assert std.enc.hex_str(body) == expected
+}
+
+test "Q02 RPC without user parameters has an empty declaration and no extra batch marker" {
+    let params: Vec<Value> = []
+    let body = encode_rpc("", params, 0)?
+    let expected = "16000000120000000200000000000000000001000000ffff0a000000"
+    expected.push("0000e7401f000000000000000000e7401f00000000000000")
+    assert std.enc.hex_str(body) == expected
+}
+
+test "Q02 RPC ceiling reserves two positions and uses PLP for long declarations" {
+    let params = Vec.filled<Value>(2098, .Null(.Int))
+    let body = encode_rpc("x", params, 0)?
+    // At 42 the second argument begins. Check its PLP header, chunk and terminator.
+    let r = std.bytes.Reader.new(body.view_range(42, body.len()))
+    assert std.enc.hex_str(read_span(mut r, 10)?) == "0000e7ffff0000000000"
+    let total = read_u64(mut r)?
+    assert total > 8000 && read_u32(mut r)?.to_u64() == total
+    let declarations = read_utf16(mut r, total / 2)?
+    assert read_u32(mut r)? == 0
+    let entries = declarations.split(",")
+    assert entries.len() == 2098
+    for i in 0..2098 {
+        let expected = "@P${i + 1}"
+        assert entries[i] == "$expected int"
+        let length = read_u8(mut r)?
+        assert read_utf16(mut r, length.to_u64())? == expected
+        assert std.enc.hex_str(read_span(mut r, 4)?) == "00260400"
+    }
+    assert r.is_empty()
+    params.push(.Int(2099))
+    assert (try encode_rpc("x", params, 0)) is .Err(.Limit(_))
+}
+
+@tag("large")
+test "Q02 combined RPC arguments cannot exceed the message budget" {
+    // Two PLP binaries, 2095 DATETIMEOFFSET(7) NULLs and one BIT NULL.
+    // Count the decimal digits in 1..2098 independently of the encoder.
+    let names = 2u64 * 2098 + 9 + 2 * 90 + 3 * 900 + 4 * 1099
+    let declarations = names + 2098 + 2097 + 2 * 14 + 2095 * 17 + 3
+    let named = 2 * names + 2 * 2098 + 2 * 19 + 2096 * 3
+    let overhead = 28 + 12 + 26 + 2 * declarations + named
+    assert overhead == 136194
+    let half = MAX_MESSAGE_BYTES / 2
+    let params = Vec.filled<Value>(2097, .Null(.DateTimeOffset(7)))
+    params[0] = .Binary(Vec.filled<u8>(half, 0x41))
+    params[1] = .Binary(Vec.filled<u8>(half - overhead, 0x42))
+    // The final declaration adds 11 units and the named argument 17 bytes.
+    assert plan_rpc("", params)?.size == MAX_MESSAGE_BYTES - 39
+    params.push(.Null(.Bit))
+    let start = std.perf.heap_bytes()
+    let body = encode_rpc("", params, 0)?
+    let allocated = std.perf.heap_bytes() - start
+    defer body.zeroize()
+    assert allocated <= MAX_MESSAGE_BYTES + REQUEST_METADATA_ALLOWANCE
+    assert body.len() == MAX_MESSAGE_BYTES && body.cap() == body.len()
+    assert std.bytes.load_u64_le(body, 50) == declarations * 2
+    assert std.enc.hex_str(body.view_range(body.len() - 17, body.len())) == "0640005000320030003900380000680100"
+
+    // A non-null BIT adds one payload byte. A longer type spelling alone
+    // also overflows even though the NULL argument has the same wire length.
+    for final in [Value.Bit(true), .Null(.DateTimeOffset(7))] {
+        params[2097] = final.clone()
+        let before_rejection = std.perf.heap_bytes()
+        assert (try encode_rpc("", params, 0)) is .Err(.Limit(_))
+        assert std.perf.heap_bytes() - before_rejection <= REQUEST_METADATA_ALLOWANCE
+    }
+}
+
+test "Q01 Q02 invalid SQL or late parameter failure yields no request or input data in the diagnostic" {
+    let params: Vec<Value> = [.Text("secret-argument"), .Float(std.f64.NAN)]
+    assert (try encode_batch("SELECT\0x", 0)) is .Err(.Value(_))
+    assert (try encode_rpc("SELECT\0x", params, 0)) is .Err(.Value(_))
+    let .Err(error) = try encode_rpc("SELECT @P1,@P2", params, 0) else { assert false; return }
+    assert error is .Value(_)
+    assert wire_error_omits(error, ["SELECT", "secret-argument"])
+}
+
+priv fn check_bound_text(descriptor: u64, text: str) -> bool fails { Error } {
+    let params: Vec<Value> = [.Text(text.clone())]
+    let batch = encode_batch("SELECT @P1", descriptor)?
+    let rpc = encode_rpc("SELECT @P1", params, descriptor)?
+    if std.bytes.load_u64_le(batch, 10) != descriptor || std.bytes.load_u32_le(batch, 18) != 1 {
+        return false
+    }
+    if !std.slice.eq<u8>(batch.view_range(0, 22), rpc.view_range(0, 22)) { return false }
+    let units = std.utf16.utf8_to_utf16(text)
+    let start = rpc.len() - 2 * units.len()
+    if std.bytes.load_u16_le(rpc, start - 2).to_u64() != 2 * units.len() { return false }
+    for i in 0..units.len() {
+        if std.bytes.load_u16_le(rpc, start + 2 * i) != units[i] { return false }
+    }
+    true
+}
+
+test "Q01 Q02 Q03 batch and RPC agree on transaction descriptors independently of Unicode values" {
+    verify.property(seed: 2301, trials: 256) { mut tape =>
+        let descriptor = tape.draw<u64>()
+        let text = tape.utf8(80)
+        check_bound_text(descriptor, text) ?? false
+    }
+}

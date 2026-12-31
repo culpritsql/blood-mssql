@@ -1,0 +1,175 @@
+namespace tds
+
+priv const FIXTURE_NESTED_STATUS: str = "7907000000fe0100e0000000000000000000"
+priv const FIXTURE_DONEPROC: str = "fe000000000000000000000000"
+priv const FIXTURE_STATUS: str = "7901000000"
+priv const FIXTURE_ORDER: str = "a902000100"
+priv const FIXTURE_ATTENTION: str = "fd200000000000000000000000"
+
+priv fn expect_protocol_error(tokens: [str], kind: ReplyKind) needs { std.test.Asserts } fails { std.Malformed } {
+    let payload = reply_bytes(tokens)?
+    assert (try decode_reply(payload, kind)) is .Err(.Protocol(_))
+}
+
+test "a nested EXEC status cannot satisfy the outer RPC and an error can end before status" {
+    expect_protocol_error([FIXTURE_NESTED_STATUS, FIXTURE_FINAL], .Rpc)?
+    expect_protocol_error([FIXTURE_NESTED_STATUS, FIXTURE_DONEPROC], .Rpc)?
+    expect_protocol_error([FIXTURE_FINAL], .Rpc)?
+    let nested = checked_reply([FIXTURE_NESTED_STATUS, FIXTURE_STATUS, FIXTURE_DONEPROC], .Rpc)?
+    assert nested.result.return_status == .Some(1)
+    let batch = checked_reply([FIXTURE_NESTED_STATUS, FIXTURE_FINAL], .Query)?
+    assert batch.result.return_status == .Some(7)
+    let failed = checked_reply([FIXTURE_ERROR, FIXTURE_FINAL], .Rpc)?
+    assert failed.failed && failed.result.return_status.is_none() && failed.server_error.is_some()
+}
+
+test "ATTENTION permits interrupted RPCs but refuses a successful race without an outer status" {
+    expect_protocol_error([FIXTURE_FINAL], .CancelRpc)?
+    expect_protocol_error([FIXTURE_NESTED_STATUS, FIXTURE_FINAL], .CancelRpc)?
+    expect_protocol_error([FIXTURE_NESTED_STATUS, FIXTURE_DONEPROC], .CancelRpc)?
+    expect_protocol_error([FIXTURE_STATUS, FIXTURE_FINAL], .CancelRpc)?
+    expect_protocol_error([FIXTURE_ATTENTION, FIXTURE_ATTENTION], .CancelRpc)?
+    let race = checked_reply([FIXTURE_NESTED_STATUS, FIXTURE_STATUS, FIXTURE_DONEPROC], .CancelRpc)?
+    assert !race.failed && !race.attention_ack && race.result.return_status.is_none()
+    let ack = checked_reply([FIXTURE_INT, "d12a000000", FIXTURE_ATTENTION], .CancelRpc)?
+    assert ack.attention_ack && !ack.failed && ack.result.sets.is_empty()
+    let failed = checked_reply([FIXTURE_ERROR, FIXTURE_FINAL], .CancelRpc)?
+    assert failed.failed && failed.server_error.is_some() && !failed.attention_ack
+}
+
+test "EOM truncation early termination and duplicate completion are refused" {
+    expect_protocol_error([], .Query)?
+    expect_protocol_error([FIXTURE_ERROR], .Query)?
+    expect_protocol_error([FIXTURE_INT, "d12a000000"], .Query)?
+    expect_protocol_error(["fd010000000000000000000000"], .Query)?
+    expect_protocol_error(["ff000000000000000000000000"], .Query)?
+    expect_protocol_error(["ff010000000000000000000000"], .Query)?
+    expect_protocol_error([FIXTURE_FINAL, FIXTURE_FINAL], .Query)?
+    expect_protocol_error([FIXTURE_FINAL, FIXTURE_ERROR], .Query)?
+    expect_protocol_error(["fd080000000000000000000000"], .Query)?
+    expect_protocol_error(["fe800000000000000000000000"], .Query)?
+    expect_protocol_error(["fd000200000000000000000000"], .Query)?
+}
+
+test "ATTENTION must be solicited final and acknowledged exactly once" {
+    expect_protocol_error([FIXTURE_ATTENTION], .Query)?
+    expect_protocol_error([FIXTURE_ACK, FIXTURE_ATTENTION], .Login)?
+    expect_protocol_error([FIXTURE_ATTENTION, FIXTURE_ATTENTION], .Cancel)?
+    expect_protocol_error(["fe200000000000000000000000"], .Cancel)?
+    expect_protocol_error(["ff210000000000000000000000", FIXTURE_ATTENTION], .Cancel)?
+    expect_protocol_error(["fd210000000000000000000000", FIXTURE_ATTENTION], .Cancel)?
+    expect_protocol_error(["fd300000000000000000000000"], .Cancel)?
+}
+
+test "LOGINACK must occur once at login with a supported interface and complete body" {
+    expect_protocol_error([FIXTURE_FINAL], .Login)?
+    expect_protocol_error([FIXTURE_ACK, FIXTURE_FINAL], .Query)?
+    expect_protocol_error([FIXTURE_ACK, FIXTURE_ACK, FIXTURE_FINAL], .Login)?
+    expect_protocol_error([FIXTURE_ACK, FIXTURE_INT, FIXTURE_FINAL], .Login)?
+    expect_protocol_error([FIXTURE_ACK, "fe000000000000000000000000"], .Login)?
+    expect_protocol_error([FIXTURE_ACK, "fd010000000000000000000000", FIXTURE_FINAL], .Login)?
+    expect_protocol_error(["ad0b00017400000401530011000001", FIXTURE_FINAL], .Login)?
+    expect_protocol_error(["ad0d0001740000040153001100000100", FIXTURE_FINAL], .Login)?
+    let unsupported = reply_bytes(["ad0c00027400000401530011000001", FIXTURE_FINAL])?
+    assert (try decode_reply(unsupported, .Login)) is .Err(.Unsupported(_))
+}
+
+test "unknown token directions and unnegotiated features stop decoding" {
+    let tags: Vec<u8> = [
+        0x00, 0x78, 0x88, 0xA4, 0xA5, 0xAC, 0xAE, 0xD3, 0xE4, 0xED, 0xEE, 0xA3,
+    ]
+    for tag in tags {
+        let bytes = Vec.filled<u8>(1, tag)
+        let _ = bytes.push_hex_decoded(FIXTURE_FINAL)?
+        assert (try decode_reply(bytes, .Query)) is .Err(.Unsupported(_))
+    }
+}
+
+test "metadata flags user types and null encoding must agree with the wire type" {
+    expect_protocol_error(["810000", FIXTURE_FINAL], .Query)?
+    expect_protocol_error(["81ffff", FIXTURE_FINAL], .Query)?
+    expect_protocol_error(["8101000100000000003800", FIXTURE_FINAL], .Query)?
+    expect_protocol_error(["8101005000000000003800", FIXTURE_FINAL], .Query)?
+    expect_protocol_error(["810100000000000c003800", FIXTURE_FINAL], .Query)?
+    expect_protocol_error(["8101000000000000103800", FIXTURE_FINAL], .Query)?
+    expect_protocol_error(["810100000000000000380100d8", FIXTURE_FINAL], .Query)?
+    expect_protocol_error([FIXTURE_INT, FIXTURE_INT, FIXTURE_FINAL], .Query)?
+    expect_protocol_error(["d12a000000", FIXTURE_FINAL], .Query)?
+    expect_protocol_error(["d201", FIXTURE_FINAL], .Query)?
+    expect_protocol_error([FIXTURE_INT, "d201", FIXTURE_FINAL], .Query)?
+    expect_protocol_error([FIXTURE_NULLABLE_INT, "d20000", FIXTURE_FINAL], .Query)?
+    expect_protocol_error(["810100000000000000260400", "d100", FIXTURE_FINAL], .Query)?
+    let encrypted = reply_bytes(["8101000000000000083800", FIXTURE_FINAL])?
+    assert (try decode_reply(encrypted, .Query)) is .Err(.Unsupported(_))
+}
+
+test "ORDER metadata requires live columns valid ordinals and no preceding rows" {
+    expect_protocol_error([FIXTURE_ORDER, FIXTURE_FINAL], .Query)?
+    expect_protocol_error([FIXTURE_INT, FIXTURE_ORDER, FIXTURE_ORDER, FIXTURE_FINAL], .Query)?
+    expect_protocol_error([FIXTURE_INT, "d101000000", FIXTURE_ORDER, FIXTURE_FINAL], .Query)?
+    for invalid in ["a90000", "a9010001", "a902000200", "a9040001000200"] {
+        expect_protocol_error([FIXTURE_INT, invalid.clone(), FIXTURE_FINAL], .Query)?
+    }
+}
+
+test "RETURNSTATUS is a fixed width trailer for procedure results" {
+    expect_protocol_error([FIXTURE_STATUS, FIXTURE_STATUS, FIXTURE_DONEPROC], .Query)?
+    expect_protocol_error([FIXTURE_STATUS, FIXTURE_INT, FIXTURE_DONEPROC], .Query)?
+    expect_protocol_error([FIXTURE_INT, FIXTURE_STATUS, FIXTURE_DONEPROC], .Query)?
+    expect_protocol_error([FIXTURE_STATUS, FIXTURE_FINAL], .Query)?
+    expect_protocol_error([FIXTURE_ACK, FIXTURE_STATUS, FIXTURE_FINAL], .Login)?
+}
+
+test "diagnostics reject mismatched lengths invalid UTF-16 and invalid severity" {
+    for invalid in [
+        "aa0d0050c3000001140000000000000000",
+        "aa0f0050c300000114000000000000000000",
+        "aa100050c30000011000000100d80000000000",
+        "aa0e0050c30000011a0000000000000000",
+        "ab0e0050c30000010b0000000000000000",
+    ] {
+        expect_protocol_error([invalid.clone(), FIXTURE_FINAL], .Query)?
+    }
+}
+
+test "environment changes require the right length and descriptor direction" {
+    for invalid in [
+        "e30b000808000000000000000000",
+        "e30b000807010203040506070800",
+        "e30b000808010203040506070801",
+        "e30b000908010203040506070800",
+        "e30b000a00080000000000000000",
+        "e30300070000",
+        "e3080007050904d0003401",
+        "e30600010164000000",
+        "e30500010100d800",
+    ] {
+        expect_protocol_error([invalid.clone(), FIXTURE_FINAL], .Query)?
+    }
+    expect_protocol_error([FIXTURE_BEGIN, FIXTURE_ACK, FIXTURE_FINAL], .Login)?
+    expect_protocol_error([FIXTURE_PACKET_SIZE, FIXTURE_FINAL], .Query)?
+    expect_protocol_error([FIXTURE_PACKET_SIZE, FIXTURE_PACKET_SIZE, FIXTURE_ACK, FIXTURE_FINAL], .Login)?
+    let unsupported: Vec<u8> = [3, 5, 6, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 255]
+    for code in unsupported {
+        let payload: Vec<u8> = [0xe3, 3, 0, code, 0, 0]
+        let _ = payload.push_hex_decoded(FIXTURE_FINAL)?
+        assert (try decode_reply(payload, .Query)) is .Err(.Unsupported(_))
+    }
+}
+
+test "negotiated packet sizes are bounded and strictly numeric" {
+    let minimum = checked_reply(["e30900040335003100320000", FIXTURE_ACK, FIXTURE_FINAL], .Login)?
+    let maximum = checked_reply(["e30d0004053300320037003600370000", FIXTURE_ACK, FIXTURE_FINAL], .Login)?
+    assert minimum.changes == [Change.PacketSize(512)]
+    assert maximum.changes == [Change.PacketSize(32767)]
+    for invalid in [
+        "e30900040335003100310000",
+        "e30d0004053300320037003600380000",
+        "e30d0004053600350035003300360000",
+        "e30900040335003100410000",
+        "e30b0004042b0035003100320000",
+        "e30300040000",
+    ] {
+        expect_protocol_error([invalid.clone(), FIXTURE_ACK, FIXTURE_FINAL], .Login)?
+    }
+}

@@ -1,0 +1,90 @@
+/// Convert an application declaration back to validated physical metadata.
+/// Only a wholly unspecified procedure or TVP descriptor may infer a type.
+namespace tds
+
+priv fn declared_wire(column: Column) -> WireType fails { Error } {
+    if column.descriptor == (ColumnDescriptor {}) && column.extra.is_none() {
+        return rpc_type(column.sql_type, 0)?
+    }
+    if column.extra.is_some() { fail .Unsupported("extended parameter metadata") }
+    explicit_wire(column.sql_type, column.descriptor)?
+}
+
+priv fn explicit_wire(sql_type: SqlType, d: ColumnDescriptor) -> WireType fails { Error } {
+    if d.user_type != 0 && !system_vector(sql_type, d.user_type) {
+        fail .Unsupported("user type in column declaration")
+    }
+    if d.tag == 0 { fail .Value("missing column type tag") }
+    if sql_type is .Text | .Binary { return declared_data_type(sql_type, d)? }
+    if d.collation.is_some() { fail .Value("collation on a non-character column") }
+    let standard = rpc_type(sql_type, 0)?
+    if sql_type is .Decimal { .. } {
+        if !(d.tag is TYPE_DECIMAL | TYPE_NUMERIC)
+            || !(d.max_bytes is 5 | 9 | 13 | 17) || d.max_bytes < standard.width {
+            fail .Value("inconsistent decimal declaration")
+        }
+        return WireType { tag: d.tag, ..standard }
+    }
+    if d.max_bytes != standard.width { fail .Value("inconsistent declared width") }
+    if d.tag == standard.tag { return standard }
+    if (try fixed_wire(d.tag)) is .Ok(fixed) && fixed.sql_type == sql_type { return fixed }
+    fail .Value("inconsistent column type tag")
+}
+
+priv fn declared_data_type(sql_type: SqlType, d: ColumnDescriptor) -> WireType fails { Error } {
+    if d.max_bytes == MAX_DATA_MARKER {
+        if !(d.tag is TYPE_VARBINARY | TYPE_VARCHAR | TYPE_NVARCHAR) { fail .Value("MAX on fixed storage") }
+    } else if d.max_bytes == 0 || d.max_bytes > SHORT_DATA_BYTES {
+        fail .Value("invalid character or binary capacity")
+    }
+    let wire = WireType { sql_type, tag: d.tag, width: d.max_bytes, format: .Data(.Binary), collation: d.collation }
+    if sql_type == .Binary {
+        if !(d.tag is TYPE_BINARY | TYPE_VARBINARY) || d.collation.is_some() {
+            fail .Value("invalid binary descriptor")
+        }
+        return wire
+    }
+    if !(d.tag is TYPE_CHAR | TYPE_VARCHAR | TYPE_NCHAR | TYPE_NVARCHAR) { fail .Value("invalid character descriptor") }
+    let .Some(bytes) = d.collation else { fail .Value("missing character collation") }
+    let encoding = text_encoding(d.tag, bytes)?
+    if encoding == .Utf16 && d.max_bytes != MAX_DATA_MARKER && d.max_bytes % 2 != 0 {
+        fail .Value("odd Unicode type width")
+    }
+    WireType { format: .Data(encoding), ..wire }
+}
+
+priv fn type_info_bytes(wire: WireType) -> u64 {
+    if wire.format is .Fixed { return 1 }
+    match wire.sql_type {
+        .Date | .Json => 1,
+        .Binary => 3,
+        .Decimal { .. } | .Vector(_) => 4,
+        .Variant => 5,
+        .Xml if wire.tag == TYPE_XML => 2,
+        .Text | .Xml => 8,
+        _ => 2,
+    }
+}
+
+priv const MAX_COLUMN_NAME_UNITS: u64 = 128
+
+priv fn column_name_units(name: str) -> u8 fails { Error } {
+    if name.len() > 3 * MAX_COLUMN_NAME_UNITS || name.contains("\0") { fail .Value("invalid column name") }
+    let count = utf16_units(name)
+    if count > MAX_COLUMN_NAME_UNITS { fail .Value("column name exceeds 128 UTF-16 units") }
+    count.to_u8()
+}
+
+priv fn column_metadata_bytes(wire: WireType, name: str) -> u64 fails { Error } {
+    // UserType, Flags, TYPE_INFO and a byte-prefixed UTF-16 name.
+    4 + 2 + type_info_bytes(wire) + 1 + 2 * column_name_units(name)?.to_u64()
+}
+
+priv fn push_column_metadata(mut out: std.bytes.Bytes, wire: WireType, flags: u16, name: str) fails { Error } {
+    let units = column_name_units(name)?
+    out.push_u32_le(0)
+    out.push_u16_le(flags)
+    push_type_info(mut out, wire)
+    out.push_byte(units)
+    push_utf16(mut out, name)
+}

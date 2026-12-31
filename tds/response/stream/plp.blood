@@ -1,0 +1,67 @@
+/// MS-TDS 2.2.5.2.3. Track the next expected chunk length, even when
+/// the current chunk spans packets. Only read_value allocates the payload.
+namespace tds
+
+@derive(Copy, Eq)
+priv struct PlpScan {
+    priv total: u64,
+    priv received: u64 = 0,
+}
+
+@derive(Copy)
+priv enum PlpProgress { Pending, More, Complete }
+
+priv fn scan_plp_total(mut scan: TokenScan, data: [u8]) -> PlpProgress fails { Error } {
+    let start = token_end(scan.offset, 8)?
+    if start > data.len() { return .Pending }
+    let total = std.bytes.load_u64_le(data, scan.offset)
+    if total == PLP_NULL {
+        scan.offset = start
+        return .Complete
+    }
+    // Reserve the terminator even for an unknown total. A known nonempty
+    // value needs space for at least one other chunk length and its data.
+    let minimum = if total == PLP_UNKNOWN { 0u64 } else { total }
+    let overhead = if minimum == 0 { 4u64 } else { 8u64 }
+    let _ = token_end(token_end(start, minimum)?, overhead)?
+    scan.offset = start
+    scan.plp = .Some(.{ total })
+    .More
+}
+
+priv fn scan_plp_chunk(mut scan: TokenScan, data: [u8]) -> PlpProgress fails { Error } {
+    let .Some(stream) = scan.plp else { fail .Protocol("missing PLP header") }
+    let header = token_end(scan.offset, 4)?
+    if header > data.len() { return .Pending }
+    let length = std.bytes.load_u32_le(data, scan.offset).to_u64()
+    if length == 0 {
+        if stream.total != PLP_UNKNOWN && stream.received != stream.total {
+            fail .Protocol("short PLP data")
+        }
+        scan.plp = .None
+        scan.offset = header
+        return .Complete
+    }
+    let end = token_end(header, length)?
+    let _ = token_end(end, 4)? // Space for the mandatory terminator.
+    let received = stream.received + length
+    if received > stream.total { fail .Protocol("excess PLP data") }
+    scan.offset = end
+    scan.plp = .Some(.{ total: stream.total, received })
+    .More
+}
+
+priv fn scan_plp(mut scan: TokenScan, data: [u8]) -> bool fails { Error } {
+    loop {
+        let step = if scan.plp.is_none() {
+            scan_plp_total(mut scan, data)?
+        } else {
+            scan_plp_chunk(mut scan, data)?
+        }
+        match step {
+            .Pending => return false,
+            .Complete => return true,
+            .More => {},
+        }
+    }
+}

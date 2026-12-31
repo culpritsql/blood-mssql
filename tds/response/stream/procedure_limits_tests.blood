@@ -1,0 +1,97 @@
+namespace tds
+
+// In each output, 18 bytes of tag and metadata precede the 8-byte total,
+// 4-byte chunk length, data and 4-byte terminator. The final DONEPROC and
+// the earlier status are outside the budget, even in the same fragment.
+priv fn large_output(
+    mut stream: ReplyStream, ordinal: u64, size: u64,
+) needs { std.test.Asserts } fails { std.Malformed, ReplyFailure } {
+    let bytes = reply_bytes(["ac0000024000610001000000000000a5ffff"])?
+    assert bytes.len() == 18
+    bytes[1] = ordinal.to_u8()
+    bytes[6] = 97 + ordinal.to_u8()
+    bytes.push_u64_le(size)
+    bytes.push_u32_le(size.to_u32())
+    stream.push(bytes)?
+    assert stream.next()?.is_none()
+    let part = Vec.filled<u8>(16_384, 0xfd)
+    let left = size
+    while left > 0 {
+        let n = std.num.min(left, part.len())
+        stream.push(part[0..n])?
+        assert stream.next()?.is_none()
+        left -= n
+    }
+}
+
+priv fn check_return_budget(extra: u64) needs { std.test.Asserts } fails { Error, std.Malformed, ReplyFailure } {
+    let arguments = Vec.new<ProcedureParam>()
+    for name in ["@a", "@b", "@c", "@d", "@e", "@f", "@g", "@h", "@i", "@j", "@k", "@l", "@m", "@n", "@o", "@p"] {
+        arguments.push(binary_output(name))
+    }
+    let request = encode_procedure("p", arguments, 0)?
+    request.payload.zeroize()
+    let size = 1_048_542u64
+    let finish = reply_bytes(["00000000", FIXTURE_DONEPROC])?
+    let stream = ReplyStream.for_procedure(move request.expected)
+    stream.push(reply_bytes([FIXTURE_STATUS])?)?
+    assert stream.next()?.is_none()
+    for i in 0u64..15 {
+        large_output(mut stream, i, size)?
+        stream.push([0, 0, 0, 0])?
+        assert stream.next()?.is_none()
+        assert stream.procedure is .Some(state) && state.view().bytes == (i + 1) * 1_048_576
+    }
+    large_output(mut stream, 15, size + extra)?
+    stream.push(finish)?
+    assert stream.received == 16_777_216 + 5 + 13 + extra
+    if extra != 0 {
+        let assert .Err(error) = try stream.next()
+        assert error.cause == .Limit("procedure outputs") && error.server.is_none()
+        require_stopped(move stream, error)
+    } else {
+        assert (try stream.next()) is .Ok(.None)
+        assert stream.procedure is .Some(done) && done.view().bytes == 16_777_216
+        let result = stream.finish_with_outputs()?
+        assert result.outputs.len() == 16 && result.reply.result.return_status == .Some(1)
+        for output in result.outputs {
+            let assert .Binary(data) = output.value
+            assert data.len() == size && data[0] == 0xfd && data[size - 1] == 0xfd
+        }
+    }
+}
+
+@timeout(ms: 30000)
+test "sixteen PLP outputs admit exactly sixteen MiB combined plus status and final DONEPROC" {
+    check_return_budget(0)?
+}
+
+@timeout(ms: 30000)
+test "sixteen PLP outputs reject one extra byte before publication" {
+    check_return_budget(1)?
+}
+
+test "a saved RETURNVALUE header and cursor survive every single-byte unknown-total chunk" {
+    let request = encode_procedure("p", [binary_output("@a")], 0)?
+    request.payload.zeroize()
+    let stream = ReplyStream.for_procedure(move request.expected)
+    stream.push(reply_bytes([FIXTURE_STATUS, "ac0000024000610001000000000000a5fffffeffffffffffffff"])?)?
+    assert stream.next()?.is_none()
+    let expected = Vec.new<u8>()
+    for i in 0u64..257 {
+        let value = i.to_u8()
+        for byte in [1u8, 0, 0, 0, value] {
+            stream.push([byte])?
+            assert stream.next()?.is_none()
+        }
+        expected.push(value)
+        assert stream.scan.offset == 26 + 5 * (i + 1)
+        assert stream.scan.plp is .Some(active) && active.received == i + 1
+        let assert .Some(state) = stream.procedure
+        assert state.view().pending is .Some(pending) && pending.start == 18 && pending.header.ordinal == 0
+        assert state.view().bytes == 0 && state.view().values.received == 0
+    }
+    stream.push(reply_bytes(["00000000", FIXTURE_DONEPROC])?)?
+    let result = stream.finish_with_outputs()?
+    assert result.outputs.len() == 1 && result.outputs[0].value == .Binary(move expected)
+}

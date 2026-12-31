@@ -1,0 +1,188 @@
+/// Exercise all concrete realizations of the notice model. Distinct
+/// interleavings can yield the same per-channel projection. The snapshot
+/// retains their actual wire bytes until each terminal output has been checked.
+namespace tds
+
+priv fn notice_bytes(action: NoticeAction) -> str {
+    match action {
+        .InfoA => FIXTURE_INFO,
+        .InfoB => "ab14000123456789060100414101424201434389abcdef",
+        .Recoverable => FIXTURE_ERROR,
+        .Fatal => FIXTURE_FATAL,
+        .Database => "e305000101780000",
+        .Language => "e305000201790000",
+        _ => "",
+    }
+}
+
+priv fn notice_suffix(action: NoticeAction, kind: ReplyKind) -> str {
+    let login = kind is .Login
+    match action {
+        .Done | .AfterFinal => if login { FIXTURE_FINAL } else { "fe100000007f00000000000000" },
+        .FailedDone => if login { "fd020000000000000000000000" } else { "fe120000007f00000000000000" },
+        .FatalDone => if login { "fd000100000000000000000000" } else { "fe100100007f00000000000000" },
+        .Attention => FIXTURE_ATTENTION,
+        .InvalidError => "aa0f0050c300000114000000000000000000",
+        .Unknown => "ee",
+        _ => "",
+    }
+}
+
+priv fn read_notices(bytes: [u8], kind: ReplyKind) -> NoticeState from {} fails { verify.Refused } {
+    let decoder = ReplyDecoder { kind }
+    let reader = std.bytes.Reader.new(bytes)
+    while !reader.is_empty() {
+        if (try read_reply_token(mut decoder, mut reader)).is_err() { fail verify.Refused {} }
+    }
+    let reply = decoder.reply
+    let observed = NoticeState { consumed: decoder.diagnostics + reply.changes.len(), fatal: reply.fatal }
+    for message in reply.result.messages { observed.messages.push(message.number) }
+    for change in reply.changes {
+        match change {
+            .Database(_) => observed.changes.push(1),
+            .Language(_) => observed.changes.push(2),
+            _ => fail verify.Refused {},
+        }
+    }
+    if reply.server_error is .Some(message) {
+        observed.first = if message.number == 2627 { .Recoverable } else { .Fatal }
+    }
+    move observed
+}
+
+@derive(Copy, Eq)
+priv enum PublicationMutation { None, LoseFailedInfo, ReverseChanges, OverwriteFirst, LeakCancelledStatus, TrustInvalidError }
+
+@derive(Eq)
+priv struct NoticeSnapshot {
+    priv input: Vec<u8> = [],
+    priv observed: NoticeState = .{},
+}
+
+priv struct NoticeDriver {
+    priv kind: ReplyKind,
+    priv prefix: Vec<u8>,
+    priv snapshot: NoticeSnapshot = .{},
+    priv output: Option<Result<Reply, ReplyFailure>> = .None,
+    priv mutation: PublicationMutation = .None,
+}
+
+// Embed a completed counted row and status before the notice sequence.
+// Login carries only an acknowledgment. A malformed tail still goes
+// through the public decoder, including its diagnostic-retention path.
+priv fn notice_prefix(kind: ReplyKind) -> Vec<u8> from {} fails { std.Malformed } {
+    if kind is .Login { return reply_bytes([FIXTURE_ACK])? }
+    reply_bytes([FIXTURE_INT, "d12a000000", "ff110000000100000000000000", FIXTURE_STATUS])?
+}
+
+priv fn decode_publication(driver: NoticeDriver, action: NoticeAction) -> Result<Reply, ReplyFailure> from {}
+    fails { verify.Refused }
+{
+    let body = driver.prefix.clone()
+    body.push_bytes(driver.snapshot.input)
+    if (try body.push_hex_decoded(notice_suffix(action, driver.kind))).is_err() { fail verify.Refused {} }
+    if action is .AfterFinal && (try body.push_hex_decoded(FIXTURE_FATAL)).is_err() { fail verify.Refused {} }
+    let output = try decode_reply_detailed(body, driver.kind)
+    match move output {
+        .Err(failure) => {
+            if driver.mutation is .TrustInvalidError && action is .InvalidError {
+                failure.server = first_error_value(.Fatal)
+            }
+            .Err(move failure)
+        },
+        .Ok(reply) => {
+            match driver.mutation {
+                .LoseFailedInfo if reply.failed => reply.result.messages.clear(),
+                .ReverseChanges if reply.changes.len() == 2 => reply.changes.swap(0, 1),
+                .OverwriteFirst if action is .Done && reply.fatal => reply.server_error = first_error_value(.Fatal),
+                .LeakCancelledStatus if driver.kind is .Cancel | .CancelRpc => reply.result.return_status = .Some(1),
+                _ => {},
+            }
+            .Ok(move reply)
+        },
+    }
+}
+
+impl verify.Snapshot<NoticeSnapshot> for NoticeDriver {
+    fn save(sut: Self) -> NoticeSnapshot { sut.snapshot.clone() }
+    fn restore(mut sut: Self, move saved: NoticeSnapshot) {
+        sut.snapshot = move saved
+        sut.output = .None
+    }
+}
+
+impl verify.Sut<NoticeState, NoticeAction> for NoticeDriver {
+    fn reset(mut sut: Self) {
+        sut.snapshot = NoticeSnapshot {}
+        sut.output = .None
+    }
+
+    fn apply(mut sut: Self, action: NoticeAction) fails { verify.Refused } {
+        sut.output = .None
+        if sut.snapshot.observed.ended && action is .Rest { return }
+        if sut.snapshot.observed.ended || action is .Rest { fail verify.Refused {} }
+        if notice_boundary(action) {
+            sut.output = .Some(decode_publication(sut, action)?)
+            sut.snapshot = NoticeSnapshot { observed: .{ ended: true } }
+            return
+        }
+        if sut.snapshot.observed.consumed >= NOTICE_LIMIT { fail verify.Refused {} }
+        if (try sut.snapshot.input.push_hex_decoded(notice_bytes(action))).is_err() { fail verify.Refused {} }
+        sut.snapshot.observed = read_notices(sut.snapshot.input, sut.kind)?
+    }
+
+    fn observe(sut: Self) -> NoticeState { sut.snapshot.observed.clone() }
+}
+
+priv fn check_publication(s: NoticeState, a: NoticeAction, driver: NoticeDriver) -> bool {
+    if !notice_boundary(a) { return driver.output.is_none() }
+    let .Some(outcome) = driver.output else { return false }
+    expected_publication(s, a, driver.kind, outcome)
+}
+
+priv fn prove_publication(kind: ReplyKind, controls: [PublicationMutation])
+    needs { std.test.Asserts } fails { std.Malformed }
+{
+    let spec = verify.spec<NoticeModel, NoticeState, NoticeAction>(NoticeModel {})
+    let graph = spec.try_explore(.{ name: "diagnostics and changes", deadlock: true })
+    graph.verdict.assert_proved()
+    if graph.verdict is .Proved { stats: .Graph { states, edges, depth, .. } } {
+        assert states == 31 && edges == 283 && depth == 3
+    }
+    for mutation in controls {
+        let sut = NoticeDriver { kind, mutation, prefix: notice_prefix(kind)? }
+        let proof = spec.try_refine_out(
+            graph.space, mut sut, .{ name: "published reply" },
+            { observed: NoticeState => observed.clone() },
+            { state: NoticeState, action: NoticeAction, code: NoticeDriver => check_publication(state, action, code) },
+        )
+        if mutation is .None {
+            proof.assert_proved()
+            if proof is .Proved { stats: .Graph { states, edges, depth, .. } } {
+                assert states == 44 && edges == 387 && depth == 2
+            }
+        } else {
+            verify.breaks("publication drift", proof, kind: .Some(.ConformOutput)).assert_caught()
+        }
+    }
+}
+
+test "login publication refines ordered notices across clean, failed and malformed ends" {
+    prove_publication(.Login, [.None, .ReverseChanges])?
+}
+
+test "batch publication refines ordered notices and retains only a complete first ERROR" {
+    prove_publication(.Query, [.None, .OverwriteFirst, .TrustInvalidError])?
+}
+
+test "RPC publication refines ordered notices and withdraws data without losing INFO" {
+    prove_publication(.Rpc, [.None, .LoseFailedInfo])?
+}
+
+test "cancellation publication refines ordered notices and hides the racing result" {
+    prove_publication(.Cancel, [.None, .LeakCancelledStatus])?
+}
+
+test "RPC cancellation consumes the racing return status without publishing it" {
+    prove_publication(.CancelRpc, [.None, .LeakCancelledStatus])?
+}

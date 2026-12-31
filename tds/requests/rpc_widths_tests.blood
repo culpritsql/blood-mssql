@@ -1,0 +1,133 @@
+/// Q02. One sp_executesql call has three independent Unicode width
+/// decisions: statement, generated declaration, and a bound text value.
+namespace tds
+
+priv const WIDTHS: [u64; 3] = [3999, 4000, 4001]
+
+priv fn ascii_units(text: str) -> Vec<u8> from {} {
+    let bytes = Vec.with_capacity<u8>(2 * text.len())
+    for i in 0..text.len() {
+        bytes.push(text.byte(i))
+        bytes.push(0)
+    }
+    move bytes
+}
+
+// The ASCII prefix, three-byte UTF-8 scalar and surrogate pair give three
+// different lengths in bytes, scalars and UTF-16 code units.
+priv fn mixed_rpc_text(prefix: str, units: u64) -> (str, Vec<u8>) from {} {
+    let fill = units - prefix.len() - 2
+    let text = "$prefix${std.text.repeat("界", fill)}🙂"
+    let bytes = ascii_units(prefix)
+    bytes.push_bytes(std.text.repeat("\x4c\x75", fill)) // U+754C in little-endian order
+    bytes.push_bytes([0x3d, 0xd8, 0x42, 0xde])
+    (move text, move bytes)
+}
+
+// 172 datetimeoffset(7) declarations occupy 4019 units. Replacing the
+// first with NVARCHAR saves 3 or 4 and datetime2(7) in slot three saves
+// five. Slot two supplies the remaining adjustment. Each expected suffix
+// is by-value status, TYPE_INFO and a zero length denoting NULL.
+priv fn declaration_null(index: u64, reduction: u64) -> (Value, str, [u8; 4]) {
+    if index > 3 { return (.Null(.DateTimeOffset(7)), "datetimeoffset(7)", [0, 0x2b, 7, 0]) }
+    if index == 3 { return (.Null(.DateTime2(7)), "datetime2(7)", [0, 0x2a, 7, 0]) }
+    match reduction {
+        9 => (.Null(.SmallInt), "smallint", [0, 0x26, 2, 0]),
+        10 => (.Null(.TinyInt), "tinyint", [0, 0x26, 1, 0]),
+        11 => (.Null(.BigInt), "bigint", [0, 0x26, 8, 0]),
+        _ => (.Null(.Float), "float", [0, 0x6d, 8, 0]),
+    }
+}
+
+priv struct RpcWidths {
+    priv params: Vec<Value>,
+    priv declaration_bytes: Vec<u8>,
+    priv value_bytes: Vec<u8>,
+    priv remaining_arguments: Vec<u8>,
+}
+
+priv fn width_fixture(declaration_units: u64, value_units: u64) -> RpcWidths {
+    let (value, value_bytes) = mixed_rpc_text("x'\0", value_units)
+    let params: Vec<Value> = [.Text(move value)]
+    let declarations = if value_units == 4001 { "@P1 nvarchar(max)" } else { "@P1 nvarchar(4000)" }
+    let base = if value_units == 4001 { 4010u64 } else { 4011u64 }
+    let tail: Vec<u8> = []
+    for i in 2u64..=172 {
+        let (param, sql_type, suffix) = declaration_null(i, base - declaration_units)
+        params.push(move param)
+        let name = "@P$i"
+        declarations.push(",$name $sql_type")
+        tail.push(name.len().to_u8())
+        tail.push_bytes(ascii_units(name))
+        tail.push_bytes(suffix)
+    }
+    RpcWidths { params, declaration_bytes: ascii_units(declarations), value_bytes, remaining_arguments: move tail }
+}
+
+priv fn consume_exact(mut r: std.bytes.Reader, expected: [u8]) -> bool {
+    let .Some(actual) = r.take(expected.len()) else { return false }
+    std.bytes.eq(actual, expected)
+}
+
+// Literal TYPE_INFO, little-endian lengths, one complete PLP chunk and
+// its zero terminator. No production text codec participates in this check.
+priv fn consume_width(mut r: std.bytes.Reader, expected: [u8]) -> bool {
+    if expected.len() == 8002 {
+        return consume_exact(mut r, [0xe7, 0xff, 0xff, 0, 0, 0, 0, 0]) &&
+            consume_exact(mut r, [0x42, 0x1f, 0, 0, 0, 0, 0, 0, 0x42, 0x1f, 0, 0]) &&
+            consume_exact(mut r, expected) && consume_exact(mut r, [0, 0, 0, 0])
+    }
+    if expected.len() != 7998 && expected.len() != 8000 { return false }
+    let low = if expected.len() == 7998 { 0x3eu8 } else { 0x40u8 }
+    consume_exact(mut r, [0xe7, 0x40, 0x1f, 0, 0, 0, 0, 0, low, 0x1f]) && consume_exact(mut r, expected)
+}
+
+priv fn matches_widths(body: [u8], sql: [u8], expected: RpcWidths) -> bool {
+    let reader = std.bytes.Reader.new(body)
+    consume_exact(mut reader, [22, 0, 0, 0, 18, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]) &&
+        consume_exact(mut reader, [0xff, 0xff, 10, 0, 0, 0, 0, 0]) && consume_width(mut reader, sql) &&
+        consume_exact(mut reader, [0, 0]) && consume_width(mut reader, expected.declaration_bytes.view_of()) &&
+        consume_exact(mut reader, [3, 0x40, 0, 0x50, 0, 0x31, 0, 0]) &&
+        consume_width(mut reader, expected.value_bytes.view_of()) &&
+        consume_exact(mut reader, expected.remaining_arguments.view_of()) && reader.is_empty()
+}
+
+@timeout(ms: 30000)
+test "Q02 statement declaration and value cross the 4000 unit PLP boundary independently" {
+    let statements: Vec<(str, Vec<u8>)> = []
+    for width in WIDTHS {
+        let example = mixed_rpc_text("SELECT @P1--", width)
+        assert example.1.len() == 2 * width
+        statements.push(move example)
+    }
+    for value in WIDTHS {
+        for declarations in WIDTHS {
+            let fixture = width_fixture(declarations, value)
+            assert fixture.declaration_bytes.len() == 2 * declarations
+            assert fixture.value_bytes.len() == 2 * value
+            for (sql, bytes) in statements {
+                let body = encode_rpc(sql, fixture.params.view_of(), 0)?
+                assert matches_widths(body, bytes.view_of(), fixture)
+                assert body.cap() == body.len()
+            }
+        }
+    }
+}
+
+test "Q01 Q02 NUL belongs to values only and a late invalid argument cannot release a prefix" {
+    for width in WIDTHS {
+        for at in [0u64, width / 2, width - 1] {
+            let sql = std.text.repeat("界", at)
+            sql.push("\0")
+            sql.push(std.text.repeat("界", width - at - 1))
+            assert (try encode_batch(sql, 0)) is .Err(.Value(_))
+            assert (try encode_rpc(sql, [], 0)) is .Err(.Value(_))
+        }
+        let fixture = width_fixture(width, width)
+        fixture.params[171] = .Date(3_652_059)
+        let (sql, _) = mixed_rpc_text("SELECT @P1--", width)
+        let .Err(error) = try encode_rpc(sql, fixture.params.view_of(), 0) else { assert false; return }
+        assert error is .Value(_)
+        assert wire_error_omits(error, ["SELECT", "x'", "界"])
+    }
+}

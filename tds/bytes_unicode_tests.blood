@@ -1,0 +1,88 @@
+/// Independent numeric encodings from RFC 2781 section 2 and RFC 3629
+/// section 3. Neither reference path calls a standard text converter.
+namespace tds
+
+priv fn append_reference_utf8(mut out: Vec<u8>, scalar: u64) {
+    if scalar < 128 { out.push(scalar.to_u8()); return }
+    if scalar < 2048 {
+        out.push((192 + scalar / 64).to_u8())
+    } else if scalar < 65_536 {
+        out.push((224 + scalar / 4096).to_u8())
+        out.push((128 + scalar / 64 % 64).to_u8())
+    } else {
+        let lead = 240 + scalar / 262_144
+        let second = 128 + scalar / 4096 % 64
+        let third = 128 + scalar / 64 % 64
+        let last = 128 + scalar % 64
+        out.push_u32_be(((lead << 24) | (second << 16) | (third << 8) | last).to_u32())
+        return
+    }
+    out.push((128 + scalar % 64).to_u8())
+}
+
+priv fn append_reference_utf16(mut out: Vec<u8>, scalar: u64) {
+    if scalar < 65_536 {
+        out.push((scalar % 256).to_u8())
+        out.push((scalar / 256).to_u8())
+        return
+    }
+    let supplementary = scalar - 65_536
+    let high = 0xd800 + supplementary / 1024
+    let low = 0xdc00 + supplementary % 1024
+    out.push_u32_le((high | (low << 16)).to_u32())
+}
+
+priv fn check_unicode_block(start: u64) needs { std.test.Asserts } {
+    let utf8 = Vec.with_capacity<u8>(4096)
+    let utf16 = Vec.with_capacity<u8>(4097)
+    for cp in start..start + 1024 {
+        append_reference_utf8(mut utf8, cp)
+        append_reference_utf16(mut utf16, cp)
+    }
+    let size = utf16.len()
+    utf16.push(0xfd)
+    let reader = std.bytes.Reader.new(utf16)
+    let assert .Ok(text) = try read_utf16(mut reader, size / 2)
+    assert reader.pos() == size && reader.peek_u8() == .Some(0xfd)
+    let actual: [u8] = text
+    assert std.bytes.eq(actual, utf8.view_of())
+    assert utf16_units(text) == size / 2
+    let out = std.bytes.Bytes.new()
+    push_utf16(mut out, text)
+    assert std.bytes.eq(out.view_of(), utf16[..size])
+    let assert .Ok(.Text(varchar)) = try decode_data(utf8, .Utf8)
+    assert varchar == text
+}
+
+test "all 63488 BMP scalars agree with UTF-16LE and UTF-8 byte formulas" {
+    for block in 0u64..64 {
+        // Blocks 54 and 55 contain exactly the non-scalar surrogate range.
+        if block == 54 || block == 55 { continue }
+        check_unicode_block(block * 1024)
+    }
+}
+
+@tag("large")
+test "every one of the 1024 by 1024 surrogate pairs preserves its Unicode scalar" {
+    for high in 0u64..1024 { check_unicode_block(65_536 + high * 1024) }
+}
+
+test "every UTF-16 surrogate fails alone and every high-byte pair obeys the pairing rule" {
+    for unit in 0xd800u64..0xe000 {
+        let single: [u8; 2] = [unit.to_u8(), (unit / 256).to_u8()]
+        assert (try decode_utf16(single)) is .Err(.Protocol(_))
+    }
+    let accepted = 0u64
+    for first in 0u64..256 {
+        for second in 0u64..256 {
+            let pair: [u8; 4] = [0xff, first.to_u8(), 0, second.to_u8()]
+            let result = try decode_utf16(pair)
+            if well_paired(pair) {
+                assert result.is_ok()
+                accepted += 1
+            } else { assert result is .Err(.Protocol(_)) }
+        }
+    }
+    // Both high bytes are ordinary or one starts a pair and the other ends it.
+    assert accepted == 248 * 248 + 4 * 4
+}

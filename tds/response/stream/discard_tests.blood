@@ -1,0 +1,96 @@
+namespace tds
+
+test "discarding unread events keeps every batch count and session change at every byte cut" {
+    let body = stream_complex_batch()?
+    let reference = decode_reply_detailed(body, .Query)?
+    let _ = std.mem.take(mut reference.result.sets)
+    for cut in 0..=body.len() {
+        let stream = ReplyStream.new(.Query)?
+        let delivered = Vec.new<ReplyEvent>()
+        collect_events(mut stream, mut delivered, body[0..cut])?
+        let before = delivered.len()
+        stream.discard_events()
+        stream.discard_events()
+        collect_events(mut stream, mut delivered, body[cut..])?
+        let terminal = stream.finish()?
+        assert delivered.len() == before && same_terminal(terminal, reference)
+    }
+}
+
+priv fn reject_discarded_bit(move rows: str)
+    needs { std.test.Asserts } fails { Error, ReplyFailure, std.Malformed }
+{
+    let stream = ReplyStream.new(.Query)?
+    stream.discard_events()
+    stream.push(reply_bytes(["8101000000000000003200", rows, FIXTURE_FINAL])?)?
+    let .Err(error) = try stream.next() else { fail Error.Protocol("ignored invalid discarded BIT") }
+    assert error.cause == .Protocol("invalid BIT value")
+    assert stream.decoder.rows == 1 && stream.decoder.cells == 1
+    assert stream.decoder.pending.set.rows.cap() == 0
+    require_stopped(move stream, error)
+}
+
+test "discarding queued rows still validates NULL semantics and accounts for every completed field" {
+    // Both rows are correctly framed. Only the first value is legal.
+    reject_discarded_bit("d101d102")?
+    reject_discarded_bit("d20000d200ff")?
+    let stream = ReplyStream.new(.Query)?
+    stream.push(reply_bytes([FIXTURE_INT, "d12a000000d12b000000"])?)?
+    assert stream.next()? is .Some(.Metadata(_))
+    stream.discard_events()
+    assert stream.next()?.is_none()
+    assert stream.decoder.rows == 2 && stream.decoder.cells == 2
+    assert stream.decoder.pending.set.rows.cap() == 0
+    stream.push(reply_bytes([FIXTURE_ERROR, "d201", FIXTURE_FINAL])?)?
+    let .Err(error) = try stream.next() else { fail Error.Protocol("ignored malformed discarded row") }
+    assert error.cause == .Protocol("unexpected SQL NULL") && error.server.is_some()
+    stream.discard_events()
+    require_stopped(move stream, error)
+}
+
+test "discarding a named call preserves outputs until interruption at every fragment boundary" {
+    let expected = mixed_outputs()?
+    let data = mixed_stream_body()?
+    let ordinary = decode_procedure(data, .Rpc, expected)?
+    let _ = std.mem.take(mut ordinary.reply.result.sets)
+    let raced = decode_procedure(data, .CancelRpc, expected)?
+    for interrupt in [false, true] {
+        for cut in 0..=data.len() {
+            let stream = ReplyStream.for_procedure(expected.clone())
+            stream.discard_events()
+            stream.push(data[0..cut])?
+            assert stream.next()?.is_none()
+            if interrupt { stream.interrupt()? }
+            stream.discard_events()
+            stream.push(data[cut..])?
+            let final = stream.finish_with_outputs()?
+            if interrupt {
+                assert same_terminal(final.reply, raced.reply) && final.outputs.is_empty()
+            } else {
+                assert same_terminal(final.reply, ordinary.reply) && final.outputs == ordinary.outputs
+            }
+        }
+    }
+}
+
+test "a discarded call still requires the declared outputs unless interrupted by DONE_ATTN" {
+    let expected = mixed_outputs()?
+    let prefix = reply_bytes([FIXTURE_STATUS, RETURN_INT_TWO])?
+    let ack = reply_bytes([FIXTURE_ATTENTION])?
+    for cut in 0..ack.len() {
+        let stream = ReplyStream.for_procedure(expected.clone())
+        stream.push(prefix)?
+        stream.discard_events()
+        stream.push(ack[..cut])?
+        assert stream.next()?.is_none()
+        stream.interrupt()?
+        stream.push(ack[cut..])?
+        let final = stream.finish_with_outputs()?
+        assert final.reply.attention_ack && final.reply.result == QueryResult {} && final.outputs.is_empty()
+    }
+    let missing = ReplyStream.for_procedure(move expected)
+    missing.discard_events()
+    missing.push(prefix)?
+    missing.push(reply_bytes([FIXTURE_DONEPROC])?)?
+    assert (try missing.finish_with_outputs()) is .Err(ReplyFailure { cause: .Protocol(_), .. })
+}

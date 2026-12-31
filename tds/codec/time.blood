@@ -1,0 +1,84 @@
+/// MS-TDS 2.2.5.5.1.8. Modern values use integral 100 ns ticks in the public API.
+/// Legacy DATETIME ticks stay in their native 1/300 second units.
+namespace tds
+
+priv const LAST_DATE_DAY: u32 = 3_652_058
+priv const FIRST_DATETIME_DAY: i32 = -53_690
+priv const LAST_DATETIME_DAY: i32 = 2_958_463
+priv const MINUTES_PER_DAY: u16 = 1440
+priv const DATETIME_TICKS_PER_DAY: u32 = 25_920_000
+priv const MAX_OFFSET_MINUTES: i16 = 840
+priv const MAX_TIME_SCALE: u8 = 7
+priv const TICKS_PER_MINUTE: i64 = 600_000_000
+priv const TICKS_PER_DAY: u64 = 864_000_000_000
+priv const TICKS_PER_UNIT: [u64; 8] = [10_000_000, 1_000_000, 100_000, 10_000, 1000, 100, 10, 1]
+
+priv const TIME_BYTES_24: u16 = 3
+priv const TIME_BYTES_32: u16 = 4
+priv const TIME_BYTES_40: u16 = 5
+
+priv fn time_width(scale: u8) -> u16 {
+    if scale <= 2 { TIME_BYTES_24 } else if scale <= 4 { TIME_BYTES_32 } else { TIME_BYTES_40 }
+}
+
+priv fn valid_time(ticks: u64, scale: u8) -> bool {
+    scale <= MAX_TIME_SCALE && ticks < TICKS_PER_DAY && ticks % TICKS_PER_UNIT[scale.to_u64()] == 0
+}
+
+priv fn valid_offset_time(days: u32, ticks: u64, scale: u8, offset: i16) -> bool {
+    if days > LAST_DATE_DAY || !valid_time(ticks, scale) { return false }
+    if offset < -MAX_OFFSET_MINUTES || offset > MAX_OFFSET_MINUTES { return false }
+    // Both the UTC date on the wire and the corresponding local date must fit the calendar.
+    let local = ticks.to_i64() + offset.to_i64() * TICKS_PER_MINUTE
+    (days != 0 || local >= 0) && (days != LAST_DATE_DAY || local < TICKS_PER_DAY.to_i64())
+}
+
+priv fn read_date(mut r: std.bytes.Reader) -> u32 fails { Error } {
+    std.bytes.load_u24_le(read_span(mut r, 3)?, 0)
+}
+
+@inline(always)
+priv fn read_time(mut r: std.bytes.Reader, scale: u8) -> u64 fails { Error } {
+    if scale > MAX_TIME_SCALE { fail .Protocol("invalid time scale") }
+    let bytes = read_span(mut r, time_width(scale).to_u64())?
+    let units = if bytes.len() == TIME_BYTES_24 {
+        std.bytes.load_u24_le(bytes, 0).to_u64()
+    } else {
+        std.bytes.load_u32_le(bytes, 0).to_u64()
+    }
+    if bytes.len() == TIME_BYTES_40 { units |= bytes[4].to_u64() << 32 }
+    // The full 40-bit payload times the largest factor (10^7) fits in u64,
+    // even for values outside one day.
+    let ticks = units * TICKS_PER_UNIT[scale.to_u64()]
+    if ticks >= TICKS_PER_DAY { fail .Protocol("time outside one day") }
+    ticks
+}
+
+@inline(always)
+priv fn push_time(mut out: std.bytes.Bytes, ticks: u64, scale: u8) {
+    // The caller has rejected invalid scales and fractional loss.
+    let units = ticks / TICKS_PER_UNIT[scale.to_u64()]
+    let width = time_width(scale)
+    if width == TIME_BYTES_24 {
+        out.push_u24_le(units.to_u32())
+        return
+    }
+    out.push_u32_le(units.to_u32())
+    if width == TIME_BYTES_40 { out.push_byte((units >> 32).to_u8()) }
+}
+
+priv fn read_scaled_type(mut r: std.bytes.Reader, tag: u8) -> WireType fails { Error } {
+    let scale = read_u8(mut r)?
+    if scale > MAX_TIME_SCALE { fail .Protocol("invalid time scale") }
+    scaled_type(tag, scale)?
+}
+
+priv fn scaled_type(tag: u8, scale: u8) -> WireType fails { Error } {
+    let width = time_width(scale).to_u32()
+    match tag {
+        TYPE_TIME => .{ sql_type: .Time(scale), tag, width },
+        TYPE_DATETIME2 => .{ sql_type: .DateTime2(scale), tag, width: width + 3 },
+        TYPE_DATETIMEOFFSET => .{ sql_type: .DateTimeOffset(scale), tag, width: width + 5 },
+        _ => fail .Unsupported("TDS temporal type"),
+    }
+}

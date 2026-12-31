@@ -1,0 +1,96 @@
+namespace tds
+
+priv fn assemble_bulk(data: [u8], size: u16, cuts: [u64]) -> std.bytes.Bytes from {}
+    needs { std.test.Asserts } fails { Error }
+{
+    let packets = BulkPackets.new(size)?
+    errdefer packets.discard()
+    let framed = std.bytes.Bytes.new()
+    let start = 0u64
+    for end in cuts {
+        let empty = packets.push([])
+        assert empty.consumed == 0 && empty.packet.is_none()
+        while start < end {
+            let progress = packets.push(data[start..end])
+            assert progress.consumed > 0 || progress.packet.is_some()
+            assert progress.consumed <= end - start
+            start += progress.consumed
+            if progress.packet is .Some(packet) {
+                assert packet.len() == size.to_u64()
+                assert packet[0] == 7 && packet[1] == 0
+                framed.push_bytes(packet)
+            }
+        }
+    }
+    assert start == data.len()
+    let tail = packets.finish()
+    defer tail.release()
+    assert tail.view_of()[1] == 1 && tail.view_of().len() <= size.to_u64()
+    framed.push_bytes(tail.view_of())
+    move framed
+}
+
+test "W01 Q07 all splits preserve packet numbers and a single EOM at both packet boundaries" {
+    let source = std.bytes.Bytes.new()
+    for i in 0u64..1009 { source.push_byte(i.to_u8()) }
+    for n in [0u64, 1, 503, 504, 505, 1007, 1008, 1009] {
+        let data = source.view_range(0, n)
+        let expected = frame(.Bulk, data, 512)?
+        for cut in 0..(n + 1) {
+            let wire = assemble_bulk(data, 512, [cut, n])?
+            assert std.bytes.eq(expected.view_of(), wire.view_of())
+        }
+    }
+}
+
+test "Q07 bulk framing agrees with buffered framing through two packet ID wraps" {
+    let data = std.bytes.Bytes.zeroed(504 * 513)
+    let cuts = Vec.new<u64>()
+    for i in 1u64..514 {
+        let offset = i * 504
+        data.set(offset - 1, (i % 251).to_u8())
+        cuts.push(offset)
+    }
+    for size in [512u16, 4096, 32767] {
+        let expected = frame(.Bulk, data.view_of(), size)?
+        let wire = assemble_bulk(data.view_of(), size, cuts.view_of())?
+        assert std.bytes.eq(expected.view_of(), wire.view_of())
+    }
+}
+
+test "Q07 invalid packet sizes never create a live bulk writer" {
+    for size in [0u16, 511, 32768, 65535] {
+        match try BulkPackets.new(size) {
+            .Ok(p) => { p.discard(); assert false },
+            .Err(e) => assert e is .Value(_),
+        }
+    }
+    let partial = BulkPackets.new(512)?
+    assert partial.push([1u8, 2, 3]).packet.is_none()
+    partial.discard()
+}
+
+test "a final short packet exposes no bytes from the earlier full packet" {
+    let packets = BulkPackets.new(512)?
+    let secret = std.bytes.Bytes.zeroed(505)
+    for i in 0..504 { secret.set(i, 0x7f) }
+    secret.set(504, 0x42)
+    let first = packets.push(secret.view_of())
+    let assert .Some(sent) = first.packet
+    assert sent.len() == 512 && sent[6] == 1 && sent[511] == 0x7f && first.consumed == 504
+    let final = packets.push(secret.view_range(first.consumed, secret.len()))
+    assert final.packet.is_none() && final.consumed == 1
+    let packet = packets.finish()
+    defer packet.release()
+    assert packet.view_of() == [7u8, 1, 0, 9, 0, 0, 2, 0, 0x42]
+}
+
+test "bulk rollover followed by finish produces a separate empty final packet" {
+    let packets = BulkPackets.new(512)?
+    let input = std.bytes.Bytes.zeroed(505)
+    let progress = packets.push(input.view_of())
+    assert progress.consumed == 504 && progress.packet.is_some()
+    let last = packets.finish()
+    defer last.release()
+    assert last.view_of() == [7u8, 1, 0, 8, 0, 0, 2, 0]
+}

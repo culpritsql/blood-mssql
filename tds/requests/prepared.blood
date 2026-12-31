@@ -1,0 +1,156 @@
+/// MS-TDS 2.2.6.6. The server compiles a parameterized statement once.
+/// Its handle is meaningful only on the connection that prepared it.
+namespace tds
+
+priv const SP_PREPARE: u16 = 11
+priv const SP_EXECUTE: u16 = 12
+priv const SP_UNPREPARE: u16 = 15
+
+/// The type, width and encoding of each ordinal stay fixed for the
+/// lifetime of the prepared statement. No argument data is retained.
+pub struct PreparedSignature {
+    priv parameters: Vec<WireType>,
+}
+
+/// An opaque server response and its matched signature. The connection
+/// owner is responsible for serializing uses and eventually unpreparing.
+pub struct PreparedStatement {
+    priv id: i32,
+    priv signature: PreparedSignature,
+}
+
+priv fn prepared_type(kind: SqlType, options: RequestOptions) -> WireType fails { Error } {
+    require_native_type(options.native, kind)?
+    if kind == .Text && !options.send_string_parameters_as_unicode { return varchar_type(options)? }
+    // With no initial value, MAX avoids changing prototypes between executions.
+    rpc_type(kind, MAX_DATA_MARKER.to_u64())?
+}
+
+/// Validate the complete parameter list before preparing the statement.
+pub fn prepared_signature(types: [SqlType], options: RequestOptions = .{}) -> PreparedSignature from {} fails { Error } {
+    if types.len() > MAX_PARAMETERS { fail .Limit("prepared parameter count") }
+    let parameters = Vec.with_capacity<WireType>(types.len())
+    for kind in types { parameters.push(prepared_type(kind, options)?) }
+    .{ parameters: move parameters }
+}
+
+priv fn prepared_declarations(signature: PreparedSignature) -> str from {} fails { Error } {
+    let count = signature.parameters.len()
+    let sql = if count <= 1 { "" } else { std.text.with_capacity(count * RPC_DECLARATION_BYTES) }
+    for i in 0..count {
+        let _ = append_parameter_name(mut sql, i)
+        sql.push(" ")
+        push_parameter_declaration(mut sql, signature.parameters[i])?
+    }
+    sql
+}
+
+priv fn handle_output() -> ProcedureOutputs {
+    let handle = Column {
+        name: "", sql_type: .Int, nullable: true, descriptor: .{ tag: TYPE_INTN, max_bytes: 4 },
+    }
+    .{ slots: [.Some(move handle), .None, .None], count: 1 }
+}
+
+/// Encode an unnamed INT OUTPUT, an ordinal type declaration and the
+/// caller's unchanged SQL. Both text arguments are always Unicode.
+pub fn encode_prepare(text: str, signature: PreparedSignature, descriptor: u64)
+    -> ProcedureRequest from {} fails { Error }
+{
+    check_text_budget(text)?
+    check_statement(text)?
+    let statement = plan_text_parameter(text)?
+    let declarations = prepared_declarations(signature)?
+    let types = variable_parameter(.Text, 2 * declarations.len())?
+    let initial = Value.Null(.Int)
+    let handle = plan_parameter(initial)?
+    let size = argument_end(RPC_PREFIX_BYTES, "", handle)?
+    size = argument_end(size, "", types)?
+    size = argument_end(size, "", statement)?
+    let payload = std.bytes.Bytes.with_capacity(size)
+    errdefer { payload.zeroize() }
+    rpc_header(mut payload, SP_PREPARE, descriptor)
+    payload.push_byte(0)
+    payload.push_byte(RPC_BY_REFERENCE)
+    write_planned_parameter(mut payload, handle, initial)?
+    argument_header(mut payload, "")
+    write_planned_text(mut payload, types, declarations)
+    argument_header(mut payload, "")
+    write_planned_text(mut payload, statement, text)
+    .{ payload, expected: handle_output() }
+}
+
+// The response decoder already enforces name, ordinal, flags and type.
+// Accept only the documented completion and one positive INT identifier.
+priv fn prepared_id(received: ProcedureResult) -> i32 fails { Error } {
+    if received.result.return_status != .Some(0) || received.outputs.len() != 1 {
+        fail .Protocol("invalid prepare completion")
+    }
+    for set in received.result.sets {
+        if !set.rows.is_empty() { fail .Protocol("data rows in prepare completion") }
+    }
+    let output = received.outputs[0]
+    if output.ordinal != 0 || !output.column.name.is_empty() || output.column.sql_type != .Int {
+        fail .Protocol("invalid prepared output")
+    }
+    if output.value is .Int(id) && id > 0 { return id }
+    fail .Protocol("invalid prepared identifier")
+}
+
+/// Consume the signature only after decoding the corresponding prepare reply.
+pub fn accept_prepared(move signature: PreparedSignature, received: ProcedureResult)
+    -> PreparedStatement from {} fails { Error }
+{
+    let id = prepared_id(received)?
+    .{ id, signature: move signature }
+}
+
+// Empty name, by-value status, INTN(4), value length and four little-endian bytes.
+priv const RPC_HANDLE_BYTES: u64 = 2 + 2 + 1 + 4
+
+priv fn prepared_header(mut out: std.bytes.Bytes, statement: PreparedStatement, procedure: u16, descriptor: u64) {
+    rpc_header(mut out, procedure, descriptor)
+    argument_header(mut out, "")
+    out.push_byte(TYPE_INTN)
+    out.push_byte(4)
+    out.push_byte(4)
+    out.push_u32_le(statement.id.to_u32())
+}
+
+priv fn plan_execution(signature: PreparedSignature, params: [Value])
+    -> (u64, Vec<ParameterPlan>) from {} fails { Error }
+{
+    if params.len() != signature.parameters.len() { fail .Value("prepared parameter count mismatch") }
+    let plans = Vec.with_capacity<ParameterPlan>(params.len())
+    let size = RPC_PREFIX_BYTES + RPC_HANDLE_BYTES
+    for i in 0..params.len() {
+        let wire = signature.parameters[i]
+        let plan = parameter_layout(wire, plan_cell(wire, params[i])?)
+        size = argument_end(size, "", plan)?
+        plans.push(move plan)
+    }
+    (size, move plans)
+}
+
+/// Execute by position. The handle is followed by the actual typed values.
+/// No SQL, identifiers or declarations are rendered during execution.
+pub fn encode_prepared(statement: PreparedStatement, params: [Value], descriptor: u64)
+    -> std.bytes.Bytes from {} fails { Error }
+{
+    let (size, plans) = plan_execution(statement.signature, params)?
+    let payload = std.bytes.Bytes.with_capacity(size)
+    errdefer { payload.zeroize() }
+    prepared_header(mut payload, statement, SP_EXECUTE, descriptor)
+    for i in 0..params.len() {
+        argument_header(mut payload, "")
+        write_planned_parameter(mut payload, plans[i], params[i])?
+    }
+    payload
+}
+
+/// Encode one release on the preparing connection.
+pub fn encode_unprepare(statement: PreparedStatement, descriptor: u64) -> std.bytes.Bytes from {} {
+    let payload = std.bytes.Bytes.with_capacity(RPC_PREFIX_BYTES + RPC_HANDLE_BYTES)
+    prepared_header(mut payload, statement, SP_UNPREPARE, descriptor)
+    payload
+}

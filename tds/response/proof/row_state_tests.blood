@@ -1,0 +1,95 @@
+/// The wire descriptors are private scratch. Rows, public columns and
+/// completed sets may outlive that scratch and the decoder itself.
+namespace tds
+
+priv const STATE_MORE: str = "fd010000000000000000000000"
+
+test "only validated widths may reserve wire or result columns" {
+    for prior in [0u64, 3] {
+        let decoder = ReplyDecoder { kind: .Query }
+        if prior > 0 {
+            let bytes = nullable_columns(prior)
+            let _ = bytes.push_hex_decoded(STATE_MORE)?
+            let input = std.bytes.Reader.new(bytes)
+            read_reply_token(mut decoder, mut input)?
+            read_reply_token(mut decoder, mut input)?
+            assert input.is_empty()
+        }
+        let capacity = decoder.pending.wire.cap()
+        assert capacity >= prior && (capacity == 0) == (prior == 0)
+        for width in [0u16, 4096, 4097, 65535] {
+            let data: [u8; 3] = [0x81, width.to_u8(), (width >> 8).to_u8()]
+            let reader = std.bytes.Reader.new(data)
+            let assert .Err(error) = try read_reply_token(mut decoder, mut reader)
+            if width == 4097 { assert error is .Limit(_) } else { assert error is .Protocol(_) }
+            assert decoder.pending.phase == .Empty && decoder.pending.wire.is_empty()
+            assert decoder.pending.wire.cap() == capacity && decoder.pending.set.columns.cap() == 0
+        }
+    }
+}
+
+test "all 256 streamed projections share scratch while independently owned events retain their types" {
+    let stream = ReplyStream.new(.Query)?
+    let events = Vec.new<ReplyEvent>()
+    let wide = nullable_columns(4096)
+    stream.push(wide[0..3])?
+    assert stream.next()?.is_none() && stream.decoder.pending.wire.cap() == 0
+    collect_events(mut stream, mut events, wide[3..])?
+    assert stream.decoder.pending.wire.len() == 4096
+    let capacity = stream.decoder.pending.wire.cap()
+    assert capacity >= 4096
+    collect_events(mut stream, mut events, reply_bytes([STATE_MORE])?)?
+    assert events.len() == 2 && events[1] == .EndSet(.None)
+    for i in 1u64..256 {
+        let tiny = "81010000000000000030017400d107"
+        let ordinary = "${FIXTURE_INT}d12a000000"
+        let token = if i % 2 == 0 { tiny } else { ordinary }
+        let end = if i == 255 { FIXTURE_FINAL } else { STATE_MORE }
+        collect_events(mut stream, mut events, reply_bytes([token, end])?)?
+        assert stream.decoder.pending.phase == .Empty && stream.decoder.pending.wire.is_empty()
+        assert stream.decoder.pending.wire.cap() == capacity
+        assert stream.decoder.pending.set.columns.is_empty() && stream.decoder.pending.set.rows.is_empty()
+        assert stream.decoder.reply.result.sets.is_empty() && stream.sets == i + 1
+    }
+    assert stream.finish()?.result == QueryResult {}
+    assert events.len() == 767
+    let assert .Metadata(first) = events[0]
+    assert first.len() == 4096 && first[0].name == "" && first[4095].nullable
+    for i in 1u64..256 {
+        let index = 3 * i - 1
+        let assert .Metadata(columns) = events[index]
+        assert columns.len() == 1 && !columns[0].nullable
+        if i % 2 == 0 {
+            assert columns[0].name == "t" && columns[0].sql_type == .TinyInt
+            assert events[index + 1] == .Row([.TinyInt(7)])
+        } else {
+            assert columns[0].name == "i" && columns[0].sql_type == .Int
+            assert events[index + 1] == .Row([.Int(42)])
+        }
+        assert events[index + 2] == .EndSet(.None)
+    }
+}
+
+test "malformed ROW and NBCROW never charge rejected cells or advance the open set" {
+    for kind in [ReplyKind.Query, .Rpc, .Cancel, .CancelRpc] {
+        for failure in ["", FIXTURE_ERROR] {
+            for prefix in ["", FIXTURE_ORDER, "d1042a000000"] {
+                let bytes = reply_bytes([FIXTURE_NULLABLE_INT, prefix.clone(), failure.clone()])?
+                let decoder = ReplyDecoder { kind }
+                let reader = std.bytes.Reader.new(bytes)
+                while !reader.is_empty() { read_reply_token(mut decoder, mut reader)? }
+                let before = decoder.pending.phase
+                let received = decoder.rows
+                let retained = decoder.pending.set.rows.len()
+                for bad in ["d1", "d1042a00", "d2", "d20000", "d200042a0000"] {
+                    let rejected = reply_bytes([bad.clone()])?
+                    let input = std.bytes.Reader.new(rejected)
+                    assert (try read_reply_token(mut decoder, mut input)) is .Err(.Protocol(_))
+                    assert decoder.rows == received && decoder.cells == received
+                    assert decoder.pending.phase == before && decoder.pending.set.rows.len() == retained
+                    assert decoder.pending.wire.len() == 1 && decoder.pending.set.columns.len() == 1
+                }
+            }
+        }
+    }
+}

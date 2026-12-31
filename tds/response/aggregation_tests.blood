@@ -1,0 +1,289 @@
+/// Exact refinement over up to four concrete TDS tokens. Re-decode every
+/// accepted prefix as a complete message and check every published value.
+/// The domain includes two result sets, a late error after rows, zero counts,
+/// duplicate procedure summaries, non-final prefixes and illegal actions.
+namespace tds
+
+priv const AGGREGATE_TOKENS: u64 = 4
+
+@derive(Copy, Eq, Show)
+priv enum ResultAction { Columns, Row, Null, Error, Zero, One, Inner, Summary, Final, Rest }
+
+priv const RESULT_ACTIONS: [ResultAction; 10] = [
+    .Columns, .Row, .Null, .Error, .Zero, .One, .Inner, .Summary, .Final, .Rest,
+]
+
+@derive(Eq, Hash)
+priv struct ExpectedSet {
+    priv rows: Vec<Option<i32>>,
+    priv count: Option<u64>,
+}
+
+@derive(Eq, Hash)
+priv struct ResultState {
+    priv tokens: u64 = 0,
+    priv opened: bool = false,
+    priv pending: Vec<Option<i32>> = [],
+    priv sets: Vec<ExpectedSet> = [],
+    priv counts: Vec<u64> = [],
+    priv procedure: bool = false,
+    priv failed: bool = false,
+    priv complete: bool = false,
+}
+
+@derive(Copy)
+priv struct ResultModel {}
+
+impl verify.Named<ResultAction> for ResultModel {
+    fn action_name(_m: Self, a: ResultAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<ResultState, ResultAction> for ResultModel {
+    fn init(_m: Self, mut out: Vec<ResultState>) { out.push(ResultState {}) }
+
+    fn actions(_m: Self, _s: ResultState, mut out: Vec<ResultAction>) {
+        for action in RESULT_ACTIONS { out.push(action) }
+    }
+
+    fn step(_m: Self, s: ResultState, a: ResultAction) -> Option<ResultState> {
+        if a is .Rest && (s.complete || s.tokens == AGGREGATE_TOKENS) { return .Some(s.clone()) }
+        if s.complete || s.tokens == AGGREGATE_TOKENS { return .None }
+        let next = s.clone()
+        next.tokens += 1
+        match a {
+            .Columns if !s.opened => next.opened = true,
+            .Row | .Null if s.opened => {
+                if !s.failed { next.pending.push(if a is .Row { .Some(42) } else { .None }) }
+            },
+            .Error => next.failed = true,
+            .Zero | .One | .Inner | .Summary | .Final => close_expected_set(mut next, a),
+            _ => return .None
+        }
+        .Some(move next)
+    }
+
+    fn check(_m: Self, s: ResultState, mut broken: Vec<verify.FailureId>) {
+        if (!s.opened && !s.pending.is_empty()) || (s.complete && s.opened) {
+            broken.push(verify.FailureId.invariant("results", .Custom("detached-rows")))
+        }
+        if s.counts.len() > s.tokens || s.sets.len() > s.tokens / 2 {
+            broken.push(verify.FailureId.invariant("results", .Custom("duplicated-output")))
+        }
+    }
+}
+
+priv fn close_expected_set(mut s: ResultState, a: ResultAction) {
+    let count: Option<u64> = match a {
+        .Zero => .Some(0),
+        .One => .Some(1),
+        .Inner => .Some(2),
+        _ => .None,
+    }
+    if count is .Some(n) { s.counts.push(n) }
+    if s.opened {
+        s.sets.push(ExpectedSet { count, rows: std.mem.take(mut s.pending) })
+        s.opened = false
+    }
+    s.procedure = a is .Inner
+    s.complete = a is .Summary | .Final
+}
+
+priv fn observe_rows(set: RowSet) -> Vec<Option<i32>> from {} fails { verify.Refused } {
+    let rows: Vec<Option<i32>> = []
+    for row in set.rows {
+        if row.len() != 1 { fail verify.Refused {} }
+        match row[0] {
+            .Int(n) => rows.push(.Some(n)),
+            .Null(.Int) => rows.push(.None),
+            _ => fail verify.Refused {}
+        }
+    }
+    move rows
+}
+
+priv fn observe_result_prefix(body: [u8]) -> ResultState from {} fails { verify.Refused } {
+    let decoder = ReplyDecoder { kind: .Query }
+    let r = std.bytes.Reader.new(body)
+    let tokens: u64 = 0
+    while !r.is_empty() {
+        if (try read_reply_token(mut decoder, mut r)).is_err() { fail verify.Refused {} }
+        tokens += 1
+    }
+    let sets: Vec<ExpectedSet> = []
+    for set in decoder.reply.result.sets {
+        sets.push(ExpectedSet { count: set.row_count, rows: observe_rows(set)? })
+    }
+    ResultState {
+        tokens, sets, opened: !(decoder.pending.phase is .Empty),
+        pending: observe_rows(decoder.pending.set)?,
+        counts: move decoder.reply.result.counts,
+        failed: decoder.reply.failed, procedure: decoder.phase is .InProcedure, complete: decoder.phase is .Final,
+    }
+}
+
+priv struct ResultSnapshot {
+    priv input: Vec<u8> = [],
+    priv observed: ResultState = .{},
+}
+
+impl std.Eq for ResultSnapshot {
+    fn eq(a: ResultSnapshot, b: ResultSnapshot) -> bool {
+        std.bytes.eq(a.input.view_of(), b.input.view_of()) && a.observed == b.observed
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ResultMutation { None, DuplicateSummary, ForgetDiagnostic }
+
+@derive(Copy)
+priv enum ResultCheck { State, Output(ResultMutation) }
+
+priv struct ResultDriver {
+    priv columns: Vec<u8>,
+    priv error: Vec<u8>,
+    priv snapshot: ResultSnapshot = .{},
+    priv output: Option<Result<Reply, ReplyFailure>> = .None,
+    priv check: ResultCheck,
+}
+
+// Conformance replays each shortest prefix for every offered action.
+// Only the output refinement observes a complete message. It visits
+// every concrete input prefix, including paths to the same abstract state.
+priv fn result_driver(check: ResultCheck) -> ResultDriver fails { std.Malformed } {
+    ResultDriver {
+        columns: reply_bytes([FIXTURE_NULLABLE_INT])?,
+        error: reply_bytes([FIXTURE_ERROR])?,
+        check,
+    }
+}
+
+priv fn append_result_token(mut input: Vec<u8>, sut: ResultDriver, action: ResultAction) {
+    match action {
+        .Columns => input.push_bytes(sut.columns),
+        .Row => input.push_bytes([0xd1, 4, 42, 0, 0, 0]),
+        .Null => input.push_bytes([0xd2, 1]),
+        .Error => input.push_bytes(sut.error),
+        .Zero => append_result_done(mut input, 0xfd, 0x11, 0),
+        .One => append_result_done(mut input, 0xfd, 0x11, 1),
+        .Inner => append_result_done(mut input, 0xff, 0x11, 2),
+        .Summary => append_result_done(mut input, 0xfe, 0x10, 2),
+        .Final => append_result_done(mut input, 0xfd, 0, 0),
+        .Rest => {},
+    }
+}
+
+priv fn append_result_done(mut input: Vec<u8>, tag: u8, status: u8, count: u8) {
+    input.push_bytes([tag, status, 0, 0, 0, count, 0, 0, 0, 0, 0, 0, 0])
+}
+
+impl verify.Snapshot<ResultSnapshot> for ResultDriver {
+    fn save(sut: Self) -> ResultSnapshot { sut.snapshot.clone() }
+    fn restore(mut sut: Self, move saved: ResultSnapshot) {
+        sut.snapshot = move saved
+        sut.output = .None
+    }
+}
+
+impl verify.Sut<ResultState, ResultAction> for ResultDriver {
+    fn reset(mut sut: Self) {
+        sut.snapshot = ResultSnapshot {}
+        sut.output = .None
+    }
+
+    fn apply(mut sut: Self, a: ResultAction) fails { verify.Refused } {
+        sut.output = .None
+        if a is .Rest {
+            if sut.snapshot.observed.tokens == AGGREGATE_TOKENS || sut.snapshot.observed.complete { return }
+            fail verify.Refused {}
+        }
+        if sut.snapshot.observed.tokens == AGGREGATE_TOKENS { fail verify.Refused {} }
+        let input = sut.snapshot.input.clone()
+        append_result_token(mut input, sut, a)
+        let observed = observe_result_prefix(input)?
+        if sut.check is .Output(mutation) {
+            sut.output = .Some(replay_message(input, a, mutation))
+        }
+        sut.snapshot = ResultSnapshot { input, observed }
+    }
+
+    fn observe(sut: Self) -> ResultState { sut.snapshot.observed.clone() }
+}
+
+priv fn replay_message(
+    input: [u8], action: ResultAction, mutation: ResultMutation,
+) -> Result<Reply, ReplyFailure> from {} {
+    match (try decode_reply_detailed(input, .Query)) {
+        .Ok(reply) => {
+            if mutation is .DuplicateSummary && action is .Summary { reply.result.counts.push(2) }
+            .Ok(move reply)
+        },
+        .Err(failure) => {
+            if mutation is .ForgetDiagnostic { failure.server = .None }
+            .Err(move failure)
+        },
+    }
+}
+
+priv fn expected_output(s: ResultState, a: ResultAction, sut: ResultDriver) -> bool {
+    if a is .Rest { return sut.output.is_none() }
+    let .Some(next) = verify.Model.step(ResultModel {}, s, a) else { return false }
+    if !next.complete {
+        let .Some(.Err(failure)) = sut.output else { return false }
+        if !(failure.cause is .Protocol(_)) { return false }
+        if next.failed { return failure.server is .Some(e) && e.number == 2627 }
+        return failure.server.is_none()
+    }
+    let .Some(.Ok(reply)) = sut.output else { return false }
+    if reply.failed != next.failed || reply.fatal { return false }
+    if next.failed {
+        return reply.server_error is .Some(e) && e.number == 2627 && reply.result == QueryResult {}
+    }
+    if reply.server_error.is_some() || reply.result.counts != next.counts { return false }
+    if reply.result.sets.len() != next.sets.len() { return false }
+    for i in 0..next.sets.len() {
+        let expected = next.sets[i]
+        let actual = reply.result.sets[i]
+        if actual.columns != [Column { name: "i", sql_type: .Int, nullable: true, descriptor: .{ tag: 0x26, max_bytes: 4, flags: 1 } }] { return false }
+        if actual.row_count != expected.count { return false }
+        let .Ok(rows) = try observe_rows(actual) else { return false }
+        if rows != expected.rows { return false }
+    }
+    true
+}
+
+// These exhaustive walks replay each prefix in the VM for every outgoing action.
+@timeout(ms: 120000)
+test "aggregation states and offered illegal actions conform to the decoder" {
+    let spec = verify.spec<ResultModel, ResultState, ResultAction>(ResultModel {})
+    let graph = spec.try_explore(.{ name: "result aggregation", deadlock: true })
+    graph.verdict.assert_proved()
+    if graph.verdict is .Proved { stats: .Graph { states, edges, depth, .. } } {
+        assert states == 613 && edges == 1368 && depth == 5
+    }
+    let sut = result_driver(.State)?
+    spec.try_conform(graph.space, mut sut, .{ name: "aggregation" }).assert_proved()
+}
+
+@timeout(ms: 120000)
+test "complete and truncated result traces refine the output and diagnostic contracts" {
+    let spec = verify.spec<ResultModel, ResultState, ResultAction>(ResultModel {})
+    let graph = spec.try_explore(.{ name: "result aggregation", deadlock: true })
+    graph.verdict.assert_proved()
+    for mutation in [ResultMutation.None, .DuplicateSummary, .ForgetDiagnostic] {
+        let sut = result_driver(.Output(mutation))?
+        let proof = spec.try_refine_out(
+            graph.space, mut sut, .{ name: "query outputs" },
+            { observed: ResultState => observed.clone() },
+            { state: ResultState, action: ResultAction, code: ResultDriver => expected_output(state, action, code) },
+        )
+        if mutation != .None {
+            let name = if mutation is .DuplicateSummary { "counting DONEPROC" } else { "dropping previous ERROR" }
+            verify.breaks(name, proof, kind: .Some(.ConformOutput)).assert_caught()
+        } else {
+            proof.assert_proved()
+            if proof is .Proved { stats: .Graph { states, edges, depth, .. } } {
+                assert states == 1232 && edges == 2294 && depth == 4
+            }
+        }
+    }
+}

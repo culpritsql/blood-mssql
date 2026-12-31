@@ -1,0 +1,92 @@
+/// Validate a single, non-NULL base before the RPC allocates its body.
+/// Retain the base type and property count. The caller owns the data.
+namespace tds
+
+priv fn variant_parameter_type(value: Value, tag: u8, max_bytes: u16, collation: Option<[u8; 5]>)
+    -> WireType fails { Error } {
+    if tag is TYPE_VARBINARY | TYPE_BINARY | TYPE_VARCHAR | TYPE_CHAR | TYPE_NVARCHAR | TYPE_NCHAR {
+        if collation is .Some(bytes) && bytes == [0u8, 0, 0, 0, 0] {
+            fail .Value("raw sql_variant collation")
+        }
+        return try { variant_storage(tag, max_bytes, collation)? } catch {
+            Error.Protocol(_) => fail Error.Value("invalid sql_variant storage"),
+            _ => ?,
+        }
+    }
+    if collation.is_some() || max_bytes != 0 { fail .Value("extraneous sql_variant storage") }
+    let sql_type = scalar_type(value)?
+    let wire = rpc_type(sql_type, 0)?
+    let matches = match sql_type {
+        .Decimal { .. } => tag is TYPE_DECIMAL | TYPE_NUMERIC,
+        .Guid | .Date | .Time(_) | .DateTime2(_) | .DateTimeOffset(_) => tag == wire.tag,
+        _ => (try fixed_wire(tag)) is .Ok(fixed) && fixed.sql_type == sql_type,
+    }
+    if !matches { fail .Value("incorrect sql_variant base tag") }
+    WireType { tag, ..wire }
+}
+
+priv fn variant_payload_bytes(value: Value, wire: WireType) -> u64 fails { Error } {
+    let .Data(encoding) = wire.format else { return wire.width.to_u64() }
+    let size = match value {
+        .Binary(bytes) if wire.sql_type == .Binary => bytes.len(),
+        .Text(text) if wire.sql_type == .Text => encoded_text_bytes(text, encoding, wire.width)?,
+        _ => fail .Value("incorrect sql_variant base value"),
+    }
+    if size > wire.width { fail .Value("sql_variant exceeds base width") }
+    size
+}
+
+priv fn push_variant_properties(mut out: std.bytes.Bytes, wire: WireType) {
+    match wire.sql_type {
+        .Decimal { precision, scale } => {
+            out.push_byte(precision)
+            out.push_byte(scale)
+        },
+        .Time(s) | .DateTime2(s) | .DateTimeOffset(s) => out.push_byte(s),
+        .Text | .Binary => {
+            if wire.collation is .Some(collation) { out.push_bytes(collation) }
+            out.push_u16_le(wire.width.to_u16())
+        },
+        _ => {},
+    }
+}
+
+@derive(Copy)
+priv struct VariantInstance {
+    priv wire: WireType,
+    priv properties: u8,
+    priv length: u64,
+}
+
+priv fn variant_instance(base: std.Box<Value>, tag: u8, max_bytes: u16, collation: Option<[u8; 5]>)
+    -> VariantInstance fails { Error } {
+    if base.is_empty() { fail .Value("missing sql_variant base") }
+    let wire = variant_parameter_type(base.view(), tag, max_bytes, collation)?
+    let count = variant_property_count(tag)?
+    let length = 2 + count.to_u64() + variant_payload_bytes(base.view(), wire)?
+    .{ wire, properties: count, length }
+}
+
+priv fn push_variant_header(mut out: std.bytes.Bytes, instance: VariantInstance) {
+    out.push_byte(instance.wire.tag)
+    out.push_byte(instance.properties)
+    push_variant_properties(mut out, instance.wire)
+}
+
+priv fn plan_variant(base: std.Box<Value>, tag: u8, max_bytes: u16, collation: Option<[u8; 5]>)
+    -> ParameterPlan from {} fails { Error } {
+    let instance = variant_instance(base, tag, max_bytes, collation)?
+    parameter_layout(rpc_type(.Variant, instance.length)?, variant_cell(instance))
+}
+
+priv fn push_variant_data(mut out: std.bytes.Bytes, value: Value, tag: u8, collation: Option<[u8; 5]>)
+    fails { Error } {
+    match value {
+        .Binary(bytes) => out.push_bytes(bytes),
+        .Text(text) => {
+            let .Some(bytes) = collation else { fail .Value("missing sql_variant collation") }
+            push_encoded_text(mut out, text, text_encoding(tag, bytes)?)?
+        },
+        _ => push_scalar(mut out, value)?,
+    }
+}

@@ -1,0 +1,90 @@
+/// MS-TDS 2.2.5.5.1.8. The calendar oracle uses a single signed count of
+/// 100 ns ticks since year one. The codec uses first and last day guards.
+namespace tds
+
+priv fn offset_field(mut bytes: Vec<u8>, grid: TimeGrid, day: u64, units: u64, minutes: i64) {
+    bytes.clear()
+    bytes.push_bytes([0x2b, grid.scale, (grid.width + 5).to_u8()])
+    append_reference_le(mut bytes, units, grid.width)
+    append_reference_le(mut bytes, day, 3)
+    let word = if minutes < 0 { minutes + 65_536 } else { minutes }
+    append_reference_le(mut bytes, word.to_u64(), 2)
+}
+
+priv fn check_offset_field(
+    mut frame: ScalarFrame, grid: TimeGrid, days: u64, units: u64, minutes: i64, calendar_size: u64,
+) needs { std.test.Asserts } {
+    let ticks = units * grid.ticks_per_unit
+    let day_length = CLOCK_SECONDS_PER_DAY * CLOCK_TICKS_PER_SECOND
+    let limit = (calendar_size * day_length).to_i64()
+    let utc = (days * day_length + ticks).to_i64()
+    let local = utc + minutes * 60 * CLOCK_TICKS_PER_SECOND.to_i64()
+    let allowed = minutes >= -14 * 60 && minutes <= 14 * 60 && utc < limit && local >= 0 && local < limit
+    let value = Value.DateTimeOffset {
+        days: days.to_u32(), ticks, scale: grid.scale, offset_minutes: minutes.to_i16(),
+    }
+    let r = std.bytes.Reader.new(frame.expected)
+    let decoded = try fixture_value(mut r)
+    frame.written.clear()
+    let encoded = try write_parameter(mut frame.written, value)
+    assert r.is_empty()
+    if allowed {
+        assert decoded == .Ok(value.clone())
+        assert encoded.is_ok() && std.bytes.eq(frame.written.view_of(), frame.expected.view_of())
+    } else {
+        assert decoded is .Err(.Protocol(_))
+        assert encoded is .Err(.Value(_)) && frame.written.len() == 0
+    }
+}
+
+@tag("large")
+@timeout(ms: 30000)
+test "all signed offset words cross each scale on an interior UTC day" {
+    let size = sql_day_count()?
+    let frame = ScalarFrame {}
+    for s in 0u64..8 {
+        let grid = time_grid(s)
+        // The metadata, UTC ordinal and day stay fixed at this scale.
+        offset_field(mut frame.expected, grid, 1, 0, 0)
+        let at = frame.expected.len() - 2
+        for word in 0u64..65_536 {
+            frame.expected[at] = word.to_u8()
+            frame.expected[at + 1] = (word / 256).to_u8()
+            let minutes = if word < 32_768 { word.to_i64() } else { word.to_i64() - 65_536 }
+            check_offset_field(mut frame, grid, 1, 0, minutes, size)
+        }
+    }
+}
+
+priv fn check_calendar_offset(
+    mut frame: ScalarFrame, grid: TimeGrid, days: u64, units: u64, minutes: i64, calendar_size: u64,
+) needs { std.test.Asserts } {
+    offset_field(mut frame.expected, grid, days, units, minutes)
+    check_offset_field(mut frame, grid, days, units, minutes, calendar_size)
+}
+
+@tag("large")
+@timeout(ms: 30000)
+test "all legal offsets and scales cross UTC and local midnight at both calendar edges" {
+    let size = sql_day_count()?
+    let frame = ScalarFrame {}
+    for s in 0u64..8 {
+        let grid = time_grid(s)
+        let end = CLOCK_SECONDS_PER_DAY * grid.units_per_second
+        for n in 0u64..=1680 {
+            let minutes = n.to_i64() - 840
+            for day in [0u64, size - 1] {
+                check_calendar_offset(mut frame, grid, day, 0, minutes, size)
+                check_calendar_offset(mut frame, grid, day, end - 1, minutes, size)
+                if minutes == 0 { continue }
+                let boundary = if minutes < 0 { -minutes } else { 24 * 60 - minutes }
+                let midnight = boundary.to_u64() * 60 * grid.units_per_second
+                for unit in [midnight - 1, midnight, midnight + 1] {
+                    check_calendar_offset(mut frame, grid, day, unit, minutes, size)
+                }
+            }
+            // Even when the local date is valid, an out-of-range UTC day is not.
+            check_calendar_offset(mut frame, grid, size, 0, minutes, size)
+        }
+    }
+}

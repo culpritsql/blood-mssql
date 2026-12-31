@@ -1,0 +1,129 @@
+/// Exact model of every push, read, interruption and EOM on one independently
+/// specified binary MAX result. Offset 30 ends one byte before the terminator.
+namespace tds
+
+priv const STREAM_TRACE: [u8; 44] = [
+    0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0xa5, 0xff, 0xff, 0,
+    0xd1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0xfd, 0, 0, 0, 0,
+    0xfd, 16, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+]
+
+@derive(Copy, Eq, Hash)
+priv struct EventCursor {
+    priv fed: u64 = 0,
+    priv consumed: u64 = 0,
+    priv interrupted: bool = false,
+    priv closed: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+priv enum StreamCall { Feed(u64), Read, Interrupt, Eom, Rest }
+
+@derive(Copy, Eq)
+priv enum StreamOutput { Quiet, Waiting, Metadata, Row, EndSet, Completed, Cancelled, Rejected, Unexpected }
+
+@derive(Copy)
+priv struct StreamStep {
+    priv cursor: EventCursor,
+    priv output: StreamOutput = .Quiet,
+}
+
+priv fn expected_stream_read(s: EventCursor) -> StreamStep {
+    let next = s
+    if s.interrupted {
+        for end in [13u64, 31u64, 44u64] {
+            if s.fed >= end { next.consumed = end }
+        }
+        return .{ cursor: next, output: .Waiting }
+    }
+    let output: StreamOutput = match s.consumed {
+        0 if s.fed >= 13 => { next.consumed = 13; .Metadata },
+        13 if s.fed >= 31 => { next.consumed = 31; .Row },
+        31 if s.fed >= 44 => { next.consumed = 44; .EndSet },
+        _ => .Waiting,
+    }
+    .{ cursor: next, output }
+}
+
+priv fn expected_stream_step(s: EventCursor, action: StreamCall) -> Option<StreamStep> {
+    if s.closed {
+        if action is .Rest { return .Some(.{ cursor: s }) }
+        return .None
+    }
+    match action {
+        .Feed(n) => {
+            if n == 0 || n > 44 - s.fed { return .None }
+            .Some(.{ cursor: .{ fed: s.fed + n, ..s } })
+        },
+        .Read => .Some(expected_stream_read(s)),
+        .Interrupt => .Some(.{ cursor: .{ interrupted: true, ..s } }),
+        .Eom => {
+            let output: StreamOutput = if s.fed == 44 && s.interrupted {
+                .Cancelled
+            } else if s.consumed == 44 {
+                .Completed
+            } else {
+                .Rejected
+            }
+            .Some(.{ cursor: .{ closed: true }, output })
+        },
+        .Rest => .None,
+    }
+}
+
+@derive(Copy)
+priv struct EventModel {}
+
+impl verify.Named<StreamCall> for EventModel {
+    fn action_name(_m: Self, action: StreamCall) -> str { std.text.show(action) }
+}
+
+impl verify.Model<EventCursor, StreamCall> for EventModel {
+    fn init(_m: Self, mut out: Vec<EventCursor>) { out.push(.{}) }
+
+    fn actions(_m: Self, s: EventCursor, mut out: Vec<StreamCall>) {
+        if s.closed { out.push(.Rest); return }
+        for n in 1..=(44 - s.fed) { out.push(.Feed(n)) }
+        out.push(.Read)
+        out.push(.Interrupt)
+        out.push(.Eom)
+    }
+
+    fn step(_m: Self, s: EventCursor, a: StreamCall) -> Option<EventCursor> {
+        let .Some(step) = expected_stream_step(s, a) else { return .None }
+        .Some(step.cursor)
+    }
+
+    fn check(_m: Self, s: EventCursor, mut broken: Vec<verify.FailureId>) {
+        if s.consumed > s.fed || s.fed > 44 || !(s.consumed is 0 | 13 | 31 | 44) {
+            broken.push(verify.FailureId.invariant("reply cursor", .Custom("partial consumption")))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum StreamPredicate { FullySupplied, Settled }
+
+@derive(Copy, Eq)
+priv enum StreamFairness { Read }
+
+impl verify.Temporal<EventCursor, StreamCall, StreamPredicate, StreamFairness> for EventModel {
+    fn holds(_m: Self, p: StreamPredicate, s: EventCursor) -> bool {
+        match p {
+            .FullySupplied => s.fed == 44,
+            .Settled => s.closed || s.consumed == 44,
+        }
+    }
+
+    fn law(_m: Self, a: StreamCall) -> Option<StreamFairness> {
+        if a is .Read { .Some(.Read) } else { .None }
+    }
+
+    fn properties(
+        _m: Self, mut properties: Vec<verify.Property<StreamPredicate>>,
+        mut fair: Vec<verify.Fairness<StreamFairness>>,
+    ) {
+        properties.push(.LeadsTo { trigger: .FullySupplied, response: .Settled })
+        fair.push(.Weak { law: .Read })
+    }
+}

@@ -1,0 +1,99 @@
+/// LOGIN7 borrows authentication material. An integrated security provider
+/// owns its opaque data and remains responsible for authenticating the peer.
+namespace tds
+
+/// SQL password, Entra security token or the first integrated security
+/// message. Required is the exact FEDAUTHREQUIRED echo from PRELOGIN.
+@derive(Copy)
+pub enum Authentication {
+    Sql { user: view str, password: view std.Redacted<str> },
+    AccessToken { token: view std.Redacted<str>, required: bool },
+    Integrated { initial: [u8] },
+}
+
+/// A challenge borrows both slices. A nonempty suffix needs complete login
+/// validation before the caller can treat this as the final provider step.
+@derive(Copy)
+pub struct Challenge {
+    pub token: [u8],
+    pub remaining: [u8],
+}
+
+priv const SSPI_TOKEN: u8 = 0xed
+
+/// MS-TDS 2.2.7.22. Parse a leading SSPI token only. A server response
+/// without one still needs normal login decoding, including error handling.
+pub fn parse_challenge(body: [u8]) -> Option<Challenge> from { body } fails { Error } {
+    if body.is_empty() || body[0] != SSPI_TOKEN { return .None }
+    if body.len() < 3 { fail .Protocol("truncated SSPI length") }
+    let end = 3 + std.bytes.load_u16_le(body, 1).to_u64()
+    if end > body.len() { fail .Protocol("truncated SSPI token") }
+    .Some(.{ token: body[3..end], remaining: body[end..] })
+}
+
+priv const FEATURE_POINTER_BYTES: u64 = 4
+priv const FEATURE_HEADER_BYTES: u64 = 5
+priv const SECURITY_TOKEN_LIBRARY: u8 = 1
+
+priv fn has_login_features(login: Login7) -> bool {
+    login.utf8 || login.native.json || login.native.vector || login.auth is .AccessToken { .. }
+}
+
+priv fn authentication_bytes(auth: Authentication) -> u64 fails { Error } {
+    match auth {
+        .Sql { user, password } => {
+            if user.is_empty() { fail .Value("missing SQL login name") }
+            check_login_field(user)? + check_login_field(password.expose())?
+        },
+        .Integrated { initial } => {
+            if initial.is_empty() { fail .Value("missing integrated security data") }
+            if initial.len() > LOGIN_LIMIT { fail .Limit("integrated security data") }
+            initial.len()
+        },
+        .AccessToken { token, .. } => {
+            // At most three input bytes per UTF-16 code unit. Bound the work
+            // before scanning. The UTF-16 bytes go directly into LOGIN7.
+            let value: view str = token.expose()
+            if value.len() > (LOGIN_LIMIT / 2) * 3 { fail .Limit("access token") }
+            if value.is_empty() || value.contains("\0") { fail .Value("invalid access token") }
+            FEATURE_HEADER_BYTES + 1 + 4 + 2 * utf16_units(value)
+        },
+    }
+}
+
+// MS-TDS 2.2.6.4. The SSPI slot is at byte 78, after the six-byte ClientID.
+// No further 16-bit offsets are needed after writing this variable field.
+priv fn login_sspi(mut out: std.bytes.Bytes, initial: [u8]) {
+    out.put_u16_le(78, out.len().to_u16())
+    if initial.len() >= std.u16.MAX.to_u64() {
+        out.put_u16_le(80, std.u16.MAX)
+        out.put_u32_le(90, initial.len().to_u32())
+    } else { out.put_u16_le(80, initial.len().to_u16()) }
+    out.push_bytes(initial)
+}
+
+@inline(always)
+priv fn push_feature(mut out: std.bytes.Bytes, feature: u8, value: u8) {
+    out.push_byte(feature)
+    out.push_u32_le(1)
+    out.push_byte(value)
+}
+
+priv fn login_features(mut out: std.bytes.Bytes, login: Login7) {
+    if login.auth is .AccessToken { token, required } {
+        out.push_byte(FEATURE_AUTH)
+        let size_at = out.len()
+        out.push_u32_le(0)
+        out.push_byte((SECURITY_TOKEN_LIBRARY << 1) | (if required { 1u8 } else { 0u8 }))
+        out.push_u32_le(0)
+        let start = out.len()
+        push_utf16(mut out, token.expose())
+        let length = (out.len() - start).to_u32()
+        out.put_u32_le(size_at, length + 5)
+        out.put_u32_le(size_at + 5, length)
+    }
+    if login.utf8 { push_feature(mut out, FEATURE_UTF8, 1) }
+    if login.native.json { push_feature(mut out, FEATURE_JSON, NATIVE_VERSION) }
+    if login.native.vector { push_feature(mut out, FEATURE_VECTOR, NATIVE_VERSION) }
+    out.push_byte(FEATURE_END)
+}

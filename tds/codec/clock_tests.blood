@@ -1,0 +1,125 @@
+/// MS-TDS 2.2.5.5.1.8. Build the time scale from decimal powers and
+/// derive the wire width from the last representable ordinal in a day.
+namespace tds
+
+priv const CLOCK_TICKS_PER_SECOND: u64 = 10_000_000
+priv const CLOCK_SECONDS_PER_DAY: u64 = 86_400
+
+@derive(Copy)
+priv struct TimeGrid {
+    priv scale: u8,
+    priv units_per_second: u64,
+    priv ticks_per_unit: u64,
+    priv width: u64,
+}
+
+priv fn time_grid(scale: u64) -> TimeGrid {
+    let count = 1u64
+    for _ in 0u64..scale { count *= 10 }
+    let largest = CLOCK_SECONDS_PER_DAY * count - 1
+    let width = 0u64
+    while largest > 0 {
+        largest /= 256
+        width += 1
+    }
+    .{ scale: scale.to_u8(), units_per_second: count, ticks_per_unit: CLOCK_TICKS_PER_SECOND / count, width }
+}
+
+// Consecutive ordinals use the same cursor. Bound the scratch space while
+// checking every read and comparing complete runs of encoded bytes.
+// Every block contains one cycle of the low digit. The middle digit
+// changes between blocks, the high digit only every 256 blocks.
+// Every ordinal is below 10,000,000. Higher digits therefore stay zero.
+priv const FRACTION_BLOCK: u64 = 256
+
+priv fn seed_fraction_block(mut bytes: Vec<u8>, width: u64) {
+    bytes.clear()
+    for i in 0u64..FRACTION_BLOCK { append_reference_le(mut bytes, i % 256, width) }
+}
+
+priv fn fill_fraction_block(mut bytes: Vec<u8>, width: u64, first: u64, count: u64) {
+    if first % 65_536 == 0 {
+        let high = (first / 65_536).to_u8()
+        for i in 0u64..count { bytes[i * width + 2] = high }
+    }
+    let middle = (first / 256 % 256).to_u8()
+    for i in 0u64..count { bytes[i * width + 1] = middle }
+}
+
+@tag("large")
+@timeout(ms: 120000)
+test "every representable fraction of one second at each time scale preserves its ordinal" {
+    let source = Vec.with_capacity<u8>(5 * FRACTION_BLOCK)
+    let visited = 0u64
+    let out = std.bytes.Bytes.new()
+    for s in 0u64..8 {
+        let grid = time_grid(s)
+        seed_fraction_block(mut source, grid.width)
+        let first = 0u64
+        while first < grid.units_per_second {
+            let end = std.num.min(first + FRACTION_BLOCK, grid.units_per_second)
+            fill_fraction_block(mut source, grid.width, first, end - first)
+            let reference = source[..(end - first) * grid.width]
+            let r = std.bytes.Reader.new(reference)
+            out.clear()
+            for n in first..end {
+                let ticks = n * grid.ticks_per_unit
+                assert read_time(mut r, grid.scale)? == ticks
+                assert valid_time(ticks, grid.scale)
+                push_time(mut out, ticks, grid.scale)
+            }
+            assert r.is_empty() && std.bytes.eq(out.view_of(), reference)
+            visited += end - first
+            first = end
+        }
+    }
+    assert visited == 11_111_111
+}
+
+@tag("large")
+test "each precision rejects every nonzero residual tick within its first noon unit" {
+    let noon = 12 * 3600 * CLOCK_TICKS_PER_SECOND
+    for s in 0u64..8 {
+        let grid = time_grid(s)
+        assert valid_time(noon, grid.scale)
+        for n in 1u64..grid.ticks_per_unit { assert !valid_time(noon + n, grid.scale) }
+        assert valid_time(noon + grid.ticks_per_unit, grid.scale)
+    }
+}
+
+@tag("large")
+@timeout(ms: 120000)
+test "all whole seconds cross each DATETIME2 width and reject 24 hours" {
+    let out = std.bytes.Bytes.new()
+    for s in 0u64..8 {
+        let grid = time_grid(s)
+        let day = 0x010203u32
+        let width = (grid.width + 3).to_u8()
+        let field: Vec<u8> = [0x2a, grid.scale, width]
+        // Preserve the metadata and date. Only the time changes within a scale.
+        append_reference_le(mut field, 0, grid.width)
+        field.push_bytes([3, 2, 1])
+        for second in 0u64..=CLOCK_SECONDS_PER_DAY {
+            let time = reference_octets(second * grid.units_per_second)
+            field.copy_from_slice(3, time, 0, grid.width)
+            let r = std.bytes.Reader.new(field)
+            let actual = try fixture_value(mut r)
+            let instant = second * CLOCK_TICKS_PER_SECOND
+            let value = Value.DateTime2 { days: day, ticks: instant, scale: grid.scale }
+            out.clear()
+            let typed = try parameter_type(value)
+            if second == CLOCK_SECONDS_PER_DAY {
+                assert actual is .Err(.Protocol(_)) && r.remaining() == 3
+                assert typed is .Err(.Value(_))
+            } else {
+                let assert .Ok(.DateTime2 { days, ticks, scale }) = actual
+                assert days == day && ticks == instant && scale == grid.scale && r.is_empty()
+                let assert .Ok(wire) = typed
+                let assert .DateTime2(precision) = wire.sql_type
+                assert wire.tag == 0x2a && precision == grid.scale && wire.width == width
+                assert (try push_scalar(mut out, value)).is_ok()
+                assert std.bytes.eq(out.view_of(), field[3..])
+            }
+        }
+    }
+}

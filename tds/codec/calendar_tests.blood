@@ -1,0 +1,147 @@
+/// MS-TDS 2.2.5.5.1.8. The calendar oracle derives SQL bounds from civil
+/// dates. Exercise day and clock fields independently in their native units.
+namespace tds
+
+priv fn sql_day_count() -> u64 fails { std.Malformed } {
+    let first = std.time.days_from_civil(std.time.date(1, 1, 1)?)
+    let last = std.time.days_from_civil(std.time.date(9999, 12, 31)?)
+    (last - first + 1).to_u64()
+}
+
+// Keep the full 2^24 domain even under thread instrumentation.
+@tag("large")
+@timeout(ms: 120000)
+test "all 24 bit DATE values obey the Gregorian calendar and retain little endian order" {
+    let end = sql_day_count()?
+    let out = std.bytes.Bytes.with_capacity(3)
+    let bytes = [0u8; 3]
+    let day = 0u32
+    // Each high word covers 256 consecutive days. Compare against an
+    // independent counter, including the tail beyond 9999-12-31.
+    for high in 0u64..65_536 {
+        bytes[2] = (high / 256).to_u8()
+        bytes[1] = (high % 256).to_u8()
+        for low in 0u64..256 {
+            bytes[0] = low.to_u8()
+            let r = std.bytes.Reader.new(bytes)
+            assert read_date(mut r)? == day && r.is_empty()
+            let value = Value.Date(day)
+            assert valid_scalar(value) == (day < end)
+            if day < end {
+                out.clear()
+                push_scalar(mut out, value)?
+                assert std.bytes.eq(out.view_of(), bytes)
+            }
+            day += 1
+        }
+    }
+    assert day == 16_777_216
+}
+
+@timeout(ms: 120000)
+test "all SMALLDATETIME day and minute words enforce a clock shorter than 24 hours" {
+    let frame = ScalarFrame { expected: [0x6f, 4, 4, 0, 0, 0, 0, 0xfd] }
+    let end = frame.expected.len() - 1
+    for high in 0u64..256 {
+        frame.expected[4] = high.to_u8()
+        for low in 0u64..256 {
+            frame.expected[3] = low.to_u8()
+            let date_only = Value.SmallDateTime { days: (high * 256 + low).to_u16(), minutes: 0 }
+            check_scalar_frame(mut frame, date_only, .Some(0x3a), end)
+        }
+    }
+    frame.expected[3] = 0
+    frame.expected[4] = 0
+    let minutes_per_day = 24 * 60u64
+    for minutes in 0u64..minutes_per_day {
+        frame.expected[5] = minutes.to_u8()
+        frame.expected[6] = (minutes >> 8).to_u8()
+        let clock_only = Value.SmallDateTime { days: 0, minutes: minutes.to_u16() }
+        assert valid_scalar(clock_only)
+        check_scalar_frame(mut frame, clock_only, .Some(0x3a), end)
+    }
+    // A fixed record has no length prefix or sentinel here. Every
+    // invalid minute must still be consumed before reporting its fault.
+    let bytes: [u8; 5] = [0x3a, 0, 0, 0, 0]
+    for minutes in minutes_per_day..65_536 {
+        bytes[3] = minutes.to_u8()
+        bytes[4] = (minutes >> 8).to_u8()
+        assert !valid_scalar(.SmallDateTime { days: 0, minutes: minutes.to_u16() })
+        let r = std.bytes.Reader.new(bytes)
+        assert (try fixture_value(mut r)) is .Err(.Protocol(_))
+        assert r.is_empty()
+    }
+}
+
+@derive(Copy)
+priv struct LegacyRange {
+    priv first: i64,
+    priv last: i64,
+    priv day_ticks: u64,
+}
+
+priv fn legacy_range() -> LegacyRange fails { std.Malformed } {
+    let epoch = std.time.days_from_civil(std.time.date(1900, 1, 1)?)
+    let first = std.time.days_from_civil(std.time.date(1753, 1, 1)?)
+    let last = std.time.days_from_civil(std.time.date(9999, 12, 31)?)
+    .{ first: first - epoch, last: last - epoch, day_ticks: 24 * 60 * 60 * 300 }
+}
+
+priv fn check_datetime_field(days: i32, ticks: u32, legal: bool, mut out: std.bytes.Bytes) needs { std.test.Asserts } {
+    let d = days.to_u32()
+    let bytes: [u8; 9] = [
+        0x3d,
+        (d % 256).to_u8(), (d / 256 % 256).to_u8(), (d / 65_536 % 256).to_u8(), (d / 16_777_216).to_u8(),
+        (ticks % 256).to_u8(), (ticks / 256 % 256).to_u8(), (ticks / 65_536 % 256).to_u8(), (ticks / 16_777_216).to_u8(),
+    ]
+    let r = std.bytes.Reader.new(bytes)
+    let result = try fixture_value(mut r)
+    assert r.is_empty()
+    if !legal { assert result is .Err(.Protocol(_)); return }
+    assert result is .Ok(.DateTime { days: actual_days, ticks: actual_ticks }) &&
+        actual_days == days && actual_ticks == ticks
+    out.clear()
+    assert (try push_scalar(mut out, .DateTime { days, ticks })).is_ok()
+    assert std.bytes.eq(out.view_of(), bytes[1..9])
+}
+
+@tag("large")
+@timeout(ms: 30000)
+test "every legal DATETIME day uses signed days since 1900" {
+    let range = legacy_range()?
+    let out = std.bytes.Bytes.new()
+    for n in 0u64..=(range.last - range.first).to_u64() {
+        check_datetime_field((n.to_i64() + range.first).to_i32(), 0, true, mut out)
+    }
+}
+
+@tag("large")
+@timeout(ms: 30000)
+test "DATETIME accepts every tick of a 300 Hz day and excludes the next midnight" {
+    let range = legacy_range()?
+    for n in 0u64..=range.day_ticks {
+        let clock = Value.DateTime { days: 0, ticks: n.to_u32() }
+        assert valid_scalar(clock) == (n < range.day_ticks)
+    }
+}
+
+// Each word position also visits all 65536 values with its partner fixed at
+// a calendar edge. This includes every invalid tail in the boundary words.
+@tag("large")
+test "DATETIME word partitions cross both calendar limits and the tick limit" {
+    let range = legacy_range()?
+    let out = std.bytes.Bytes.new()
+    for part in 0u64..65_536 {
+        for edge in [range.first.to_u32().to_u64(), range.last.to_u64()] {
+            for raw in [part * 65_536 + edge % 65_536, edge / 65_536 * 65_536 + part] {
+                let day = raw.to_i32()
+                let legal = day.to_i64() >= range.first && day.to_i64() <= range.last
+                check_datetime_field(day, 0, legal, mut out)
+            }
+        }
+        let edge = range.day_ticks
+        for raw in [part * 65_536 + edge % 65_536, edge / 65_536 * 65_536 + part] {
+            check_datetime_field(0, raw.to_u32(), raw < edge, mut out)
+        }
+    }
+}

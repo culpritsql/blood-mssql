@@ -1,0 +1,191 @@
+/// Independent SQLBatch transcripts with statement counts, nested summaries,
+/// late rows after multiple errors and a final count hidden by NOCOUNT.
+namespace tds
+
+priv const BATCH_INSERT: str = "fd1100c3000000000000000000"
+priv const BATCH_SELECT: str = "fd1100c1000100000000000000"
+priv const BATCH_FAILURE: str = "fd0300c100ffffffffffffffff"
+priv const SECOND_BATCH_ERROR: str = "aa0e0050c3000001100000000011000000"
+priv const NO_BATCH_COUNT: str = "fd0000c300ffffffffffffffff"
+
+priv fn mixed_batch_body(failed: bool) -> Vec<u8> from {} fails { std.Malformed } {
+    reply_bytes([
+        FIXTURE_INFO, BATCH_INSERT, FIXTURE_INT, "d12a000000", BATCH_SELECT,
+        if failed { FIXTURE_ERROR } else { "" },
+        if failed { BATCH_FAILURE } else { "" },
+        if failed { SECOND_BATCH_ERROR } else { "" },
+        FIXTURE_INFO, FIXTURE_NULLABLE_INT, FIXTURE_ORDER, "d201", "d1042b000000",
+        "ff1100c1000200000000000000", "79ffffffff", "fe1100e0000200000000000000", NO_BATCH_COUNT,
+    ])?
+}
+
+priv fn batch_notice() -> ServerMessage {
+    .{ number: 5701, state: 2, severity: 0, message: "A😀", server: "S", procedure: "", line: 0 }
+}
+
+priv fn batch_failure() -> ServerMessage {
+    .{ number: 2627, state: 1, severity: 14, message: "dup", server: "s", procedure: "p", line: 305419896 }
+}
+
+priv fn expected_batch(failed: bool) -> Vec<BatchEvent> from {} {
+    let events: Vec<BatchEvent> = [
+        .Info(batch_notice()),
+        .Done(.{ kind: .Statement, flags: 17, command: 195, rows: .Some(0), closes_set: false }),
+        .Metadata([.{ name: "i", sql_type: .Int, nullable: false, descriptor: .{ tag: 0x38, max_bytes: 4 } }]),
+        .Row([.Int(42)]),
+        .Done(.{ kind: .Statement, flags: 17, command: 193, rows: .Some(1), closes_set: true }),
+    ]
+    if failed {
+        events.push(.Error(batch_failure()))
+        events.push(.Done(.{ kind: .Statement, flags: 3, command: 193, rows: .None, closes_set: false }))
+        events.push(.Error(.{ number: 50000, state: 1, severity: 16, message: "", server: "", procedure: "", line: 17 }))
+    }
+    events.append_move([
+        .Info(batch_notice()),
+        .Metadata([.{ name: "i", sql_type: .Int, nullable: true, descriptor: .{ tag: 0x26, max_bytes: 4, flags: 1 } }]),
+        .Row([.Null(.Int)]), .Row([.Int(43)]),
+        .Done(.{ kind: .InProcedure, flags: 17, command: 193, rows: .Some(2), closes_set: true }),
+        .ReturnStatus(-1),
+        .Done(.{ kind: .Procedure, flags: 17, command: 224, rows: .Some(2), closes_set: false }),
+        .Done(.{ kind: .Statement, flags: 0, command: 195, rows: .None, closes_set: false }),
+    ])
+    move events
+}
+
+priv fn batch_chunk(mut stream: ReplyStream, mut events: Vec<BatchEvent>, bytes: [u8]) fails { ReplyFailure } {
+    stream.push(bytes)?
+    loop {
+        let .Some(event) = stream.next_batch()? else { return }
+        events.push(move event)
+    }
+}
+
+priv fn check_batch_terminal(reply: Reply, failed: bool) needs { std.test.Asserts } {
+    assert reply.failed == failed && !reply.fatal && !reply.attention_ack
+    assert reply.result.sets.is_empty() && reply.result.messages == [batch_notice(), batch_notice()]
+    if failed {
+        assert reply.server_error == .Some(batch_failure())
+        assert reply.result.counts.is_empty() && reply.result.return_status.is_none()
+    } else {
+        assert reply.server_error.is_none()
+        assert reply.result.counts == [0, 1, 2] && reply.result.return_status == .Some(-1)
+    }
+}
+
+test "ordered batch preserves notices errors nested counts and later rows at every cut" {
+    for failed in [false, true] {
+        let body = mixed_batch_body(failed)?
+        let expected = expected_batch(failed)
+        let reference = decode_reply_detailed(body, .Query)?
+        reference.result.sets.clear()
+        check_batch_terminal(reference, failed)
+        for cut in 0..=body.len() {
+            let stream = ReplyStream.new(.Query)?
+            let events = Vec.new<BatchEvent>()
+            batch_chunk(mut stream, mut events, body[0..cut])?
+            batch_chunk(mut stream, mut events, body[cut..])?
+            assert stream.sets == 2 && stream.decoder.rows == 3 && stream.decoder.cells == 3
+            assert stream.decoder.pending.set.rows.is_empty() && stream.decoder.pending.wire.is_empty()
+            assert same_terminal(stream.finish()?, reference)
+            assert events == expected
+        }
+        let typed = ReplyStream.new(.Query)?
+        let events = Vec.new<ReplyEvent>()
+        collect_events(mut typed, mut events, body)?
+        assert same_terminal(typed.finish()?, reference)
+        assert events.len() == (if failed { 3 } else { 7 })
+    }
+}
+
+test "ordered batch drain and interrupt at every observation retain errors without more events" {
+    let body = mixed_batch_body(true)?
+    let expected = expected_batch(true)
+    for count in 0..=expected.len() {
+        for cancel in [false, true] {
+            let stream = ReplyStream.new(.Query)?
+            stream.push(body)?
+            for i in 0..count {
+                let assert .Some(event) = stream.next_batch()?
+                assert event == expected[i]
+            }
+            if cancel { stream.interrupt()? } else { stream.discard_events() }
+            assert stream.next_batch()?.is_none()
+            assert stream.head == body.len() && stream.sets == 2
+            check_batch_terminal(stream.finish()?, true)
+        }
+    }
+}
+
+priv fn stopped_batch(move stream: ReplyStream, expected: ReplyFailure) needs { std.test.Asserts } {
+    assert (try stream.next_batch()) == .Err(expected.clone())
+    require_stopped(move stream, expected)
+}
+
+test "ordered batch keeps the first error through every later malformed token boundary" {
+    let first = reply_bytes([FIXTURE_ERROR])?
+    let failed = ReplyFailure { cause: .Protocol("missing final DONE"), server: .Some(batch_failure()) }
+    for tail in [
+        "ab0e0050c30000010b0000000011000000", "aa0000", "79000000007900000000",
+        "fd080000000000000000000000", FIXTURE_ATTENTION, FIXTURE_ACK, "d100000000", "ff000000000000000000000000",
+    ] {
+        let wire = reply_bytes([tail.clone()])?
+        for cut in 0..=wire.len() {
+            let stream = ReplyStream.new(.Query)?
+            let events = Vec.new<BatchEvent>()
+            batch_chunk(mut stream, mut events, first)?
+            assert events == [.Error(batch_failure())]
+            let result = try {
+                batch_chunk(mut stream, mut events, wire[0..cut])?
+                batch_chunk(mut stream, mut events, wire[cut..])?
+            }
+            let assert .Err(error) = result
+            assert error.server == failed.server && error.cause is .Protocol(_)
+            assert events.len() == (if wire[0] == 0x79 { 2 } else { 1 })
+            stopped_batch(move stream, error)
+        }
+    }
+    let stream = ReplyStream.new(.Query)?
+    stream.push(first)?
+    assert stream.next_batch()? == .Some(.Error(batch_failure()))
+    assert stream.next_batch()?.is_none()
+    let assert .Err(terminal) = try stream.finish()
+    assert terminal == failed
+}
+
+test "ordered batch rejects incompatible modes extra terminal bytes and budget overruns" {
+    for kind in [ReplyKind.Rpc, .CancelRpc] {
+        let stream = ReplyStream.new(kind)?
+        let assert .Err(error) = try stream.next_batch()
+        assert error.cause is .Value(_) && error.server.is_none()
+        stopped_batch(move stream, error)
+    }
+    let raw = ReplyStream.raw(.Query)?
+    let assert .Err(error) = try raw.next_batch()
+    assert error.cause is .Value(_)
+    stopped_batch(move raw, error)
+
+    let terminal = ReplyStream.new(.Query)?
+    terminal.push(reply_bytes([FIXTURE_FINAL, FIXTURE_INFO])?)?
+    assert terminal.next_batch()? is .Some(.Done(done)) && !done.more() && !done.failed()
+    let assert .Err(late) = try terminal.next_batch()
+    assert late.cause == .Protocol("data after final DONE")
+    stopped_batch(move terminal, late)
+
+    let busy = ReplyStream.new(.Query)?
+    busy.decoder.diagnostics = 255
+    busy.push(reply_bytes([FIXTURE_ERROR, SECOND_BATCH_ERROR])?)?
+    assert busy.next_batch()? == .Some(.Error(batch_failure()))
+    let assert .Err(limit) = try busy.next_batch()
+    assert limit == ReplyFailure { cause: .Limit("server diagnostics"), server: .Some(batch_failure()) }
+    stopped_batch(move busy, limit)
+
+    let rows = ReplyStream.new(.Query)?
+    rows.decoder.rows = MAX_STREAM_ROWS - 1
+    rows.push(reply_bytes([FIXTURE_ERROR, FIXTURE_INT, "d101000000d102000000"])?)?
+    assert rows.next_batch()? == .Some(.Error(batch_failure()))
+    assert rows.next_batch()? is .Some(.Metadata(_))
+    assert rows.next_batch()? == .Some(.Row([.Int(1)]))
+    let assert .Err(row_limit) = try rows.next_batch()
+    assert row_limit == ReplyFailure { cause: .Limit("result rows"), server: .Some(batch_failure()) }
+    stopped_batch(move rows, row_limit)
+}

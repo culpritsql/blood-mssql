@@ -1,0 +1,133 @@
+/// MS-TDS 2.2.5.5.1. Scalar payloads have one representation for fixed and nullable tags.
+namespace tds
+
+priv fn read_value(mut r: std.bytes.Reader, wire: WireType, decoding: TextDecoding = .{}) -> Value from {} fails { Error } {
+    if wire.sql_type is .Variant { return read_variant(mut r, wire.width, decoding.code_page)? }
+    let width = match wire.format {
+        .Data(encoding) => return read_data(mut r, wire, encoding, decoding)?,
+        .Nullable => {
+            let actual = read_u8(mut r)?
+            if actual == 0 { return .Null(wire.sql_type) }
+            if actual != wire.width && !(wire.sql_type is .Decimal { .. }) {
+                fail .Protocol("value width disagrees with type")
+            }
+            actual
+        },
+        .Fixed => wire.width.to_u8(),
+    }
+    checked_scalar(mut r, wire.sql_type, width)?
+}
+
+priv fn checked_scalar(mut r: std.bytes.Reader, sql_type: SqlType, width: u8) -> Value fails { Error } {
+    let value = read_scalar(mut r, sql_type, width)?
+    if !valid_scalar(value) { fail .Protocol("invalid scalar value") }
+    value
+}
+
+@inline(always)
+priv fn read_scalar(mut r: std.bytes.Reader, sql_type: SqlType, width: u8) -> Value fails { Error } {
+    match sql_type {
+        .Bit => match read_u8(mut r)? {
+            0 => .Bit(false),
+            1 => .Bit(true),
+            _ => fail .Protocol("invalid BIT value"),
+        },
+        .TinyInt => .TinyInt(read_u8(mut r)?),
+        .SmallInt => .SmallInt(read_u16(mut r)?.to_i16()),
+        .Int => .Int(read_u32(mut r)?.to_i32()),
+        .BigInt => .BigInt(read_u64(mut r)?.to_i64()),
+        .Real => .Real(std.f32.from_bits(read_u32(mut r)?)),
+        .Float => .Float(std.f64.from_bits(read_u64(mut r)?)),
+        .SmallMoney => .SmallMoney(read_u32(mut r)?.to_i32()),
+        .Money => .Money(read_u64(mut r)?.rotate_left(32).to_i64()),
+        .Guid => .Guid(read_guid(mut r)?),
+        .Decimal { precision, scale } => .Decimal(read_decimal(mut r, width, precision, scale)?),
+        .Date => .Date(read_date(mut r)?),
+        .Time(scale) => .Time { ticks: read_time(mut r, scale)?, scale },
+        .DateTime2(scale) => {
+            let ticks = read_time(mut r, scale)?
+            .DateTime2 { days: read_date(mut r)?, ticks, scale }
+        },
+        .DateTimeOffset(scale) => {
+            let ticks = read_time(mut r, scale)?
+            let days = read_date(mut r)?
+            let offset_minutes = read_u16(mut r)?.to_i16()
+            .DateTimeOffset { days, ticks, scale, offset_minutes }
+        },
+        .SmallDateTime => {
+            let days = read_u16(mut r)?
+            .SmallDateTime { days, minutes: read_u16(mut r)? }
+        },
+        .DateTime => {
+            let days = read_u32(mut r)?.to_i32()
+            .DateTime { days, ticks: read_u32(mut r)? }
+        },
+        .Binary | .Text | .Xml | .LegacyText | .NText | .Image | .Udt | .Variant | .Json | .Vector(_) =>
+            fail .Protocol("unexpected scalar type"),
+    }
+}
+
+// TDS transmits the first three GUID fields little-endian and the final eight bytes in order.
+priv fn read_guid(mut r: std.bytes.Reader) -> std.Uuid fails { Error } {
+    let a = read_u32(mut r)?.to_u64()
+    let b = read_u16(mut r)?.to_u64()
+    let c = read_u16(mut r)?.to_u64()
+    let lo = read_u64(mut r)?.swap_bytes()
+    std.Uuid { hi: (a << 32) | (b << 16) | c, lo }
+}
+
+priv fn push_guid(mut out: std.bytes.Bytes, guid: std.Uuid) {
+    out.push_u32_le((guid.hi >> 32).to_u32())
+    out.push_u16_le((guid.hi >> 16).to_u16())
+    out.push_u16_le(guid.hi.to_u16())
+    out.push_u64_be(guid.lo)
+}
+
+priv fn valid_scalar(value: Value) -> bool {
+    match value {
+        .Real(v) => v.is_finite(),
+        .Float(v) => v.is_finite(),
+        .Decimal(d) => valid_decimal(d),
+        .Date(days) => days <= LAST_DATE_DAY,
+        .Time { ticks, scale } => valid_time(ticks, scale),
+        .DateTime2 { days, ticks, scale } => days <= LAST_DATE_DAY && valid_time(ticks, scale),
+        .DateTimeOffset { days, ticks, scale, offset_minutes } => valid_offset_time(days, ticks, scale, offset_minutes),
+        .SmallDateTime { minutes, .. } => minutes < MINUTES_PER_DAY,
+        .DateTime { days, ticks } => days >= FIRST_DATETIME_DAY && days <= LAST_DATETIME_DAY && ticks < DATETIME_TICKS_PER_DAY,
+        _ => true,
+    }
+}
+
+priv fn push_scalar(mut out: std.bytes.Bytes, value: Value) fails { Error } {
+    match value {
+        .Bit(v) => out.push_byte(if v { 1u8 } else { 0u8 }),
+        .TinyInt(v) => out.push_byte(v),
+        .SmallInt(v) => out.push_u16_le(v.to_u16()),
+        .Int(v) => out.push_u32_le(v.to_u32()),
+        .BigInt(v) => out.push_u64_le(v.to_u64()),
+        .Real(v) => out.push_u32_le(v.to_bits()),
+        .Float(v) => out.push_u64_le(v.to_bits()),
+        .SmallMoney(v) => out.push_u32_le(v.to_u32()),
+        .Money(v) => out.push_u64_le(v.to_u64().rotate_left(32)),
+        .Guid(v) => push_guid(mut out, v),
+        .Decimal(d) => push_decimal(mut out, d),
+        .Date(days) => out.push_u24_le(days),
+        .Time { ticks, scale } => push_time(mut out, ticks, scale),
+        .DateTime2 { days, ticks, scale } => {
+            push_time(mut out, ticks, scale)
+            out.push_u24_le(days)
+        },
+        .DateTimeOffset { days, ticks, scale, offset_minutes } => {
+            push_time(mut out, ticks, scale)
+            out.push_u24_le(days)
+            out.push_u16_le(offset_minutes.to_u16())
+        },
+        // Each legacy timestamp is two equal-width little-endian fields.
+        // Preserve the signed DATETIME day bits before widening the low word.
+        .SmallDateTime { days, minutes } => out.push_u32_le(days.to_u32() | (minutes.to_u32() << 16)),
+        .DateTime { days, ticks } => out.push_u64_le(days.to_u32().to_u64() | (ticks.to_u64() << 32)),
+        .Null(_) | .Text(_) | .Binary(_) | .Xml(_) | .LegacyText(_) | .NText(_) |
+            .Image(_) | .Udt(_) | .Variant { .. } | .Json(_) | .Vector(_) =>
+            fail .Value("unexpected scalar parameter"),
+    }
+}

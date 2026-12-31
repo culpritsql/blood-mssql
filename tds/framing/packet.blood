@@ -1,0 +1,209 @@
+/// MS-TDS 2.2.3. Packet sizes include the header and are independent of TLS record boundaries.
+namespace tds
+
+@derive(Copy, Eq, Show)
+pub enum PacketKind { Prelogin, Login, Batch, Rpc, Attention, Response, Transaction, Sspi, Bulk }
+
+priv const PACKET_EOM: u8 = 0x01
+priv const CLIENT_ONLY_FLAGS: u8 = 0x1a  // IGNORE, RESETCONNECTION, RESETCONNECTIONSKIPTRAN
+
+priv fn PacketKind.tag(kind: PacketKind) -> u8 {
+    match kind {
+        .Prelogin => 0x12,
+        .Login => 0x10,
+        .Batch => 0x01,
+        .Rpc => 0x03,
+        .Attention => 0x06,
+        .Response => 0x04,
+        .Transaction => 0x0e,
+        .Sspi => 0x11,
+        .Bulk => 0x07,
+    }
+}
+
+priv fn packet_count(length: u64, capacity: u64) -> u64 {
+    if length == 0 { return 1 }
+    1 + (length - 1) / capacity
+}
+
+priv fn packet_number(index: u64) -> u8 {
+    // All callers pass a bounded message index or the previous packet ID.
+    ((index + 1) % 256).to_u8()
+}
+
+priv fn append_header(
+    mut out: std.bytes.Bytes, kind: PacketKind, size: u16, number: u8, eom: bool,
+) {
+    out.push_byte(kind.tag())
+    out.push_byte(if eom { PACKET_EOM } else { 0 })
+    out.push_u16_be(size)
+    out.push_u16_be(0) // Client SPID
+    out.push_byte(number)
+    out.push_byte(0) // Window
+}
+
+// Build a validated, borrowed plan before allocating. The count includes
+// the required empty packet when there is no body.
+@derive(Copy)
+priv struct FramePlan {
+    priv kind: PacketKind,
+    priv payload: [u8],
+    priv capacity: u64,
+    priv count: u64,
+}
+
+priv fn plan_frame(kind: PacketKind, payload: [u8], packet_size: u16) -> FramePlan from { payload } fails { Error } {
+    check_packet_size(packet_size)?
+    if (kind is .Login | .Prelogin | .Sspi) && packet_size > DEFAULT_PACKET_SIZE {
+        fail .Value("packet size before negotiation")
+    }
+    if kind == .Attention && !payload.is_empty() { fail .Value("ATTENTION carries no data") }
+    if payload.len() > MAX_MESSAGE_BYTES { fail .Limit("message payload") }
+    let capacity = packet_size.to_u64() - PACKET_HEADER_BYTES
+    .{ kind, payload, capacity, count: packet_count(payload.len(), capacity) }
+}
+
+priv fn FramePlan.append_packet(plan: FramePlan, mut out: std.bytes.Bytes, index: u64) {
+    let start = index * plan.capacity
+    let end = std.num.min(start + plan.capacity, plan.payload.len())
+    let size = (end - start + PACKET_HEADER_BYTES).to_u16()
+    append_header(mut out, plan.kind, size, packet_number(index), end == plan.payload.len())
+    out.push_bytes(plan.payload[start..end])
+}
+
+/// Split one message. Every non-final packet fills the negotiated size.
+/// The caller must zeroize framed login bytes after sending or abandoning them.
+pub fn frame(kind: PacketKind, payload: [u8], packet_size: u16) -> std.bytes.Bytes fails { Error } {
+    let plan = plan_frame(kind, payload, packet_size)?
+    let out = std.bytes.Bytes.with_capacity(payload.len() + plan.count * PACKET_HEADER_BYTES)
+    for index in 0..plan.count { plan.append_packet(mut out, index) }
+    out
+}
+
+/// Incremental server-to-client reader. Drain next() after each push(), applying any
+/// negotiated packet size change only between messages. Discard the reader on failure.
+pub struct MessageReader {
+    priv queue: std.bytes.Bytes,
+    priv head: u64 = 0,
+    priv payload: std.bytes.Bytes,
+    priv packet_size: u16 = 0,
+    priv streaming: bool = false,
+}
+
+pub fn MessageReader.new() -> MessageReader {
+    .{ queue: std.bytes.Bytes.new(), payload: std.bytes.Bytes.new() }
+}
+
+priv fn MessageReader.available(r: MessageReader) -> u64 {
+    r.queue.len() - r.head
+}
+
+/// Unread queue bytes plus this chunk must fit 17,043,528 bytes, one maximum
+/// payload in full 512-byte packets and a final remainder. For short server
+/// packets or a separate empty EOM, push smaller chunks and drain next()
+/// between pushes. Already assembled payload bytes have their own limit.
+pub fn MessageReader.push(mut r: MessageReader, data: [u8]) fails { Error } {
+    let count = packet_count(MAX_MESSAGE_BYTES, MIN_PACKET_SIZE.to_u64() - PACKET_HEADER_BYTES)
+    let limit = MAX_MESSAGE_BYTES + count * PACKET_HEADER_BYTES
+    let available = r.available()
+    if data.len() > limit - available { fail .Limit("queued packet bytes") }
+
+    // Compact amortized, never per packet, even for coalesced messages.
+    if r.head > 0 && (r.head >= available || r.queue.len() + data.len() > limit) {
+        r.queue.consume(r.head)
+        r.head = 0
+    }
+    r.queue.push_bytes(data)
+}
+
+@derive(Copy)
+priv struct PacketHeader {
+    priv length: u64,
+    priv eom: bool,
+}
+
+priv fn response_header(data: [u8], packet_size: u16) -> PacketHeader fails { Error } {
+    if data[0] != PacketKind.Response.tag() { fail .Protocol("expected tabular response packet") }
+    let status = data[1]
+    if (status & CLIENT_ONLY_FLAGS) != 0 { fail .Protocol("client flag in response packet") }
+    let length = std.bytes.load_u16_be(data, 2).to_u64()
+    if length < PACKET_HEADER_BYTES || length > packet_size.to_u64() {
+        fail .Protocol("invalid response packet length")
+    }
+    let eom = (status & PACKET_EOM) != 0
+    if length == PACKET_HEADER_BYTES && !eom { fail .Protocol("empty continuation packet") }
+    // Reserved status bits, SPID, packet number and window do not affect receipt.
+    .{ length, eom }
+}
+
+/// An owned payload from one validated server packet.
+pub struct ResponsePacket {
+    pub payload: std.bytes.Bytes,
+    pub eom: bool,
+}
+
+@derive(Copy)
+priv enum PacketProgress { Incomplete, Continuation, Final }
+
+// Pin the mode and size even for a partial header. A consumer that has
+// observed a prefix cannot pass a suffix to a different message decoder.
+priv fn MessageReader.consume_packet(
+    mut r: MessageReader, packet_size: u16, streaming: bool,
+) -> PacketProgress fails { Error } {
+    check_packet_size(packet_size)?
+    if r.packet_size != 0 {
+        if packet_size != r.packet_size { fail .Value("packet size changed within one message") }
+        if streaming != r.streaming { fail .Value("reader mode changed within one message") }
+    }
+    if r.available() == 0 { return .Incomplete }
+    r.packet_size = packet_size
+    r.streaming = streaming
+    let data = r.queue.view_range(r.head, r.queue.len())
+    if data.len() < PACKET_HEADER_BYTES { return .Incomplete }
+    let header = response_header(data, packet_size)?
+    if !streaming && header.length - PACKET_HEADER_BYTES > MAX_MESSAGE_BYTES - r.payload.len() {
+        fail .Limit("response message")
+    }
+    if data.len() < header.length { return .Incomplete }
+    r.payload.push_bytes(data[PACKET_HEADER_BYTES..header.length])
+    r.head += header.length
+    if !header.eom { return .Continuation }
+    r.packet_size = 0
+    r.streaming = false
+    .Final
+}
+
+priv fn MessageReader.take_payload(mut r: MessageReader) -> std.bytes.Bytes from {} {
+    std.mem.replace(mut r.payload, std.bytes.Bytes.new())
+}
+
+/// Consume one complete packet without assembling a message. The receiver
+/// must enforce its own message bound, as ReplyStream does for query replies.
+pub fn MessageReader.next_packet(
+    mut r: MessageReader, packet_size: u16,
+) -> Option<ResponsePacket> fails { Error } {
+    let progress = r.consume_packet(packet_size, true)?
+    if progress is .Incomplete { return .None }
+    .Some(.{ payload: r.take_payload(), eom: progress is .Final })
+}
+
+/// Return one complete payload, or None while waiting for a header, packet body or EOM.
+/// Any following message stays queued, unparsed, for the next call.
+pub fn MessageReader.next(mut r: MessageReader, packet_size: u16) -> Option<std.bytes.Bytes> fails { Error } {
+    loop {
+        match r.consume_packet(packet_size, false)? {
+            .Incomplete => return .None,
+            .Continuation => (),
+            .Final => return .Some(r.take_payload()),
+        }
+    }
+}
+
+pub fn MessageReader.is_idle(r: MessageReader) -> bool {
+    r.packet_size == 0 && r.available() == 0
+}
+
+/// Call after draining next() to reject EOF within a message or unconsumed input.
+pub fn MessageReader.finish(r: MessageReader) fails { Error } {
+    if !r.is_idle() { fail .Protocol("unfinished response at EOF") }
+}

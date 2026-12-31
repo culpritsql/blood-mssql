@@ -1,0 +1,89 @@
+/// Find one bounded token without decoding partial values. All offsets are
+/// relative to the tag and remain valid when the input queue is compacted.
+namespace tds
+
+@derive(Copy, Eq)
+priv struct TokenScan {
+    priv column: u64 = 0,
+    priv offset: u64 = 0,
+    priv plp: Option<PlpScan> = .None,
+}
+
+priv fn token_end(offset: u64, length: u64) -> u64 fails { Error } {
+    if offset > MAX_MESSAGE_BYTES || length > MAX_MESSAGE_BYTES - offset {
+        fail .Limit("response token")
+    }
+    offset + length
+}
+
+priv fn token_window(
+    mut scan: TokenScan, data: [u8], token: ReplyToken, decoder: ReplyDecoder, sets: u64, limits: RowLimits,
+) -> Option<u64> fails { Error } {
+    let size: Option<u64> = match token {
+        .ReturnStatus => .Some(5),
+        .Done(_) => .Some(13),
+        .Sized(.Login) => fail .Protocol("unexpected LOGINACK"),
+        .Sized(_) => {
+            if data.len() < 3 { return .None }
+            .Some(3 + std.bytes.load_u16_le(data, 1).to_u64())
+        },
+        .Metadata => {
+            require_metadata(decoder, sets)?
+            metadata_window(mut scan, data)?
+        },
+        .Row(compressed) => {
+            check_row_budget(decoder, limits)?
+            row_window(mut scan, data, decoder.pending, compressed)?
+        },
+    }
+    if size is .Some(end) && end <= data.len() { return .Some(end) }
+    if data.len() >= MAX_MESSAGE_BYTES { fail .Limit("response token") }
+    .None
+}
+
+priv fn metadata_window(mut scan: TokenScan, data: [u8]) -> Option<u64> fails { Error } {
+    if data.len() < 3 { return .None }
+    let width = std.bytes.load_u16_le(data, 1).to_u64()
+    check_column_count(width)?
+    if scan.offset == 0 { scan.offset = 3 }
+    while scan.column < width {
+        // Four UserType bytes, two Flags bytes, then TYPE_INFO and a B_VARCHAR.
+        let info = token_end(scan.offset, 6)?
+        if data.len() <= info { return .None }
+        check_column_flags(std.bytes.load_u16_le(data, scan.offset + 4))?
+        let .Some(length) = type_window(data[info..])? else { return .None }
+        let name = token_end(info, length)?
+        if data.len() <= name { return .None }
+        scan.offset = token_end(name + 1, 2 * data[name].to_u64())?
+        scan.column += 1
+    }
+    .Some(scan.offset)
+}
+
+// A known end may be beyond the current fragment. Only a missing prefix
+// or an incomplete PLP sequence requires more scanning on the next push.
+@inline(always)
+priv fn scan_value(mut scan: TokenScan, data: [u8], wire: WireType) -> bool fails { Error } {
+    if uses_plp(wire) { return scan_plp(mut scan, data)? }
+    if scan.offset > data.len() { return false }
+    let .Some(length) = value_window(data[scan.offset..], wire)? else { return false }
+    scan.offset = token_end(scan.offset, length)?
+    true
+}
+
+priv fn row_window(
+    mut scan: TokenScan, data: [u8], pending: PendingRows, compressed: bool,
+) -> Option<u64> fails { Error } {
+    let width = pending.wire.len()
+    if scan.offset == 0 { scan.offset = if compressed { 1 + (width + 7) / 8 } else { 1 } }
+    while scan.column < width {
+        if scan.offset > data.len() { return .None }
+        if compressed && omitted_column(data, 1, scan.column) {
+            if !pending.set.columns[scan.column].nullable { fail .Protocol("unexpected SQL NULL") }
+        } else if !scan_value(mut scan, data, pending.wire[scan.column])? {
+            return .None
+        }
+        scan.column += 1
+    }
+    .Some(scan.offset)
+}

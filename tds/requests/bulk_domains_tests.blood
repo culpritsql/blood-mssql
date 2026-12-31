@@ -1,0 +1,169 @@
+/// An independent declaration table for all native SQL types. The first
+/// tag is the nullable or variable type. A nonzero fixed tag is also legal.
+namespace tds
+
+@derive(Copy)
+priv struct BulkCase {
+    priv kind: SqlType,
+    priv tag: u8,
+    priv width: u32,
+    priv fixed: u8 = 0,
+}
+
+priv const BULK_CASES: [BulkCase; 27] = [
+    .{ kind: .Bit, tag: 0x68, width: 1, fixed: 0x32 },
+    .{ kind: .TinyInt, tag: 0x26, width: 1, fixed: 0x30 },
+    .{ kind: .SmallInt, tag: 0x26, width: 2, fixed: 0x34 },
+    .{ kind: .Int, tag: 0x26, width: 4, fixed: 0x38 },
+    .{ kind: .BigInt, tag: 0x26, width: 8, fixed: 0x7f },
+    .{ kind: .Real, tag: 0x6d, width: 4, fixed: 0x3b },
+    .{ kind: .Float, tag: 0x6d, width: 8, fixed: 0x3e },
+    .{ kind: .Text, tag: 0xe7, width: 4, fixed: 0xef },
+    .{ kind: .Binary, tag: 0xa5, width: 4, fixed: 0xad },
+    .{ kind: .Guid, tag: 0x24, width: 16 },
+    .{ kind: .Decimal { precision: 9, scale: 2 }, tag: 0x6a, width: 5 },
+    .{ kind: .Date, tag: 0x28, width: 3 },
+    .{ kind: .Time(3), tag: 0x29, width: 4 },
+    .{ kind: .DateTime2(0), tag: 0x2a, width: 6 },
+    .{ kind: .DateTimeOffset(7), tag: 0x2b, width: 10 },
+    .{ kind: .SmallMoney, tag: 0x6e, width: 4, fixed: 0x7a },
+    .{ kind: .Money, tag: 0x6e, width: 8, fixed: 0x3c },
+    .{ kind: .SmallDateTime, tag: 0x6f, width: 4, fixed: 0x3a },
+    .{ kind: .DateTime, tag: 0x6f, width: 8, fixed: 0x3d },
+    .{ kind: .Xml, tag: 0xf1, width: 65535 },
+    .{ kind: .LegacyText, tag: 0x23, width: 2147483647 },
+    .{ kind: .NText, tag: 0x63, width: 2147483646 },
+    .{ kind: .Image, tag: 0x22, width: 2147483647 },
+    .{ kind: .Udt, tag: 0xf0, width: 892 },
+    .{ kind: .Variant, tag: 0x62, width: 8009 },
+    .{ kind: .Json, tag: 0xf4, width: 65535 },
+    .{ kind: .Vector(.{ low: 3, high: 0 }), tag: 0xf5, width: 20 },
+]
+
+priv fn bulk_case_column(item: BulkCase, tag: u8) -> Column {
+    let column = bulk_column(item.kind, tag, item.width)
+    if item.kind is .Text | .LegacyText | .NText {
+        column.descriptor.collation = .Some([9, 4, 0xd0, 0, 52])
+    }
+    move column
+}
+
+test "all 6912 bulk SQL type and physical tag pairs enforce explicit metadata" {
+    let accepted = 0u64
+    for item in BULK_CASES {
+        for n in 0u64..256 {
+            let tag = n.to_u8()
+            let column = bulk_case_column(item, tag)
+            let found = try bulk_wire(column)
+            let alternative = (item.kind == .Text && tag is 0xaf | 0xa7) ||
+                (item.kind is .Decimal { .. } && tag == 0x6c)
+            let valid = tag != 0 && (tag == item.tag || tag == item.fixed || alternative)
+            if valid {
+                let assert .Ok(wire) = found
+                match item.kind {
+                    .LegacyText => assert wire.sql_type == .Text && wire.width == 65535 && wire.tag == 0xa7,
+                    .NText | .Json => assert wire.sql_type == .Text && wire.width == 65535 && wire.tag == 0xe7,
+                    .Image => assert wire.sql_type == .Binary && wire.width == 65535 && wire.tag == 0xa5,
+                    .Udt => assert wire.sql_type == .Binary && wire.width == 892 && wire.tag == 0xa5,
+                    _ => {
+                        assert wire.sql_type == item.kind && wire.width == item.width
+                        assert wire.tag == (if item.kind == .Xml { 0xe7u8 } else { tag })
+                    },
+                }
+                accepted += 1
+            } else {
+                assert found is .Err(.Value(_)) | .Err(.Unsupported(_))
+            }
+        }
+    }
+    assert accepted == 43
+}
+
+priv fn bulk_samples() -> Vec<Value> {
+    [
+        .Bit(false), .TinyInt(1), .SmallInt(2), .Int(3), .BigInt(4), .Real(0.0), .Float(0.0),
+        .Text("X"), .Binary([0xff]), .Guid(std.Uuid.nil()), .Decimal(.{ precision: 9, scale: 2, lo: 123 }),
+        .Date(1), .Time { ticks: 0, scale: 3 }, .DateTime2 { days: 0, ticks: 0, scale: 0 },
+        .DateTimeOffset { days: 1, ticks: 0, scale: 7, offset_minutes: 0 }, .SmallMoney(5), .Money(6),
+        .SmallDateTime { days: 0, minutes: 0 }, .DateTime { days: 0, ticks: 0 }, .Xml("<x/>"),
+        .LegacyText("x"), .NText("x"), .Image([]), .Udt([]), scalar_variant(0x38, .Int(7)),
+        .Json("{}"), .Vector([0.0, -0.5, 1.0]),
+    ]
+}
+
+priv fn matches_bulk_result(mut encoder: BulkEncoder, values: [Value], expected: Result<std.bytes.Bytes, Error>) -> bool {
+    match (try encoder.row(values), expected) {
+        (.Ok(token), .Ok(owned)) => owned.cap() == owned.len() && std.bytes.eq(token, owned.view_of()),
+        (.Err(actual), .Err(reason)) => actual == reason,
+        _ => false,
+    }
+}
+
+test "all 1458 nullable bulk type pairs require exact non-NULL and typed NULL values" {
+    let samples = bulk_samples()
+    assert samples.len() == BULK_CASES.len()
+    let native = NativeTypes { json: true, vector: true }
+    let accepted = 0u64
+    for i in 0..BULK_CASES.len() {
+        let item = BULK_CASES[i]
+        let layout = BulkLayout.new([bulk_case_column(item, item.tag)], native)?
+        let encoder = layout.encoder()
+        defer encoder.release()
+        for j in 0..samples.len() {
+            let present = try layout.row(samples[j..j + 1])
+            let absent = try layout.row([.Null(BULK_CASES[j].kind)])
+            assert matches_bulk_result(mut encoder, samples[j..j + 1], present)
+            assert matches_bulk_result(mut encoder, [.Null(BULK_CASES[j].kind)], absent)
+            if i == j {
+                assert present is .Ok(_) && absent is .Ok(_)
+                accepted += 2
+            } else {
+                assert present is .Err(.Value(_)) && absent is .Err(.Value(_))
+            }
+        }
+    }
+    assert accepted == 54
+}
+
+@tag("large")
+@timeout(ms: 30000)
+test "every short width and MAX marker is checked before bulk metadata emission" {
+    for tag in [0xa5u8, 0xadu8, 0xa7u8, 0xafu8, 0xe7u8, 0xefu8] {
+        let binary = tag is 0xa5 | 0xad
+        let unicode = tag is 0xe7 | 0xef
+        let can_plp = tag is 0xa5 | 0xa7 | 0xe7
+        let column = if binary { bulk_column(.Binary, tag, 1) } else { bulk_text(tag, 1, [9, 4, 0, 0, 0]) }
+        for width in 0u32..65536 {
+            column.descriptor.max_bytes = width
+            let bounded = width > 0 && width <= 8000 && (!unicode || width % 2 == 0)
+            let result = try bulk_wire(column)
+            if bounded || (can_plp && width == 65535) {
+                let assert .Ok(wire) = result
+                assert wire.width == width && uses_plp(wire) == (width == 65535)
+            } else { assert result is .Err(.Value(_)) }
+        }
+    }
+}
+
+@tag("large")
+@timeout(ms: 30000)
+test "bulk preflights cumulative row lengths including PLP overhead before writing" {
+    let layout = BulkLayout.new([bulk_column(.Binary, 0xa5, 65535), bulk_column(.Int, 0x26, 4)])?
+    // ROW (1), PLP total + chunk length + terminator (16), INTN value (5).
+    let values: Vec<Value> = [.Binary(Vec.filled<u8>(MAX_MESSAGE_BYTES - 22, 0xab)), .Int(42)]
+    let row = layout.row(values)?
+    assert row.len() == MAX_MESSAGE_BYTES && row.cap() == row.len()
+    let encoder = layout.encoder()
+    defer encoder.release()
+    assert std.bytes.eq(encoder.row(values)?, row.view_of())
+    assert std.bytes.load_u64_le(row.view_of(), 1) == PLP_UNKNOWN
+    assert std.bytes.load_u32_le(row.view_of(), 9).to_u64() == MAX_MESSAGE_BYTES - 22
+    assert std.bytes.load_u32_le(row.view_of(), MAX_MESSAGE_BYTES - 4) == 42
+    let oversized: Vec<Value> = [.Binary(Vec.filled<u8>(MAX_MESSAGE_BYTES - 21, 0xab)), .Int(42)]
+    assert (try layout.row(oversized)) is .Err(.Limit(_))
+    assert (try encoder.row(oversized)) is .Err(.Limit(_))
+    assert encoder.output.is_empty() && encoder.cells.is_empty()
+    let empty = layout.row([.Binary([]), .Int(42)])?
+    assert empty.len() == 18
+    assert std.bytes.eq(encoder.row([.Binary([]), .Int(42)])?, empty.view_of())
+}

@@ -1,0 +1,201 @@
+/// O03. A message contains one independently specified server packet. At
+/// every prefix take one byte, the whole suffix, or EOF. W02 separately
+/// explores multi-packet assembly and every possible chunk boundary.
+namespace tds
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Preamble {
+    Version, EmptyThread, Thread, Reordered, Client, Mars, Overlap, Unterminated, ShortThread,
+}
+
+priv fn preamble_packet(input: Preamble) -> str {
+    match input {
+        .Version => "04010014004301000000060006ff110000000000",
+        .EmptyThread => "0401002b0043010000001a00060100200001020021000103002200000400220001ff110001230000030000",
+        .Thread => "0401001d0043010000000b00060300110004ff11000123000078563412",
+        .Reordered => "0401001a0043010000000c000601000b0001ff01110000000000",
+        .Client => "12010014004301000000060006ff110000000000",
+        .Mars => "0401001a0043010000000b00060400110001ff11000123000001",
+        .Overlap => "0401001a0043010000000b00060100100001ff11000123000000",
+        .Unterminated => "04010013004301000000060006110000000000",
+        .ShortThread => "0401001c0043010000000b00060300110003ff110001230000786634",
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv enum PreambleState {
+    Start, Pending(Preamble, u64), Accepted, Malformed, Unsupported, Truncated, Unexpected,
+}
+
+@derive(Copy, Eq, Show)
+priv enum PreambleAction { First(Preamble), Byte, Suffix, Eof, Rest }
+
+@derive(Copy)
+priv struct PreambleModel {}
+
+priv fn expected_preamble(input: Preamble, count: u64) -> PreambleState {
+    // A client packet can be rejected as soon as the eight-byte header
+    // arrives. Options cannot authorize LOGIN7 before the end of the body.
+    if input == .Client && count >= 8 { return .Malformed }
+    if count < preamble_packet(input).len() / 2 { return .Pending(input, count) }
+    match input {
+        .Version | .EmptyThread | .Thread | .Reordered => .Accepted,
+        .Mars => .Unsupported,
+        _ => .Malformed,
+    }
+}
+
+impl verify.Named<PreambleAction> for PreambleModel {
+    fn action_name(_m: Self, a: PreambleAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<PreambleState, PreambleAction> for PreambleModel {
+    fn init(_m: Self, mut out: Vec<PreambleState>) { out.push(.Start) }
+
+    fn actions(_m: Self, state: PreambleState, mut out: Vec<PreambleAction>) {
+        if state == .Start {
+            for input in [
+                Preamble.Version, .EmptyThread, .Thread, .Reordered, .Client,
+                .Mars, .Overlap, .Unterminated, .ShortThread,
+            ] { out.push(.First(input)) }
+        }
+        out.push(.Byte)
+        out.push(.Suffix)
+        out.push(.Eof)
+        out.push(.Rest)
+    }
+
+    fn step(_m: Self, state: PreambleState, a: PreambleAction) -> Option<PreambleState> {
+        match state {
+            .Start => if a is .First(input) { .Some(.Pending(input, 1)) } else { .None },
+            .Pending(input, n) => match a {
+                .Byte => .Some(expected_preamble(input, n + 1)),
+                .Suffix => .Some(expected_preamble(input, preamble_packet(input).len() / 2)),
+                .Eof => .Some(.Truncated),
+                _ => .None,
+            },
+            _ => if a == .Rest { .Some(state) } else { .None },
+        }
+    }
+
+    fn check(_m: Self, state: PreambleState, mut broken: Vec<verify.FailureId>) {
+        if state is .Pending(input, n) {
+            if n == 0 || n >= preamble_packet(input).len() / 2 || (input == .Client && n >= 8) {
+                broken.push(verify.FailureId.invariant("prefix", .Custom("complete input still pending")))
+            }
+        }
+        if state == .Unexpected {
+            broken.push(verify.FailureId.invariant("verdict", .Custom("unclassified result")))
+        }
+    }
+}
+
+// There are no waits in this pure model. Every legal input transition
+// advances a finite prefix or ends the exchange, without a fairness premise.
+impl verify.Temporal<PreambleState, PreambleAction, bool, bool> for PreambleModel {
+    fn law(_m: Self, _a: PreambleAction) -> Option<bool> { .None }
+
+    fn holds(_m: Self, _p: bool, state: PreambleState) -> bool {
+        state is .Accepted | .Malformed | .Unsupported | .Truncated
+    }
+
+    fn properties(_m: Self, mut goals: Vec<verify.Property<bool>>, mut _laws: Vec<verify.Fairness<bool>>) {
+        goals.push(.EventuallyAlways { pred: true })
+    }
+}
+
+@derive(Copy, Eq)
+priv enum PreambleMutation { None, ReleaseHeader, AcceptMars }
+
+priv struct PreambleReader {
+    priv reader: MessageReader,
+    priv state: PreambleState = .Start,
+    priv mutation: PreambleMutation = .None,
+}
+
+priv fn inspect_preamble(mut probe: PreambleReader, input: Preamble, body: [u8]) -> PreambleState {
+    match (try probe.reader.next(4096)) {
+        .Err(.Protocol(_)) => .Malformed,
+        .Err(_) => .Unexpected,
+        .Ok(.None) => {
+            if probe.reader.head != 0 || !probe.reader.payload.is_empty() { return .Unexpected }
+            let held = probe.reader.queue.len()
+            if probe.mutation == .ReleaseHeader && held == 8 { return .Accepted }
+            .Pending(input, held)
+        },
+        .Ok(.Some(bytes)) => {
+            if !probe.reader.is_idle() || !std.slice.eq<u8>(body, bytes.view_of()) { return .Unexpected }
+            match (try validate_prelogin(bytes.view_of())) {
+                .Ok(_) => .Accepted,
+                .Err(.Protocol(_)) => .Malformed,
+                .Err(.Unsupported(_)) => if probe.mutation == .AcceptMars { .Accepted } else { .Unsupported },
+                .Err(_) => .Unexpected,
+            }
+        },
+    }
+}
+
+impl verify.Sut<PreambleState, PreambleAction> for PreambleReader {
+    fn reset(mut p: Self) { p = .{ reader: MessageReader.new(), mutation: p.mutation } }
+
+    fn apply(mut p: Self, a: PreambleAction) fails { verify.Refused } {
+        let input = match p.state {
+            .Start => {
+                let .First(selected) = a else { fail verify.Refused {} }
+                selected
+            },
+            .Pending(selected, _) => {
+                if a == .Eof {
+                    p.state = if (try p.reader.finish()) is .Err(.Protocol(_)) { .Truncated } else { .Unexpected }
+                    return
+                }
+                if a != .Byte && a != .Suffix { fail verify.Refused {} }
+                selected
+            },
+            _ => {
+                if a != .Rest { fail verify.Refused {} }
+                return
+            },
+        }
+        let .Ok(packet) = try std.enc.hex_decode_vec(preamble_packet(input)) else { fail verify.Refused {} }
+        let at = p.reader.queue.len()
+        if at >= packet.len() { fail verify.Refused {} }
+        let end = if a == .Suffix { packet.len() } else { at + 1 }
+        if (try p.reader.push(packet[at..end])).is_err() { fail verify.Refused {} }
+        p.state = inspect_preamble(mut p, input, packet[8..])
+    }
+
+    fn observe(p: Self) -> PreambleState { p.state }
+}
+
+@timeout(ms: 30000)
+test "O03 every server option prefix waits for a complete directional packet or rejects EOF" {
+    let spec = verify.spec<PreambleModel, PreambleState, PreambleAction>(PreambleModel {})
+    let graph = spec.try_explore(.{ name: "O03", deadlock: true })
+    graph.verdict.assert_proved()
+    assert graph.space.is_exhausted()
+    assert graph.verdict is .Proved { stats: .Graph { states: 221, edges: 661, depth: 43, .. } }
+    let accepted = false
+    let malformed = false
+    let unsupported = false
+    let truncated = false
+    for i in 0..graph.space.states_len() {
+        let .Some(s) = graph.space.get_cloned(i) else { continue }
+        match s {
+            .Accepted => accepted = true,
+            .Malformed => malformed = true,
+            .Unsupported => unsupported = true,
+            .Truncated => truncated = true,
+            _ => {},
+        }
+    }
+    assert accepted && malformed && unsupported && truncated
+    spec.try_liveness(graph.space, .{ name: "O03" }).assert_proved()
+    let probe = PreambleReader { reader: MessageReader.new() }
+    spec.try_conform(graph.space, mut probe, .{ name: "O03" }).assert_proved()
+    for mutation in [PreambleMutation.ReleaseHeader, .AcceptMars] {
+        probe.mutation = mutation
+        let result = spec.try_conform(graph.space, mut probe, .{ name: "O03 mutation" })
+        verify.breaks("early or unsupported admission", result, kind: .Some(.ConformDrift)).assert_caught()
+    }
+}

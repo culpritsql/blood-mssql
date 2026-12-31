@@ -1,0 +1,159 @@
+/// SQLBatch and sp_executesql (MS-TDS 2.2.5.3, 2.2.6.6 and 2.2.6.7).
+namespace tds
+
+priv const TRANSACTION_HEADER_BYTES: u32 = 18
+priv const ALL_HEADERS_BYTES: u32 = 4 + TRANSACTION_HEADER_BYTES
+priv const SP_EXECUTESQL: u16 = 10
+
+// One transaction descriptor header and one outstanding request. Autocommit
+// is represented by descriptor zero, just like any other session snapshot.
+@inline(always)
+priv fn start_headers(mut out: std.bytes.Bytes, descriptor: u64, total_bytes: u32) {
+    out.push_u32_le(total_bytes)
+    out.push_u32_le(TRANSACTION_HEADER_BYTES)
+    out.push_u16_le(2)
+    out.push_u64_le(descriptor)
+    out.push_u32_le(1)
+}
+
+priv fn transaction_header(mut out: std.bytes.Bytes, descriptor: u64) {
+    start_headers(mut out, descriptor, ALL_HEADERS_BYTES)
+}
+
+priv fn check_statement(sql: str) fails { Error } {
+    if sql.contains("\0") { fail .Value("NUL in SQL statement") }
+}
+
+@inline(always)
+priv fn batch_size(sql: str, headers: u32) -> u64 fails { Error } {
+    let length = text_bytes(sql)?
+    let prefix = headers.to_u64()
+    if prefix > MAX_MESSAGE_BYTES || length > MAX_MESSAGE_BYTES - prefix { fail .Limit("SQL batch") }
+    check_statement(sql)?
+    prefix + length
+}
+
+/// Encode trusted, parameterless SQL as a single unframed batch.
+pub fn encode_batch(sql: str, descriptor: u64) -> std.bytes.Bytes fails { Error } {
+    let out = std.bytes.Bytes.with_capacity(batch_size(sql, ALL_HEADERS_BYTES)?)
+    transaction_header(mut out, descriptor)
+    push_utf16(mut out, sql)
+    out
+}
+
+// Procedure ID marker, procedure ID and option flags follow ALL_HEADERS.
+priv const RPC_PREFIX_BYTES: u64 = ALL_HEADERS_BYTES.to_u64() + 6
+
+// A comma, the longest generated name (@P2098), a space and the widest
+// type spelling (datetimeoffset(7)). The first entry needs no comma.
+priv const RPC_DECLARATION_BYTES: u64 = 1 + 6 + 1 + 17
+
+// Each @P<n> is stored once in the declaration. Its offsets stay
+// valid when the plan moves, even when the declaration is inline.
+priv struct NamedParameter {
+    priv name_start: u64,
+    priv name_end: u64,
+    priv parameter: ParameterPlan,
+}
+
+priv struct RpcPlan {
+    priv statement: ParameterPlan,
+    priv declarations: str,
+    priv signature: ParameterPlan,
+    priv arguments: Vec<NamedParameter>,
+    priv size: u64,
+}
+
+// Names are generated locally as ASCII and cannot exceed @P2098. The two
+// positional arguments have empty names. Each has a length and a status byte.
+priv fn argument_end(start: u64, name: str, plan: ParameterPlan) -> u64 fails { Error } {
+    let header = 2 + name.len() * 2
+    if start > MAX_MESSAGE_BYTES - header { fail .Limit("RPC parameter name") }
+    parameter_end(start + header, plan)?
+}
+
+@inline(always)
+priv fn push_rpc_id(mut out: std.bytes.Bytes, procedure: u16) {
+    out.push_u16_le(0xffff) // Procedure ID follows
+    out.push_u16_le(procedure)
+    out.push_u16_le(0) // Default options, including full result metadata
+}
+
+priv fn rpc_header(mut out: std.bytes.Bytes, procedure: u16, descriptor: u64) {
+    transaction_header(mut out, descriptor)
+    push_rpc_id(mut out, procedure)
+}
+
+// Both RPC forms declare the same one-based placeholders. The caller
+// can reuse the ASCII name via this offset without formatting it twice.
+priv fn append_parameter_name(mut sql: str, index: u64) -> u64 {
+    if index != 0 { sql.push(",") }
+    let start = sql.len()
+    sql.push("@P")
+    sql.push_u64(index + 1)
+    start
+}
+
+priv fn plan_rpc(sql: str, params: [Value], options: RequestOptions = .{}) -> RpcPlan from {} fails { Error } {
+    if params.len() > MAX_PARAMETERS { fail .Limit("sp_executesql parameter count") }
+    check_text_budget(sql)?
+    check_statement(sql)?
+    let statement = plan_text_parameter(sql)?
+    let size = argument_end(RPC_PREFIX_BYTES, "", statement)?
+    // A single declaration fits inline even with the longest type name.
+    let declarations = if params.len() <= 1 { "" } else {
+        std.text.with_capacity(params.len() * RPC_DECLARATION_BYTES)
+    }
+    let arguments = Vec.with_capacity<NamedParameter>(params.len())
+    for i in 0..params.len() {
+        let parameter = plan_bound_parameter(params[i], options)?
+        let name_start = append_parameter_name(mut declarations, i)
+        let name_end = declarations.len()
+        size = argument_end(size, declarations[name_start..name_end], parameter)?
+        declarations.push(" ")
+        push_parameter_declaration(mut declarations, parameter.wire)?
+        arguments.push(.{ name_start, name_end, parameter: move parameter })
+    }
+    // The declaration travels second but depends on every named argument.
+    // Its names and type spellings are ASCII, one UTF-16 unit per byte.
+    let signature = variable_parameter(.Text, 2 * declarations.len())?
+    size = argument_end(size, "", signature)?
+    .{ statement, declarations, signature, arguments: move arguments, size }
+}
+
+priv fn argument_header(mut out: std.bytes.Bytes, name: str) {
+    out.push_byte(name.len().to_u8())
+    // Empty or generated ASCII names carry one UTF-16 unit per byte.
+    for i in 0..name.len() { out.push_u16_le(name.byte(i).to_u16()) }
+    out.push_byte(0) // By value
+}
+
+// Both request envelopes carry the same planned positional and named arguments.
+@inline(always)
+priv fn push_rpc_arguments(
+    mut out: std.bytes.Bytes, sql: str, params: [Value], plan: RpcPlan,
+) fails { Error } {
+    argument_header(mut out, "")
+    write_planned_text(mut out, plan.statement, sql)
+    argument_header(mut out, "")
+    write_planned_text(mut out, plan.signature, plan.declarations)
+    for i in 0..params.len() {
+        let first = plan.arguments[i].name_start
+        let end = plan.arguments[i].name_end
+        argument_header(mut out, plan.declarations[first..end])
+        write_planned_parameter(mut out, plan.arguments[i].parameter, params[i])?
+    }
+}
+
+/// Encode one sp_executesql RPC. SQL and parameter declarations are independent
+/// Unicode arguments. The statement is never parsed or rewritten here.
+pub fn encode_rpc(
+    sql: str, params: [Value], descriptor: u64, options: RequestOptions = .{},
+) -> std.bytes.Bytes fails { Error } {
+    let plan = plan_rpc(sql, params, options)?
+    let out = std.bytes.Bytes.with_capacity(plan.size)
+    errdefer { out.zeroize() }
+    rpc_header(mut out, SP_EXECUTESQL, descriptor)
+    push_rpc_arguments(mut out, sql, params, plan)?
+    out
+}

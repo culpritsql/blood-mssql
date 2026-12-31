@@ -1,0 +1,134 @@
+/// Independent hex fixtures include TYPE_INFO followed by TYPE_VARBYTE.
+/// Check every truncation and the cursor immediately before the next field.
+namespace tds
+
+priv fn fixture_value(mut r: std.bytes.Reader) -> Value from {} fails { Error } {
+    let extra: Option<std.Box<ColumnMetadata>> = .None
+    let wire = read_column_type(mut r, mut extra, false)?
+    read_value(mut r, wire)?
+}
+
+priv fn check_wire_value(hex: str, expected: Value) needs { std.test.Asserts } fails { Error, std.Malformed } {
+    let bytes = std.enc.hex_decode_vec(hex)?
+    for cut in 0..bytes.len() {
+        let partial = std.bytes.Reader.new(bytes[0..cut])
+        assert (try fixture_value(mut partial)) is .Err(.Protocol(_))
+        assert partial.pos() <= cut
+    }
+    let size = bytes.len()
+    bytes.push(0xfd)
+    let r = std.bytes.Reader.new(bytes)
+    let extra: Option<std.Box<ColumnMetadata>> = .None
+    let wire = read_column_type(mut r, mut extra, false)?
+    assert type_window(bytes)? == .Some(r.pos())
+    if !uses_plp(wire) {
+        let length = size - r.pos()
+        for cut in 0u64..=length {
+            let required = value_window(bytes[r.pos()..r.pos() + cut], wire)?
+            if required.is_some() || cut == length { assert required == .Some(length) }
+        }
+    }
+    assert read_value(mut r, wire)? == expected
+    assert r.pos() == size
+}
+
+priv fn check_parameter(value: Value, name: str, hex: str) needs { std.test.Asserts } fails { Error, std.Malformed } {
+    assert declaration(value)? == name
+    let out = std.bytes.Bytes.new()
+    write_parameter(mut out, value)?
+    assert std.enc.hex_str(out.view_of()) == hex
+    check_wire_value(hex, value)?
+}
+
+test "TDS INT and NVARCHAR RPC encodings and row values" {
+    check_parameter(.Int(-42), "int", "260404d6ffffff")?
+    check_parameter(.Null(.Int), "int", "260400")?
+    check_wire_value("38d6ffffff", .Int(-42))?
+    check_parameter(.Text("A😀"), "nvarchar(4000)", "e7401f0000000000060041003dd800de")?
+    check_parameter(.Text(""), "nvarchar(4000)", "e7401f00000000000000")?
+    check_parameter(.Null(.Text), "nvarchar(4000)", "e7401f0000000000ffff")?
+}
+
+priv fn reject_wire_value(hex: str) needs { std.test.Asserts } fails { std.Malformed } {
+    let bytes = std.enc.hex_decode_vec(hex)?
+    let r = std.bytes.Reader.new(bytes)
+    assert (try fixture_value(mut r)) is .Err(.Protocol(_))
+    assert r.pos() <= bytes.len()
+}
+
+priv fn reject_parameter(value: Value) needs { std.test.Asserts } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x55)
+    assert (try declaration(value)) is .Err(.Value(_))
+    assert (try write_parameter(mut out, value)) is .Err(.Value(_))
+    assert out.len() == 1 && out.byte(0) == 0x55
+}
+
+priv fn round_trip_value(value: Value) -> bool {
+    let out = std.bytes.Bytes.new()
+    if (try write_parameter(mut out, value)) is .Err(_) { return false }
+    let r = std.bytes.Reader.new(out.view_of())
+    let .Ok(actual) = try fixture_value(mut r) else { return false }
+    actual == value && r.is_empty()
+}
+
+test "all SQL parameter types have distinct typed NULL encodings" {
+    check_parameter(.Null(.TinyInt), "tinyint", "260100")?
+    check_parameter(.Null(.Bit), "bit", "680100")?
+    check_parameter(.Null(.SmallInt), "smallint", "260200")?
+    check_parameter(.Null(.BigInt), "bigint", "260800")?
+    check_parameter(.Null(.Real), "real", "6d0400")?
+    check_parameter(.Null(.Float), "float", "6d0800")?
+    check_parameter(.Null(.Guid), "uniqueidentifier", "241000")?
+    check_parameter(.Null(.Binary), "varbinary(8000)", "a5401fffff")?
+    check_parameter(.Null(.Decimal { precision: 38, scale: 7 }), "decimal(38,7)", "6a11260700")?
+    check_parameter(.Null(.Date), "date", "2800")?
+    check_parameter(.Null(.Time(7)), "time(7)", "290700")?
+    check_parameter(.Null(.DateTime2(4)), "datetime2(4)", "2a0400")?
+    check_parameter(.Null(.DateTimeOffset(0)), "datetimeoffset(0)", "2b0000")?
+    check_parameter(.Null(.SmallMoney), "smallmoney", "6e0400")?
+    check_parameter(.Null(.Money), "money", "6e0800")?
+    check_parameter(.Null(.SmallDateTime), "smalldatetime", "6f0400")?
+    check_parameter(.Null(.DateTime), "datetime", "6f0800")?
+}
+
+test "fixed scalar tags consume payload directly and nullable RPC tags use a byte count" {
+    check_wire_value("3200", .Bit(false))?
+    check_wire_value("30ff", .TinyInt(255))?
+    check_wire_value("340080", .SmallInt(std.i16.MIN))?
+    check_wire_value("38ffffff7f", .Int(std.i32.MAX))?
+    check_wire_value("7fffffffffffffff7f", .BigInt(std.i64.MAX))?
+    check_wire_value("3b0000c0bf", .Real(-1.5))?
+    check_wire_value("3e0000000000000440", .Float(2.5))?
+    check_wire_value("7a00000080", .SmallMoney(std.i32.MIN))?
+    check_wire_value("3c0000008000000000", .Money(std.i64.MIN))?
+    check_parameter(.Bit(true), "bit", "68010101")?
+    check_parameter(.TinyInt(255), "tinyint", "260101ff")?
+    check_parameter(.SmallInt(std.i16.MIN), "smallint", "2602020080")?
+    check_parameter(.SmallInt(std.i16.MAX), "smallint", "260202ff7f")?
+    check_parameter(.Int(std.i32.MIN), "int", "26040400000080")?
+    check_parameter(.BigInt(std.i64.MIN), "bigint", "2608080000000000000080")?
+    check_parameter(.Real(-1.5), "real", "6d04040000c0bf")?
+    check_parameter(.Float(2.5), "float", "6d08080000000000000440")?
+    check_parameter(.SmallMoney(-10000), "smallmoney", "6e0404f0d8ffff")?
+    check_parameter(.Money(0x0123456789abcdef), "money", "6e080867452301efcdab89")?
+    check_parameter(.Money(-2), "money", "6e0808fffffffffeffffff")?
+}
+
+test "UNIQUEIDENTIFIER reverses 4 2 2 but preserves the final eight bytes" {
+    let id = std.Uuid.parse("00112233-4455-6677-8899-aabbccddeeff")?
+    check_parameter(.Guid(id), "uniqueidentifier", "24101033221100554477668899aabbccddeeff")?
+    check_parameter(.Guid(std.Uuid.nil()), "uniqueidentifier", "24101000000000000000000000000000000000")?
+}
+
+test "reject inconsistent lengths, invalid BIT and nonfinite numbers" {
+    for hex in ["2603", "260401ff", "240f", "24100f", "6802", "680101ff", "3202", "6e01", "6d0408", "6f06"] {
+        reject_wire_value(hex)?
+    }
+    reject_wire_value("3b0000807f")?
+    reject_wire_value("3e010000000000f87f")?
+    reject_parameter(.Real(std.f32.from_bits(0xff800000)))
+    reject_parameter(.Real(std.f32.from_bits(0x7fc00000)))
+    reject_parameter(.Float(std.f64.from_bits(0x7ff0000000000000)))
+    reject_parameter(.Float(std.f64.from_bits(0xfff8000000000000)))
+}

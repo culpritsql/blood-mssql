@@ -1,0 +1,97 @@
+/// Check each outgoing action of the four-slot OutputModel directly
+/// against the stream. In a cancellation trace the interruption follows
+/// the consumed prefix, so previously decoded output state must survive.
+namespace tds
+
+priv fn feed_outputs(mut stream: ReplyStream, bytes: [u8]) needs { std.test.Asserts } fails { ReplyFailure } {
+    let split = bytes.len() / 2
+    stream.push(bytes[0..split])?
+    assert stream.next()?.is_none()
+    stream.push(bytes[split..])?
+    assert stream.next()?.is_none()
+}
+
+priv fn finish_outputs(
+    move stream: ReplyStream, bytes: [u8],
+) -> ProcedureReply from {} needs { std.test.Asserts } fails { ReplyFailure } {
+    feed_outputs(mut stream, bytes)?
+    stream.finish_with_outputs()?
+}
+
+priv fn output_prefix(s: OutputState) -> Vec<u8> fails { std.Malformed } {
+    let bytes = Vec.new<u8>()
+    if s.status { let _ = bytes.push_hex_decoded(FIXTURE_STATUS)? }
+    for i in [1u8, 3, 0, 2] {
+        if (s.mask & (1u8 << i)) != 0 {
+            let _ = bytes.push_hex_decoded([OUTPUT_A, OUTPUT_B, OUTPUT_C, OUTPUT_D][i.to_u64()])?
+        }
+    }
+    move bytes
+}
+
+priv fn observe_stream_outputs(stream: ReplyStream) -> OutputState needs { std.test.Asserts } {
+    let assert .Some(boxed) = stream.procedure
+    let values = boxed.view().values
+    let mask = 0u8
+    for i in 0..values.slots.len() {
+        if values.slots[i].is_some() { mask |= 1u8 << i.to_u8() }
+    }
+    assert stream.head == stream.queue.len() && stream.scan == TokenScan {} && boxed.view().pending.is_none()
+    .{ status: stream.decoder.reply.result.return_status.is_some(), mask }
+}
+
+priv fn check_output_action(
+    expected: ProcedureOutputs, s: OutputState, a: OutputAction, kind: ReplyKind,
+) needs { std.test.Asserts } fails { std.Malformed, ReplyFailure } {
+    let stream = ReplyStream.for_procedure(expected.clone())
+    feed_outputs(mut stream, output_prefix(s)?)?
+    assert observe_stream_outputs(stream) == s
+    if kind == .CancelRpc { stream.interrupt()? }
+    let bytes = output_action_bytes(a)?
+    if output_suffix(a) {
+        let reply = try finish_outputs(move stream, bytes)
+        assert expected_procedure_result(s, a, kind, reply)
+        return
+    }
+    let observed = try feed_outputs(mut stream, bytes)
+    let accepted = verify.Model.step(OutputModel {}, s, a)
+    if accepted is .Some(next) {
+        assert observed.is_ok()
+        assert observe_stream_outputs(stream) == next
+    } else {
+        let assert .Err(error) = observed
+        assert error.cause is .Protocol(_) && error.server.is_none()
+        require_stopped(move stream, error)
+    }
+}
+
+test "all 408 named output actions obey the independent four-slot model across split input and interruption" {
+    let expected = procedure_contract()?
+    let count = 0u64
+    for index in 0u64..17 {
+        let state = OutputState { status: index < 16, mask: (index % 16).to_u8() }
+        let actions = Vec.new<OutputAction>()
+        verify.Model.actions(OutputModel {}, state, mut actions)
+        for action in actions {
+            for kind in [ReplyKind.Rpc, .CancelRpc] {
+                check_output_action(expected, state, action, kind)?
+                count += 1
+            }
+        }
+    }
+    assert count == 408
+}
+
+test "inner outputs cannot complete an outer declaration even when every slot arrives exactly once" {
+    let contract = procedure_contract()?
+    let body = reply_bytes([
+        FIXTURE_STATUS, OUTPUT_B, OUTPUT_D, "fe010000000000000000000000",
+        "79ffffffff", OUTPUT_A, OUTPUT_C, FIXTURE_DONEPROC,
+    ])?
+    for cancel in [false, true] {
+        let stream = ReplyStream.for_procedure(contract.clone())
+        if cancel { stream.interrupt()? }
+        let assert .Err(error) = try finish_outputs(move stream, body)
+        assert error.cause is .Protocol(_) && error.server.is_none()
+    }
+}

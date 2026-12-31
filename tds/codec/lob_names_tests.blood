@@ -1,0 +1,122 @@
+/// MS-TDS 2.2.5.5 and 2.2.7.4. The last name count determines the
+/// complete metadata window. A name body must also be valid UTF-16
+/// before the decoder publishes any column metadata.
+namespace tds
+
+priv fn name_header(mut out: std.bytes.Bytes, tag: u8, parts: u64) -> u64 {
+    out.push_byte(tag)
+    if tag == 0xf1 {
+        out.push_byte(1)
+        return 2
+    }
+    if tag == 0xf0 {
+        out.push_bytes([0x7c, 3]) // hierarchyid maximum of 892 bytes
+        return 3
+    }
+    out.push_bytes([if tag == 0x63 { 0xfeu8 } else { 0xffu8 }, 0xff, 0xff, 0x7f])
+    if tag != 0x22 { out.push_bytes([9, 4, 0xd0, 0, 52]) }
+    out.push_byte(parts.to_u8())
+    0
+}
+
+priv fn name_fixture(mut out: std.bytes.Bytes, units: u64) -> str {
+    let count = if units < 2 { units } else { units - 2 }
+    for _ in 0u64..count { out.push_bytes([0xbb, 3]) }
+    let text = std.text.repeat("λ", count)
+    if units >= 2 {
+        out.push_bytes([0x3d, 0xd8, 0, 0xde])
+        text.push("😀")
+    }
+    text
+}
+
+priv fn reject_name(data: [u8], cursor: u64) needs { std.test.Asserts } {
+    let extra: Option<std.Box<ColumnMetadata>> = .Some(std.Box.new(ColumnMetadata.Legacy { table: ["stale"] }))
+    let r = std.bytes.Reader.new(data)
+    assert (try read_column_type(mut r, mut extra, false)) is .Err(.Protocol(_))
+    assert r.pos() == cursor && extra.is_none()
+}
+
+priv fn check_name_errors(mut out: std.bytes.Bytes, prefix: u64, body: u64, end: u64)
+    needs { std.test.Asserts }
+{
+    reject_name(out.view_of()[..body - 1], prefix)
+    if end == body { return }
+    reject_name(out.view_of()[..end - 1], body)
+    // A leading low surrogate and a trailing high surrogate must each
+    // fail after the declared body, even if the next name starts a pair.
+    for low in [true, false] {
+        let at = if low { body } else { end - 2 }
+        let lo = out.byte(at)
+        let hi = out.byte(at + 1)
+        out.put_u16_le(at, if low { 0xdc00 } else { 0xd800 })
+        reject_name(out.view_of(), end)
+        out.set(at, lo)
+        out.set(at + 1, hi)
+    }
+}
+
+priv fn check_named_type(tag: u8, counts: [u64])
+    needs { std.test.Asserts } fails { Error }
+{
+    let out = std.bytes.Bytes.new()
+    let short = name_header(mut out, tag, counts.len())
+    let known = out.len()
+    let names = Vec.new<str>()
+    let prefixes = Vec.new<u64>()
+    for i in 0u64..counts.len() {
+        prefixes.push(out.len())
+        frame_number(mut out, counts[i], if i < short { 1u64 } else { 2u64 })
+        known = out.len()
+        names.push(name_fixture(mut out, counts[i]))
+    }
+    let size = out.len()
+    out.push_byte(0xfd)
+    assert type_window(out.view_of()[..known - 1])?.is_none()
+    assert type_window(out.view_of()[..known])? == .Some(size)
+    assert type_window(out.view_of())? == .Some(size)
+    for i in 0u64..counts.len() {
+        let prefix = prefixes[i]
+        let body = prefix + if i < short { 1u64 } else { 2u64 }
+        check_name_errors(mut out, prefix, body, body + 2 * counts[i])
+    }
+    let extra: Option<std.Box<ColumnMetadata>> = .None
+    let r = std.bytes.Reader.new(out.view_of())
+    let wire = read_column_type(mut r, mut extra, false)?
+    assert wire.tag == tag && r.pos() == size && r.peek_u8() == .Some(0xfd)
+    out.zeroize()
+    let assert .Some(actual) = extra
+    if tag == 0xf1 {
+        let assert .XmlSchema { database, schema, collection } = actual.view()
+        assert database == names[0] && schema == names[1] && collection == names[2]
+    } else if tag == 0xf0 {
+        let assert .Udt { database, schema, name, assembly } = actual.view()
+        assert database == names[0] && schema == names[1] && name == names[2] && assembly == names[3]
+    } else {
+        let assert .Legacy { table } = actual.view()
+        assert table == names
+    }
+}
+
+test "all XML UDT and table name positions with mixed counts reject missing or malformed names atomically" {
+    let counts = [0u64, 1, 2, 3, 127, 128, 254, 255]
+    for i in 0u64..counts.len() {
+        let rotated = Vec.from_fn<u64>(4, { j => counts[(i + j) % counts.len()] })
+        check_named_type(0xf1, rotated[..3])?
+        check_named_type(0xf0, rotated)?
+        for tag in [0x22u8, 0x23, 0x63] {
+            for parts in 0u64..=4 { check_named_type(tag, rotated[..parts])? }
+        }
+    }
+}
+
+@tag("large")
+@timeout(ms: 30000)
+test "maximum byte and USHORT name counts preserve every position and the next field" {
+    check_named_type(0xf1, [255, 255, 65535])?
+    check_named_type(0xf0, [255, 255, 255, 65535])?
+    for tag in [0x22u8, 0x23, 0x63] {
+        check_named_type(tag, [65535, 65535, 65535, 65535])?
+        check_named_type(tag, [256, 32767, 32768, 65534])?
+    }
+}

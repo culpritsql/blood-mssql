@@ -1,0 +1,174 @@
+/// Independent server-to-client payloads. Hex strings are separated at token
+/// boundaries. Every shorter prefix and every byte after a final DONE must fail.
+namespace tds
+
+priv const FIXTURE_FINAL: str = "fd000000000000000000000000"
+priv const FIXTURE_ACK: str = "ad0c00017400000401530011000001"
+priv const FIXTURE_INT: str = "81010000000000000038016900"
+priv const FIXTURE_NULLABLE_INT: str = "8101000000000001002604016900"
+priv const FIXTURE_ERROR: str = "aa1800430a0000010e030064007500700001730001700078563412"
+priv const FIXTURE_FATAL: str = "aa0e0050c3000001140000000000000000"
+priv const FIXTURE_INFO: str = "ab1600451600000200030041003dd800de0153000000000000"
+priv const FIXTURE_BEGIN: str = "e30b000808010203040506070800"
+priv const FIXTURE_COMMIT: str = "e30b000900080102030405060708"
+priv const FIXTURE_ROLLBACK: str = "e30b000a00080102030405060708"
+priv const FIXTURE_PACKET_SIZE: str = "e3130004043800310039003200043400300039003600"
+
+priv fn reply_bytes(tokens: [str]) -> Vec<u8> from {} fails { std.Malformed } {
+    let bytes: Vec<u8> = []
+    for token in tokens { let _ = bytes.push_hex_decoded(token)? }
+    move bytes
+}
+
+priv fn checked_reply(tokens: [str], kind: ReplyKind) -> Reply from {} needs { std.test.Asserts } fails { Error, std.Malformed } {
+    let body = reply_bytes(tokens)?
+    for cut in 0..body.len() {
+        assert (try decode_reply(body[0..cut], kind)).is_err()
+    }
+    let reply = decode_reply(body, kind)?
+    body.push(0)
+    assert (try decode_reply(body, kind)) is .Err(.Protocol(_))
+    move reply
+}
+
+test "MS-TDS chapter 4 SQLBatch response returns bar containing foo" {
+    let reply = checked_reply([
+        "810100000000002000a703000904d0003403620061007200",
+        "d10300666f6f",
+        "fd1000c1000100000000000000",
+    ], .Query)?
+    assert !reply.failed && !reply.fatal
+    assert reply.result.sets.len() == 1
+    assert reply.result.sets[0].columns == [Column {
+        name: "bar", sql_type: .Text, nullable: false,
+        descriptor: .{ tag: 0xa7, max_bytes: 3, flags: 32, collation: .Some([9, 4, 208, 0, 52]) },
+    }]
+    assert reply.result.sets[0].rows == [[Value.Text("foo")]]
+    assert reply.result.sets[0].row_count == .Some(1)
+    assert reply.result.counts == [1]
+}
+
+test "MS-TDS chapter 4 RPC response counts one statement and returns status" {
+    let reply = checked_reply([
+        "ff1100c1000100000000000000",
+        "7900000000",
+        "fe0000e0000000000000000000",
+    ], .Query)?
+    assert reply.result.sets.is_empty()
+    assert reply.result.counts == [1]
+    assert reply.result.return_status == .Some(0)
+}
+
+test "login accepts ordered ENVCHANGE INFO LOGINACK and final DONE" {
+    let reply = checked_reply([
+        "e3070001016400017300",
+        FIXTURE_INFO,
+        "e3080007050904d0003400",
+        "e305000201650000",
+        FIXTURE_PACKET_SIZE,
+        FIXTURE_ACK,
+        FIXTURE_FINAL,
+    ], .Login)?
+    assert reply.login_ack && !reply.failed && !reply.fatal
+    assert reply.changes == [Change.Database("d"), .Collation([9, 4, 208, 0, 52]), .Language("e"), .PacketSize(8192)]
+    assert reply.result.messages == [ServerMessage {
+        number: 5701, state: 2, severity: 0, message: "A😀", server: "S", procedure: "", line: 0,
+    }]
+}
+
+test "server rejection at login remains a structured server failure" {
+    let reply = checked_reply([FIXTURE_ERROR, "fd020000000000000000000000"], .Login)?
+    assert !reply.login_ack && reply.failed && !reply.fatal
+    assert reply.server_error == .Some(ServerMessage {
+        number: 2627, state: 1, severity: 14, message: "dup", server: "s", procedure: "p", line: 305419896,
+    })
+}
+
+test "late ERROR suppresses partial outputs and preserves changes and first diagnostic" {
+    let reply = checked_reply([
+        FIXTURE_BEGIN,
+        FIXTURE_INT,
+        "d12a000000",
+        "ff1100c1000100000000000000",
+        "79ffffffff",
+        "fe1100e0000100000000000000",
+        FIXTURE_INFO,
+        FIXTURE_ERROR,
+        FIXTURE_FATAL,
+        FIXTURE_ROLLBACK,
+        FIXTURE_NULLABLE_INT,
+        "d201",
+        FIXTURE_FINAL,
+    ], .Query)?
+    assert reply.failed && reply.fatal
+    assert reply.server_error is .Some(message) && message.number == 2627
+    assert reply.result.sets.is_empty() && reply.result.counts.is_empty()
+    assert reply.result.return_status.is_none()
+    assert reply.result.messages.len() == 1 && reply.result.messages[0].number == 5701
+    assert reply.changes == [Change.Begin(0x0807060504030201), .Rollback(0x0807060504030201)]
+}
+
+test "row sets preserve column order duplicates empty sets and absent versus zero counts" {
+    let reply = checked_reply([
+        "810200000000000000380169000000000001002604016900",
+        "a9040002000100",
+        "d1ffffffff00",
+        "d2022a000000",
+        "fd110000000200000000000000",
+        "fd110000000000000000000000",
+        FIXTURE_INT,
+        "fd00000000ffffffffffffffff",
+    ], .Query)?
+    assert reply.result.sets.len() == 2
+    assert reply.result.sets[0].columns == [
+        Column { name: "i", sql_type: .Int, nullable: false, descriptor: .{ tag: 0x38, max_bytes: 4 } },
+        Column { name: "i", sql_type: .Int, nullable: true, descriptor: .{ tag: 0x26, max_bytes: 4, flags: 1 } },
+    ]
+    assert reply.result.sets[0].rows == [[Value.Int(-1), .Null(.Int)], [Value.Int(42), .Null(.Int)]]
+    assert reply.result.sets[0].row_count == .Some(2)
+    assert reply.result.sets[1].columns.len() == 1 && reply.result.sets[1].rows.is_empty()
+    assert reply.result.sets[1].row_count.is_none()
+    assert reply.result.counts == [2, 0]
+}
+
+test "nested procedure summaries cannot duplicate statement counts" {
+    let reply = checked_reply([
+        "ff110000000000000000000000",
+        "ff11000000ffffffffffffffff",
+        "fe11000000ffffffffffffffff",
+        "ff010000000000000000000000",
+        "7900000080",
+        "fe10000000ffffffffffffffff",
+    ], .Query)?
+    assert reply.result.counts == [0, std.u64.MAX]
+    assert reply.result.return_status == .Some(std.i32.MIN)
+}
+
+test "server flags without diagnostics cannot produce successful replies" {
+    let error = checked_reply(["fd020000000000000000000000"], .Query)?
+    assert error.failed && !error.fatal && error.server_error.is_none()
+    let fatal = checked_reply(["fd010100000000000000000000", FIXTURE_FINAL], .Query)?
+    assert fatal.failed && fatal.fatal && fatal.server_error.is_none()
+}
+
+test "cancellation distinguishes racing completion and attention acknowledgment" {
+    let race = checked_reply([
+        FIXTURE_BEGIN, FIXTURE_COMMIT, FIXTURE_INT, "d12a000000", "fd100000000100000000000000",
+    ], .Cancel)?
+    assert !race.attention_ack && !race.failed
+    assert race.result.sets.is_empty() && race.result.counts.is_empty()
+    assert race.changes == [Change.Begin(0x0807060504030201), .Commit(0x0807060504030201)]
+    let ack = checked_reply([
+        FIXTURE_INT, "d12a000000", "fd200000000000000000000000",
+    ], .Cancel)?
+    assert ack.attention_ack && ack.result.sets.is_empty()
+}
+
+// MS-TDS 2.2.5.1 and 2.2.7.4. The FRESERVEDBIT at position nine
+// conveys no information. It precedes the sparse-column-set flag.
+test "the COLMETADATA padding bit does not affect a supported scalar" {
+    let packet = std.enc.hex_decode_vec("8101000000000000023800d12a000000fd000000000000000000000000")?
+    let result = decode_reply(packet, .Query)?
+    assert !result.failed
+    assert result.result.sets[0].rows[0][0] == Value.Int(42)
+}

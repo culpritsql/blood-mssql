@@ -1,0 +1,78 @@
+/// MS-TDS 2.2.7.19. RETURNVALUE is admitted only by a named RPC
+/// stream. Hold declarations and outputs separately from ordinary rows.
+namespace tds
+
+priv struct PendingOutput {
+    priv header: ReturnHeader,
+    priv start: u64,
+}
+
+priv struct StreamOutputs {
+    priv expected: ProcedureOutputs,
+    priv values: ReturnValues,
+    priv pending: Option<PendingOutput> = .None,
+    priv bytes: u64 = 0,
+}
+
+/// Consume the declaration contract returned by encode_procedure. Drain
+/// events as usual, then use finish_with_outputs to retrieve final values.
+/// The combined wire size of all RETURNVALUE tokens is at most 16 MiB.
+pub fn ReplyStream.for_procedure(
+    move expected: ProcedureOutputs, decoding: TextDecoding = .{}, native: IncomingTypes = .{},
+) -> ReplyStream {
+    let values = empty_returns(expected, native)
+    let procedure = std.Box.new(StreamOutputs { expected, values })
+    .{ decoder: .{ kind: .Rpc, decoding, native }, queue: std.bytes.Bytes.new(), procedure: .Some(move procedure) }
+}
+
+// Tag, ordinal, B_VARCHAR, status, UserType, flags, TYPE_INFO.
+// The name has a one-byte UTF-16 unit count. No payload is copied.
+priv fn output_header_end(data: [u8]) -> Option<u64> fails { Error } {
+    if data.len() < 4 { return .None }
+    let info = 11 + 2 * data[3].to_u64()
+    if data.len() <= info { return .None }
+    let .Some(length) = type_window(data[info..])? else { return .None }
+    let end = token_end(info, length)?
+    if end > data.len() { return .None }
+    .Some(end)
+}
+
+priv fn scan_output_value(
+    mut scan: TokenScan, data: [u8], mut outputs: StreamOutputs,
+) -> bool fails { Error } {
+    if outputs.pending.is_none() {
+        let .Some(start) = output_header_end(data)? else { return false }
+        let r = std.bytes.Reader.new(data[1..start])
+        let header = read_return_header(mut r, outputs.expected, outputs.values)?
+        if !r.is_empty() { fail .Protocol("incorrect output metadata length") }
+        outputs.pending = .Some(.{ header, start })
+        scan.offset = start
+    }
+    // A RETURNVALUE has exactly one field. Once its endpoint is known,
+    // a short fragment waits for the payload without rereading the prefix.
+    if scan.column == 0 {
+        let .Some(pending) = outputs.pending else { fail Error.Protocol("missing output declaration") }
+        if !scan_value(mut scan, data, pending.header.wire)? { return false }
+        scan.column = 1
+    }
+    scan.offset <= data.len()
+}
+
+priv fn scan_output(
+    mut scan: TokenScan, data: [u8], mut outputs: StreamOutputs, decoding: TextDecoding,
+) -> Option<u64> fails { Error } {
+    // Outputs remain resident until EOM. Account for the tag, header, value
+    // and PLP framing, and never charge bytes belonging to a later token.
+    let remaining = MAX_MESSAGE_BYTES - outputs.bytes
+    let ready = scan_output_value(mut scan, data, mut outputs)?
+    if scan.offset > remaining || (!ready && data.len() >= remaining) {
+        fail .Limit("procedure outputs")
+    }
+    if !ready { return .None }
+    let .Some(pending) = outputs.pending.take() else { fail Error.Protocol("missing output declaration") }
+    let r = std.bytes.Reader.new(data[pending.start..scan.offset])
+    complete_return(mut r, move pending.header, mut outputs.values, decoding)?
+    if !r.is_empty() { fail .Protocol("incorrect output value length") }
+    outputs.bytes += scan.offset
+    .Some(scan.offset)
+}

@@ -1,0 +1,78 @@
+/// Ordered observations from one SQLBatch response.
+namespace tds
+
+/// All observations are provisional. A later statement can return rows
+/// after an earlier error. The terminal reply still records that failure.
+@derive(Eq)
+pub enum BatchEvent {
+    Metadata(Vec<Column>),
+    Row(Vec<Value>),
+    Done(BatchDone),
+    Info(ServerMessage),
+    Error(ServerMessage),
+    ReturnStatus(i32),
+}
+
+/// Pull SQLBatch events in wire order. Use this projection for every pull
+/// through None after each push. Inspect finish() at EOM for final status.
+/// Draining and interruption suppress delivery without skipping validation.
+pub fn ReplyStream.next_batch(mut s: ReplyStream) -> Option<BatchEvent> from {} fails { ReplyFailure } {
+    check_stream(s)?
+    if s.decoder.raw || !(s.decoder.kind is .Query | .Cancel) {
+        fail stop_stream(mut s, .Value("expected a SQL batch response"))
+    }
+    if s.decoder.discard_events || cancelling(s.decoder.kind) {
+        let _ = s.next()?
+        return .None
+    }
+    try { advance_batch(mut s)? } catch { cause => fail stop_stream(mut s, move cause) }
+}
+
+priv fn advance_batch(mut s: ReplyStream) -> Option<BatchEvent> from {} fails { Error } {
+    let limits = RowLimits { rows: MAX_STREAM_ROWS, cells: MAX_STREAM_CELLS }
+    while s.head < s.queue.len() {
+        if s.decoder.phase == .Final { fail .Protocol("data after final DONE") }
+        let data = s.queue.view_range(s.head, s.queue.len())
+        let token = reply_token(data[0])?
+        let size = token_window(mut s.scan, data, token, s.decoder, s.sets, limits)?
+        let .Some(end) = size else { return .None }
+        let r = std.bytes.Reader.new(data[1..end])
+        let event = batch_event(mut s.decoder, mut r, token, limits)?
+        if !r.is_empty() { fail .Protocol("incorrect response token length") }
+        if event is .Some(.Done(done)) && done.closes_set { s.sets += 1 }
+        s.head += end
+        s.scan = TokenScan {}
+        if event.is_some() { return move event }
+    }
+    .None
+}
+
+priv fn batch_event(
+    mut decoder: ReplyDecoder, mut r: std.bytes.Reader, token: ReplyToken, limits: RowLimits,
+) -> Option<BatchEvent> from {} fails { Error } {
+    match token {
+        .Metadata => {
+            begin_rows(mut decoder, mut r)?
+            .Some(.Metadata(decoder.pending.set.columns.clone()))
+        },
+        .Row(compressed) => {
+            check_row_budget(decoder, limits)?
+            .Some(.Row(consume_row(mut decoder, mut r, compressed, true)?))
+        },
+        .ReturnStatus => {
+            accept_return_status(mut decoder, mut r)?
+            let .Some(status) = decoder.reply.result.return_status else { fail .Protocol("missing return status") }
+            .Some(.ReturnStatus(status))
+        },
+        .Done(kind) => {
+            let done = accept_done(mut decoder, mut r, kind)?
+            if done.closes_set { let _ = decoder.reply.result.sets.try_pop() }
+            .Some(.Done(done))
+        },
+        .Sized(tag) => {
+            let .Some(message) = parse_sized_token(mut decoder, mut r, tag)? else { return .None }
+            accept_message(mut decoder, message.clone(), tag == .Error)?
+            if tag == .Error { .Some(.Error(move message)) } else { .Some(.Info(move message)) }
+        },
+    }
+}

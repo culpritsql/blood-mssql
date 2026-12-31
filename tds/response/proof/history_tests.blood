@@ -1,0 +1,171 @@
+/// Independent observations for a history with a populated inner result,
+/// an empty outer result, an inner status and two distinct INFO messages.
+/// Interruption is four bytes into the first DONEINPROC. The first rows
+/// are provisional even when no EndSet or terminal data will follow.
+namespace tds
+
+@derive(Copy, Eq)
+priv enum ErrorPosition { None, BeforeRows, BetweenSets, AfterSets }
+
+@derive(Copy, Eq)
+priv enum HistoryEnd {
+    Complete, Stale, Repeated, Statement, Acknowledge, Failed, Fatal, Truncated, UnauthorizedOutput, Trailing,
+}
+
+@derive(Copy)
+priv struct HistoryCase {
+    priv kind: ReplyKind,
+    priv diagnostic: ErrorPosition,
+    priv flags: u16,
+    priv ending: HistoryEnd,
+}
+
+priv fn history_suffix(end: HistoryEnd) -> str {
+    match end {
+        .Complete => "79fffffffffe100000000900000000000000",
+        .Stale => FIXTURE_DONEPROC,
+        .Repeated => "79ffffffff7900000000fe000000000000000000000000",
+        .Statement => "79fffffffffd000000000000000000000000",
+        .Acknowledge => FIXTURE_ATTENTION,
+        .Failed => "fe020000000000000000000000",
+        .Fatal => "fe000100000000000000000000",
+        .Truncated => "79fffffffffe1000000009000000000000",
+        .UnauthorizedOutput => "ac",
+        .Trailing => "79fffffffffe000000000000000000000000aa",
+    }
+}
+
+priv fn history_prefix(diagnostic: ErrorPosition, flags: u16) -> (Vec<u8>, u64) fails { std.Malformed } {
+    let bytes = reply_bytes([FIXTURE_INFO, FIXTURE_NULLABLE_INT, FIXTURE_ORDER])?
+    if diagnostic == .BeforeRows { let _ = bytes.push_hex_decoded(FIXTURE_ERROR)? }
+    let _ = bytes.push_hex_decoded("d1042a000000d201ff")?
+    bytes.push_u16_le(flags)
+    bytes.push_u16_le(0)
+    bytes.push_u64_le(std.u64.MAX)
+    let cut = bytes.len() - 9
+    let _ = bytes.push_hex_decoded(FIXTURE_STATUS)?
+    // An inner DONEPROC summary must never append a separate count.
+    let _ = bytes.push_hex_decoded("fe110000006300000000000000")?
+    if diagnostic == .BeforeRows { let _ = bytes.push_hex_decoded(FIXTURE_FATAL)? }
+    if diagnostic == .BetweenSets { let _ = bytes.push_hex_decoded(FIXTURE_ERROR)? }
+    let _ = bytes.push_hex_decoded(notice_bytes(.InfoB))?
+    let _ = bytes.push_hex_decoded(FIXTURE_INT)?
+    let _ = bytes.push_hex_decoded("ff110000000000000000000000")?
+    if diagnostic == .AfterSets { let _ = bytes.push_hex_decoded(FIXTURE_FATAL)? }
+    (move bytes, cut)
+}
+
+priv fn history_sets(flags: u16) -> Vec<RowSet> {
+    [
+        RowSet {
+            columns: [Column {
+                name: "i", sql_type: .Int, nullable: true,
+                descriptor: .{ tag: 0x26, max_bytes: 4, flags: 1 },
+            }],
+            rows: [[.Int(42)], [.Null(.Int)]],
+            row_count: if flags == 1 { .None } else { .Some(std.u64.MAX) },
+        },
+        RowSet {
+            columns: [Column {
+                name: "i", sql_type: .Int, nullable: false, descriptor: .{ tag: 0x38, max_bytes: 4 },
+            }],
+            row_count: .Some(0),
+        },
+    ]
+}
+
+priv fn interrupted_history(kind: ReplyKind) -> bool { kind is .Cancel | .CancelRpc }
+
+priv fn history_events(kind: ReplyKind, diagnostic: ErrorPosition, flags: u16) -> Vec<ReplyEvent> {
+    let sets = history_sets(flags)
+    let events: Vec<ReplyEvent> = [.Metadata(sets[0].columns.clone())]
+    if diagnostic == .BeforeRows { return move events }
+    events.push(.Row([.Int(42)]))
+    events.push(.Row([.Null(.Int)]))
+    if interrupted_history(kind) || (flags is 19 | 273) { return move events }
+    events.push(.EndSet(sets[0].row_count))
+    if diagnostic != .BetweenSets {
+        events.push(.Metadata(sets[1].columns.clone()))
+        events.push(.EndSet(.Some(0)))
+    }
+    move events
+}
+
+priv fn history_failure(h: HistoryCase, failed: bool) -> bool {
+    match h.ending {
+        .Complete | .Failed | .Fatal => false,
+        .Stale => !failed && (h.kind is .Rpc | .CancelRpc),
+        .Acknowledge => !interrupted_history(h.kind),
+        .Repeated | .Statement | .Truncated | .UnauthorizedOutput | .Trailing => true,
+    }
+}
+
+priv fn check_history_result(
+    h: HistoryCase, streamed: bool, result: Result<Reply, ReplyFailure>,
+) needs { std.test.Asserts } {
+    let first = first_error_value(match h.diagnostic {
+        .None => .None,
+        .BeforeRows | .BetweenSets => .Recoverable,
+        .AfterSets => .Fatal,
+    })
+    let failed = h.diagnostic != .None || (h.flags is 19 | 273) || (h.ending is .Failed | .Fatal)
+    if history_failure(h, failed) {
+        let assert .Err(error) = result
+        assert error.server == first
+        if h.ending == .UnauthorizedOutput { assert error.cause is .Unsupported(_) } else { assert error.cause is .Protocol(_) }
+        return
+    }
+    let assert .Ok(reply) = result
+    let data = published_result(NoticeState { messages: [5701, expected_message().number] }, false)
+    if !failed && !interrupted_history(h.kind) {
+        if !streamed { data.sets = history_sets(h.flags) }
+        if h.flags == 17 { data.counts.push(std.u64.MAX) }
+        data.counts.push(0)
+        data.return_status = if h.ending == .Stale { .Some(1) } else { .Some(-1) }
+    }
+    let fatal = (h.diagnostic is .BeforeRows | .AfterSets) || h.flags == 273 || h.ending == .Fatal
+    assert same_terminal(reply, Reply {
+        result: move data, server_error: move first, attention_ack: h.ending == .Acknowledge, failed, fatal,
+    })
+}
+
+priv fn check_history(
+    h: HistoryCase, body: [u8], cut: u64, expected: [ReplyEvent],
+) needs { std.test.Asserts } fails { ReplyFailure } {
+    check_history_result(h, false, try decode_reply_detailed(body, h.kind))
+    let start: ReplyKind = if h.kind is .Query | .Cancel { ReplyKind.Query } else { .Rpc }
+    let stream = ReplyStream.new(start)?
+    let events = Vec.new<ReplyEvent>()
+    collect_events(mut stream, mut events, body[0..cut])?
+    if interrupted_history(h.kind) { stream.interrupt()? }
+    let observed = try {
+        collect_events(mut stream, mut events, body[cut..])?
+        stream.finish()?
+    }
+    assert events == expected
+    check_history_result(h, true, observed)
+}
+
+test "640 multi-set histories agree on provisional events and exact failures across MORE and final statuses" {
+    let checked = 0u64
+    for kind in [ReplyKind.Query, .Rpc, .Cancel, .CancelRpc] {
+        for diagnostic in [ErrorPosition.None, .BeforeRows, .BetweenSets, .AfterSets] {
+            for flags in [1u16, 17, 19, 273] {
+                // All endings share the same bytes through both sets and the same provisional events.
+                let (body, cut) = history_prefix(diagnostic, flags)?
+                let prefix = body.len()
+                let expected = history_events(kind, diagnostic, flags)
+                for ending in [
+                    HistoryEnd.Complete, .Stale, .Repeated, .Statement, .Acknowledge,
+                    .Failed, .Fatal, .Truncated, .UnauthorizedOutput, .Trailing,
+                ] {
+                    body.truncate(prefix)
+                    let _ = body.push_hex_decoded(history_suffix(ending))?
+                    check_history(.{ kind, diagnostic, flags, ending }, body, cut, expected)?
+                    checked += 1
+                }
+            }
+        }
+    }
+    assert checked == 640
+}

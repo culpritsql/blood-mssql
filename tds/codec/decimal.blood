@@ -1,0 +1,71 @@
+/// MS-TDS 2.2.5.5.1.6. A sign byte precedes an unsigned little-endian magnitude.
+namespace tds
+
+priv const MAX_PRECISION: u8 = 38
+priv const DECIMAL_POWERS: [u64; 20] = [
+    1, 10, 100, 1000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000,
+    1_000_000_000, 10_000_000_000, 100_000_000_000, 1_000_000_000_000,
+    10_000_000_000_000, 100_000_000_000_000, 1_000_000_000_000_000,
+    10_000_000_000_000_000, 100_000_000_000_000_000, 1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+]
+
+priv fn valid_precision(precision: u8, scale: u8) -> bool {
+    precision >= 1 && precision <= MAX_PRECISION && scale <= precision
+}
+
+priv fn decimal_width(precision: u8) -> u16 {
+    if precision <= 9 { return 5 }
+    if precision <= 19 { return 9 }
+    if precision <= 28 { return 13 }
+    17
+}
+
+priv fn read_decimal_type(mut r: std.bytes.Reader, tag: u8) -> WireType fails { Error } {
+    let width = read_u8(mut r)?.to_u16()
+    let precision = read_u8(mut r)?
+    let scale = read_u8(mut r)?
+    // TYPE_INFO advertises capacity. SQL Server can reserve all four limbs
+    // even for decimal(1,0), then use just one limb for the actual value.
+    if !valid_precision(precision, scale) || !(width is 5 | 9 | 13 | 17) || width < decimal_width(precision) {
+        fail .Protocol("invalid decimal metadata")
+    }
+    WireType { sql_type: .Decimal { precision, scale }, tag, width: width.to_u32() }
+}
+
+priv fn valid_decimal(d: Decimal) -> bool {
+    if !valid_precision(d.precision, d.scale) { return false }
+    if d.hi == 0 && d.lo == 0 { return !d.negative }
+    // 10^p is an exclusive bound. Both factors fit u64 for every legal precision.
+    let p = d.precision.to_u64()
+    let limit = DECIMAL_POWERS[p / 2].mul_wide(DECIMAL_POWERS[p - p / 2])
+    d.hi < limit.hi || (d.hi == limit.hi && d.lo < limit.lo)
+}
+
+priv fn read_decimal(mut r: std.bytes.Reader, width: u8, precision: u8, scale: u8) -> Decimal fails { Error } {
+    // The value may use fewer 32-bit limbs than the maximum for its precision.
+    if width > decimal_width(precision) || !(width is 5 | 9 | 13 | 17) {
+        fail .Protocol("invalid decimal length")
+    }
+    let sign = read_u8(mut r)?
+    if sign > 1 { fail .Protocol("invalid decimal sign") }
+    let lo = if width == 5 { read_u32(mut r)?.to_u64() } else { read_u64(mut r)? }
+    let hi = match width {
+        13 => read_u32(mut r)?.to_u64(),
+        17 => read_u64(mut r)?,
+        _ => 0u64,
+    }
+    Decimal { negative: sign == 0, hi, lo, precision, scale }
+}
+
+priv fn push_decimal(mut out: std.bytes.Bytes, d: Decimal) {
+    out.push_byte(if d.negative { 0u8 } else { 1u8 })
+    let width = decimal_width(d.precision)
+    if width == 5 {
+        out.push_u32_le(d.lo.to_u32())
+        return
+    }
+    out.push_u64_le(d.lo)
+    if width == 13 { out.push_u32_le(d.hi.to_u32()) }
+    if width == 17 { out.push_u64_le(d.hi) }
+}

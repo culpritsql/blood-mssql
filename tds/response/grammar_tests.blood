@@ -1,0 +1,309 @@
+/// MS-TDS 2.2.2.2, 2.2.2.4-9 and 2.2.7.6-8. This model checks control
+/// decisions at a token boundary. It forgets payloads and multiplicities.
+/// The other model checks concrete result contents and count aggregation.
+namespace tds
+
+@derive(Copy, Eq, Show)
+priv enum GrammarAction {
+    Login, Columns, Order, Row, NullRow, Status, Info, Error, Fatal,
+    More, InProcedure, ProcedureMore, ProcedureEnd, Done, FailedDone, FatalDone,
+    Attention, BadAttention, ShortDone, ShortRow, Unknown, Boundary, Rest,
+}
+
+@derive(Copy, Eq, Hash)
+priv enum MessageStage { Reading, Complete, Published, Rejected }
+
+@derive(Copy, Eq, Hash)
+priv enum RowStream { Absent, Declared, Sorted, Received }
+
+@derive(Copy, Eq, Hash)
+priv struct GrammarState {
+    priv stage: MessageStage = .Reading,
+    priv stream: RowStream = .Absent,
+    priv procedure: bool = false,
+    priv status: bool = false,
+    priv login: bool = false,
+    priv attention: bool = false,
+    priv failed: bool = false,
+    priv fatal: bool = false,
+}
+
+@derive(Copy)
+priv struct ReplyGrammar { priv kind: ReplyKind }
+
+impl verify.Named<GrammarAction> for ReplyGrammar {
+    fn action_name(_m: Self, a: GrammarAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<GrammarState, GrammarAction> for ReplyGrammar {
+    fn init(_m: Self, mut out: Vec<GrammarState>) {
+        out.push(GrammarState {})
+    }
+
+    fn actions(_m: Self, _s: GrammarState, mut out: Vec<GrammarAction>) {
+        let alphabet: [GrammarAction; 23] = [
+            .Login, .Columns, .Order, .Row, .NullRow, .Status, .Info, .Error, .Fatal,
+            .More, .InProcedure, .ProcedureMore, .ProcedureEnd, .Done, .FailedDone, .FatalDone,
+            .Attention, .BadAttention, .ShortDone, .ShortRow, .Unknown, .Boundary, .Rest,
+        ]
+        for action in alphabet { out.push(action) }
+    }
+
+    fn step(m: Self, s: GrammarState, a: GrammarAction) -> Option<GrammarState> {
+        if s.stage == .Published || s.stage == .Rejected {
+            if a == .Rest { return .Some(s) }
+            return .None
+        }
+        let next = s
+        if a == .Boundary {
+            let login_missing = m.kind == .Login && !s.login && !s.failed
+            if s.stage != .Complete || login_missing {
+                return .Some(GrammarState { stage: .Rejected })
+            }
+            next.stage = .Published
+            return .Some(next)
+        }
+        if s.stage != .Reading { return .None }
+        match a {
+            .Login if m.kind == .Login && !s.login => next.login = true,
+            .Info => {},
+            .Error | .Fatal => {
+                next.failed = true
+                if a == .Fatal { next.fatal = true }
+            },
+            .Columns if m.kind != .Login && s.stream == .Absent && !s.status => next.stream = .Declared,
+            .Order if s.stream == .Declared => next.stream = .Sorted,
+            .Row | .NullRow if s.stream != .Absent => next.stream = .Received,
+            .Status if m.kind != .Login && s.stream == .Absent && !s.status => {
+                next.procedure = false
+                next.status = true
+            },
+            .More | .InProcedure | .ProcedureMore | .ProcedureEnd | .Done | .FailedDone | .FatalDone | .Attention =>
+                return grammar_completion(m.kind, s, a),
+            _ => return .None
+        }
+        .Some(next)
+    }
+
+    fn check(m: Self, s: GrammarState, mut broken: Vec<verify.FailureId>) {
+        if s.stage == .Published && m.kind == .Login && !s.failed && !s.login {
+            broken.push(verify.FailureId.invariant("login", .Custom("unacknowledged")))
+        }
+        if s.attention && (!(m.kind is .Cancel | .CancelRpc) || s.stage == .Reading) {
+            broken.push(verify.FailureId.invariant("cancel", .Custom("unsolicited-ack")))
+        }
+        if s.stage == .Published && (s.stream != .Absent || s.procedure || s.status) {
+            broken.push(verify.FailureId.invariant("boundary", .Custom("open-result")))
+        }
+        if s.fatal && !s.failed {
+            broken.push(verify.FailureId.invariant("failure", .Custom("fatal-success")))
+        }
+    }
+}
+
+priv fn grammar_completion(kind: ReplyKind, s: GrammarState, a: GrammarAction) -> Option<GrammarState> {
+    let next = GrammarState { login: s.login, failed: s.failed, fatal: s.fatal }
+    // A SQL batch can resume after a trigger without a DONEPROC.
+    let statement = !s.status && (!s.procedure || (kind is .Query | .Cancel))
+    match a {
+        .More if kind != .Login && statement => {},
+        .InProcedure if kind != .Login && !s.status => next.procedure = true,
+        .ProcedureMore if kind != .Login => {},
+        .ProcedureEnd if kind != .Login => next.stage = .Complete,
+        .Done | .FailedDone | .FatalDone if statement => {
+            next.stage = .Complete
+            if a != .Done { next.failed = true }
+            if a == .FatalDone { next.fatal = true }
+        },
+        .Attention if kind is .Cancel | .CancelRpc => {
+            next.stage = .Complete
+            next.attention = true
+        },
+        _ => return .None
+    }
+    if next.stage == .Complete && !next.attention && !next.failed {
+        if (kind == .Rpc || kind == .CancelRpc) && !s.status { return .None }
+    }
+    .Some(next)
+}
+
+@derive(Copy, Eq, Hash)
+priv enum GrammarPredicate { Settled }
+
+@derive(Copy, Eq, Hash)
+priv enum GrammarLaw { InputEnds }
+
+// A complete message is finite. Under that single fairness assumption, every
+// run settles by publishing a whole reply or rejecting the truncated input.
+impl verify.Temporal<GrammarState, GrammarAction, GrammarPredicate, GrammarLaw> for ReplyGrammar {
+    fn law(_m: Self, a: GrammarAction) -> Option<GrammarLaw> {
+        if a == .Boundary { .Some(.InputEnds) } else { .None }
+    }
+    fn holds(_m: Self, _p: GrammarPredicate, s: GrammarState) -> bool {
+        s.stage == .Published || s.stage == .Rejected
+    }
+    fn properties(_m: Self, mut goals: Vec<verify.Property<GrammarPredicate>>, mut laws: Vec<verify.Fairness<GrammarLaw>>) {
+        goals.push(.EventuallyAlways { pred: .Settled })
+        laws.push(.Weak { law: .InputEnds })
+    }
+}
+
+priv fn grammar_fixture(action: GrammarAction) -> str {
+    match action {
+        .Login => FIXTURE_ACK,
+        .Columns => FIXTURE_NULLABLE_INT,
+        .Order => FIXTURE_ORDER,
+        .Row => "d1042a000000",
+        .NullRow => "d201",
+        .Status => FIXTURE_STATUS,
+        .Info => FIXTURE_INFO,
+        .Error => FIXTURE_ERROR,
+        .Fatal => FIXTURE_FATAL,
+        .More => "fd010000000000000000000000",
+        .InProcedure => "ff110000000100000000000000",
+        .ProcedureMore => "fe110000000100000000000000",
+        .ProcedureEnd => "fe100000000100000000000000",
+        .Done => FIXTURE_FINAL,
+        .FailedDone => "fd020000000000000000000000",
+        .FatalDone => "fd000100000000000000000000",
+        .Attention => FIXTURE_ATTENTION,
+        .BadAttention => "fd210000000000000000000000",
+        .ShortDone => "fd0000000000000000000000",
+        .ShortRow => "d1042a0000",
+        .Unknown => "00",
+        .Boundary | .Rest => "",
+    }
+}
+
+@derive(Copy, Eq)
+priv enum GrammarMutation { None, PrematureCompletion, MissingAcknowledgment }
+
+priv struct GrammarDriver {
+    priv decoder: ReplyDecoder,
+    priv boundary: Option<GrammarState> = .None,
+    priv mutation: GrammarMutation = .None,
+}
+
+priv fn observe_flags(reply: Reply) -> GrammarState {
+    GrammarState {
+        login: reply.login_ack, attention: reply.attention_ack,
+        failed: reply.failed, fatal: reply.fatal,
+    }
+}
+
+priv fn observe_boundary(move decoder: ReplyDecoder) -> GrammarState {
+    let .Ok(reply) = try finish_reply(mut decoder) else { return GrammarState { stage: .Rejected } }
+    let published = observe_flags(reply)
+    published.stage = .Published
+    published
+}
+
+impl verify.Sut<GrammarState, GrammarAction> for GrammarDriver {
+    fn reset(mut sut: Self) {
+        sut.decoder = ReplyDecoder { kind: sut.decoder.kind }
+        sut.boundary = .None
+    }
+
+    fn apply(mut sut: Self, action: GrammarAction) fails { verify.Refused } {
+        if sut.boundary.is_some() {
+            if action == .Rest { return }
+            fail verify.Refused {}
+        }
+        if action == .Boundary {
+            let kind = sut.decoder.kind
+            let decoder = std.mem.replace(mut sut.decoder, ReplyDecoder { kind })
+            sut.boundary = .Some(observe_boundary(move decoder))
+            return
+        }
+        if action == .Rest { fail verify.Refused {} }
+        let .Ok(bytes) = try std.enc.hex_decode_vec(grammar_fixture(action)) else { fail verify.Refused {} }
+        let r = std.bytes.Reader.new(bytes)
+        if (try read_reply_token(mut sut.decoder, mut r)).is_err() || !r.is_empty() {
+            fail verify.Refused {}
+        }
+        if sut.mutation == .PrematureCompletion && action == .Error { sut.decoder.phase = .Final }
+        if sut.mutation == .MissingAcknowledgment && action == .Done { sut.decoder.reply.attention_ack = true }
+    }
+
+    fn observe(sut: Self) -> GrammarState {
+        if sut.boundary is .Some(end) { return end }
+        let state = observe_flags(sut.decoder.reply)
+        state.stream = match sut.decoder.pending.phase {
+            .Empty => .Absent,
+            .Metadata => .Declared,
+            .Ordered => .Sorted,
+            .Rows => .Received,
+        }
+        match sut.decoder.phase {
+            .Batch => {},
+            .InProcedure => state.procedure = true,
+            .Returned => state.status = true,
+            .Final => state.stage = .Complete,
+        }
+        state
+    }
+}
+
+priv fn prove_reply_grammar(kind: ReplyKind) needs { std.test.Asserts } {
+    let spec = verify.spec<ReplyGrammar, GrammarState, GrammarAction>(ReplyGrammar { kind })
+    let graph = spec.try_explore(.{ name: "response grammar", deadlock: true })
+    graph.verdict.assert_proved()
+    if graph.verdict is .Proved { stats: .Graph { states, edges, depth, .. } } {
+        match kind {
+            .Login => assert states == 18 && edges == 57 && depth == 4,
+            .Query => assert states == 34 && edges == 343 && depth == 5,
+            .Rpc => assert states == 34 && edges == 283 && depth == 5,
+            .Cancel => assert states == 40 && edges == 376 && depth == 5,
+            .CancelRpc => assert states == 40 && edges == 316 && depth == 5,
+        }
+    }
+    let implementation = GrammarDriver { decoder: ReplyDecoder { kind } }
+    spec.try_conform(graph.space, mut implementation, .{ name: "decoder" }).assert_proved()
+    spec.try_liveness(graph.space, .{ name: "boundary" }).assert_proved()
+    let success = false
+    let failure = false
+    let cancellation = false
+    let truncation = false
+    for i in 0..graph.space.states_len() {
+        let .Some(s) = graph.space.get_cloned(i) else { continue }
+        if s.stage == .Rejected { truncation = true }
+        if s.stage != .Published { continue }
+        if s.attention { cancellation = true }
+        if s.failed { failure = true }
+        if !s.failed && !s.attention { success = true }
+    }
+    assert success && failure && truncation && cancellation == (kind == .Cancel || kind == .CancelRpc)
+    if kind == .Rpc || kind == .CancelRpc {
+        let batch: ReplyKind = if kind == .Rpc { .Query } else { .Cancel }
+        let unchecked = GrammarDriver { decoder: ReplyDecoder { kind: batch } }
+        let proof = spec.try_conform(graph.space, mut unchecked, .{ name: "accepting stale status" })
+        verify.breaks("missing terminal status", proof, kind: .Some(.ConformAccepted)).assert_caught()
+    }
+    if kind == .Cancel {
+        for mutation in [GrammarMutation.PrematureCompletion, .MissingAcknowledgment] {
+            implementation.mutation = mutation
+            let proof = spec.try_conform(graph.space, mut implementation, .{ name: "mutated decoder" })
+            verify.breaks("completion", proof, kind: .Some(.ConformDrift)).assert_caught()
+        }
+    }
+}
+
+test "exact LOGINACK grammar and completion conform to the decoder" {
+    prove_reply_grammar(.Login)
+}
+
+test "exact query grammar and completion conform to the decoder" {
+    prove_reply_grammar(.Query)
+}
+
+test "exact single RPC grammar requires the outer procedure status on success" {
+    prove_reply_grammar(.Rpc)
+}
+
+test "exact cancellation grammar distinguishes acknowledgment from ordinary DONE" {
+    prove_reply_grammar(.Cancel)
+}
+
+test "exact RPC cancellation grammar distinguishes a racing outer return from a direct acknowledgment" {
+    prove_reply_grammar(.CancelRpc)
+}

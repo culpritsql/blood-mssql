@@ -1,0 +1,67 @@
+/// Independent LOGIN7 byte oracle for the extension pointer and optional
+/// features. Only synthetic non-secret credentials enter these tests.
+namespace tds
+
+priv fn native_offer_bytes(
+    auth: Authentication, native: NativeTypes, utf8: bool, auth_size: u64,
+) needs { std.test.Asserts } fails { Error } {
+    let login = Login7 { host: "s", database: "d", application_name: "a", auth, utf8, native }
+    let body = encode_login7(login)?
+    defer body.zeroize()
+    let bytes = body.view_of()
+    let expected = std.bytes.Bytes.new()
+    if auth is .AccessToken { .. } {
+        // FEDAUTH, payload length 7, echo bit, UTF-16 byte length and T.
+        expected.push_bytes([2,7,0,0,0,3,2,0,0,0,0x54,0])
+    }
+    if utf8 { expected.push_bytes([0x0a,1,0,0,0,1]) }
+    if native.json { expected.push_bytes([0x0d,1,0,0,0,1]) }
+    if native.vector { expected.push_bytes([0x0e,1,0,0,0,1]) }
+    // Fixed header, three one-character fields, interface and auth bytes.
+    let baseline = 94 + 6 + 22 + auth_size
+    let has_list = expected.len() != 0
+    assert (bytes[27] & 0x10 != 0) == has_list
+    assert std.bytes.load_u32_le(bytes, 0).to_u64() == bytes.len()
+    let pointer = std.bytes.load_u16_le(bytes, 56).to_u64()
+    let length = std.bytes.load_u16_le(bytes, 58)
+    if !has_list {
+        assert pointer == 0 && length == 0 && bytes.len() == baseline
+        return
+    }
+    expected.push_byte(0xff)
+    assert length == 4 && pointer == (if auth is .Sql { .. } { 102u64 } else { 98u64 })
+    let start = std.bytes.load_u32_le(bytes, pointer).to_u64()
+    assert start == baseline + 4 && bytes.len() == start + expected.len()
+    assert std.slice.eq<u8>(bytes[start..], expected.view_of())
+}
+
+test "O04 every native offer shares its LOGIN7 pointer with the requested authentication and UTF8 features" {
+    let secret = std.Redacted.new("T")
+    for mask in 0u64..8 {
+        let native = NativeTypes { json: (mask & 1) != 0, vector: (mask & 2) != 0 }
+        let utf8 = (mask & 4) != 0
+        native_offer_bytes(.Sql { user: "U", password: secret }, native, utf8, 4)?
+        native_offer_bytes(.AccessToken { token: secret, required: true }, native, utf8, 0)?
+        native_offer_bytes(.Integrated { initial: [1,0,2] }, native, utf8, 3)?
+    }
+}
+
+test "O04 a native offer at the full LOGIN7 size keeps its 32-bit pointer and rejects one excess byte" {
+    let initial = Vec.filled<u8>(131_072, 0x5a)
+    let native = NativeTypes { json: true, vector: true }
+    // 122 fixed and UTF-16 field bytes, 4 pointer bytes, three six-byte
+    // feature headers with data and one terminator.
+    let count = 131_071u64 - 122 - 4 - 18 - 1
+    let login = Login7 {
+        host: "s", database: "d", application_name: "a", utf8: true, native,
+        auth: .Integrated { initial: initial[..count] },
+    }
+    let encoded = encode_login7(login)?
+    defer encoded.zeroize()
+    let bytes = encoded.view_of()
+    assert bytes.len() == 131_071
+    assert std.bytes.load_u32_le(bytes, 98) == 131_071 - 19
+    assert std.bytes.load_u32_le(bytes, 90).to_u64() == count
+    let over = Login7 { auth: .Integrated { initial: initial[..count+1] }, ..login }
+    assert (try encode_login7(over)) is .Err(.Limit(_))
+}

@@ -1,0 +1,133 @@
+/// SQL Server 2025 emitted the same F4 column under both UTF8_SUPPORT
+/// profiles. The transport envelope and JSON text are otherwise identical.
+namespace tds
+
+priv const JSON_COLUMN: str = "810100000000002100f4016a00"
+priv const JSON_DOCUMENT: str = "{\"s\":\"Ł 🦁\"}"
+
+priv fn json_octets(utf8: bool) -> str {
+    if utf8 { "7b2273223a22c58120f09fa681227d" }
+    else { "7b002200730022003a002200410120003ed881dd22007d00" }
+}
+
+// The captured RPC replies carry an unknown PLP total and one chunk.
+priv fn json_capture(utf8: bool) -> Vec<u8> fails { std.Malformed } {
+    let count = if utf8 { "0f000000" } else { "18000000" }
+    reply_bytes([
+        JSON_COLUMN, "d1feffffffffffffff", count, json_octets(utf8),
+        "00000000ff1100c10001000000000000007900000000fe0000e0000000000000000000",
+    ])?
+}
+
+priv fn check_raw_json(data: [u8], kind: ReplyKind, native: IncomingTypes, payload: Vec<u8>)
+    needs { std.test.Asserts } fails { ReplyFailure }
+{
+    let stream = ReplyStream.raw(kind, .{}, native)?
+    let events = Vec.new<ReplyEvent>()
+    for byte in data { collect_events(mut stream, mut events, [byte])? }
+    let final = stream.finish()?
+    assert !final.failed && final.result.sets.is_empty()
+    assert events.len() == 3 && events[2] is .EndSet(_)
+    let assert .Metadata(columns) = events[0]
+    assert columns.len() == 1 && columns[0].name == "j" && columns[0].sql_type == .Json
+    assert events[1] == .Row([.Binary(payload.clone())])
+}
+
+test "all native JSON RPC cuts use the negotiated encoding and preserve raw bytes" {
+    let cuts = 0u64
+    for utf8 in [false, true] {
+        let data = json_capture(utf8)?
+        let features = NativeTypes { json: true }
+        let native = features.incoming(utf8)
+        let reply = decode_reply_detailed(data, .Rpc, .{}, native)?
+        let sets = std.mem.take(mut reply.result.sets)
+        assert !reply.failed && reply.result.return_status == .Some(0)
+        assert sets.len() == 1 && sets[0].row_count == .Some(1)
+        let expected = Column {
+            name: "j", sql_type: .Json, nullable: true,
+            descriptor: .{ tag: 0xf4, max_bytes: 65535, flags: 33 },
+        }
+        assert sets[0].columns == [move expected] && sets[0].rows == [[Value.Json(JSON_DOCUMENT)]]
+        check_reply_splits(data, .Rpc, reply, sets, native)?
+        cuts += data.len() + 1
+        check_raw_json(data, .Rpc, native, std.enc.hex_decode_vec(json_octets(utf8))?)?
+        assert (try decode_reply(data, .Rpc, .{}, features.incoming(!utf8))) is .Err(.Protocol(_))
+        reject_native_capture(data, .Rpc, .{ vector: true })?
+    }
+    assert cuts == 163
+}
+
+// Force a PLP boundary inside every multi-byte sequence, including both
+// UTF-16 code units of the surrogate pair and all four UTF-8 bytes.
+priv fn fragmented_json(bytes: [u8], output: bool) -> Vec<u8> from {} fails { std.Malformed } {
+    let row = partitioned_plp(bytes.len(), bytes, std.u64.MAX)
+    let data = if output {
+        reply_bytes(["7900000000ac00000240006a0001000000000000f4"])?
+    } else {
+        reply_bytes([JSON_COLUMN, "d1"])?
+    }
+    data.push_bytes(row[1..])
+    let _ = data.push_hex_decoded(if output { FIXTURE_DONEPROC } else { FIXTURE_FINAL })?
+    move data
+}
+
+priv fn json_output() -> ProcedureOutputs {
+    .{ slots: [.Some(.{ name: "@j", sql_type: .Json, nullable: true })], count: 1 }
+}
+
+test "JSON row and RETURNVALUE reassemble bytes before decoding either profile" {
+    for utf8 in [false, true] {
+        let native = NativeTypes { json: true }.incoming(utf8)
+        let bytes = std.enc.hex_decode_vec(json_octets(utf8))?
+        let data = fragmented_json(bytes, false)?
+        let reply = decode_reply(data, .Query, .{}, native)?
+        assert reply.result.sets.len() == 1 && reply.result.sets[0].rows == [[Value.Json(JSON_DOCUMENT)]]
+        check_raw_json(data, .Query, native, bytes)?
+        let output = fragmented_json(bytes, true)?
+        let answer = decode_procedure(output, .Rpc, json_output(), .{}, native)?
+        assert answer.outputs.len() == 1 && answer.outputs[0].value == .Json(JSON_DOCUMENT)
+        let stream = ReplyStream.for_procedure(json_output(), .{}, native)
+        let events = Vec.new<ReplyEvent>()
+        for byte in output { collect_events(mut stream, mut events, [byte])? }
+        let final = stream.finish_with_outputs()?
+        assert events.is_empty() && final.outputs == answer.outputs && same_terminal(final.reply, answer.reply)
+        assert (try decode_procedure(output, .Rpc, json_output())) is .Err(ReplyFailure { cause: .Protocol(_), .. })
+    }
+}
+
+test "malformed JSON encoding remains strict under every row text policy and lossless in raw mode" {
+    for utf8 in [false, true] {
+        let native = NativeTypes { json: true }.incoming(utf8)
+        let malformed = if utf8 { ["c080", "eda080", "f09f9a"] } else { ["7b", "00d8", "00dc"] }
+        for hex in malformed {
+            let bytes = std.enc.hex_decode_vec(hex)?
+            let data = fragmented_json(bytes, false)?
+            let output = fragmented_json(bytes, true)?
+            check_raw_json(data, .Query, native, bytes)?
+            for utf16 in [InvalidText.Reject, .Replace] {
+                for code_page in [InvalidText.Reject, .Replace] {
+                    let policy = TextDecoding { utf16, code_page }
+                    assert (try decode_reply(data, .Query, policy, native)) is .Err(.Protocol(_))
+                    let result = try decode_procedure(output, .Rpc, json_output(), policy, native)
+                    assert result is .Err(ReplyFailure { cause: .Protocol(_), .. })
+                }
+            }
+        }
+    }
+}
+
+test "raw JSON keeps explicit and compressed nulls distinct from empty PLP" {
+    let data = reply_bytes([
+        JSON_COLUMN, "d1ffffffffffffffff", "d201", "d1000000000000000000000000", FIXTURE_FINAL,
+    ])?
+    for utf8 in [false, true] {
+        let native = NativeTypes { json: true }.incoming(utf8)
+        let stream = ReplyStream.raw(.Query, .{}, native)?
+        let events = Vec.new<ReplyEvent>()
+        collect_events(mut stream, mut events, data)?
+        let final = stream.finish()?
+        assert !final.failed && events.len() == 5
+        assert events[1] == .Row([.Null(.Binary)]) && events[2] == events[1]
+        assert events[3] == .Row([.Binary([])]) && events[4] == .EndSet(.None)
+    }
+}

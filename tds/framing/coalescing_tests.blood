@@ -1,0 +1,103 @@
+/// W02. Independent full packets complement the small exact schedule model.
+/// A complete first response precedes a split body, so appending a suffix
+/// exercises both sides of the consumed-prefix compaction threshold.
+namespace tds
+
+priv struct ServerScript {
+    priv wire: Vec<u8>,
+    priv first_body: Vec<u8>,
+    priv wider_body: Vec<u8>,
+}
+
+priv fn coalesced_responses() -> ServerScript {
+    let first_body = patterned_message(1008)
+    let wider_body = Vec.filled<u8>(505, 0x7d)
+    let wire: Vec<u8> = [4, 1, 0, 9, 0, 1, 1, 0, 0x61]
+    // Two full packets, deliberately unrelated IDs, then empty EOM.
+    wire.push_bytes([4, 0, 2, 0, 0xaa, 0x55, 255, 0])
+    wire.push_bytes(first_body[0..504])
+    wire.push_bytes([4, 0xe4, 2, 0, 0xaa, 0x55, 17, 0x80])
+    wire.push_bytes(first_body[504..])
+    wire.push_bytes([4, 0xe5, 0, 8, 0, 0, 0, 0])
+    // Size changes only after the previous EOM. Include a distinct empty
+    // response and a final nonempty witness after it.
+    wire.push_bytes([4, 1, 2, 1, 0x11, 0x22, 1, 0])
+    wire.push_bytes(wider_body.view_of())
+    wire.push_bytes([4, 1, 0, 8, 0, 0, 2, 0])
+    wire.push_bytes([4, 1, 0, 9, 0, 0, 3, 0, 0x62])
+    ServerScript { wire, first_body, wider_body }
+}
+
+priv fn scripted_payload_matches(script: ServerScript, ordinal: u64, bytes: [u8]) -> bool {
+    match ordinal {
+        0 => std.bytes.eq(bytes, [0x61]),
+        1 => std.bytes.eq(bytes, script.first_body.view_of()),
+        2 => std.bytes.eq(bytes, script.wider_body.view_of()),
+        3 => bytes.is_empty(),
+        4 => std.bytes.eq(bytes, [0x62]),
+        _ => false,
+    }
+}
+
+priv fn held_prefix_matches(script: ServerScript, reader: MessageReader, fed: u64, published: u64) -> bool {
+    let consumed = 0u64
+    let completed = 0u64
+    for end in [9u64, 521, 1033, 1041, 1554, 1562, 1571] {
+        if end > fed { break }
+        consumed = end
+        if end != 521 && end != 1033 { completed += 1 }
+    }
+    let pending = match consumed { 521 => 504u64, 1033 => 1008u64, _ => 0u64 }
+    let idle = fed == consumed && pending == 0
+    let size = if idle { 0u16 } else if fed < 1041 { 512u16 } else { 513u16 }
+    if completed != published || reader.packet_size != size || reader.is_idle() != idle { return false }
+    if idle {
+        if (try reader.finish()).is_err() { return false }
+    } else if !((try reader.finish()) is .Err(.Protocol(_))) { return false }
+    let held = reader.queue.view_range(reader.head, reader.queue.len())
+    std.bytes.eq(held, script.wire[consumed..fed]) &&
+        std.bytes.eq(reader.payload.view_of(), script.first_body[0..pending])
+}
+
+priv fn follows_script(script: ServerScript, cuts: [u64]) -> bool fails { Error } {
+    let reader = MessageReader.new()
+    let published = 0u64
+    let start = 0u64
+    for end in cuts {
+        reader.push(script.wire[start..end])?
+        loop {
+            let maximum = if published < 2 { 512u16 } else { 513u16 }
+            let .Some(message) = reader.next(maximum)? else { break }
+            if !scripted_payload_matches(script, published, message.view_of()) { return false }
+            published += 1
+        }
+        if !held_prefix_matches(script, reader, end, published) { return false }
+        start = end
+    }
+    published == 5 && reader.is_idle()
+}
+
+@timeout(ms: 30000)
+test "W02 every split of two full packets, empty EOM, size change and coalesced messages" {
+    let script = coalesced_responses()
+    let end = script.wire.len()
+    assert end == 1571
+    for i in 0..=end {
+        assert follows_script(script, [i, end])?
+        if i < end { assert follows_script(script, [i, i + 1, end])? }
+    }
+}
+
+test "W02 distinguish early publication from an oversized next packet or an empty continuation" {
+    let script = coalesced_responses()
+    let cuts: [u64; 4] = [521, 1041, 1554, 1571]
+    assert follows_script(script, cuts)?
+    script.wire[10] = 1
+    assert (try follows_script(script, cuts)) is .Ok(false)
+    script.wire[10] = 0
+    script.wire[1044] = 2
+    assert (try follows_script(script, cuts)) is .Err(.Protocol(_))
+    script.wire[1044] = 1
+    script.wire[1555] = 0
+    assert (try follows_script(script, cuts)) is .Err(.Protocol(_))
+}

@@ -1,0 +1,145 @@
+/// Four output slots in the request order large, small, large, small.
+/// Their only complete wire order is B,D,A,C. Every subsequence is also
+/// reachable before a direct acknowledgment or a server failure.
+namespace tds
+
+@derive(Copy, Eq, Hash)
+priv struct OutputState {
+    priv status: bool = false,
+    priv mask: u8 = 0,
+    priv closed: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+priv enum OutputAction {
+    Status, A, B, C, D,
+    Complete, Failed, Acknowledge, NoDone, Trailing, InnerThenOuter, BrokenAfterError, Rest,
+}
+
+@derive(Copy)
+priv struct OutputModel {}
+
+priv fn output_suffix(action: OutputAction) -> bool {
+    action is .Complete | .Failed | .Acknowledge | .NoDone | .Trailing | .InnerThenOuter | .BrokenAfterError
+}
+
+impl verify.Named<OutputAction> for OutputModel {
+    fn action_name(_m: Self, a: OutputAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<OutputState, OutputAction> for OutputModel {
+    fn init(_m: Self, mut out: Vec<OutputState>) { out.push(.{}) }
+
+    fn actions(_m: Self, s: OutputState, mut out: Vec<OutputAction>) {
+        if s.closed { out.push(.Rest); return }
+        for action in [
+            OutputAction.Status, .A, .B, .C, .D, .Complete, .Failed,
+            .Acknowledge, .NoDone, .Trailing, .InnerThenOuter, .BrokenAfterError,
+        ] { out.push(action) }
+    }
+
+    fn step(_m: Self, s: OutputState, action: OutputAction) -> Option<OutputState> {
+        if action == .Rest && s.closed { return .Some(s) }
+        if s.closed || action == .Rest { return .None }
+        if output_suffix(action) { return .Some(.{ closed: true }) }
+        if !s.status {
+            if action == .Status { return .Some(.{ status: true }) }
+            return .None
+        }
+        // Each bit records the original argument position. A later token
+        // precludes a missing earlier one. This order is specified directly,
+        // independently of the parser's tracking of the previous ordinal.
+        let bit: u8 = match action {
+            .B if s.mask == 0 => 2,
+            .D if (s.mask & 13) == 0 => 8,
+            .A if (s.mask & 5) == 0 => 1,
+            .C if (s.mask & 4) == 0 => 4,
+            _ => return .None,
+        }
+        .Some(.{ status: true, mask: s.mask | bit })
+    }
+
+    fn check(_m: Self, s: OutputState, mut broken: Vec<verify.FailureId>) {
+        if s.mask > 15 || (s.mask != 0 && !s.status) || (s.closed && s.status) {
+            broken.push(verify.FailureId.invariant("procedure", .Custom("detached outputs")))
+        }
+    }
+}
+
+priv fn binary_output(name: str) -> ProcedureParam from {} {
+    .Output {
+        column: .{ name: name.clone(), sql_type: .Binary, nullable: true, descriptor: .{ tag: 0xa5, max_bytes: 65535 } },
+        initial: .Null(.Binary),
+    }
+}
+
+priv fn integer_output(name: str) -> ProcedureParam from {} {
+    .Output { column: .{ name: name.clone(), sql_type: .Int, nullable: true }, initial: .Null(.Int) }
+}
+
+priv fn procedure_contract() -> ProcedureOutputs fails { Error } {
+    let request = encode_procedure("p", [
+        binary_output("@a"), integer_output("@b"), binary_output("@c"), integer_output("@d"),
+    ], 0)?
+    request.payload.zeroize()
+    move request.expected
+}
+
+priv const OUTPUT_A: str = "ac0000024000610001000000000000a5ffff0100000000000000010000004100000000"
+priv const OUTPUT_B: str = "ac010002400062000100000000000026040402000000"
+priv const OUTPUT_C: str = "ac0200024000630001000000000000a5ffffffffffffffffffff"
+priv const OUTPUT_D: str = "ac030002400064000100000000000026040404000000"
+
+priv fn output_action_bytes(action: OutputAction) -> Vec<u8> fails { std.Malformed } {
+    match action {
+        .Status => reply_bytes([FIXTURE_STATUS])?,
+        .A => reply_bytes([OUTPUT_A])?,
+        .B => reply_bytes([OUTPUT_B])?,
+        .C => reply_bytes([OUTPUT_C])?,
+        .D => reply_bytes([OUTPUT_D])?,
+        .Complete => reply_bytes([FIXTURE_DONEPROC])?,
+        .Failed => reply_bytes([FIXTURE_ERROR, FIXTURE_DONEPROC])?,
+        .Acknowledge => reply_bytes([FIXTURE_ATTENTION])?,
+        .NoDone | .Rest => [],
+        .Trailing => reply_bytes([FIXTURE_DONEPROC, "00"])?,
+        .InnerThenOuter => reply_bytes([
+            "fe010000000000000000000000", FIXTURE_STATUS, OUTPUT_B, OUTPUT_D, OUTPUT_A, OUTPUT_C, FIXTURE_DONEPROC,
+        ])?,
+        .BrokenAfterError => reply_bytes([FIXTURE_ERROR, "ac0000"])?,
+    }
+}
+
+priv fn checked_output_result(reply: ProcedureReply) -> bool {
+    let expectation = Reply { result: .{ return_status: .Some(1) } }
+    if !same_terminal(reply.reply, expectation) || reply.outputs.len() != 4 { return false }
+    let names = ["@a", "@b", "@c", "@d"]
+    let values = [Value.Binary([65]), .Int(2), .Null(.Binary), .Int(4)]
+    for i in 0u64..4 {
+        let output = reply.outputs[i]
+        if output.ordinal != i || output.column.name != names[i] || output.value != values[i] { return false }
+    }
+    true
+}
+
+priv fn expected_procedure_result(
+    s: OutputState, a: OutputAction, kind: ReplyKind, result: Result<ProcedureReply, ReplyFailure>,
+) -> bool {
+    let cancelled = kind == .CancelRpc
+    let bad_completion = a == .Complete && (!s.status || s.mask != 15)
+    let invalid = bad_completion || (a == .InnerThenOuter && s.mask != 0) || (a == .Acknowledge && !cancelled)
+        || a is .NoDone | .Trailing | .BrokenAfterError
+    if invalid {
+        let .Err(error) = result else { return false }
+        let prior = if a == .BrokenAfterError { FirstError.Recoverable } else { FirstError.None }
+        return error.cause is .Protocol(_) && error.server == first_error_value(prior)
+    }
+    let .Ok(reply) = result else { return false }
+    if a == .Failed {
+        let failure = Reply { failed: true, server_error: first_error_value(.Recoverable) }
+        return reply.outputs.is_empty() && same_terminal(reply.reply, failure)
+    }
+    if cancelled {
+        return reply.outputs.is_empty() && same_terminal(reply.reply, Reply { attention_ack: a == .Acknowledge })
+    }
+    checked_output_result(reply)
+}

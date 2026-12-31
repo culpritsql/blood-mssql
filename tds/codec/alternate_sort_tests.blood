@@ -1,0 +1,57 @@
+/// MS-LCID 2.2. Alternate sort codes occupy LCID bits 16 through 19.
+/// Check the declared writer against known bytes, including late failures.
+namespace tds
+
+priv fn check_alternate_sort(info: u32, page: u16, text: str, octets: [u8])
+    needs { std.test.Asserts } fails { Error }
+{
+    let c = Collation { info: info | 0x20d0_0000, sort_id: 0 }
+    assert c.lcid() == info && c.varchar_code_page()? == page
+    let d = ColumnDescriptor { tag: 0xa7, max_bytes: 8, collation: .Some(c.bytes()) }
+    assert d.column_type() == .Some(.VarChar) && d.code_page()? == .Some(page)
+    let wire = explicit_wire(.Text, d)?
+    let field = std.bytes.Bytes.new()
+    push_type_info(mut field, wire)
+    push_column_value(mut field, wire, .Text(text.clone()))?
+    assert field.len() == 10 + octets.len()
+    assert field.view_of()[3..8] == c.bytes()
+    assert field.byte(8) == octets.len() && field.byte(9) == 0
+    assert field.view_of()[10..] == octets
+    let r = std.bytes.Reader.new(field.view_of())
+    assert fixture_value(mut r)? == .Text(text.clone()) && r.is_empty()
+
+    field.clear()
+    field.push_byte(0x24)
+    assert (try push_column_value(mut field, wire, .Text("A😀"))) is .Err(.Value(_))
+    assert field.len() == 1 && field.byte(0) == 0x24
+    if page == 1252 { return }
+    // Undefined byte in CP1250 or truncated lead byte in the multibyte
+    // families. The next field must never supply a missing trail byte.
+    let input = [2u8, 0, 65, 0x81, 0x40]
+    let invalid = std.bytes.Reader.new(input)
+    assert (try read_value(mut invalid, wire)) is .Err(.Protocol(_))
+    assert invalid.peek_u8() == .Some(0x40)
+}
+
+test "Windows alternate sorts preserve their own LCID and base code page on both wire paths" {
+    for id in [0x10407u32, 0x10437] {
+        check_alternate_sort(id, 1252, "A€", [65, 0x80])?
+    }
+    check_alternate_sort(0x1040e, 1250, "Aő", [65, 0xf5])?
+    for id in [0x10411u32, 0x40411] {
+        check_alternate_sort(id, 932, "A日", [65, 0x93, 0xfa])?
+    }
+    for id in [0x20804u32, 0x21004, 0x50804, 0x51004] {
+        check_alternate_sort(id, 936, "A中", [65, 0xd6, 0xd0])?
+    }
+    for id in [0x21404u32, 0x30404, 0x40404, 0x40c04, 0x41404] {
+        check_alternate_sort(id, 950, "A中", [65, 0xa4, 0xa4])?
+    }
+}
+
+test "a split PLP character decodes after reassembly while a bad trail remains a protocol error" {
+    check_wire_value("a7ffff1104040000feffffffffffffff010000009301000000fa00000000", .Text("日"))?
+    reject_wire_value("a7ffff040802000002000000000000000100000081010000003000000000")?
+    reject_wire_value("a704000408020000040081308130")?
+    reject_wire_value("a70400040403000002008130")?
+}

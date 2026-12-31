@@ -1,0 +1,79 @@
+/// Row-data replacement is independent of the character repertoire.
+/// A defined Windows mapping, including private use, survives either policy.
+namespace tds
+
+priv fn check_single_replacements(encoding: DataEncoding, missing: u64)
+    needs { std.test.Asserts } fails { Error }
+{
+    let source = Vec.from_fn<u8>(256, { i => i.to_u8() })
+    let expected = ""
+    let replaced = 0u64
+    for byte in source {
+        let single: [u8; 1] = [byte]
+        let strict = try decode_single_byte(single, encoding)
+        let text = decode_single_byte(single, encoding, .Replace)?
+        if strict is .Ok(original) { assert text == original }
+        else {
+            assert strict is .Err(.Protocol(_)) && text == "�"
+            replaced += 1
+        }
+        expected.push(text)
+    }
+    assert replaced == missing
+    assert decode_single_byte(source, encoding, .Replace)? == expected
+    assert single_byte_size(source, encoding, .Replace)? == expected.len()
+    if missing != 0 {
+        assert (try single_byte_size(source, encoding)) is .Err(.Protocol(_))
+        assert (try encoded_text_bytes("�", encoding, 1)) is .Err(.Value(_))
+    }
+}
+
+test "all 3072 single-byte positions keep valid text and replace exactly the undefined high bytes" {
+    let pages = [
+        DataEncoding.Windows1250, .Windows1251, .Windows1252, .Windows1253, .Windows1254,
+        .Windows1255, .Windows1256, .Windows1257, .Windows1258, .Windows874, .Oem437, .Oem850,
+    ]
+    let counts = [5u64, 1, 0, 17, 7, 23, 0, 12, 9, 31, 0, 0]
+    for i in 0u64..pages.len() { check_single_replacements(pages[i], counts[i])? }
+}
+
+priv fn check_recovered(encoding: DataEncoding, bytes: [u8], expected: str)
+    needs { std.test.Asserts } fails { Error }
+{
+    assert (try decode_double_byte(bytes, encoding)) is .Err(.Protocol(_))
+    assert decode_double_byte(bytes, encoding, .Replace)? == expected
+    assert double_byte_size(bytes, encoding, .Replace)? == expected.len()
+    assert (try encoded_text_bytes("�", encoding, 2)) is .Err(.Value(_))
+}
+
+test "malformed pairs leave ASCII delimiters available and consume non-ASCII trails exactly once" {
+    for page in [DataEncoding.Windows932, .Windows936, .Windows949, .Windows950] {
+        check_recovered(page, [0x61, 0x81, 0x20, 0x62], "a� b")?
+        check_recovered(page, [0x81, 0x22, 0x81, 0, 0x81, 0x7f], "�\"�\0�\u{7f}")?
+        check_recovered(page, [0x81, 0xff, 0x21, 0x81], "�!�")?
+    }
+    check_recovered(.Windows932, [0x85, 0x93, 0x93, 0xfa], "�日")?
+    check_recovered(.Windows936, [0x81, 0xff, 0xd6, 0xd0], "�中")?
+    check_recovered(.Windows949, [0xfd, 0x81, 0xc7, 0xd1], "�한")?
+    check_recovered(.Windows950, [0x81, 0x81, 0xa4, 0xa4], "�中")?
+}
+
+test "recovery preserves Microsoft private-use mappings and never switches encodings" {
+    for mode in [InvalidText.Reject, .Replace] {
+        assert decode_double_byte([0xff], .Windows932, mode)? == "\u{f8f3}"
+        assert decode_double_byte([0xff], .Windows936, mode)? == "\u{f8f5}"
+        assert decode_double_byte([0xff], .Windows949, mode)? == "\u{f8f7}"
+        assert decode_double_byte([0xff], .Windows950, mode)? == "\u{f8f8}"
+        assert decode_double_byte([0xef, 0xbb, 0xbf, 0x61, 0x62, 0x63], .Windows936, mode)? == "锘縜bc"
+    }
+    check_recovered(.Windows936, [0x81, 0x30, 0x81, 0x30], "�0�0")?
+}
+
+@tag("large")
+test "replacement policy does not bypass the code-page field size limit" {
+    let oversized = Vec.filled<u8>(16_777_217, 0x81)
+    for mode in [InvalidText.Reject, .Replace] {
+        assert (try decode_single_byte(oversized, .Windows1250, mode)) is .Err(.Limit(_))
+        assert (try decode_double_byte(oversized, .Windows936, mode)) is .Err(.Limit(_))
+    }
+}

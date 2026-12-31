@@ -1,0 +1,116 @@
+/// MS-TDS 2.2.5.5.1.1, .4 and .7. Use explicit byte-position maps, with
+/// independent decoding of the numeric inputs from ordinary big-endian bytes.
+namespace tds
+
+priv fn unsigned_word(bytes: [u8]) -> u64 {
+    let n = 0u64
+    for b in bytes { n = n * 256 + b.to_u64() }
+    n
+}
+
+// The map gives each source byte's destination index. Reset the pattern
+// once per varying position, then overwrite just that byte for each case.
+priv fn seed_permutation(mut payload: Vec<u8>, source: [u8], order: [u8]) {
+    for i in 0u64..order.len() { payload[order[i].to_u64()] = source[i] }
+}
+
+test "every UUID byte varies independently through the mixed endian field order" {
+    let frame = ScalarFrame {}
+    let payload = Vec.filled<u8>(16, 0)
+    let order: [u8; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15]
+    for patterned in [false, true] {
+        let baseline: [u8; 16] = [0; 16]
+        if patterned { for i in 0u64..16 { baseline[i] = (16 * i + 1).to_u8() } }
+        for index in 0u64..16 {
+            let bytes = baseline
+            seed_permutation(mut payload, baseline, order)
+            let slot = order[index].to_u64()
+            for n in 0u64..256 {
+                bytes[index] = n.to_u8()
+                payload[slot] = n.to_u8()
+                let id = std.Uuid { hi: unsigned_word(bytes[0..8]), lo: unsigned_word(bytes[8..]) }
+                check_scalar_payload(mut frame, .Guid(id), 0x24, .None, payload)
+            }
+        }
+    }
+}
+
+test "every MONEY and SMALLMONEY byte varies independently across both fixed and nullable forms" {
+    let frame = ScalarFrame {}
+    let money = Vec.filled<u8>(8, 0)
+    let order: [u8; 8] = [3, 2, 1, 0, 7, 6, 5, 4]
+    for patterned in [false, true] {
+        let baseline: [u8; 8] = [0; 8]
+        if patterned { baseline = [0x80, 0x79, 0x68, 0x57, 0x46, 0x35, 0x24, 0x13] }
+        for index in 0u64..8 {
+            let bytes = baseline
+            seed_permutation(mut money, baseline, order)
+            let slot = order[index].to_u64()
+            for n in 0u64..256 {
+                bytes[index] = n.to_u8()
+                money[slot] = n.to_u8()
+                let amount = unsigned_word(bytes).to_i64()
+                check_scalar_payload(mut frame, .Money(amount), 0x6e, .Some(0x3c), money)
+                if index < 4 {
+                    let small = unsigned_word(bytes[0..4]).to_i32()
+                    check_scalar_payload(mut frame, .SmallMoney(small), 0x6e, .Some(0x7a), money[0..4])
+                }
+            }
+        }
+    }
+}
+
+test "all BIT and TINYINT bytes distinguish the boolean and unsigned integer domains" {
+    let frame = ScalarFrame {}
+    for n in 0u64..256 {
+        let byte = n.to_u8()
+        check_scalar_payload(mut frame, .TinyInt(byte), 0x26, .Some(0x30), [byte])
+        if n < 2 { check_scalar_payload(mut frame, .Bit(n == 1), 0x68, .Some(0x32), [byte]) }
+        else {
+            let bytes: [u8; 6] = [0x32, byte, 0x68, 1, 1, byte]
+            let r = std.bytes.Reader.new(bytes)
+            assert (try fixture_value(mut r)) is .Err(.Protocol(_))
+            assert r.pos() == 2
+            assert (try fixture_value(mut r)) is .Err(.Protocol(_))
+            assert r.is_empty()
+        }
+    }
+}
+
+priv fn check_smallint_words(first: u64, limit: u64) needs { std.test.Asserts } requires first <= limit && limit <= 65_536 {
+    let frame = ScalarFrame { expected: [0x26, 2, 2, 0, 0, 0xfd] }
+    let end = frame.expected.len() - 1
+    for n in first..limit {
+        let signed = if n < 32_768 { n.to_i64() } else { n.to_i64() - 65_536 }
+        frame.expected[3] = n.to_u8()
+        frame.expected[4] = (n >> 8).to_u8()
+        check_scalar_frame(mut frame, .SmallInt(signed.to_i16()), .Some(0x34), end)
+    }
+}
+
+test "all nonnegative SMALLINT values retain little-endian ordering" {
+    check_smallint_words(0, 32_768)
+}
+
+test "all negative SMALLINT values retain little-endian ordering" {
+    check_smallint_words(32_768, 65_536)
+}
+
+test "each INT and BIGINT byte retains little-endian ordering" {
+    let frame = ScalarFrame {}
+    let little = Vec.filled<u8>(8, 0)
+    let order: [u8; 8] = [7, 6, 5, 4, 3, 2, 1, 0]
+    for index in 0u64..8 {
+        let bytes: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+        seed_permutation(mut little, bytes, order)
+        let slot = order[index].to_u64()
+        for n in 0u64..256 {
+            bytes[index] = n.to_u8()
+            little[slot] = n.to_u8()
+            check_scalar_payload(mut frame, .BigInt(unsigned_word(bytes).to_i64()), 0x26, .Some(0x7f), little)
+            if index < 4 {
+                check_scalar_payload(mut frame, .Int(unsigned_word(bytes[0..4]).to_i32()), 0x26, .Some(0x38), little[4..8])
+            }
+        }
+    }
+}

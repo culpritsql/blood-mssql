@@ -1,0 +1,83 @@
+/// MS-TDS 2.2.6.1 BulkLoadBCP. A transfer borrows one checked projection
+/// and owns its row storage. Neither the plans nor the token borrow values.
+namespace tds
+
+pub linear struct BulkEncoder {
+    priv fields: [BulkField],
+    priv cells: Vec<CellPlan>,
+    priv output: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// Reuse storage across the rows of this layout. Release the encoder on
+/// both success and failure to erase the full backing allocation.
+pub fn BulkLayout.encoder(layout: BulkLayout) -> BulkEncoder from { layout } {
+    .{ fields: layout.fields.view_of(), cells: Vec.with_capacity<CellPlan>(layout.fields.len()) }
+}
+
+@inline(always)
+priv fn check_bulk_width(expected: u64, count: u64) fails { Error } {
+    if count != expected { fail .Value("wrong bulk column count") }
+}
+
+// The next byte after the ROW token is the start of the first cell.
+// A failed preflight leaves the output empty, even for a bad final cell.
+@inline(always)
+priv fn plan_bulk_row(fields: [BulkField], values: [Value], mut cells: Vec<CellPlan>) -> u64 fails { Error } {
+    let size = 1u64
+    for i in 0..values.len() {
+        let field = fields[i]
+        if !field.nullable && values[i] is .Null(_) { fail .Value("NULL in required bulk column") }
+        let cell = plan_typed_cell(field.wire, field.target, values[i])?
+        size = cell_end(size, cell.size)?
+        cells.push(cell)
+    }
+    size
+}
+
+// The first reservation is exact. Later growth is geometric and bounded.
+// At the doubling point capacity < required <= MAX_MESSAGE_BYTES.
+// Release the old empty block before allocating its replacement.
+priv fn reserve_bulk_row(mut output: std.bytes.Bytes, required: u64)
+    requires required <= MAX_MESSAGE_BYTES
+{
+    let capacity = output.cap()
+    if required <= capacity { return }
+    let next = std.num.max(required, std.num.min(2 * capacity, MAX_MESSAGE_BYTES))
+    if capacity > 0 {
+        output.zeroize()
+        output = std.bytes.Bytes.new()
+    }
+    output = std.bytes.Bytes.with_capacity(next)
+}
+
+@inline(always)
+priv fn push_bulk_row(mut out: std.bytes.Bytes, fields: [BulkField], values: [Value], cells: Vec<CellPlan>) fails { Error } {
+    out.push_byte(0xd1)
+    // SQL Server's bulk reader accepts streaming PLP for MAX and converted documents.
+    for i in 0..values.len() {
+        push_cell(mut out, fields[i].wire, values[i], cells[i], .Unknown)?
+    }
+}
+
+/// A complete ROW token borrowed until clear, the next row or release.
+/// A rejected row leaves no token or pending cell plans.
+pub fn BulkEncoder.row(mut encoder: BulkEncoder, values: [Value]) -> [u8] from { encoder } fails { Error } {
+    encoder.clear()
+    check_bulk_width(encoder.fields.len(), values.len())?
+    errdefer encoder.clear()
+    let size = plan_bulk_row(encoder.fields, values, mut encoder.cells)?
+    reserve_bulk_row(mut encoder.output, size)
+    push_bulk_row(mut encoder.output, encoder.fields, values, encoder.cells)?
+    encoder.output.view_of()
+}
+
+/// Erase the previous token before calling a producer or waiting for more work.
+pub fn BulkEncoder.clear(mut encoder: BulkEncoder) {
+    encoder.output.truncate_zeroize(0)
+    encoder.cells.clear()
+}
+
+pub fn BulkEncoder.release(move encoder: BulkEncoder) {
+    let BulkEncoder { output, .. } = move encoder
+    output.zeroize()
+}

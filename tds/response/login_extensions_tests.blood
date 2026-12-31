@@ -1,0 +1,109 @@
+namespace tds
+
+priv const ROUTE_DB: str = "e30e001409000099050200640062000000"
+priv const FEDERATED_ACK: str = "ae0200000000ff"
+priv const UTF8_ACK: str = "ae0a0100000001ff"
+priv const BOTH_ACK: str = "ae02000000000a0100000001ff"
+
+test "O06 every request and feature acknowledgment pairing rejects unoffered features" {
+    let both = reply_bytes([FIXTURE_ACK, BOTH_ACK, FIXTURE_FINAL])?
+    let token = reply_bytes([FIXTURE_ACK, FEDERATED_ACK, FIXTURE_FINAL])?
+    let utf8 = reply_bytes([FIXTURE_ACK, UTF8_ACK, FIXTURE_FINAL])?
+    let neither = reply_bytes([FIXTURE_ACK, FIXTURE_FINAL])?
+    for access_token in [false, true] {
+        for offered in [false, true] {
+            let options = LoginFeatures { access_token, utf8: offered }
+            assert (try decode_login(both.view_of(), options)).is_ok() == (offered && access_token)
+            assert (try decode_login(token.view_of(), options)).is_ok() == (!offered && access_token)
+            assert (try decode_login(utf8.view_of(), options)).is_ok() == (offered && !access_token)
+            assert (try decode_login(neither.view_of(), options)).is_ok() == !access_token
+        }
+    }
+    let body = reply_bytes([FIXTURE_ACK, "ae0a01000000000200000000ff", FIXTURE_FINAL])?
+    let login = decode_login(body.view_of(), .{ access_token: true, utf8: true })?
+    assert !login.utf8 && login.reply.login_ack
+    assert decode_login(both.view_of(), .{ access_token: true, utf8: true })?.utf8
+}
+
+test "O06 extensions require exact data, one feature list and a successful login" {
+    for ack in [
+        "aeff", "ae02000000000200000000ff", "ae020100000001ff", "ae0200000000", "ae02ffffffff",
+        "ae0a0100000002ff", "ae0a00000000ff", "ae0a01000000010a0100000000ff", "ae0100000000ff",
+    ] {
+        let body = reply_bytes([FIXTURE_ACK, ack.clone(), FIXTURE_FINAL])?
+        assert (try decode_login(body.view_of(), .{ utf8: true, access_token: true })).is_err()
+        assert (try decode_login(body.view_of(), .{ utf8: true })).is_err()
+        assert (try decode_login(body.view_of(), .{ access_token: true })).is_err()
+    }
+    let early = reply_bytes([UTF8_ACK, FIXTURE_ACK, FIXTURE_FINAL])?
+    let late = reply_bytes([FIXTURE_ACK, FIXTURE_FINAL, UTF8_ACK])?
+    let twice = reply_bytes([FIXTURE_ACK, UTF8_ACK, UTF8_ACK, FIXTURE_FINAL])?
+    for wire in [move early, move late, move twice] {
+        assert (try decode_login(wire.view_of(), .{ utf8: true })).is_err()
+    }
+    let rejected = reply_bytes([FIXTURE_ERROR, FIXTURE_FINAL])?
+    let failed = decode_login(rejected.view_of(), .{ access_token: true })?
+    assert failed.reply.failed && failed.reply.server_error.is_some() && failed.route.is_none()
+}
+
+test "O07 routing can be published only at a complete recognized login boundary" {
+    let data = reply_bytes([FIXTURE_PACKET_SIZE, FIXTURE_ACK, UTF8_ACK, ROUTE_DB, FIXTURE_FINAL])?
+    let offered = LoginFeatures { utf8: true }
+    let login = decode_login(data.view_of(), offered)?
+    assert login.route == .Some(Route { host: "db", port: 1433 })
+    assert login.utf8 && login.reply.login_ack
+    for cut in 0..data.len() {
+        assert (try decode_login(data[0..cut], offered)).is_err()
+    }
+    for kind in [ReplyKind.Login, .Query, .Rpc, .Cancel, .CancelRpc] {
+        assert (try decode_reply(data.view_of(), kind)).is_err()
+    }
+    let early = reply_bytes([ROUTE_DB, FIXTURE_ACK, FIXTURE_FINAL])?
+    let duplicate = reply_bytes([FIXTURE_ACK, ROUTE_DB, ROUTE_DB, FIXTURE_FINAL])?
+    let trailing = reply_bytes([FIXTURE_ACK, FIXTURE_FINAL, ROUTE_DB])?
+    for wire in [move early, move duplicate, move trailing] {
+        assert (try decode_login(wire.view_of(), .{})).is_err()
+    }
+    let failed = reply_bytes([FIXTURE_ACK, UTF8_ACK, ROUTE_DB, FIXTURE_ERROR, FIXTURE_FINAL])?
+    let result = decode_login(failed.view_of(), offered)?
+    assert result.reply.failed && !result.utf8 && result.route.is_none()
+}
+
+test "O07 routing rejects unsupported protocol, empty destination, bad lengths and old value" {
+    for change in [
+        "e30e001409000199050200640062000000", "e30e001409000000000200640062000000",
+        "e30a0014050000990500000000", "e30e001409000099050200000062000000",
+        "e30e001408000099050200640062000000", "e30e00140a000099050200640062000000",
+        "e30e001409000099050100640062000000", "e30e001409000099050300640062000000",
+        "e30e001409000099050200640062000100", "e30f00140900009905020064006200000000",
+        "e30e00140900009905020000d862000000", "e30e001509000099050200640062000000",
+    ] {
+        let body = reply_bytes([FIXTURE_ACK, change.clone(), FIXTURE_FINAL])?
+        assert (try decode_login(body.view_of(), .{})).is_err()
+    }
+}
+
+test "O07 exactly one protocol and all positive TCP ports are representable" {
+    let data = reply_bytes([ROUTE_DB])?
+    let successes = 0u64
+    for protocol in 0u16..256 {
+        data[6] = protocol.to_u8()
+        let r = std.bytes.Reader.new(data[1..])
+        let route = try read_route(mut r)
+        assert route.is_ok() == (protocol == 0)
+    }
+    data[6] = 0
+    for port in 0u64..65536 {
+        std.bytes.store_u16_le_slice(mut data, 7, port.to_u16())
+        let r = std.bytes.Reader.new(data[1..])
+        let outcome = try read_route(mut r)
+        if port == 0 {
+            assert outcome is .Err(.Protocol(_))
+        } else {
+            let assert .Ok(route) = outcome
+            assert route.host == "db" && route.port == port && r.is_empty()
+            successes += 1
+        }
+    }
+    assert successes == 65535
+}

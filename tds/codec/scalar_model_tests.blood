@@ -1,0 +1,292 @@
+/// MS-TDS 2.2.5.4.2–3. A spec table pairs each fixed tag with its nullable
+/// counterpart. Exercise all 256 declaration widths and all 256 value lengths.
+/// Decimal, scale-bearing and byte-string metadata have separate boundary suites.
+namespace tds
+
+@derive(Copy)
+priv struct ScalarPair {
+    priv sql_type: SqlType,
+    priv fixed: Option<u8>,
+    priv nullable: u8,
+    priv width: u8,
+}
+
+priv const SCALAR_PAIRS: [ScalarPair; 12] = [
+    .{ sql_type: .Bit, fixed: .Some(0x32), nullable: 0x68, width: 1 },
+    .{ sql_type: .TinyInt, fixed: .Some(0x30), nullable: 0x26, width: 1 },
+    .{ sql_type: .SmallInt, fixed: .Some(0x34), nullable: 0x26, width: 2 },
+    .{ sql_type: .Int, fixed: .Some(0x38), nullable: 0x26, width: 4 },
+    .{ sql_type: .BigInt, fixed: .Some(0x7f), nullable: 0x26, width: 8 },
+    .{ sql_type: .Real, fixed: .Some(0x3b), nullable: 0x6d, width: 4 },
+    .{ sql_type: .Float, fixed: .Some(0x3e), nullable: 0x6d, width: 8 },
+    .{ sql_type: .SmallMoney, fixed: .Some(0x7a), nullable: 0x6e, width: 4 },
+    .{ sql_type: .Money, fixed: .Some(0x3c), nullable: 0x6e, width: 8 },
+    .{ sql_type: .SmallDateTime, fixed: .Some(0x3a), nullable: 0x6f, width: 4 },
+    .{ sql_type: .DateTime, fixed: .Some(0x3d), nullable: 0x6f, width: 8 },
+    .{ sql_type: .Guid, fixed: .None, nullable: 0x24, width: 16 },
+]
+
+@derive(Copy, Eq, Hash, Show)
+priv enum ScalarState {
+    Metadata, Body { tag: u8, width: u8, fixed: bool }, ValueReady, NullReady, JsonMetadata, Malformed, Unsupported, Unexpected,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ScalarInput {
+    Type { tag: u8, width: Option<u8> },
+    ValueBytes(Option<u8>),
+    Cut(u8),
+    Idle,
+}
+
+@derive(Copy)
+priv struct ScalarSpec {}
+
+priv fn scalar_tag_inputs(mut out: Vec<ScalarInput>) {
+    for number in 0u64..256 {
+        let tag = number.to_u8()
+        if tag is 0x28 | 0x29 | 0x2a | 0x2b | 0x6a | 0x6c | 0xa5 | 0xa7 | 0xad | 0xaf | 0xe7 | 0xef { continue }
+        out.push(.Type { tag, width: .None })
+        if tag is 0x24 | 0x26 | 0x68 | 0x6d | 0x6e | 0x6f {
+            for n in 0u64..256 { out.push(.Type { tag, width: .Some(n.to_u8()) }) }
+        }
+    }
+}
+
+priv fn scalar_type_spec(tag: u8, width: Option<u8>) -> ScalarState {
+    // The single-tag alphabet includes two native types. JSON metadata
+    // is complete. A VECTOR descriptor still needs its width and scale.
+    if tag == 0xf4 { return .JsonMetadata }
+    if tag == 0xf5 { return .Malformed }
+    let recognized = false
+    for pair in SCALAR_PAIRS {
+        if pair.fixed == .Some(tag) { return .Body { tag, fixed: true, width: pair.width } }
+        if tag == pair.nullable {
+            recognized = true
+            if width == .Some(pair.width) { return .Body { tag, fixed: false, width: pair.width } }
+        }
+    }
+    if recognized { .Malformed } else { .Unsupported }
+}
+
+impl verify.Model<ScalarState, ScalarInput> for ScalarSpec {
+    fn init(_spec: Self, mut out: Vec<ScalarState>) { out.push(.Metadata) }
+
+    fn actions(_spec: Self, s: ScalarState, mut out: Vec<ScalarInput>) {
+        match s {
+            .Metadata => {
+                scalar_tag_inputs(mut out)
+                out.push(.ValueBytes(.None))
+            },
+            .Body { fixed, width, .. } => {
+                if fixed {
+                    out.push(.ValueBytes(.None))
+                } else {
+                    for n in 0u64..256 { out.push(.ValueBytes(.Some(n.to_u8()))) }
+                }
+                let length = width.to_u64() + (if fixed { 0u64 } else { 1u64 })
+                for n in 0..length { out.push(.Cut(n.to_u8())) }
+                out.push(.Type { tag: 0x38, width: .None })
+            },
+            _ => {
+                out.push(.Idle)
+                out.push(.ValueBytes(.Some(1)))
+            },
+        }
+    }
+
+    fn step(_spec: Self, s: ScalarState, a: ScalarInput) -> Option<ScalarState> {
+        match (s, a) {
+            (.Metadata, .Type { tag, width }) => .Some(scalar_type_spec(tag, width)),
+            (.Body { fixed, width, .. }, .Cut(n)) if n < width || (!fixed && n == width) => .Some(.Malformed),
+            (.Body { fixed: true, .. }, .ValueBytes(.None)) => .Some(.ValueReady),
+            (.Body { fixed: false, .. }, .ValueBytes(.Some(0))) => .Some(.NullReady),
+            (.Body { width, fixed: false, .. }, .ValueBytes(.Some(n))) => {
+                if n == width { .Some(.ValueReady) } else { .Some(.Malformed) }
+            },
+            (_, .Idle) if !(s is .Metadata | .Body { .. }) => .Some(s),
+            _ => .None,
+        }
+    }
+
+    fn check(_spec: Self, s: ScalarState, mut broken: Vec<verify.FailureId>) {
+        if s is .Unexpected || (s is .Body { width, .. } && !(width is 1 | 2 | 4 | 8 | 16)) {
+            broken.push(verify.FailureId.invariant("type", .Custom("invalid scalar metadata")))
+        }
+    }
+}
+
+impl verify.Named<ScalarInput> for ScalarSpec {
+    fn action_name(_spec: Self, a: ScalarInput) -> str {
+        match a { .Type { .. } => "type", .ValueBytes(_) => "body", .Cut(_) => "cut", .Idle => "idle" }
+    }
+}
+
+impl verify.Temporal<ScalarState, ScalarInput, bool, bool> for ScalarSpec {
+    fn holds(_spec: Self, _pred: bool, s: ScalarState) -> bool { !(s is .Metadata | .Body { .. }) }
+    fn properties(_spec: Self, mut props: Vec<verify.Property<bool>>, mut _fair: Vec<verify.Fairness<bool>>) {
+        props.push(.EventuallyAlways { pred: true })
+    }
+}
+
+@derive(Copy, Eq)
+priv struct ScalarSnapshot {
+    priv state: ScalarState = .Metadata,
+    priv wire: Option<WireType> = .None,
+}
+
+priv struct ScalarProbe {
+    priv current: ScalarSnapshot = .{},
+    priv consumed: u64 = 0,
+    priv answer: Option<Value> = .None,
+    priv discard_null: bool = false,
+}
+
+priv fn probe_scalar_type(mut probe: ScalarProbe, tag: u8, width: Option<u8>) -> ScalarState {
+    let bytes: Vec<u8> = [tag]
+    if width is .Some(n) { bytes.push(n) }
+    let r = std.bytes.Reader.new(bytes)
+    let result = try read_type(mut r)
+    probe.consumed = r.pos()
+    match result {
+        .Ok(wire) => {
+            probe.current.wire = .Some(wire)
+            if wire.sql_type == .Json { return .JsonMetadata }
+            .Body { tag: wire.tag, width: wire.width.to_u8(), fixed: wire.format is .Fixed }
+        },
+        .Err(.Protocol(_)) => .Malformed,
+        .Err(.Unsupported(_)) => .Unsupported,
+        _ => .Unexpected,
+    }
+}
+
+priv fn probe_scalar_body(mut probe: ScalarProbe, wire: WireType, input: ScalarInput) -> ScalarState {
+    let bytes = std.bytes.Bytes.new()
+    if input is .Cut(n) {
+        if wire.format is .Nullable { bytes.push_byte(wire.width.to_u8()) }
+        bytes.resize(n.to_u64(), 0)
+    } else {
+        if input is .ValueBytes(.Some(length)) { bytes.push_byte(length) }
+        bytes.resize(18, 0)
+    }
+    let r = std.bytes.Reader.new(bytes.view_of())
+    let result = try read_value(mut r, wire)
+    probe.consumed = r.pos()
+    match result {
+        .Ok(value) => {
+            let is_null = value is .Null(_)
+            probe.answer = .Some(value.clone())
+            if is_null && !probe.discard_null { .NullReady } else { .ValueReady }
+        },
+        .Err(.Protocol(_)) => .Malformed,
+        _ => .Unexpected,
+    }
+}
+
+impl verify.Sut<ScalarState, ScalarInput> for ScalarProbe {
+    fn reset(mut probe: Self) { probe.current = ScalarSnapshot {} }
+    fn observe(probe: Self) -> ScalarState { probe.current.state }
+
+    fn apply(mut probe: Self, a: ScalarInput) fails { verify.Refused } {
+        probe.answer = .None
+        probe.consumed = 0
+        let next = match (probe.current.state, a) {
+            (.Metadata, .Type { tag, width }) => probe_scalar_type(mut probe, tag, width),
+            (.Body { .. }, .ValueBytes(_)) | (.Body { .. }, .Cut(_)) => {
+                let .Some(wire) = probe.current.wire else { fail verify.Refused {} }
+                // Only complete prefix forms and strict truncations are in this alphabet.
+                if a is .ValueBytes(prefix) && prefix.is_some() != (wire.format is .Nullable) {
+                    fail verify.Refused {}
+                }
+                let complete = wire.width + (if wire.format is .Nullable { 1u32 } else { 0u32 })
+                if a is .Cut(n) && n >= complete { fail verify.Refused {} }
+                probe_scalar_body(mut probe, wire, a)
+            },
+            (_, .Idle) if !(probe.current.state is .Metadata | .Body { .. }) => return,
+            _ => fail verify.Refused {},
+        }
+        probe.current.state = next
+    }
+}
+
+impl verify.Snapshot<ScalarSnapshot> for ScalarProbe {
+    fn save(probe: Self) -> ScalarSnapshot { probe.current }
+    fn restore(mut probe: Self, move snap: ScalarSnapshot) { probe.current = snap }
+}
+
+priv fn scalar_metadata_matches(wire: WireType) -> bool {
+    if wire.sql_type == .Json {
+        return wire == WireType { sql_type: .Json, tag: 0xf4, width: 65535, format: .Data(.Utf8) }
+    }
+    for pair in SCALAR_PAIRS {
+        if pair.sql_type == wire.sql_type && pair.width == wire.width {
+            if wire.format is .Fixed { return pair.fixed == .Some(wire.tag) }
+            return wire.format is .Nullable && pair.nullable == wire.tag
+        }
+    }
+    false
+}
+
+priv fn scalar_zero_matches(kind: SqlType, value: Value) -> bool {
+    match (kind, value) {
+        (.Bit, .Bit(false)) | (.TinyInt, .TinyInt(0)) | (.SmallInt, .SmallInt(0)) => true,
+        (.Int, .Int(0)) | (.BigInt, .BigInt(0)) => true,
+        (.Money, .Money(0)) | (.SmallMoney, .SmallMoney(0)) => true,
+        (.SmallDateTime, .SmallDateTime { days: 0, minutes: 0 }) => true,
+        (.DateTime, .DateTime { days: 0, ticks: 0 }) => true,
+        (.Real, .Real(v)) => v.to_bits() == 0,
+        (.Float, .Float(v)) => v.to_bits() == 0,
+        (.Guid, .Guid(id)) => id == std.Uuid.nil(),
+        _ => false,
+    }
+}
+
+priv fn scalar_output(s: ScalarState, a: ScalarInput, probe: ScalarProbe) -> bool {
+    if a is .Idle { return probe.consumed == 0 && probe.answer.is_none() }
+    if a is .Type { width, .. } {
+        let expected = if width.is_some() { 2u64 } else { 1u64 }
+        if probe.consumed != expected { return false }
+        if probe.current.wire is .Some(wire) { return scalar_metadata_matches(wire) }
+        return true
+    }
+    let .Body { width, fixed, .. } = s else { return false }
+    let .Some(wire) = probe.current.wire else { return false }
+    if a is .Cut(n) { return probe.consumed <= n && probe.answer.is_none() }
+    let prefix = if fixed { 0u64 } else { 1u64 }
+    match probe.answer {
+        .Some(.Null(kind)) => probe.consumed == 1 && kind == wire.sql_type,
+        .Some(v) => probe.consumed == prefix + width.to_u64() && scalar_zero_matches(wire.sql_type, v),
+        .None => probe.consumed == prefix,
+    }
+}
+
+@tag("large")
+test "exact scalar metadata and length model refines to read_type and read_value" {
+    let spec = verify.spec<ScalarSpec, ScalarState, ScalarInput>(ScalarSpec {})
+    let graph = spec.try_explore(name: "scalar", deadlock: true)
+    graph.verdict.assert_proved()
+    assert graph.space.is_exhausted()
+    assert graph.verdict is .Proved { stats: .Graph { states: 29, edges: 5000, depth: 3, folded: 0, .. } }
+    let states: Vec<ScalarState> = []
+    for i in 0..graph.space.states_len() {
+        let .Some(s) = graph.space.get_cloned(i) else {
+            assert false
+            return
+        }
+        states.push(s)
+    }
+    for end in [ScalarState.ValueReady, .NullReady, .JsonMetadata, .Malformed, .Unsupported] { assert states.contains(end) }
+    spec.try_liveness(graph.space, name: "scalar").assert_proved()
+    let probe = ScalarProbe {}
+    spec.try_conform(graph.space, mut probe, name: "scalar").assert_proved()
+    let proof = spec.try_refine_out(
+        graph.space, mut probe, .{ name: "scalar" },
+        { state: ScalarState => state },
+        { s: ScalarState, a: ScalarInput, p: ScalarProbe => scalar_output(s, a, p) },
+    )
+    proof.assert_proved()
+    assert proof is .Proved { stats: .Graph { states: 85, edges: 5056, depth: 2, .. } }
+    let mutant = ScalarProbe { discard_null: true }
+    let rejected = spec.try_conform(graph.space, mut mutant, name: "scalar NULL")
+    verify.breaks("NULL as zero", rejected, op: .Some("body"), kind: .Some(.ConformDrift)).assert_caught()
+}

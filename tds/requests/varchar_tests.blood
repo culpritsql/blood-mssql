@@ -1,0 +1,76 @@
+namespace tds
+
+priv fn codepage_options() -> RequestOptions {
+    .{ send_string_parameters_as_unicode: false, collation: .Some([9, 4, 0xd0, 0, 0x34]) }
+}
+
+priv fn utf8_options() -> RequestOptions {
+    .{ send_string_parameters_as_unicode: false, collation: .Some([9, 4, 0, 4, 0]) }
+}
+
+test "VARCHAR RPC leaves SQL and declarations Unicode and transcodes only bound values" {
+    let rpc = encode_rpc("α@P1", [.Text("x\0€")], 0, codepage_options())?
+    let expected = "16000000120000000200000000000000000001000000ffff0a000000"
+    expected.push("0000e7401f00000000000800b103400050003100")
+    expected.push("0000e7401f0000000000220040005000310020007600610072006300680061007200280038003000300030002900")
+    expected.push("0340005000310000a7401f0904d000340300780080")
+    assert std.enc.hex_str(rpc) == expected
+}
+
+test "VARCHAR procedure distinguishes a typed NULL from empty data and preserves explicit output metadata" {
+    let out = Column {
+        name: "@x", sql_type: .Text, nullable: true,
+        descriptor: .{ tag: 0xe7, max_bytes: 8, collation: .Some([9, 4, 0, 0, 0]) },
+    }
+    let params: Vec<ProcedureParam> = [
+        .Input { name: "", value: .Null(.Text) },
+        .Input { name: "", value: .Text("") },
+        .Input { name: "", value: .Text("🙂") },
+        .Output { column: out, initial: .Text("€") },
+    ]
+    let request = encode_procedure("p", params, 0, utf8_options())?
+    let expected = reply_bytes([
+        expected_headers(.Auto), "010070000000",
+        "0000a7401f0904000400ffff", "0000a7401f09040004000000", "0000a7401f09040004000400f09f9982",
+        "024000780001e7080009040000000200ac20",
+    ])?
+    assert std.slice.eq<u8>(request.payload.view_of(), expected)
+    assert request.expected.count == 1 && request.expected.slots.len() == 4
+}
+
+test "VARCHAR capacity and PLP selection use encoded bytes including the last byte" {
+    let text = std.text.repeat("é", 4000)
+    let short = plan_rpc("", [.Text(text.clone())], utf8_options())?
+    assert short.declarations == "@P1 varchar(8000)"
+    assert short.arguments[0].parameter.cell.size == 8002
+    text.push("X")
+    let cp = plan_rpc("", [.Text(text.clone())], codepage_options())?
+    assert cp.declarations == "@P1 varchar(8000)" && cp.arguments[0].parameter.cell.size == 4003
+    let params: Vec<Value> = [.Text(text)]
+    let plan = plan_rpc("", params, utf8_options())?
+    let rpc = encode_rpc("", params, 0, utf8_options())?
+    assert plan.declarations == "@P1 varchar(max)" && rpc.len() == plan.size
+    let r = std.bytes.Reader.new(rpc.view_range(84, rpc.len()))
+    assert std.enc.hex_str(read_span(mut r, 16)?) == "0340005000310000a7ffff0904000400"
+    assert read_u64(mut r)? == 8001 && read_u32(mut r)? == 8001
+    let data = read_span(mut r, 8001)?
+    assert data[0] == 0xc3 && data[7999] == 0xa9 && data[8000] == 0x58
+    assert read_u32(mut r)? == 0 && r.is_empty()
+}
+
+test "VARCHAR refuses unknown or contradictory collations and unrepresentable characters before writing" {
+    let missing = RequestOptions { send_string_parameters_as_unicode: false }
+    let conflict = RequestOptions { collation: .Some([9, 4, 0, 4, 52]), ..missing }
+    let unavailable = RequestOptions { collation: .Some([0, 0, 0, 0, 0]), ..missing }
+    assert (try encode_rpc("", [.Null(.Text)], 0, missing)) is .Err(.Value(_))
+    assert (try encode_rpc("", [.Text("A")], 0, conflict)) is .Err(.Unsupported(_))
+    assert (try encode_rpc("", [.Text("A")], 0, unavailable)) is .Err(.Unsupported(_))
+    assert (try encode_rpc("", [.Text("🙂")], 0, codepage_options())) is .Err(.Value(_))
+    let inputs: Vec<ProcedureParam> = [.Input { name: "", value: .Text("🙂") }]
+    assert (try encode_procedure("p", inputs, 0, codepage_options())) is .Err(.Value(_))
+    let regular: Vec<Value> = [.Xml("<x/>"), .Binary([0xff]), .Int(8)]
+    assert std.enc.hex_str(encode_rpc("", regular, 0, missing)?) == std.enc.hex_str(encode_rpc("", regular, 0)?)
+    let options = RequestOptions { send_string_parameters_as_unicode: true, ..conflict }
+    let values: Vec<Value> = [.Text("🙂"), .Null(.Text)]
+    assert std.enc.hex_str(encode_rpc("", values, 0, options)?) == std.enc.hex_str(encode_rpc("", values, 0)?)
+}

@@ -1,0 +1,118 @@
+namespace tds
+
+priv const RETURN_INT_TWO: str = "ac0200024000690001000000000000260404feffffff"
+priv const RETURN_BINARY_ONE: str = "ac0100024000620001000000000000a5ffff020000000000000002000000fdac00000000"
+
+priv fn mixed_procedure_reply() -> Vec<u8> fails { std.Malformed } {
+    reply_bytes([
+        FIXTURE_BEGIN, FIXTURE_INT, "d12a000000", "ff110000000100000000000000", "79ffffffff",
+        RETURN_INT_TWO, RETURN_BINARY_ONE, FIXTURE_COMMIT, FIXTURE_DONEPROC,
+    ])?
+}
+
+test "RETURNVALUE restores original argument order after small outputs precede a large parameter" {
+    let request = encode_procedure("p", mixed_procedure_inputs(), 0)?
+    request.payload.zeroize()
+    let body = mixed_procedure_reply()?
+    let answer = decode_procedure(body, .Rpc, request.expected)?
+    assert answer.reply.changes == [Change.Begin(0x0807060504030201), .Commit(0x0807060504030201)]
+    assert !answer.reply.failed && answer.reply.result.return_status == .Some(-1)
+    assert answer.reply.result.sets[0].rows == [[Value.Int(42)]] && answer.reply.result.counts == [1]
+    assert answer.outputs == [
+        OutputParameter {
+            ordinal: 1, column: .{ name: "@b", sql_type: .Binary, nullable: true, descriptor: .{ tag: 0xa5, max_bytes: 65535 } },
+            value: .Binary([0xfd, 0xac]),
+        },
+        OutputParameter {
+            ordinal: 2, column: .{ name: "@i", sql_type: .Int, nullable: false, descriptor: .{ tag: 0x26, max_bytes: 4 } },
+            value: .Int(-2),
+        },
+    ]
+    assert (try decode_reply(body, .Rpc)) is .Err(.Unsupported(_))
+    for cut in 0..body.len() {
+        assert (try decode_procedure(body[0..cut], .Rpc, request.expected)).is_err()
+    }
+    body.push(0xac)
+    assert (try decode_procedure(body, .Rpc, request.expected)).is_err()
+}
+
+test "an interrupted RPC validates raced outputs but releases no provisional rows counts status or values" {
+    let request = encode_procedure("p", mixed_procedure_inputs(), 0)?
+    let race = decode_procedure(mixed_procedure_reply()?, .CancelRpc, request.expected)?
+    assert !race.reply.attention_ack && !race.reply.failed
+    assert race.reply.result == QueryResult {} && race.outputs.is_empty()
+    let ack = reply_bytes([FIXTURE_STATUS, RETURN_INT_TWO, FIXTURE_ATTENTION])?
+    let cancelled = decode_procedure(ack, .CancelRpc, request.expected)?
+    assert cancelled.reply.attention_ack && cancelled.outputs.is_empty() && cancelled.reply.result == QueryResult {}
+    let missing = reply_bytes([FIXTURE_STATUS, RETURN_INT_TWO, FIXTURE_DONEPROC])?
+    assert (try decode_procedure(missing, .CancelRpc, request.expected)).is_err()
+}
+
+test "failed procedures suppress outputs and preserve a diagnostic across a malformed tail" {
+    let request = encode_procedure("p", mixed_procedure_inputs(), 0)?
+    let body = reply_bytes([FIXTURE_STATUS, RETURN_INT_TWO, FIXTURE_ERROR, FIXTURE_DONEPROC])?
+    let answer = decode_procedure(body, .Rpc, request.expected)?
+    assert answer.reply.failed && answer.reply.server_error == first_error_value(.Recoverable)
+    assert answer.outputs.is_empty() && answer.reply.result == QueryResult {}
+    body.push(0)
+    let .Err(broken) = try decode_procedure(body, .Rpc, request.expected) else { fail Error.Protocol("extra byte") }
+    assert broken.cause is .Protocol(_) && broken.server == first_error_value(.Recoverable)
+}
+
+test "the zero Unicode collation admits a concrete default while explicit collations must match" {
+    let output = reply_bytes([
+        FIXTURE_STATUS, "ac0000024000780001000000000000e7ffff0904d00034",
+        "020000000000000002000000410000000000", FIXTURE_DONEPROC,
+    ])?
+    for sort in [0u8, 52u8, 53u8] {
+        let collation: [u8; 5] = if sort == 0 { [0, 0, 0, 0, 0] } else { [9, 4, 208, 0, sort] }
+        let column = Column {
+            name: "@x", sql_type: .Text, nullable: true,
+            descriptor: .{ tag: 0xe7, max_bytes: 65535, collation: .Some(collation) },
+        }
+        let call = encode_procedure("p", [.Output { column, initial: .Null(.Text) }], 0)?
+        let decoded = try decode_procedure(output, .Rpc, call.expected)
+        if sort == 53 {
+            assert decoded is .Err(ReplyFailure { cause: .Protocol(_), .. })
+        } else {
+            let .Ok(reply) = decoded else { fail Error.Protocol("rejected Unicode result") }
+            assert reply.outputs.len() == 1 && reply.outputs[0].value == .Text("A")
+            assert reply.outputs[0].column.descriptor.collation == .Some([9, 4, 208, 0, 52])
+        }
+    }
+}
+
+// No rows, messages or outputs. The return status fits in the reply.
+@budget(max_heap_allocs: 0, runtime: true)
+priv fn measured_status(body: [u8], expected: ProcedureOutputs) -> ProcedureReply from {} fails { ReplyFailure } {
+    decode_procedure(body, .Rpc, expected)?
+}
+
+test "a procedure without outputs keeps its status and rejects RETURNVALUE before metadata" {
+    let params: Vec<ProcedureParam> = [
+        .Input { name: "", value: .Int(1) }, .Table { name: "@t", table: tiny_table() },
+    ]
+    let success = reply_bytes([FIXTURE_STATUS, FIXTURE_DONEPROC])?
+    let truncated = reply_bytes([FIXTURE_STATUS, "ac00"])?
+    let first = reply_bytes([FIXTURE_STATUS, "ac0000"])?
+    let last = reply_bytes([FIXTURE_STATUS, "acffff"])?
+    for count in 0..=params.len() {
+        let call = encode_procedure("p", params.view_of()[0..count], 0)?
+        assert call.expected.count == 0 && call.expected.slots.cap() == 0
+        let decoded = measured_status(success, call.expected)?
+        assert decoded.outputs.is_empty() && decoded.reply.result.return_status == .Some(1)
+        for kind in [ReplyKind.Rpc, .CancelRpc] {
+            assert (try decode_procedure(truncated, kind, call.expected)) is .Err(
+                ReplyFailure { cause: .Protocol("truncated unsigned short"), server: .None })
+            for body in [first.view_of(), last.view_of()] {
+                assert (try decode_procedure(body, kind, call.expected)) is .Err(
+                    ReplyFailure { cause: .Protocol("procedure call has no output parameters"), server: .None })
+            }
+        }
+    }
+    let mixed = encode_procedure("p", mixed_procedure_inputs(), 0)?
+    assert (try decode_procedure(first, .Rpc, mixed.expected)) is .Err(
+        ReplyFailure { cause: .Protocol("input returned as output"), server: .None })
+    assert (try decode_procedure(last, .Rpc, mixed.expected)) is .Err(
+        ReplyFailure { cause: .Protocol("unexpected output ordinal"), server: .None })
+}

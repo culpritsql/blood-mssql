@@ -1,0 +1,81 @@
+/// SQL Server 2025 emitted UserType 255 for a VECTOR downlevel projection.
+/// Its companion JSON also arrives as text when both features are absent.
+namespace tds
+
+priv fn fallback_response(utf8: bool) -> Vec<u8> fails { std.Malformed } {
+    if utf8 {
+        return reply_bytes([
+            "810200000000002100a7ffff090400260000ff0000002100a7ffff090400260000d1feffffffffff",
+            "ffff0f0000007b2273223a22c58120f09fa681227d00000000feffffffffffffff2f0000005b312e",
+            "35303030303030652b3030302c2d322e30303030303030652b3030302c302e30303030303030652b",
+            "3030305d00000000fd1000c1000100000000000000",
+        ])?
+    }
+    reply_bytes([
+        "810200000000002100e7ffff0904d0003400ff0000002100e7ffff0904d0003400d1feffffffffff",
+        "ffff180000007b002200730022003a002200410120003ed881dd22007d0000000000feffffffffff",
+        "ffff5e0000005b0031002e00350030003000300030003000300065002b003000300030002c002d00",
+        "32002e00300030003000300030003000300065002b003000300030002c0030002e00300030003000",
+        "300030003000300065002b003000300030005d0000000000fd1000c1000100000000000000",
+    ])?
+}
+
+test "downlevel VECTOR and JSON remain exact text under either negotiated character encoding" {
+    let count = 0u64
+    for utf8 in [false, true] {
+        let body = fallback_response(utf8)?
+        let reply = decode_reply_detailed(body, .Query)?
+        let sets = std.mem.take(mut reply.result.sets)
+        assert !reply.failed && sets.len() == 1
+        let tag = if utf8 { 0xa7u8 } else { 0xe7u8 }
+        let collation = if utf8 { [9u8, 4, 0, 38, 0] } else { [9u8, 4, 208, 0, 52] }
+        assert sets[0].columns.len() == 2 && sets[0].rows.len() == 1
+        for i in 0u64..2 {
+            let column = sets[0].columns[i]
+            let user_type = if i == 0 { 0u32 } else { 255u32 }
+            let expected = ColumnDescriptor { user_type, tag, collation: .Some(collation), max_bytes: 65535, flags: 33 }
+            assert column.sql_type == .Text && column.descriptor == expected
+        }
+        assert sets[0].rows[0] == [
+            Value.Text("{\"s\":\"Ł 🦁\"}"),
+            .Text("[1.5000000e+000,-2.0000000e+000,0.0000000e+000]"),
+        ]
+        check_reply_splits(body, .Query, reply, sets)?
+        count += body.len() + 1
+        reject_native_capture(body, .Query, .{ vector: true })?
+    }
+    assert count == 340
+}
+
+test "the VECTOR UserType exception excludes ordinary varchar short fields binary and neighboring IDs" {
+    // All rejected shapes have valid TYPE_INFO if UserType is zero.
+    for field in [
+        "ff0000002100a7ffff0904d0003400",
+        "ff0000002100a71400090400260000",
+        "ff0000002100e714000904d0003400",
+        "ff0000002100a5ffff00",
+        "fe0000002100e7ffff0904d0003400",
+    ] {
+        let body = reply_bytes(["810100", field.clone(), "d201", "fd000000000000000000000000"])?
+        assert (try decode_reply(body, .Query)) is .Err(.Protocol(_))
+        body[3] = 0
+        assert (try decode_reply(body, .Query)) is .Ok(_)
+    }
+}
+
+test "downlevel VECTOR procedure output needs a matching text declaration and no vector permission" {
+    let body = reply_bytes([
+        "7900000000ac0000024000760001ff0000000000e7ffff0904d00034",
+        "0400000000000000040000005b005d0000000000",
+        FIXTURE_DONEPROC,
+    ])?
+    let text = Column {
+        name: "@v", sql_type: .Text, nullable: true,
+        descriptor: .{ tag: 0xe7, max_bytes: 65535 },
+    }
+    let expected = ProcedureOutputs { slots: [.Some(move text)], count: 1 }
+    let answer = decode_procedure(body, .Rpc, expected, .{}, .{ json: .Utf8 })?
+    assert answer.outputs.len() == 1 && answer.outputs[0].value == .Text("[]")
+    let assert .Err(error) = try decode_procedure(body, .Rpc, expected, .{}, .{ vector: true })
+    assert error.cause is .Protocol(_)
+}

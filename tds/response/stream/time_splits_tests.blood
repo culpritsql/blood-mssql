@@ -1,0 +1,166 @@
+/// MS-TDS 2.2.5.5.1.8. A single nullable TIME column makes the exact
+/// boundary of every provisional event independent of the decoder.
+namespace tds
+
+priv const TIME_METADATA_END: u64 = 12
+priv const TIME_PAYLOAD_START: u64 = 14
+priv const TIME_DONE_BYTES: u64 = 13
+
+@derive(Copy)
+priv enum TimeDelivery { Preserve, Drain, Racing, Acknowledged }
+
+@derive(Copy)
+priv enum TimeCuts { Every, BeforePayload }
+
+priv struct TimeCase {
+    priv scale: u8,
+    priv metadata_width: u64 = 0,
+    priv value: Result<Value, Error>,
+}
+
+priv fn time_event_count(sample: TimeCase, seen: u64, row_end: u64) -> u64 {
+    if sample.scale > 7 || seen < TIME_METADATA_END { return 0 }
+    if sample.value.is_err() || seen < row_end { return 1 }
+    if seen < row_end + TIME_DONE_BYTES { return 2 }
+    3
+}
+
+priv fn time_column(columns: [Column], sample: TimeCase) -> bool {
+    if columns.len() != 1 || sample.scale > 7 { return false }
+    columns[0] == Column {
+        name: "", sql_type: .Time(sample.scale), nullable: true,
+        descriptor: .{ tag: 0x29, flags: 1, max_bytes: sample.metadata_width.to_u32() },
+    }
+}
+
+priv fn check_time_events(events: [ReplyEvent], count: u64, sample: TimeCase) needs { std.test.Asserts } {
+    assert events.len() == count
+    if count >= 1 { assert events[0] is .Metadata(columns) && time_column(columns, sample) }
+    if count >= 2 {
+        assert sample.value is .Ok(expected) && events[1] is .Row(row) && row.len() == 1 && row[0] == expected
+    }
+    if count == 3 { assert events[2] is .EndSet(.Some(1)) }
+}
+
+priv fn check_time_split(
+    data: [u8], cut: u64, mode: TimeDelivery, sample: TimeCase, terminal: Reply,
+) needs { std.test.Asserts } fails { ReplyFailure } {
+    let stream = ReplyStream.new(.Query)?
+    if mode is .Drain { stream.discard_events() }
+    if mode is .Acknowledged { stream.interrupt()? }
+    let events = Vec.new<ReplyEvent>()
+    let observed = try collect_events(mut stream, mut events, data[0..cut])
+    let row_end = data.len() - TIME_DONE_BYTES
+    let invalid_at = if sample.scale > 7 { TIME_METADATA_END } else { row_end }
+    assert observed.is_err() == (sample.value.is_err() && cut >= invalid_at)
+    let visible = mode is .Preserve | .Racing
+    let prefix = if visible { time_event_count(sample, cut, row_end) } else { 0u64 }
+    assert events.len() == prefix
+    if observed.is_ok() {
+        if mode is .Racing { stream.interrupt()? }
+        observed = try collect_events(mut stream, mut events, data[cut..])
+    }
+    let total = if mode is .Preserve { time_event_count(sample, data.len(), row_end) } else { prefix }
+    check_time_events(events, total, sample)
+    if sample.value is .Err(reason) {
+        let expected = ReplyFailure { cause: reason.clone(), server: .None }
+        assert observed is .Err(failure) && failure == expected
+        require_stopped(move stream, expected)
+        return
+    }
+    assert observed.is_ok()
+    assert same_terminal(stream.finish()?, terminal)
+}
+
+priv fn check_buffered_time(data: [u8], kind: ReplyKind, sample: TimeCase, terminal: Reply)
+    needs { std.test.Asserts } fails { ReplyFailure }
+{
+    if sample.value is .Err(reason) {
+        assert (try decode_reply_detailed(data, kind)) is .Err(error)
+            && error.cause == reason && error.server.is_none()
+        return
+    }
+    let reply = decode_reply_detailed(data, kind)?
+    if kind is .Query {
+        let sets = std.mem.take(mut reply.result.sets)
+        assert sets.len() == 1 && sets[0].row_count is .Some(1)
+        assert time_column(sets[0].columns, sample)
+        assert sets[0].rows.len() == 1 && sets[0].rows[0].len() == 1
+        assert sample.value is .Ok(value) && sets[0].rows[0][0] == value
+    }
+    assert same_terminal(reply, terminal)
+}
+
+priv fn check_time_reply(sample: TimeCase, payload: [u8], cuts: TimeCuts) -> u64
+    needs { std.test.Asserts } fails { ReplyFailure }
+{
+    let data = Vec.with_capacity<u8>(TIME_PAYLOAD_START + payload.len() + TIME_DONE_BYTES)
+    data.push_bytes([0x81, 1, 0, 0, 0, 0, 0, 1, 0, 0x29, sample.scale, 0, 0xd1, payload.len().to_u8()])
+    data.push_bytes(payload)
+    let done = data.len()
+    data.push_bytes([0xfd, 0, 0, 0xc1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    let first = if cuts is .Every { 0u64 } else { TIME_PAYLOAD_START }
+    let last = if cuts is .Every { data.len() } else { TIME_PAYLOAD_START }
+    let checked = 0u64
+    for mode in [TimeDelivery.Preserve, .Drain, .Racing, .Acknowledged] {
+        let ack = mode is .Acknowledged
+        data[done + 1] = if ack { 0x20u8 } else { 0x10u8 }
+        data[done + 5] = if ack { 0u8 } else { 1u8 }
+        let terminal = Reply { attention_ack: ack }
+        let kind: ReplyKind = if mode is .Preserve | .Drain { .Query } else { .Cancel }
+        if kind is .Query { terminal.result.counts.push(1) }
+        // Drain differs only on the stream. Exercise the buffered query once.
+        if !(mode is .Drain) { check_buffered_time(data, kind, sample, terminal)? }
+        for cut in first..=last {
+            check_time_split(data, cut, mode, sample, terminal)?
+            checked += 1
+        }
+    }
+    checked
+}
+
+test "all TIME scales at clock bounds survive each packet split, discard and interrupt" {
+    let payload = Vec.with_capacity<u8>(5)
+    let checked = 0u64
+    for i in 0u64..8 {
+        let grid = time_grid(i)
+        let limit = CLOCK_SECONDS_PER_DAY * grid.units_per_second
+        let largest = (1u64 << (8 * grid.width)) - 1
+        for units in [0u64, 1, limit / 2, limit - 1, limit, largest] {
+            payload.clear()
+            append_reference_le(mut payload, units, grid.width)
+            let value: Result<Value, Error> = if units < limit {
+                .Ok(.Time { ticks: units * grid.ticks_per_unit, scale: grid.scale })
+            } else { .Err(.Protocol("time outside one day")) }
+            let sample = TimeCase { scale: grid.scale, metadata_width: grid.width, value }
+            checked += check_time_reply(sample, payload, .Every)?
+        }
+        let null = TimeCase { scale: grid.scale, metadata_width: grid.width, value: .Ok(.Null(.Time(grid.scale))) }
+        checked += check_time_reply(null, [], .Every)?
+    }
+    // A reply with n payload bytes has 28 + n possible cuts.
+    assert checked == 4 * (8 * 7 * 28 + 6 * (3 * 3 + 2 * 4 + 3 * 5))
+}
+
+test "all TIME length octets and invalid scales retain their exact verdict on discard" {
+    // Supply the complete declared length, including oversize values.
+    let payload = Vec.with_capacity<u8>(255)
+    for _ in 0u64..255 { payload.push(0) }
+    let checked = 0u64
+    for i in 0u64..8 {
+        let grid = time_grid(i)
+        let scale = grid.scale
+        for count in 0u64..256 {
+            let value: Result<Value, Error> = if count == 0 { .Ok(.Null(.Time(scale))) }
+                else if count == grid.width { .Ok(.Time { ticks: 0, scale }) }
+                else { .Err(.Protocol("value width disagrees with type")) }
+            let sample = TimeCase { scale, metadata_width: grid.width, value }
+            checked += check_time_reply(sample, payload[0..count], .BeforePayload)?
+        }
+    }
+    for i in 8u64..256 {
+        let sample = TimeCase { scale: i.to_u8(), value: .Err(.Protocol("invalid time scale")) }
+        checked += check_time_reply(sample, payload[0..3], .BeforePayload)?
+    }
+    assert checked == 4 * (8 * 256 + 248)
+}

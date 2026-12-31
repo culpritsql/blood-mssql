@@ -1,0 +1,117 @@
+/// MS-TDS 2.2.7.4. TYPE_INFO is followed by one byte counting UTF-16
+/// code units. The column name limit is independent of UTF-8 bytes.
+namespace tds
+
+priv fn name_column() -> WireType {
+    .{ sql_type: .Text, tag: 0xe7, width: 0x0124, format: .Data(.Utf16),
+       collation: .Some([9, 4, 0xd0, 0, 52]) }
+}
+
+priv fn header_start() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x81)
+    move out
+}
+
+priv fn check_header_name(name: str, encoded: [u8]) needs { std.test.Asserts } {
+    let wire = name_column()
+    let units = encoded.len() / 2
+    assert (try column_name_units(name)) == .Ok(units.to_u8())
+    assert (try column_metadata_bytes(wire, name)) == .Ok(15 + encoded.len())
+    let out = header_start()
+    assert (try push_column_metadata(mut out, wire, 0x2001, name)) is .Ok(_)
+    let prefix: [u8; 16] = [0x81, 0, 0, 0, 0, 1, 0x20, 0xe7, 0x24, 1, 9, 4, 0xd0, 0, 52, units.to_u8()]
+    assert out.view_of()[..16] == prefix
+    assert std.bytes.eq(out.view_of()[16..], encoded)
+}
+
+// Every rejection must leave this single-byte prefix reusable without growing it.
+priv fn reject_header_name(mut out: std.bytes.Bytes, name: str, detail: str) needs { std.test.Asserts } {
+    let wire = name_column()
+    let assert .Err(.Value(reason)) = try column_name_units(name)
+    assert reason == detail
+    assert (try column_metadata_bytes(wire, name)) is .Err(.Value(_))
+    let capacity = out.cap()
+    assert (try push_column_metadata(mut out, wire, 0x2001, name)) is .Err(.Value(_))
+    assert out.len() == 1 && out.byte(0) == 0x81
+    assert out.cap() == capacity
+}
+
+priv fn name_run(mut name: str, mut encoded: std.bytes.Bytes, count: u64, glyph: str, utf16: [u8]) {
+    name.push(std.text.repeat(glyph, count))
+    for _ in 0u64..count { encoded.push_bytes(utf16) }
+}
+
+test "all supplementary character counts at 128 units charge and write the exact column name" {
+    let prefix = header_start()
+    for pairs in 0u64..=64 {
+        let name = ""
+        let encoded = std.bytes.Bytes.new()
+        name_run(mut name, mut encoded, pairs, "😀", [0x3d, 0xd8, 0, 0xde])
+        name_run(mut name, mut encoded, 128 - 2 * pairs, "Z", [90, 0])
+        check_header_name(name, encoded.view_of())
+        name.push("Z")
+        reject_header_name(mut prefix, name, "column name exceeds 128 UTF-16 units")
+    }
+}
+
+// A suffix of euros and a prefix of ASCII letters surround either
+// zero or one lambda. Every requested pair of lengths is such a window.
+priv struct NamePattern {
+    priv name: str,
+    priv encoded: std.bytes.Bytes,
+}
+
+priv fn name_pattern(width: u64, middle: u64) -> NamePattern {
+    let name = ""
+    let encoded = std.bytes.Bytes.new()
+    name_run(mut name, mut encoded, width, "€", [0xac, 0x20])
+    name_run(mut name, mut encoded, middle, "λ", [0xbb, 3])
+    name_run(mut name, mut encoded, width, "A", [65, 0])
+    NamePattern { name, encoded }
+}
+
+@tag("large")
+@timeout(ms: 30000)
+test "every UTF-8 byte and UTF-16 unit length pair through 129 units has the declared footprint" {
+    let prefix = header_start()
+    let limit = 129u64
+    let patterns = [name_pattern(limit, 0), name_pattern(limit, 1)]
+    for units in 0u64..=limit {
+        for extra in 0u64..=2 * units {
+            let three = extra / 2
+            let two = extra % 2
+            let one = units - three - two
+            let start = limit - three
+            let name: view str = patterns[two].name[3 * start..3 * limit + 2 * two + one]
+            let encoded = patterns[two].encoded.view_range(2 * start, 2 * (limit + two + one))
+            assert name.len() == units + extra && encoded.len() == 2 * units
+            if name.len() > 384 {
+                reject_header_name(mut prefix, name, "invalid column name")
+            } else if units > 128 {
+                reject_header_name(mut prefix, name, "column name exceeds 128 UTF-16 units")
+            } else {
+                check_header_name(name, encoded)
+            }
+        }
+    }
+}
+
+@tag("large")
+@timeout(ms: 30000)
+test "every ASCII name length through the byte guard rejects NUL at every position before writing" {
+    // A window starting index bytes before the NUL has the same
+    // A-prefix and B-suffix at every legal placement of that byte.
+    let prefix = header_start()
+    let max_size = 384u64
+    let nul = max_size - 1
+    let names = std.text.repeat("A", nul)
+    names.push("\0")
+    names.push(std.text.repeat("B", nul))
+    for size in 1u64..=max_size {
+        for index in 0u64..size {
+            let start = nul - index
+            reject_header_name(mut prefix, names[start..start + size], "invalid column name")
+        }
+    }
+}

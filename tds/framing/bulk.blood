@@ -1,0 +1,79 @@
+/// A single BulkLoadBCP message. The caller bounds total work and sends
+/// each borrowed packet before resuming. No allocation after initialization.
+namespace tds
+
+priv const PACKET_NUMBER_OFFSET: u64 = 6
+
+pub linear struct BulkPackets {
+    priv size: u16,
+    priv number: u8 = 1,
+    priv buffer: std.bytes.Bytes,
+    priv issued: bool = false,
+}
+
+/// The last packet owns the message's single scratch buffer.
+/// Only the initialized wire range is visible, including the final header.
+pub linear struct BulkPacket {
+    priv buffer: std.bytes.Bytes,
+}
+
+pub fn BulkPacket.view_of(p: BulkPacket) -> [u8] from { p } { p.buffer.view_of() }
+
+/// Wipe the entire allocation once the send finishes or is abandoned.
+pub fn BulkPacket.release(move p: BulkPacket) {
+    let BulkPacket { buffer } = move p
+    buffer.zeroize()
+}
+
+/// A read-only packet borrows the encoder until the last use of the view.
+@derive(Copy)
+pub struct BulkProgress {
+    pub consumed: u64,
+    pub packet: Option<[u8]>,
+}
+
+pub fn BulkPackets.new(size: u16) -> BulkPackets fails { Error } {
+    check_packet_size(size)?
+    let buffer = std.bytes.Bytes.with_capacity(size.to_u64())
+    append_header(mut buffer, .Bulk, size, 1, false)
+    .{ size, buffer: move buffer }
+}
+
+// Called only when no borrowed packet can survive. The header describes
+// another full packet until finish replaces its size and final flag.
+priv fn BulkPackets.advance(mut p: BulkPackets) {
+    if !p.issued { return }
+    p.buffer.truncate(PACKET_HEADER_BYTES)
+    p.number = packet_number(p.number.to_u64())
+    p.buffer.set(PACKET_NUMBER_OFFSET, p.number)
+    p.issued = false
+}
+
+/// Supply remaining input until all has been consumed. On nonempty input
+/// every call consumes bytes or yields a full packet to send before retrying.
+/// Keep an exactly full final packet until the next byte proves it non-final.
+pub fn BulkPackets.push(mut p: BulkPackets, data: [u8]) -> BulkProgress from { p } {
+    p.advance()
+    let room = p.size.to_u64() - p.buffer.len()
+    let consumed = std.num.min(room, data.len())
+    p.buffer.push_bytes(data[..consumed])
+    if consumed == data.len() { return .{ consumed, packet: .None } }
+    p.issued = true
+    .{ consumed, packet: .Some(p.buffer.view_of()) }
+}
+
+pub fn BulkPackets.finish(move p: BulkPackets) -> BulkPacket from {} {
+    p.advance()
+    let BulkPackets { buffer, .. } = move p
+    buffer.set(1, PACKET_EOM)
+    let size = buffer.len().to_u16()
+    buffer.put_u16_be(2, size)
+    .{ buffer: move buffer }
+}
+
+/// Wipe an unsent partial payload on error or cancellation.
+pub fn BulkPackets.discard(move p: BulkPackets) {
+    let BulkPackets { buffer, .. } = move p
+    let pending = BulkPacket { buffer: move buffer }
+    pending.release()
+}

@@ -1,0 +1,75 @@
+namespace tds
+
+// Reuse the decimal power oracle from clock_tests. The ordinal here is
+// independent of both the unit factor table and the production byte loads.
+@budget(max_heap_allocs: 0, runtime: true)
+priv fn read_clock_word(mut reader: std.bytes.Reader, scale: u8) -> u64 fails { Error } {
+    read_time(mut reader, scale)?
+}
+
+@budget(max_heap_allocs: 0, runtime: true)
+priv fn append_reserved_clock(mut out: std.bytes.Bytes, ticks: u64, scale: u8) {
+    push_time(mut out, ticks, scale)
+}
+
+priv fn check_clock_append(grid: TimeGrid, ticks: u64, expected: [u8]) needs { std.test.Asserts } {
+    let prefix = expected.len() - grid.width
+    for spare in 0u64..=grid.width + 1 {
+        let out = std.bytes.Bytes.with_capacity(prefix + spare)
+        out.resize(out.cap(), 0xa5)
+        out.truncate(prefix)
+        if spare >= grid.width { append_reserved_clock(mut out, ticks, grid.scale) }
+        else { push_time(mut out, ticks, grid.scale) }
+        assert out.view_of() == expected
+    }
+}
+
+priv fn check_clock_word(grid: TimeGrid, ordinal: u64) needs { std.test.Asserts } fails { Error } {
+    let frame: Vec<u8> = [0xa5,0xa5,0xa5]
+    append_reference_le(mut frame, ordinal, grid.width)
+    let end = frame.len()
+    frame.push(0xfd)
+    let r = std.bytes.Reader.new(frame)
+    let _ = read_span(mut r, 3)?
+    let result = try read_clock_word(mut r, grid.scale)
+    assert r.pos() == end && r.peek_u8() == .Some(0xfd)
+    if ordinal >= grid.units_per_second * CLOCK_SECONDS_PER_DAY {
+        assert result is .Err(.Protocol("time outside one day"))
+        return
+    }
+    let ticks = ordinal * grid.ticks_per_unit
+    assert result == .Ok(ticks)
+    check_clock_append(grid, ticks, frame[..end])
+}
+
+test "all TIME widths retain their neighbors across byte carries, final ticks and out-of-day words" {
+    for s in 0u64..8 {
+        let grid = time_grid(s)
+        let day = CLOCK_SECONDS_PER_DAY * grid.units_per_second
+        let capacity = 1u64 << (8 * grid.width)
+        for ordinal in [0u64, day - 1, day, capacity - 1] {
+            check_clock_word(grid, ordinal)?
+        }
+        let carry = 256u64
+        while carry < capacity {
+            check_clock_word(grid, carry - 1)?
+            check_clock_word(grid, carry)?
+            carry *= 256
+        }
+    }
+}
+
+test "invalid TIME scales take precedence over truncation and neither consumes a partial word" {
+    let bytes: [u8; 6] = [1,2,3,4,5,6]
+    for s in 0u64..256 {
+        let limit = if s > 7 { bytes.len() } else { time_grid(s).width }
+        for cut in 0..limit {
+            let r = std.bytes.Reader.new(bytes[..cut + 1])
+            let _ = read_u8(mut r)?
+            let result = try read_clock_word(mut r, s.to_u8())
+            if s > 7 { assert result is .Err(.Protocol("invalid time scale")) }
+            else { assert result is .Err(.Protocol("truncated field")) }
+            assert r.pos() == 1
+        }
+    }
+}

@@ -1,0 +1,135 @@
+/// MS-TDS 2.2.5.2.3 and 2.2.5.4.3. Short field capacities count bytes.
+namespace tds
+
+priv fn short_wire(encoding: DataEncoding) -> WireType fails { Error } {
+    let metadata: Vec<u8> = match encoding {
+        .Binary => [0xa5, 8, 0],
+        .RowVersion => [0xad, 8, 0],
+        .Utf16 => [0xe7, 8, 0, 0, 0, 0, 0, 0],
+        .Windows1252 => [0xa7, 8, 0, 9, 4, 0, 0, 0],
+        .Utf8 => [0xa7, 8, 0, 9, 4, 0, 4, 0],
+        _ => fail .Value("missing short length fixture"),
+    }
+    let r = std.bytes.Reader.new(metadata)
+    let wire = read_type(mut r)?
+    if encoding is .RowVersion { return rowversion_type(wire)? }
+    wire
+}
+
+priv fn short_value_matches(value: Value, encoding: DataEncoding, data: [u8]) -> bool {
+    match (encoding, value) {
+        (.Binary, .Binary(b)) | (.RowVersion, .Binary(b)) => b.view_of() == data,
+        (.Utf16, .Text(t)) => {
+            let ascii: [u8] = "AAAA"
+            let bytes: [u8] = t
+            bytes == ascii[0..data.len() / 2]
+        },
+        (.Windows1252, .Text(t)) | (.Utf8, .Text(t)) => {
+            let bytes: [u8] = t
+            bytes == data
+        },
+        _ => false,
+    }
+}
+
+test "all short length words distinguish typed NULL from zero bytes and enforce column limits" {
+    for encoding in [DataEncoding.Binary, .RowVersion, .Utf16, .Windows1252, .Utf8] {
+        let wire = short_wire(encoding)?
+        let field: [u8; 11] = [0, 0, 65, 0, 65, 0, 65, 0, 65, 0, 0xfd]
+        for n in 0u64..=8 {
+            std.bytes.store_u16_le_slice(mut field, 0, n.to_u16())
+            let r = std.bytes.Reader.new(field)
+            let result = try read_value(mut r, wire)
+            if encoding is .RowVersion && n != 8 {
+                assert result is .Err(.Protocol(_))
+                assert r.pos() == 2
+            } else {
+                if encoding is .Utf16 && n % 2 == 1 { assert result is .Err(.Protocol(_)) }
+                else {
+                    let assert .Ok(value) = result
+                    assert short_value_matches(value, encoding, field[2..2 + n])
+                }
+                assert r.pos() == 2 + n
+            }
+        }
+        // Overlength rejects immediately, before reading any payload.
+        for n in 9u16..65535 {
+            std.bytes.store_u16_le_slice(mut field, 0, n)
+            let r = std.bytes.Reader.new(field)
+            let assert .Err(.Protocol(_)) = try read_value(mut r, wire)
+            assert r.pos() == 2
+        }
+        std.bytes.store_u16_le_slice(mut field, 0, 0xffff)
+        let r = std.bytes.Reader.new(field)
+        let kind = if encoding is .Binary | .RowVersion { SqlType.Binary } else { SqlType.Text }
+        assert (try read_value(mut r, wire)) == .Ok(.Null(kind))
+        assert r.pos() == 2
+    }
+}
+
+@tag("large")
+test "every short binary width permits an exact fit and rejects one excess or missing byte" {
+    let source = Vec.with_capacity<u8>(8003)
+    source.push(0)
+    source.push(0)
+    for n in 0u64..=8000 { source.push((n % 251).to_u8()) }
+    for n in 0u64..=8000 {
+        let lo = (n % 256).to_u8()
+        let hi = (n / 256).to_u8()
+        let meta: [u8; 3] = [0xa5, lo, hi]
+        let header = std.bytes.Reader.new(meta)
+        let wire = read_type(mut header)?
+        source[0] = lo
+        source[1] = hi
+        let full = std.bytes.Reader.new(source[0..3 + n])
+        let assert .Ok(.Binary(data)) = try read_value(mut full, wire)
+        assert std.bytes.eq(data.view_of(), source[2..2 + n])
+        assert full.pos() == 2 + n
+        if n > 0 {
+            let cut = std.bytes.Reader.new(source[0..1 + n])
+            assert (try read_value(mut cut, wire)) is .Err(.Protocol(_))
+            assert cut.pos() == 2
+        }
+        source[0] = ((n + 1) % 256).to_u8()
+        source[1] = ((n + 1) / 256).to_u8()
+        let excess = std.bytes.Reader.new(source[0..3 + n])
+        assert (try read_value(mut excess, wire)) is .Err(.Protocol(_))
+        assert excess.pos() == 2
+        let out = std.bytes.Bytes.new()
+        write_parameter(mut out, .Binary(data))?
+        let expected: [u8; 5] = [0xa5, 0x40, 0x1f, lo, hi]
+        assert out.len() == 5 + n
+        assert out.view_range(0, 5) == expected
+        assert std.bytes.eq(out.view_range(5, out.len()), source[2..2 + n])
+    }
+}
+
+priv fn check_short_nvarchar(text: str, n: u64, body: [u8]) needs { std.test.Asserts } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    write_text_parameter(mut out, text)?
+    let header: [u8; 10] = [0xe7, 0x40, 0x1f, 0, 0, 0, 0, 0, (n % 256).to_u8(), (n / 256).to_u8()]
+    assert out.len() == 10 + n
+    assert out.view_range(0, 10) == header
+    assert std.bytes.eq(out.view_range(10, out.len()), body)
+}
+
+@tag("large")
+test "all 4001 short NVARCHAR lengths measure UTF16 bytes including supplementary characters" {
+    let pairs = ""
+    let suffixed = ""
+    let maximum = 8_000u64
+    let body = Vec.with_capacity<u8>(maximum)
+    for count in 0u64..=maximum / 4 {
+        let n = 4 * count
+        check_short_nvarchar(pairs, n, body)?
+        if n == maximum { break }
+        std.text.clear(mut suffixed)
+        suffixed.push(pairs)
+        suffixed.push("A")
+        append_reference_utf16(mut body, 65)
+        check_short_nvarchar(suffixed, n + 2, body)?
+        body.truncate(n)
+        pairs.push("😀")
+        append_reference_utf16(mut body, 0x1f600)
+    }
+}

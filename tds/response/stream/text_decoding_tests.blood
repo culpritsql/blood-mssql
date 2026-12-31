@@ -1,0 +1,108 @@
+/// The sentinel INTEGER after each text field makes loss of alignment visible.
+namespace tds
+
+priv fn text_reply(info: str, field: str, compressed: bool) -> Vec<u8> from {} fails { std.Malformed } {
+    let tag = if compressed { "d200" } else { "d1" }
+    reply_bytes([
+        "810200000000000100", info.clone(), "01610000000000000038016200",
+        tag, field.clone(), "ad000000", FIXTURE_FINAL,
+    ])?
+}
+
+priv fn check_replacement(info: str, field: str, expected: Value, unicode: bool)
+    needs { std.test.Asserts } fails { std.Malformed, ReplyFailure } {
+    for compressed in [true, false] {
+        let wire = text_reply(info, field, compressed)?
+        assert (try decode_reply(wire, .Query)) is .Err(.Protocol(_))
+        for utf16 in [InvalidText.Reject, .Replace] {
+            for code_page in [InvalidText.Reject, .Replace] {
+                let decoding = TextDecoding { utf16, code_page }
+                let selected = if unicode { utf16 } else { code_page }
+                if selected == .Reject {
+                    assert (try decode_reply(wire, .Query, decoding)) is .Err(.Protocol(_))
+                    continue
+                }
+                let complete = decode_reply_detailed(wire, .Query, decoding)?
+                assert complete.result.sets.len() == 1
+                assert complete.result.sets[0].rows == [[expected.clone(), Value.Int(173)]]
+                let incremental = ReplyStream.new(.Query, decoding)?
+                let events: Vec<ReplyEvent> = []
+                for i in 0..wire.len() {
+                    collect_events(mut incremental, mut events, wire[i..i+1])?
+                }
+                assert matches_events(events, complete.result.sets)
+                let terminal = incremental.finish()?
+                assert !terminal.failed && terminal.result.sets.is_empty()
+            }
+        }
+    }
+}
+
+test "UTF-16 fallback is limited to complete text fields and never consumes the next column" {
+    check_replacement("e710000904d00034", "0600410000d84200", .Text("A�B"), true)?
+    check_replacement("ef04000904d00034", "040000dc6100", .Text("�a"), true)?
+    check_replacement("63040000000904d0003400", "01aa01020304050607080400000000d83dd8", .NText("��"), true)?
+    // One invalid lead followed by a valid pair, split inside both code units.
+    check_replacement(
+        "e7ffff0904d00034", "06000000000000000300000000d83d02000000d80001000000de00000000", .Text("�😀"), true,
+    )?
+}
+
+test "code-page fallback is limited to narrow text and includes narrow variant bases" {
+    check_replacement("a710000904d00400", "040061e28262", .Text("a�b"), false)?
+    check_replacement("af02000804000000", "02008120", .Text("� "), false)?
+    check_replacement("2304000000080400000000", "01aa01020304050607080400000061812062", .LegacyText("a� b"), false)?
+    check_replacement(
+        "a7ffff0904d00400", "feffffffffffffff01000000e202000000826100000000", .Text("�a"), false,
+    )?
+    let value = text_variant("a� b", 0xa7, 4, [8, 4, 0, 0, 0])
+    check_replacement("62491f0000", "0d000000a7070804000000040061812062", value, false)?
+}
+
+test "enabling both replacement modes never repairs framing, XML, names or Unicode variant bases" {
+    let both = TextDecoding { utf16: .Replace, code_page: .Replace }
+    let malformed = [
+        text_reply("e710000904d00034", "010061", false)?,
+        text_reply("e7ffff0904d00034", "0200000000000000010000006100000000", false)?,
+        text_reply("63040000000904d0003400", "01aa01020304050607080100000001", true)?,
+        text_reply("f100", "02000000000000000200000000d800000000", false)?,
+        text_reply("62491f0000", "0b000000e7070904d00034020000d8", false)?,
+        reply_bytes(["810100000000000000380100d8d12a000000", FIXTURE_FINAL])?,
+        reply_bytes(["ab100001000000000a00000100d80000000000", FIXTURE_FINAL])?,
+    ]
+    for wire in malformed {
+        assert (try decode_reply(wire, .Query, both)) is .Err(.Protocol(_))
+    }
+    let unknown = text_reply("a7100000000000ff", "0100ff", false)?
+    assert (try decode_reply(unknown, .Query, both)) is .Err(.Unsupported(_))
+}
+
+priv fn unicode_output() -> ProcedureOutputs fails { Error } {
+    let column = Column {
+        name: "@x", sql_type: .Text, nullable: true,
+        descriptor: .{ tag: 0xe7, max_bytes: 65535, collation: .Some([0, 0, 0, 0, 0]) },
+    }
+    let request = encode_procedure("p", [.Output { column, initial: .Null(.Text) }], 0)?
+    request.payload.zeroize()
+    move request.expected
+}
+
+test "all splits keep procedure output text settings and validate its declaration before publication" {
+    let output = reply_bytes([
+        FIXTURE_STATUS, "ac0000024000780001000000000000e7ffff0904d00034",
+        "02000000000000000200000000d800000000", FIXTURE_DONEPROC,
+    ])?
+    let decoding = TextDecoding { utf16: .Replace }
+    let rejected = try decode_procedure(output, .Rpc, unicode_output()?)
+    assert rejected is .Err(ReplyFailure { cause: .Protocol(_), .. })
+    let complete = decode_procedure(output, .Rpc, unicode_output()?, decoding)?
+    assert complete.outputs.len() == 1 && complete.outputs[0].value == .Text("�")
+    for cut in 0..(output.len() + 1) {
+        let stream = ReplyStream.for_procedure(unicode_output()?, decoding)
+        let events: Vec<ReplyEvent> = []
+        collect_events(mut stream, mut events, output[..cut])?
+        collect_events(mut stream, mut events, output[cut..])?
+        let result = stream.finish_with_outputs()?
+        assert events.is_empty() && result.outputs == complete.outputs
+    }
+}
