@@ -17,7 +17,50 @@ During development, a conditional whole-array expectation failed to distinguish 
 * [Queue append](../../verification/llvm/tds.MessageReader.push.saw) starts with every cursor and used length through 17,043,528 bytes and a disjoint input length through 2⁶³ − 1. Ten partitions cover refusal, retaining a prefix, clearing a drained buffer, and overlapping or disjoint compaction. Symbolic array postconditions check retained and appended bytes and the complete specified destination. Storage must be private and large enough for both lengths. [Queue arithmetic](../../verification/smt/queue.smt2) gives concrete inhabitants for all ten cases, split and compaction identities, and a relation between physical indices and the unread sequence.
 * [One packet](../../verification/llvm/tds.MessageReader.consume_packet.saw) applies the [packet specification](../../verification/llvm/readers.saw) at every cursor in that same queue bound. It quantifies all bytes, all 16-bit requested sizes and pins, both modes, every prior payload length up to 16 MiB and preallocated disjoint storage that fits the resulting length. Nine outcomes cover illegal settings, zero bytes, an incomplete header, an invalid header, a buffered budget violation, an incomplete body, an empty final packet, a nonempty final packet and a continuation. Check the exact error or progress discriminant, the head, pin and mode, and all initialized payload bytes. The queue is read-only. Rejection never advances the cursor. A first byte can pin a mode before header validation.
 * [Public packet streaming](../../verification/llvm/tds.MessageReader.next_packet.saw) specializes the same specification to eight outcomes. The buffered budget check is unreachable in streaming mode. Only a complete packet transfers the prior allocation and resets the old payload. The EOM flag travels with the bytes. [Transfer in isolation](../../verification/llvm/tds.MessageReader.take_payload.saw) checks both null and allocated storage, leaving all unrelated metadata and payload contents uninitialized so incidental reads fail verification.
-* [Public buffered reading](../../verification/llvm/tds.MessageReader.next.saw) separately checks refusal and waiting from queue offset zero before a whole admissible packet, and the empty final packet with an accumulated payload. The single-step proof covers a continuation with data. A machine-checked proof connecting the entire emitted loop to the induction below is still open.
+* [Public buffered reading](../../verification/llvm/tds.MessageReader.next.saw) separately checks refusal and waiting from queue offset zero before a whole admissible packet, and the empty final packet with an accumulated payload. The single-step proof covers a continuation with data.
+
+### Buffered reader handoff
+
+The [emitted loop](../../verification/continuation/tds.MessageReader.next.cfg)
+uses a single returning operation, `consume_packet`, with streaming disabled
+and the caller's original reader and size. The runner requires the direct
+checks for `next`, `consume_packet` and `take_payload`. The client message
+reader must in turn pass through this continuation before it can receive
+credit. The [routing checks](../../tools/llvm/continuation_buffered.blood)
+pin the two status edges and the backedge. There are five positive LLVM
+goals and two witnessed changes to the postconditions.
+
+* The [progress region](../../verification/continuation/tds.MessageReader.next.progress.saw)
+  maps incomplete to exit 0 and continuation to exit 2. Both leave the
+  reader untouched, even without any readable reader fields. Incomplete
+  publishes `None`. Continuation leaves the result slot intact and repeats.
+  Final executes the compiled `take_payload`, publishes `Some` and takes
+  exit 1. The source descriptor clears, the queue and cursor fields
+  survive and the result holds the original payload by identity. This
+  covers both a vacant descriptor and one with distinct backing storage.
+* The [failure region](../../verification/continuation/tds.MessageReader.next.failed.saw)
+  returns the entire TDS error for all four tags without executing the
+  progress region. A typed check retains the diagnostic pointer through
+  the move. The controls change the continuation exit and the failure tag.
+  [Wrapper tests](../../tools/llvm/continuation_buffered_tests.blood)
+  change the size, streaming mode, slot selection, ABI and loop edges.
+
+The `receive.buffered` group of the [induction](../../verification/smt/receive.smt2)
+uses the same progress and exit codes. Let `n` count completed repeats
+within a call. At each loop head the decrease in unread length equals
+`8 × n` plus the increase in accumulated body length. Each repeat
+increases the held payload by 1 through 32759 bytes, preserves the
+buffered mode and size pin, and strictly reduces the remaining capacity.
+Thus `9 × n + unread` never exceeds the initial unread length. Final
+delivery accounts for one further header, including an empty final
+packet. The witness reaches a noninitial repeat filling the reserved
+payload exactly. The control repeats with a stale cursor.
+
+The connection between the compiled regions and the integer induction
+uses the stated correspondence of the returned tags, sizes and cursor
+updates. This is a compositional argument under the packet-step storage
+bounds. It does not execute an unbounded loop inside the LLVM solver or
+prove growth of an undersized backing allocation.
 
 ### From one step to a stream
 

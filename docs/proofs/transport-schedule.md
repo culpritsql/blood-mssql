@@ -212,6 +212,86 @@ claim of eventual progress, delivery or recovery of an uncertain send.
 [Control tests](../../tools/llvm/continuation_transfer_tests.blood)
 substitute wrong cursors, deadlines, checkpoint branches and loop inputs.
 
+## Channel readers
+
+The [packet](../../verification/continuation/mssql.read_packet.cfg) and
+[message](../../verification/continuation/mssql.read_message.cfg)
+wrappers bind four compiled regions each. Their sixteen positive goals
+and eight altered postconditions cover one iteration of each
+[reader](../../mssql/connection/channel.blood). The wrapper checks include
+the backedge, call identities, distinct stack slots and the normalized
+metadata describing the status tags.
+
+* A checkpoint gates every attempt, including the first one and each
+  return from successful input supply. Failure publishes its original
+  cause without asking the reader for a packet or message.
+* The wrapper calls the matching TDS reader on the channel's message
+  buffer with the original packet size. A framing failure carries all
+  four TDS error variants into the channel error. A separate check
+  retains the diagnostic pointer and its length and capacity.
+* The [packet](../../verification/continuation/mssql.read_packet.ready.saw)
+  and [message](../../verification/continuation/mssql.read_message.ready.saw)
+  success regions choose exactly between returning the payload and
+  requesting input. A complete raw-slot check includes the end-of-message
+  byte on packets and untouched bytes outside the result. A typed check
+  separately tracks the backing address and all three descriptor words
+  through the moves. A third check supplies only the absent tag, leaving
+  the inactive payload unreadable. The emitted destructor is confined to
+  the dispatch and remains unresolved. Neither valid tag can invoke it.
+* Only an absent payload can reach input supply, using the same channel,
+  deadline and service argument. A supply failure returns its cause,
+  including an independent check on the address of an I/O diagnostic.
+
+[Routing tests](../../tools/llvm/continuation_read_tests.blood) change the
+reader, slot order, extent, deadline and branches. The runner requires
+the input-supply continuation and the corresponding
+[framing checks](symbolic-framing.md). At these caller boundaries the
+actual returns are external inputs, with valid tags and disjoint live
+storage. The typed pointer proofs do not require reading payload bytes.
+The checks describe finite paths through the loop. They assume neither
+success nor eventual progress from polling, TLS or the server.
+
+## Idle and completed responses
+
+Twelve [continuation regions](../../tools/llvm/continuation_idle.blood)
+supply twenty-one positive checks and twelve witnessed changes to the
+postconditions. The wrappers require the earlier receive and wait
+continuations. They bind every status to its own call site, preserve
+the channel and original service arguments, and check branches
+independently of the complete reviewed control flow.
+
+* [Inspecting a completed response](../../verification/continuation/mssql.response_boundary.inspect.saw)
+  checks every ordered pair of cursor and queue length, every packet pin
+  and every buffered-input length. A nonzero pin or unread TDS data
+  fails before reading TLS. With a drained reader, no ciphertext returns
+  `Clean` directly. Otherwise the [wrapper](../../verification/continuation/mssql.response_boundary.cfg)
+  clears the scratch length and makes one buffered-only read.
+  [Waiting stays clean](../../verification/continuation/mssql.response_boundary.outcome.saw).
+  Closure becomes `PeerClosed`. Unrequested plaintext fails.
+* [Requiring another usable request](../../verification/continuation/mssql.require_boundary.outcome.saw)
+  accepts only `Clean`. A peer close now yields `EndOfStream`. The
+  [idle probe](../../verification/continuation/mssql.inspect_idle.cfg)
+  consults the socket only after passing this gate. Any newly returned
+  application data fails before checking the TLS queue. Without new
+  plaintext, a nonzero buffered length signals a partial record.
+* The [write gate](../../verification/continuation/mssql.wait_until_idle.cfg)
+  publishes success only for quiet input. The [partial-record path](../../verification/continuation/mssql.wait_until_idle.outcome.saw)
+  leaves the result slot untouched. The wrapper waits on the original
+  stream, checks the same deadline and retries the inspection only
+  after both operations succeed.
+
+Each wire refusal checks its exact literal bytes including the NUL,
+the pointer, logical length, capacity and untouched output bytes.
+Each interior diagnostic address is tied to its own output
+allocation. Each failure transfer retains the 48-byte cause. Every
+transfer that can carry an I/O fault also has a typed pointer check.
+[Control tests](../../tools/llvm/continuation_idle_tests.blood)
+alter the buffered-only flag, scratch placement, deadlines, status
+branches, backedge and proof dependencies. The checks apply for valid
+return tags and separately owned caller storage. They assume the
+readiness and TLS operations return according to their contracts.
+They do not require or imply that a partial record will ever complete.
+
 ## Host contracts
 
 * A monotonic unsigned 64-bit clock can return equal samples and can jump past the deadline. The caller retains one absolute deadline for the operation. Successful, interrupted or empty waits can return late. A poll timeout bounds the requested wait only.

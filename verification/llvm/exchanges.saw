@@ -209,3 +209,123 @@ let write_cursor = do {
     llvm_points_to (llvm_elem transport 49) (llvm_term sent);
     return (transport, queued, sent);
 };
+
+// A failed push preserves every byte of the TDS error. The channel error
+// word and the outer failure indicator are published separately.
+let frame_error_status count tag = do {
+    fault <- llvm_fresh_var "wire fault" (llvm_array 4 (llvm_int 64));
+    llvm_precond {{ drop `{56} (fault@0) < 4 }};
+    status <- llvm_alloc_readonly (llvm_array count (llvm_int 64));
+    llvm_points_to_at_type (llvm_elem status 1) (llvm_array 4 (llvm_int 64)) (llvm_term fault);
+    scratch <- llvm_alloc (llvm_array 4 (llvm_int 64));
+    (out, prior) <- channel_destination;
+    let flags = channel_publish prior {{ 1 : [8] }} tag;
+    llvm_execute_func [status, scratch, out];
+    llvm_points_to out (llvm_term {{ (take `{2} flags) # fault # [prior@6] }});
+};
+
+// Also preserve the diagnostic's storage through the compiler scratch.
+let frame_error_detail count = do {
+    msg <- llvm_alloc_readonly (llvm_int 8);
+    parts <- llvm_fresh_var "length and capacity" (llvm_array 2 (llvm_int 64));
+    kind <- llvm_fresh_var "wire variant" (llvm_int 64);
+    llvm_precond {{ drop `{56} kind < 4 }};
+    status <- llvm_alloc_readonly (llvm_array count (llvm_int 64));
+    llvm_points_to (llvm_elem status 1) (llvm_term kind);
+    llvm_points_to_at_type (llvm_elem status 2) (llvm_pointer (llvm_int 8)) msg;
+    llvm_points_to_at_type (llvm_elem status 3) (llvm_array 2 (llvm_int 64)) (llvm_term parts);
+    scratch <- llvm_alloc (llvm_array 4 (llvm_int 64));
+    out <- llvm_alloc (llvm_array 7 (llvm_int 64));
+    llvm_execute_func [status, scratch, out];
+    llvm_points_to_at_type (llvm_elem out 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+    llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8) (llvm_term {{ 11 : [8] }});
+    llvm_points_to (llvm_elem out 2) (llvm_term kind);
+    llvm_points_to_at_type (llvm_elem out 3) (llvm_pointer (llvm_int 8)) msg;
+    llvm_points_to_at_type (llvm_elem out 4) (llvm_array 2 (llvm_int 64)) (llvm_term parts);
+};
+
+// A Bytes occupies four words. A Packet appends one word carrying EOM.
+// The two caller layouts differ in the position of the final result.
+let frame_sizes packet = if packet then (7, 6, 5) else (6, 5, 4);
+
+let frame_source packet = do {
+    let (source, _, _) = frame_sizes packet;
+    llvm_alloc_readonly (llvm_array source (llvm_int 64));
+};
+
+let deliver_frame packet source out = do {
+    let (_, optional, count) = frame_sizes packet;
+    received <- llvm_alloc (llvm_array optional (llvm_int 64));
+    option <- llvm_alloc (llvm_array optional (llvm_int 64));
+    body <- llvm_alloc (llvm_array count (llvm_int 64));
+    if packet then llvm_execute_func [source, received, option, out, body]
+              else llvm_execute_func [source, received, option, body, out];
+};
+
+// Every initialized result byte is preserved or replaced exactly once,
+// including EOM on a successful packet and untouched output on None.
+let frame_result packet success = do {
+    source <- frame_source packet;
+    tag <- llvm_fresh_var "presence" (llvm_int 8);
+    llvm_precond {{ tag < 2 }};
+    llvm_points_to_at_type (llvm_elem source 1) (llvm_int 8) (llvm_term tag);
+    bytes <- llvm_fresh_var "bytes descriptor" (llvm_array 4 (llvm_int 64));
+    llvm_points_to_at_type (llvm_elem source 2) (llvm_array 4 (llvm_int 64)) (llvm_term bytes);
+    last <- llvm_fresh_var "packet trailer" (llvm_int 64);
+    if packet then llvm_points_to (llvm_elem source 6) (llvm_term last) else return ();
+    (out, prior) <- channel_destination;
+    let trailer = if packet then last else {{ prior@5 }};
+    let updated = {{ [(take `{56} (prior@0)) # success] # bytes # [trailer, prior@6] }};
+    deliver_frame packet source out;
+    llvm_points_to out (llvm_term {{ if tag == 1 then updated else prior }});
+    llvm_return (llvm_term {{ [tag == 0] }});
+};
+
+// Treat the backing address as a real allocation with no readable bytes.
+// Neither data, inactive padding nor a spare descriptor is required.
+let frame_owner packet = do {
+    source <- frame_source packet;
+    llvm_points_to_at_type (llvm_elem source 1) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+    data <- llvm_alloc_readonly (llvm_int 8);
+    fields <- llvm_fresh_var "capacity and extents" (llvm_array 3 (llvm_int 64));
+    llvm_points_to_at_type (llvm_elem source 2) (llvm_pointer (llvm_int 8)) data;
+    llvm_points_to_at_type (llvm_elem source 3) (llvm_array 3 (llvm_int 64)) (llvm_term fields);
+    eom <- llvm_fresh_var "end of message" (llvm_int 8);
+    if packet then llvm_points_to_at_type (llvm_elem source 6) (llvm_int 8) (llvm_term eom) else return ();
+    out <- llvm_alloc (llvm_array 7 (llvm_int 64));
+    deliver_frame packet source out;
+    llvm_points_to_at_type (llvm_elem out 0) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    llvm_points_to_at_type (llvm_elem out 1) (llvm_pointer (llvm_int 8)) data;
+    llvm_points_to_at_type (llvm_elem out 2) (llvm_array 3 (llvm_int 64)) (llvm_term fields);
+    if packet then llvm_points_to_at_type (llvm_elem out 5) (llvm_int 8) (llvm_term eom) else return ();
+    llvm_return (llvm_term {{ [False] }});
+};
+
+let missing_frame packet = do {
+    source <- frame_source packet;
+    llvm_points_to_at_type (llvm_elem source 1) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    (out, prior) <- channel_destination;
+    deliver_frame packet source out;
+    llvm_points_to out (llvm_term prior);
+    llvm_return (llvm_term {{ [True] }});
+};
+
+// Pin the active fields, exact compiler literal (including NUL) and
+// untouched bytes of a Wire(Protocol(...)) failure.
+let unsolicited_reply out prior symbol text size = do {
+    llvm_points_to (llvm_elem out 0) (llvm_term {{ (take `{56} (prior@0)) # (1 : [8]) }});
+    llvm_points_to (llvm_elem out 1) (llvm_term {{ (take `{56} (prior@1)) # (11 : [8]) }});
+    llvm_points_to (llvm_elem out 2) (llvm_term {{ (take `{56} (prior@2)) # (0 : [8]) }});
+    llvm_points_to_at_type (llvm_elem out 3) (llvm_pointer (llvm_int 8)) (llvm_global symbol);
+    llvm_points_to (llvm_elem out 4) (llvm_term size);
+    llvm_points_to (llvm_elem out 5) (llvm_term {{ 0 : [64] }});
+    llvm_points_to (llvm_elem out 6) (llvm_term {{ prior@6 }});
+    llvm_points_to (llvm_global symbol) (llvm_term text);
+};
+
+let buffered_channel = do {
+    ch <- llvm_alloc_readonly (llvm_array 72 (llvm_int 64));
+    buffered <- llvm_fresh_var "received" (llvm_int 64);
+    llvm_points_to (llvm_elem ch 43) (llvm_term buffered);
+    return (ch, buffered);
+};

@@ -162,6 +162,62 @@
 (check-sat)
 (pop 1)
 
+; One invocation of MessageReader.next with enough payload storage.
+; The three progress tags and the progress region's return values are
+; separate. A failed consume goes directly to the other region.
+(push 1)
+(assert (not mode))
+(declare-const capacity Int)
+(assert (<= pending capacity 9223372036854775807))
+(assert (=> pulled (<= (+ pending body) capacity)))
+(define-fun progressTag () Int (ite pulled (ite final 2 1) 0))
+(define-fun readExit () Int
+    (ite failure (- 1) (ite (= progressTag 0) 0 (ite (= progressTag 2) 1 2))))
+(define-fun repeatRead () Bool (= readExit 2))
+
+; Each previous repeat consumed one header and at least one body byte.
+; start and prior describe the original call, including an existing
+; partial payload. The current header is still part of unread.
+(define-fun buffered ((start Int) (prior Int) (steps Int) (rest Int) (partial Int)) Bool
+    (and (<= 0 rest start limit) (<= 0 prior partial message)
+         (<= 0 steps (- partial prior) (* 32759 steps))
+         (= (- start rest) (+ (* 8 steps) (- partial prior)))))
+(declare-const start Int)
+(declare-const prior Int)
+(declare-const steps Int)
+(assert (buffered start prior steps unread pending))
+(define-fun again () Int (+ steps 1))
+(echo "receive.buffered")
+(push 1)
+; A noninitial repeat can fill the reserved payload exactly.
+(assert (and (= path 8) (> steps 0) (= held capacity)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (and
+    (buffered unread pending 0 unread pending)
+    (= (= readExit (- 1)) failure)
+    (= (= readExit 0) waiting)
+    (= (= readExit 1) done)
+    (= repeatRead (= path 8))
+    (<= (+ (* 9 steps) unread) start)
+    (=> repeatRead (and
+        (buffered start prior again tail held)
+        (= newPin size) (not newMode) (= handed 0)
+        (<= 0 (- capacity held)) (< (- capacity held) (- capacity pending))
+        (<= (+ (* 9 again) tail) start)))
+    (=> done (and
+        (= (+ (* 8 again) (- handed prior) tail) start)
+        (<= prior handed capacity)
+        (= held 0) (= newPin 0) (not newMode)))) ))
+(check-sat)
+(pop 1)
+(push 1)
+; Re-entering with the old cursor would count the packet twice.
+(assert (and (= path 8) (not (buffered start prior again unread held))))
+(check-sat)
+(pop 2)
+
 ; Reading a proper prefix of a still-undecidable packet freezes the
 ; setting. Appending any later suffix, checking the same size and mode,
 ; then re-evaluating the header produces the same result as one read.

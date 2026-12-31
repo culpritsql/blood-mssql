@@ -1,0 +1,113 @@
+// Check slot identity and branch direction separately from the reviewed
+// LLVM wrappers, including the two interior pointers into an ErrorKind.
+namespace checks
+
+priv fn require_idle_edges(block: str, boundary: ReturnBoundary) fails { Failure } {
+    let parts = block.split("\n\n")
+    let entry = parts[0]
+    if boundary == .ResponseBoundary && parts.len() == 5 { return check_buffered_response(block, entry)? }
+    if boundary == .RequireBoundary && parts.len() == 4 { return check_required_boundary(block, entry)? }
+    if boundary == .InspectIdle && parts.len() == 6 { return check_idle_observation(block, entry)? }
+    if boundary == .WaitIdle && parts.len() == 10 { return check_idle_wait(block, entry)? }
+    fail .Evidence("unexpected channel boundary control")
+}
+
+priv fn check_buffered_response(block: str, entry: str) fails { Failure } {
+    require_transport_block(entry, "inspect", [
+        "%i = alloca %0, align 8",
+        "%i3 = getelementptr inbounds nuw i8, ptr %arg, i64 16",
+        "%i4 = getelementptr inbounds nuw i8, ptr %arg, i64 16",
+        "%targetBlock = call i16 @\"<inspect.call>\"(ptr %arg1, ptr %i3, ptr %arg)",
+        "%cond51 = icmp eq i16 %targetBlock, 1",
+        "br i1 %cond51, label %bb22, label %common.ret",
+    ])?
+    let inputs = "ptr sret(%0) align 8 %i, ptr %arg1, ptr %i24, i8 1, ptr %arg2"
+    let (ready, failed) = channel_arms(continuation_arm(block, "bb22")?, [
+        "%i23 = getelementptr inbounds nuw i8, ptr %arg1, i64 568",
+        "store i64 0, ptr %i23, align 8, !alias.scope !1",
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i)",
+        "%i24 = getelementptr inbounds nuw i8, ptr %arg1, i64 544",
+        "call fastcc void @\"<mssql.try_receive.effect>\"($inputs)",
+    ], "%i", 2)?
+    require_channel_failure(block, failed, "%i")?
+    require_stream_arm(block, ready, [
+        "%targetBlock49 = call i1 @\"<outcome.call>\"(ptr %i, ptr %i4, ptr %arg)",
+        "br label %common.ret",
+    ])?
+}
+
+priv fn check_required_boundary(block: str, entry: str) fails { Failure } {
+    let inputs = "ptr sret(%0) align 8 %i, ptr %arg2, ptr %arg3"
+    let (ready, failed) = channel_arms(entry, [
+        "%i = alloca %0, align 8",
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i)",
+        "call fastcc void @\"<mssql.response_boundary.effect>\"($inputs)",
+    ], "%i", 1)?
+    require_channel_failure(block, failed, "%i")?
+    require_stream_arm(block, ready, [
+        "%targetBlock = call i1 @\"<outcome.call>\"(ptr %i, ptr %arg)",
+        "br label %common.ret",
+    ])?
+}
+
+priv fn check_idle_observation(block: str, entry: str) fails { Failure } {
+    let inputs = "ptr sret(%0) align 8 %i, ptr %arg2, ptr %arg3"
+    let (clean, rejected) = channel_arms(entry, [
+        "%i = alloca %0, align 8",
+        "%i4 = alloca %0, align 8",
+        "%i5 = getelementptr inbounds nuw i8, ptr %arg, i64 16",
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i)",
+        "call fastcc void @\"<mssql.require_boundary.effect>\"($inputs)",
+    ], "%i", 1)?
+    require_failed_return(block, rejected, "call void @\"<boundary.call>\"(ptr %arg, ptr %i)")?
+    let received = "ptr sret(%0) align 8 %i4, ptr %arg2, ptr %arg3"
+    let (ready, failed) = channel_arms(continuation_arm(block, clean)?, [
+        "call void @llvm.lifetime.end.p0(i64 56, ptr nonnull %i)",
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i4)",
+        "call fastcc void @\"<mssql.receive_available.effect>\"($received)",
+    ], "%i4", 1)?
+    require_channel_failure(block, failed, "%i4")?
+    require_stream_arm(block, ready, [
+        "%targetBlock = call i1 @\"<outcome.call>\"(ptr %i4, ptr %i5, ptr %arg, ptr %arg2)",
+        "br label %common.ret",
+    ])?
+}
+
+priv fn check_idle_wait(block: str, entry: str) fails { Failure } {
+    require_transport_block(entry, "wait", [
+        "%i = alloca %0, align 8",
+        "%i7 = alloca %0, align 8",
+        "%i8 = alloca %0, align 8",
+        "br label %bb10",
+    ])?
+    let inputs = "ptr sret(%0) align 8 %i, ptr %arg4, ptr %arg6"
+    let (ready, failed) = channel_arms(continuation_arm(block, "bb10")?, [
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i)",
+        "call fastcc void @\"<mssql.inspect_idle.effect>\"($inputs)",
+    ], "%i", 1)?
+    require_channel_failure(block, failed, "%i")?
+    require_stream_arm(block, ready, [
+        "%targetBlock = call i1 @\"<outcome.call>\"(ptr %i, ptr %arg)",
+        "br i1 %targetBlock, label %bb21, label %common.ret",
+    ])?
+    check_boundary_retry(block)?
+}
+
+priv fn check_boundary_retry(block: str) fails { Failure } {
+    let inputs = "ptr sret(%0) align 8 %i7, ptr %arg4, i64 %arg5"
+    let (ready, failed) = channel_arms(continuation_arm(block, "bb21")?, [
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i7)",
+        "call fastcc void @\"<mssql.wait_for_stream.effect>\"($inputs)",
+    ], "%i7", 1)?
+    require_failed_return(block, failed, "call void @\"<wait.call>\"(ptr %arg, ptr %i7)")?
+    let (retry, expired) = channel_arms(continuation_arm(block, ready)?, [
+        "call void @llvm.lifetime.end.p0(i64 56, ptr nonnull %i7)",
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i8)",
+        "call fastcc void @\"<mssql.checkpoint.effect>\"(ptr sret(%0) align 8 %i8, i64 %arg5)",
+    ], "%i8", 1)?
+    require_failed_return(block, expired, "call void @\"<expired.call>\"(ptr %arg, ptr %i8)")?
+    require_stream_arm(block, retry, [
+        "call void @llvm.lifetime.end.p0(i64 56, ptr nonnull %i8)",
+        "br label %bb10",
+    ])?
+}

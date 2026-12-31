@@ -1,0 +1,70 @@
+// Independently pin every handoff in addition to the complete wrapper.
+namespace checks
+
+priv fn require_read_edges(block: str, packet: bool) fails { Failure } {
+    let parts = block.split("\n\n")
+    if parts.len() != 10 { fail .Evidence("unexpected channel read shape") }
+    let payload = if packet { "%4" } else { "%3" }
+    let pending = if packet { "%4" } else { "%2" }
+    let result = if packet { "%0" } else { "%4" }
+    require_transport_block(parts[0], "read", [
+        "%i = alloca %1, align 8",
+        "%i9 = alloca %2, align 8",
+        "%i10 = alloca $payload, align 8",
+        "%i11 = alloca $pending, align 8",
+        "%i12 = alloca %0, align 8",
+        "%i13 = alloca $result, align 8",
+        "%i14 = alloca %0, align 8",
+        "br label %bb16",
+    ])?
+    require_frame_checkpoint(block)?
+    let refill = if packet { "bb48" } else { "bb47" }
+    require_frame_dispatch(block, packet, refill)?
+    require_frame_refill(block, refill)?
+}
+
+priv fn require_frame_checkpoint(block: str) fails { Failure } {
+    let (ready, failed) = channel_arms(continuation_arm(block, "bb16")?, [
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i12)",
+        "call fastcc void @\"<mssql.checkpoint.effect>\"(ptr sret(%0) align 8 %i12, i64 %arg7)",
+    ], "%i12", 1)?
+    if ready != "bb19" { fail .Evidence("checkpoint skipped the reader") }
+    require_failed_return(block, failed, "call void @\"<expired.call>\"(ptr %arg, ptr %i12)")?
+}
+
+priv fn require_frame_dispatch(block: str, packet: bool, refill: str) fails { Failure } {
+    let target = if packet { "tds.MessageReader.next_packet" } else { "tds.MessageReader.next" }
+    let status = if packet { "%0" } else { "%4" }
+    let width = if packet { "56" } else { "48" }
+    let args = "ptr sret($status) align 8 %i13, ptr %i20, i16 %arg6"
+    let (ready, failed) = channel_arms(continuation_arm(block, "bb19")?, [
+        "call void @llvm.lifetime.end.p0(i64 56, ptr nonnull %i12)",
+        "call void @llvm.lifetime.start.p0(i64 $width, ptr nonnull %i13)",
+        "%i20 = getelementptr inbounds nuw i8, ptr %arg5, i64 464",
+        "call fastcc void @\"<$target.effect>\"($args)",
+    ], "%i13", 1)?
+    require_failed_return(block, failed, "call void @\"<wire.call>\"(ptr %i13, ptr %i, ptr %arg)")?
+    let slots = if packet {
+        "ptr %i13, ptr %i10, ptr %i11, ptr %arg, ptr %i9"
+    } else {
+        "ptr %i13, ptr %i9, ptr %i11, ptr %i10, ptr %arg"
+    }
+    require_stream_arm(block, ready, [
+        "call void @llvm.lifetime.start.p0(i64 -1, ptr %i11)",
+        "%targetBlock = call i1 @\"<ready.call>\"($slots)",
+        "br i1 %targetBlock, label %$refill, label %common.ret",
+    ])?
+}
+
+priv fn require_frame_refill(block: str, refill: str) fails { Failure } {
+    let args = "ptr sret(%0) align 8 %i14, ptr %arg5, i64 %arg7, ptr %arg8"
+    let (retry, failed) = channel_arms(continuation_arm(block, refill)?, [
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i14)",
+        "call fastcc void @\"<mssql.supply_input.effect>\"($args)",
+    ], "%i14", 1)?
+    require_channel_failure(block, failed, "%i14")?
+    require_stream_arm(block, retry, [
+        "call void @llvm.lifetime.end.p0(i64 56, ptr nonnull %i14)",
+        "br label %bb16",
+    ])?
+}
