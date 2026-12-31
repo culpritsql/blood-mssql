@@ -1,0 +1,108 @@
+namespace checks
+
+test "replay diagnostics identify safe failure stages without printing child output" {
+    assert replay_diagnostic("client stage.close\n") == "shutdown"
+    assert replay_diagnostic("TLS handshake") == "opening the connection"
+    assert replay_diagnostic("client did not reject control cleanly") == "control outcome"
+    for detail in ["", "child output", "client open\nprivate context", "client measurement (unknown)"] {
+        assert replay_diagnostic(detail) == "exchange"
+    }
+}
+
+test "replay runs a fixed inventory with Blood and optional comparators" {
+    let full = parse_options(["compare"])?
+    assert full.task == .Compare && full.focus.is_empty()
+    assert selected_clients(full.focus) == ["blood", "sqlclient", "go", "tiberius", "mssql-rs", "tedious"]
+    let opts = parse_options(["compare", "--client", "mssql-rs", "--client", "go", "--reports", "with spaces"])?
+    assert selected_clients(opts.focus) == ["blood", "go", "mssql-rs"]
+    assert !opts.provider && !opts.measure_rows && !opts.measure_pool
+    assert selected_clients(["blood"]) == ["blood"]
+    assert selected_clients(["tedious", "blood"]) == ["blood", "tedious"]
+    for id in ["", "remote", "/usr/bin/go", "go;exit", "--jobs", "GO", "sql client"] {
+        assert (try parse_options(["compare", "--client", id.clone()])) is .Err(.Usage(_))
+    }
+    for task in ["quick", "verify", "live", "bench", "preflight", "symbolic"] {
+        assert (try parse_options([task.clone(), "--client", "blood"])) is .Err(.Usage(_))
+    }
+    for flag in ["--jobs", "--with-dialect", "--case", "--subject", "--source", "--measure-rows", "--measure-pool"] {
+        assert (try parse_options(["compare", flag.clone(), "1"])) is .Err(.Usage(_))
+    }
+    assert (try parse_options(["compare", "--client"])) is .Err(.Usage(_))
+    assert (try parse_options(["compare", "--client", "go", "--client", "go"])) is .Err(.Usage(_))
+    assert (try replay_workload("Unknown")) is .Err(.Usage(_))
+    assert (try row_query("Unknown")) is .Err(.Usage(_))
+}
+
+priv fn client_fixture(job: ReplayWorkload) -> PeerReport from {} {
+    let samples: Vec<ClientTrial> = []
+    for i in 1u64..=25 {
+        samples.push(.{ duration_ns: i * 1000, rows: job.result.rows, digest: job.result.digest })
+    }
+    PeerReport {
+        peak_rss_bytes: 4096, stream_bytes: job.bytes, stream_sha256: job.digest.clone(), tls_version: 772, cipher_suite: 4865,
+        client: ClientRun { session: 51, protocol: 134217728, packet: 8000, cpu_ns: 25 * job.result.rows * 4, samples: move samples },
+    }
+}
+
+priv fn client_fixture_table(raw: str, job: ReplayWorkload) -> str from {} fails { Failure } {
+    let table = client_table()
+    let record = ClientPass {
+        driver: "blood", direction: "Forward", shape: job.shape.clone(), receipt: check_client_report(raw, job)?,
+    }
+    let _ = add_client_pass(mut table, record, job)?
+    move table
+}
+
+test "client CPU and observed throughput are computed separately from complete raw samples" {
+    for shape in ["Numeric", "Unicode"] {
+        let job = replay_workload(shape)?
+        let receipt = client_fixture(job)
+        let table = client_fixture_table("${std.json.encode(receipt)}\n", job)?
+        let lines = table.trim().split("\n")
+        assert lines.len() == 2 && lines[0].split("\t").len() == 17
+        let cells = lines[1].split("\t")
+        assert cells.len() == 17 && cells[0] == "Forward" && cells[1] == shape && cells[2] == "blood"
+        assert cells[3] == "25" && cells[4] == "${job.result.rows}"
+        assert cells[5] == "${receipt.client.cpu_ns}" && cells[6] == "${4.0f64}"
+        assert cells[7] == "${13000.0f64}" && cells[8] == "${24000.0f64}"
+        assert cells[9] == "${job.result.rows.to_f64() * 1_000_000_000.0 / 13000.0}"
+        assert cells[10] == "4096" && cells[11] == "${job.result.digest}" && cells[12] == "8000"
+        assert cells[13] == "${job.bytes}" && cells[14] == job.digest && cells[15] == "772" && cells[16] == "4865"
+        receipt.tls_version = 771
+        receipt.cipher_suite = 49199
+        let _ = client_fixture_table("${std.json.encode(receipt)}\n", job)?
+    }
+}
+
+test "mismatched streams, weak evidence and missing results invalidate the entire comparison" {
+    let job = replay_workload("Numeric")?
+    for fault in 0u64..15 {
+        let record = client_fixture(job)
+        match fault {
+            0 => record.peak_rss_bytes = 0,
+            1 => record.stream_bytes -= 1,
+            2 => record.stream_sha256 = replay_workload("Unicode")?.digest.clone(),
+            3 => record.tls_version = 770,
+            4 => record.cipher_suite = 49199,
+            5 => record.client.session += 1,
+            6 => record.client.protocol = 0,
+            7 => record.client.packet = 4096,
+            8 => record.client.cpu_ns = 0,
+            9 => record.client.samples[0].duration_ns = 0,
+            10 => record.client.samples[24].duration_ns = std.u64.MAX,
+            11 => record.client.samples[24].rows -= 1,
+            12 => record.client.samples[13].digest += 1,
+            13 => { let _ = record.client.samples.try_pop() },
+            _ => { let sample = record.client.samples[0]; record.client.samples.push(sample) },
+        }
+        assert (try client_fixture_table("${std.json.encode(record)}\n", job)) is .Err(.Evidence(_))
+    }
+    let raw = std.json.encode(client_fixture(job))
+    for bad in ["", "[]", "$raw", " $raw\n", "$raw\n\n", "$raw$raw\n", "$raw$raw$raw$raw$raw$raw$raw$raw$raw$raw\n"] {
+        assert (try client_fixture_table(bad, job)) is .Err(.Evidence(_))
+    }
+    for extra in ["\"other\":1,", "\"peak_rss_bytes\":4096,"] {
+        let changed = replace_once(raw, "{\"peak_rss_bytes\":", "{${extra}\"peak_rss_bytes\":")?
+        assert (try client_fixture_table("$changed\n", job)) is .Err(.Evidence(_))
+    }
+}

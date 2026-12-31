@@ -1,0 +1,91 @@
+/// Each reply belongs to a distinct process. Validate untimed connection
+/// probes and every timed result before adding it to a comparison.
+namespace checks
+
+@derive(Copy, std.Json)
+priv struct ClientTrial {
+    priv duration_ns: u64,
+    priv rows: u64,
+    priv digest: u64,
+}
+
+@derive(std.Json)
+priv struct ClientRun {
+    priv session: u64,
+    priv protocol: u64,
+    priv packet: u64,
+    priv cpu_ns: u64,
+    priv samples: Vec<ClientTrial>,
+}
+
+@derive(std.Json)
+priv struct PeerReport {
+    priv peak_rss_bytes: u64,
+    priv stream_bytes: u64,
+    priv stream_sha256: str,
+    priv tls_version: u64,
+    priv cipher_suite: u64,
+    priv client: ClientRun,
+}
+
+@derive(std.Json)
+priv struct ClientPass {
+    priv direction: str,
+    priv shape: str,
+    priv driver: str,
+    priv receipt: PeerReport,
+}
+
+// The peer uses an RSA leaf. Record the negotiated connection instead of
+// inferring TLS 1.3 from a driver's strict encryption option.
+priv fn supported_cipher(version: u64, cipher: u64) -> bool {
+    if version == 0x0304 { return cipher >= 0x1301 && cipher <= 0x1303 }
+    version == 0x0303 && (cipher == 0xc02f || cipher == 0xc030 || cipher == 0xcca8)
+}
+
+priv fn check_client_report(raw: str, job: ReplayWorkload) -> PeerReport from {} fails { Failure } {
+    if raw.len() > MAX_ROW_REPORT_BYTES { fail .Evidence("oversized replay receipt") }
+    let .Ok(report) = try std.json.decode<PeerReport>(raw) else { fail .Evidence("malformed replay receipt") }
+    if "${std.json.encode(report)}\n" != raw { fail .Evidence("noncanonical replay receipt") }
+    if report.peak_rss_bytes == 0 || report.stream_bytes != job.bytes || report.stream_sha256 != job.digest {
+        fail .Evidence("missing memory measurement or different replay bytes")
+    }
+    if !supported_cipher(report.tls_version, report.cipher_suite) { fail .Evidence("unexpected replay TLS parameters") }
+    let client = report.client
+    if client.session != 51 || client.protocol != 0x08000000 || client.packet != 8000 || client.cpu_ns == 0 {
+        fail .Evidence("missing client CPU time or unexpected probe")
+    }
+    if client.samples.len() != BENCHMARK_SAMPLES { fail .Evidence("wrong number of client samples") }
+    for trial in client.samples {
+        if trial.rows != job.result.rows || trial.digest != job.result.digest {
+            fail .Evidence("incorrect replay result for ${job.shape}")
+        }
+    }
+    move report
+}
+
+priv fn client_table() -> str {
+    let table = "direction\tshape\tdriver\tsamples\trows\tcpu_ns\tcpu_ns_per_row\tmedian_ns\tp95_ns\trows_per_s"
+    table.push("\tpeak_rss_bytes\tdigest\tpacket\tstream_bytes\tstream_sha256\ttls_version\tcipher_suite\n")
+    move table
+}
+
+priv fn add_client_pass(mut table: str, pass: ClientPass, job: ReplayWorkload) -> str from {} fails { Failure } {
+    let report = pass.receipt
+    let client = report.client
+    let elapsed: Vec<u64> = []
+    for trial in client.samples { elapsed.push(trial.duration_ns) }
+    let stats = checked_batches(elapsed, 1)?
+    let rows = job.result.rows
+    let rate = rows.to_f64() * 1_000_000_000.0 / stats.mean_ns_per_iter
+    let cpu = client.cpu_ns.to_f64() / (stats.samples * rows).to_f64()
+    require_counter(cpu)?
+    require_counter(rate)?
+    append_cells(mut table, [
+        pass.direction.clone(), job.shape.clone(), pass.driver.clone(), "${stats.samples}", "$rows", "${client.cpu_ns}", "$cpu",
+        "${stats.median_ns_per_iter}", "${stats.p95_ns_per_iter}", "$rate", "${report.peak_rss_bytes}", "${job.result.digest}",
+        "${client.packet}", "${report.stream_bytes}", report.stream_sha256.clone(), "${report.tls_version}", "${report.cipher_suite}",
+    ])?
+    let tls = if report.tls_version == 0x0304 { "1.3" } else { "1.2" }
+    "${pass.driver}  ${cpu.to_u64()} CPU ns/row  ${rate.to_u64()} rows/s  p95 ${stats.p95_ns_per_iter.to_u64()} ns  TLS $tls"
+}

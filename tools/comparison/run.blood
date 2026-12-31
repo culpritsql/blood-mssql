@@ -1,0 +1,122 @@
+/// Every measurement and every negative control owns a fresh process,
+/// loopback port and TLS connection. Only one measured client runs at a time.
+namespace checks
+
+priv const REPLAY_TIMEOUT_NS: u64 = 180_000_000_000
+priv const REPLAY_PROBE: str = "SELECT 51 AS sid, 134217728 AS protocol, 8000 AS packet, 1 AS encrypted"
+
+priv fn comparison_versions(dst: str, env: [str], clients: Vec<str>) -> str from {}
+    needs { std.sys.Process } fails { Failure }
+{
+    let versions = "tool\tversion\n"
+    let checks: Vec<str> = ["go", "openssl"]
+    if clients.contains("sqlclient") { checks.push("dotnet") }
+    if clients.contains("tiberius") || clients.contains("mssql-rs") { checks.append_move(["cargo", "rustc"]) }
+    if clients.contains("tedious") { checks.append_move(["node", "npm"]) }
+    for name in checks {
+        let flag = if name == "go" || name == "openssl" { "version" } else { "--version" }
+        let version = client_tool(dst, env, [name.clone(), flag])?.trim()
+        append_cells(mut versions, [name.clone(), version])?
+    }
+    move versions
+}
+
+// Diagnostics are a closed vocabulary. Child output, environment values
+// and command lines must never end up in the comparison report.
+priv fn replay_diagnostic(detail: str) -> str from {} {
+    match detail.trim() {
+        "client stage.close" | "client close" | "expected client shutdown" => "shutdown",
+        "client stage.open" | "client open" | "TLS handshake" => "opening the connection",
+        "client stage.probe" | "client probe" | "client initial probe" | "client final probe" => "session probe",
+        "client stage.clock" | "client clock" => "process clock",
+        "client stage.measurement" | "client measurement" | "client row validation" => "reading the result",
+        "unavailable client memory" => "peak memory",
+        "measurement deadline" => "deadline",
+        "client did not reject control cleanly" | "client failed outside expected stage" => "control outcome",
+        _ => "exchange",
+    }
+}
+
+priv fn replay_once(dst: str, job: ReplayWorkload, id: str, control: str = "") -> str from {}
+    needs { std.sys.Process, std.sys.Env } fails { Failure }
+{
+    require_measurement_scope()?
+    let cmd = command(dst, ["$dst/peer", id.clone()])?
+    if !control.is_empty() { cmd.args.push(control.clone()) }
+    let shape = job.shape
+    let sql = row_query(shape)?
+    let env = environment(["BLOOD_TEST_ROW_CASE=$shape", "BLOOD_TEST_ROW_PROBE=$REPLAY_PROBE", "BLOOD_TEST_ROW_SQL=$sql"])?
+    if std.sys.Env.var("DOTNET_ROOT") is .Some(root) { env.push("DOTNET_ROOT=$root") }
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = REPLAY_TIMEOUT_NS
+    let out = execute(cmd)?
+    if out.status != .Code(0) || !out.stderr.is_empty() {
+        let step = if control.is_empty() { "timing" } else { control }
+        fail .Action("$id $shape $step failed during ${replay_diagnostic(out.stderr)} (${out.status})")
+    }
+    move out.stdout
+}
+
+priv fn validate_rejections(dst: str, clients: [str]) -> str from {}
+    needs { std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Failure }
+{
+    let table = "shape\tdriver\trejected\n"
+    for id in clients {
+        say("Checking $id against changed values and late errors")?
+        for shape in ["Numeric", "Unicode"] {
+            let job = replay_workload(shape)?
+            for fault in ["wrong-value", "late-error"] {
+                let proof = replay_once(dst, job, id, fault)?
+                if proof != "{\"rejected\":\"$fault\"}\n" { fail .Evidence("unconfirmed $fault for $id $shape") }
+                append_cells(mut table, [shape.clone(), id.clone(), fault.clone()])?
+            }
+        }
+    }
+    move table
+}
+
+priv fn measure_clients(ctx: Context, dst: str, clients: [str])
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Failure }
+{
+    let table = client_table()
+    let runs: Vec<ClientPass> = []
+    let order = clients.to_vec()
+    for direction in ["Forward", "Reverse"] {
+        for shape in ["Numeric", "Unicode"] {
+            let job = replay_workload(shape)?
+            say("$direction $shape, $BENCHMARK_SAMPLES samples of ${job.result.rows} rows")?
+            for driver in order {
+                let output = replay_once(dst, job, driver)?
+                let pass = ClientPass {
+                    direction: direction.clone(), shape: shape.clone(), driver: driver.clone(),
+                    receipt: check_client_report(output, job)?,
+                }
+                say(add_client_pass(mut table, pass, job)?)?
+                runs.push(move pass)
+            }
+        }
+        order.reverse()
+    }
+    require_measurement_scope()?
+    write_text("${ctx.reports}/client-samples.json", std.json.encode(runs))?
+    write_text("${ctx.reports}/client-summary.tsv", table)?
+}
+
+priv fn compare_clients(ctx: Context, opts: Options)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Failure }
+{
+    let clients = selected_clients(opts.focus)
+    let dst = "${ctx.scratch}/clients"
+    create_dir(dst)?
+    let env = comparison_environment()?
+    let versions = comparison_versions(dst, env, clients)?
+    write_text("${ctx.reports}/client-tools.tsv", versions)?
+    build_comparison(ctx, dst, clients, env)?
+    let certs = "$dst/certificates"
+    create_dir(certs)?
+    make_certificates(certs)?
+    copy_tree("$certs/root.crt", "$certs/root.pem")?
+    let controls = validate_rejections(dst, clients)?
+    write_text("${ctx.reports}/client-controls.tsv", controls)?
+    measure_clients(ctx, dst, clients)?
+}

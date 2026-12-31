@@ -1,0 +1,114 @@
+/// Only temporary directories receive dependencies or build products.
+/// The driver and its public consumers keep their original dependency graph.
+namespace checks
+
+priv fn comparison_environment() -> Vec<str> from {} needs { std.sys.Env } fails { Failure } {
+    let env = environment([
+        "DOTNET_CLI_TELEMETRY_OPTOUT=1", "DOTNET_NOLOGO=1", "GOTOOLCHAIN=local",
+    ])?
+    for key in ["DOTNET_ROOT", "NUGET_PACKAGES", "GOPATH", "GOCACHE", "GOMAXPROCS", "RUSTUP_HOME", "CARGO_HOME"] {
+        if std.sys.Env.var(key) is .Some(value) { env.push("$key=$value") }
+    }
+    move env
+}
+
+priv fn client_tool(dir: str, env: [str], argv: [str]) -> str from {}
+    needs { std.sys.Process } fails { Failure }
+{
+    require_measurement_scope()?
+    let cmd = command(dir, argv)?
+    cmd.timeout_ns = SUITE_TIMEOUT_NS
+    cmd.env = .Some(env.to_vec())
+    require_success(cmd)?
+}
+
+priv fn check_tool(dir: str, env: [str], argv: [str]) needs { std.sys.Process } fails { Failure } {
+    let _ = client_tool(dir, env, argv)?
+}
+
+priv fn stage_client(ctx: Context, dst: str, name: str, entries: [str]) -> str from {}
+    needs { std.sys.Fs } fails { Failure }
+{
+    let source = "${ctx.root}/benchmarks/clients/$name"
+    let dir = "$dst/$name"
+    create_dir(dir)?
+    for entry in entries { copy_tree("$source/$entry", "$dir/$entry")? }
+    move dir
+}
+
+priv fn build_blood_client(ctx: Context, dst: str)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Failure }
+{
+    let ws = "$dst/blood"
+    stage_workspace(ctx, ws)?
+    copy_tree("${ctx.root}/benchmarks/clients/blood", "$ws/rowbench")?
+    edit_manifest("$ws/workspace.blood", "\"mssql.sql\"]", "\"mssql.sql\", \"rowbench\"]")?
+    let delivery = "$ws/rowbench/delivery.blood"
+    copy_tree("${ctx.root}/tests/live/row_delivery_tests.blood", delivery)?
+    edit_manifest(delivery, "namespace mssql.sql", "namespace rowbench")?
+    let env = test_environment()?
+    check_measurement_app(ctx, ws, env)?
+    compile_measurement_app(ws, env, "rowbench.main", "$dst/row-blood")?
+}
+
+priv fn build_go_app(dir: str, env: [str], output: str) needs { std.sys.Process } fails { Failure } {
+    check_tool(dir, env, ["go", "test", "-count=1", "-mod=readonly", "./..."])?
+    check_tool(dir, env, ["go", "mod", "verify"])?
+    check_tool(dir, env, ["go", "build", "-mod=readonly", "-trimpath", "-o", output.clone(), "."])?
+}
+
+priv fn build_sqlclient(ctx: Context, dst: str, env: [str]) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let dir = stage_client(ctx, dst, "dotnet", [
+        "Program.cs", "RowWorkload.cs", "ContractChecks.cs", "row-dotnet.csproj", "packages.lock.json",
+    ])?
+    check_tool(dir, env, ["dotnet", "restore", "--locked-mode"])?
+    check_tool(dir, env, [
+        "dotnet", "build", "--no-restore", "-c", "Release", "-p:ContractChecks=true", "-o", "$dst/checks",
+    ])?
+    check_tool(dir, env, ["dotnet", "$dst/checks/row-dotnet.dll"])?
+    check_tool(dir, env, ["dotnet", "build", "--no-restore", "-c", "Release", "-t:Rebuild"])?
+}
+
+priv fn build_rust_clients(ctx: Context, dst: str, env: [str]) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let dir = stage_client(ctx, dst, "rust", ["Cargo.toml", "Cargo.lock", "src", "tests"])?
+    check_tool(dir, env, ["cargo", "build", "--locked", "--release"])?
+    check_tool(dir, env, ["cargo", "test", "--locked", "--offline", "--release"])?
+    check_tool(dir, env, ["cp", "target/release/row-rust", "$dst/row-rust"])?
+}
+
+priv fn build_node_client(ctx: Context, dst: str, env: [str]) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let dir = stage_client(ctx, dst, "node", [
+        "package.json", "package-lock.json", "row-node.js", "rows.js", "runner.js", "runner.test.js",
+    ])?
+    check_tool(dir, env, ["npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund"])?
+    check_tool(dir, env, ["node", "--test", "--test-concurrency=1"])?
+}
+
+priv fn build_comparison(ctx: Context, dst: str, clients: Vec<str>, env: [str])
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Failure }
+{
+    say("Building the replay peer and Blood client")?
+    let peer = stage_client(ctx, dst, "replay", [
+        "go.mod", "main.go", "peer.go", "fixtures.go", "controls.go", "evidence.go", "memory.go",
+        "peer_test.go", "controls_test.go", "memory_test.go",
+    ])?
+    build_go_app(peer, env, "$dst/peer")?
+    build_blood_client(ctx, dst)?
+    if clients.contains("go") {
+        say("Building the Go client")?
+        let dir = stage_client(ctx, dst, "go", ["go.mod", "go.sum", "main.go", "workload.go", "workload_test.go"])?
+        build_go_app(dir, env, "$dst/row-go")?
+    }
+    if clients.contains("sqlclient") {
+        say("Building SqlClient")?
+        build_sqlclient(ctx, dst, env)?
+    }
+    if clients.contains("tiberius") || clients.contains("mssql-rs") {
+        say("Building the Rust clients")?
+        build_rust_clients(ctx, dst, env)?
+    }
+    if clients.contains("tedious") {
+        say("Checking Tedious")?
+        build_node_client(ctx, dst, env)?
+    }
+}
