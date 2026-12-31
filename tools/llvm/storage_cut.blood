@@ -1,0 +1,74 @@
+// Expose complete basic blocks for LLVM's extractor. Insert unconditional
+// branches only. The original memory barrier stays inside the caller.
+namespace checks
+
+priv const WIPE_ENTRY: str = "  call void @llvm.lifetime.start.p0(i64 24, ptr nonnull %i17)"
+priv const REJOIN_WIPE: str = "  br label %bb\n\nbb:\n"
+priv const REJOIN_BARRIER: str = "  br label %cleanup.barrier\n\ncleanup.barrier:\n"
+
+priv fn compiler_barrier(data: str, attributes: u64, scope: u64 = 0) -> str {
+    let asm = "  call void asm sideeffect \"\", \"r,~{memory}\""
+    "$asm(ptr captures(none) $data) #$attributes, !noalias !$scope"
+}
+
+priv fn checked_clear(plans: bool, scope: u64 = 0) -> str {
+    let data = if plans { "%i57" } else { "%i48" }
+    let size = if plans { "%i56" } else { "%i47" }
+    let zero = "  call void @llvm.memset.p0.i64(ptr writeonly align 1 $data, i8 0, i64 $size, i1 true), !noalias !$scope"
+    "$zero\n${compiler_barrier(data, 9, scope)}"
+}
+
+priv fn storage_cut(body: str, plans: bool, scope: u64) -> str from {} fails { Failure } {
+    if body.contains("cleanup.barrier") || body.contains("cleanup.read") ||
+        body.split("call void asm ").len() != 2 || body.split("call void @llvm.memset.").len() != 2 {
+        fail .Evidence("expected a single unmarked volatile wipe")
+    }
+    let pair = checked_clear(plans, scope)
+    let .Ok(ops) = try std.text.split_once(pair, "\n") else { fail .Evidence("missing wipe pair") }
+    let exposed = "${ops.before}\n$REJOIN_BARRIER${ops.after}"
+    let marked = replace_once(body, pair, exposed)?
+    if !plans {
+        // Preserve the original entry label at every PHI predecessor.
+        marked = replace_once(marked, "\nbb:\n", "\ncleanup.read:\n")?
+        marked = replace_once(marked, WIPE_ENTRY, "$REJOIN_WIPE$WIPE_ENTRY")?
+    }
+    let restored = replace_once(marked, exposed, pair)?
+    if !plans {
+        restored = replace_once(restored, REJOIN_WIPE, "")?
+        restored = replace_once(restored, "\ncleanup.read:\n", "\nbb:\n")?
+    }
+    if restored != body { fail .Evidence("storage region split changed an instruction") }
+    move marked
+}
+
+priv fn marked_storage_owner(ir: str, symbol: str, boundary: RuntimeBoundary) -> str from {} fails { Failure } {
+    if !(boundary is .WipeAndDrop | .ReleaseEncoder) || !ir.contains("\nattributes #9 = { nounwind }\n") {
+        fail .Evidence("unknown compiler barrier profile")
+    }
+    let head = "\ndefine hidden fastcc noundef i8 @\"$symbol\"("
+    let .Ok(entry) = try std.text.split_once(ir, head) else { fail .Evidence("missing bulk release") }
+    let .Ok(body) = try std.text.split_once(entry.after, "\n}") else { fail .Evidence("incomplete bulk release") }
+    let scope = if source_symbol(symbol) is .Some("tds.BulkPackets.discard") { 3u64 } else { 0u64 }
+    let marked = storage_cut(body.before, boundary == .ReleaseEncoder, scope)?
+    replace_once(ir, "$head${body.before}\n}", "$head$marked\n}")?
+}
+
+priv fn canonical_storage(dir: str, file: str) -> str from {} needs { std.sys.Process } fails { Failure } {
+    let passes = "-passes=verify,function(simplifycfg),strip,function(instnamer),verify"
+    let llvm = run(dir, ["opt", passes, "-S", file.clone(), "-o", "-"])?
+    let prefix = "; ModuleID = '$file'\n"
+    if !llvm.starts_with(prefix) { fail .Evidence("invalid canonical release module") }
+    llvm[prefix.len()..].clone()
+}
+
+priv fn split_storage_blocks(dir: str, name: str, symbol: str, boundary: RuntimeBoundary)
+    needs { std.sys.Fs, std.sys.Process } fails { Failure }
+{
+    let original = "$name.owner.ll"
+    let split = "$name.split.ll"
+    let marked = marked_storage_owner(read_text("$dir/$original")?, symbol, boundary)?
+    write_text("$dir/$split", marked)?
+    if canonical_storage(dir, original)? != canonical_storage(dir, split)? {
+        fail .Evidence("changed bulk release control flow")
+    }
+}

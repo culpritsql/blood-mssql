@@ -1,0 +1,103 @@
+namespace checks
+
+test "bulk storage cut keeps the exact volatile clear and compiler barrier in order" {
+    let owner = "\ndefine hidden fastcc noundef i8 @\"$PACKET_RELEASE\"(ptr %arg) {\nbb:\n"
+    owner.push("  call void @llvm.lifetime.start.p0(i64 24, ptr nonnull %i17)\n")
+    let zero = "  call void @llvm.memset.p0.i64(ptr writeonly align 1 %i48, i8 0, i64 %i47, i1 true), !noalias !0"
+    let barrier = "  call void asm sideeffect \"\", \"r,~{memory}\"(ptr captures(none) %i48) #9, !noalias !0"
+    owner.push("$zero\n$barrier\n  ret i8 0\n}\nattributes #9 = { nounwind }\n")
+    let split = marked_storage_owner(owner, PACKET_RELEASE, .WipeAndDrop)?
+    assert split.contains("$zero\n  br label %cleanup.barrier\n\ncleanup.barrier:\n$barrier")
+    assert split.contains("cleanup.read:\n  br label %bb\n\nbb:\n  call void @llvm.lifetime.start")
+    for (before, after) in [
+        ("i64 %i47", "i64 %i19"), ("i8 0, i64", "i8 1, i64"), ("i1 true", "i1 false"),
+        ("captures(none) %i48", "captures(none) %i49"), ("~{memory}", "~{flags}"),
+        ("sideeffect \"\"", "sideeffect \"nop\""), ("{ nounwind }", "{ noinline }"),
+        (barrier.clone(), ""), (zero.clone(), "$zero\n$zero"),
+        ("$zero\n$barrier", "$barrier\n$zero"),
+    ] {
+        let changed = replace_once(owner, before, after)?
+        assert (try marked_storage_owner(changed, PACKET_RELEASE, .WipeAndDrop)).is_err()
+    }
+    assert (try marked_storage_owner(split, PACKET_RELEASE, .WipeAndDrop)).is_err()
+}
+
+test "bulk storage declarations bind the allocator ABI and noalias metadata" {
+    let module = "\ndeclare hidden fastcc i8 @\"$FREE_PAYLOAD_SYMBOL\"(i64 noundef, i64 noundef, i64 noundef) local_unnamed_addr #5 align 64\n"
+    module.push("  call void @llvm.memset.p0.i64(ptr writeonly align 1 %i48, i8 0, i64 %i47, i1 true), !noalias !0\n")
+    module.push("  call void asm sideeffect \"\", \"r,~{memory}\"(ptr captures(none) %i48.reload) #8, !noalias !0\n")
+    module.push("attributes #8 = { nounwind }\nattributes #9 = { noinline }\n")
+    module.push("!0 = !{!1}\n!1 = distinct !{!1, !2, !\"$WIPE_BYTES_SYMBOL: %arg_0\"}\n")
+    module.push("!2 = distinct !{!2, !\"$WIPE_BYTES_SYMBOL\"}\n")
+    require_storage_bindings(false, false, module)?
+    assert (try require_storage_bindings(true, false, module)).is_err()
+    assert (try require_storage_bindings(false, true, module)).is_err()
+    for (before, after) in [
+        (FREE_PAYLOAD_SYMBOL.clone(), "other"), ("fastcc i8", "fastcc i64"),
+        ("{ nounwind }", "{ readnone }"), ("!0 = !{!1}", "!0 = !{!2}"),
+        ("i1 true", "i1 false"), ("call void asm ", "call void asm call void asm "),
+    ] {
+        let changed = replace_once(module, before, after)?
+        assert (try require_storage_bindings(false, false, changed)).is_err()
+    }
+}
+
+@tag("host")
+test "bulk storage validates both packet descriptors and the exact barrier successor" {
+    provide { std.sys.Host } {
+        for discard in [false, true] {
+            let spec = packet_cleanup(discard)
+            let graph = read_text("../verification/composition/${spec.subject}.storage.cfg")?
+            require_storage_path(spec, graph)?
+            for (before, after) in [
+                ("ptr %arg, i64 16", "ptr %arg, i64 8"),
+                ("i64 %i19, i64 %i21, ptr %i24.loc", "i64 %i21, i64 %i19, ptr %i24.loc"),
+                ("ptr %i24.loc, ptr %i48.loc", "ptr %i24.loc, ptr %i24.loc"),
+                ("label %codeRepl1, label %cleanup.barrier", "label %cleanup.barrier, label %codeRepl1"),
+                ("captures(none) %i48.reload", "captures(none) %i24.reload"),
+                ("sideeffect \"\"", "sideeffect \"nop\""),
+                ("ptr %i24.reload, ptr %i50.loc", "ptr %i48.reload, ptr %i50.loc"),
+                ("label %bb56, label %bb53", "label %bb53, label %bb56"),
+                ("ptrtoint ptr %i50.reload", "ptrtoint ptr %i24.reload"),
+                ("i64 %i51.reload, i64 1", "i64 %i19, i64 1"),
+                (FREE_PAYLOAD_SYMBOL.clone(), "other"),
+            ] {
+                let changed = replace_once(graph, before, after)?
+                assert (try require_storage_path(spec, changed)).is_err()
+            }
+        }
+    }
+}
+
+@tag("host")
+test "bulk storage keeps plan release separate and first" {
+    provide { std.sys.Host } {
+        let spec = encoder_cleanup()
+        let graph = read_text("../verification/composition/${spec.subject}.storage.cfg")?
+        require_storage_path(spec, graph)?
+        for (before, after) in [
+            ("ptr %arg, i64 48", "ptr %arg, i64 40"), ("ptr %arg, i64 32", "ptr %arg, i64 0"),
+            ("label %codeRepl, label %bb26", "label %bb26, label %codeRepl"),
+            ("ptrtoint ptr %i28", "ptrtoint ptr %i18"),
+            ("i64 %i24, i64 56", "i64 %i24, i64 1"),
+            ("i64 %i60.reload, i64 1", "i64 %i60.reload, i64 56"),
+        ] {
+            let changed = replace_once(graph, before, after)?
+            assert (try require_storage_path(spec, changed)).is_err()
+        }
+        assert (try require_storage_path(packet_cleanup(false), graph)).is_err()
+    }
+}
+
+test "bulk storage evidence requires transfer, wipe and disposal in order" {
+    let spec = packet_cleanup(false)
+    let proof = OutlinedProof.Composition(spec.clone())
+    let names = region_symbols(spec.subject, composition_regions(spec), PACKET_RELEASE)?
+    assert names == ["$PACKET_RELEASE.bb2", "$PACKET_RELEASE.bb", "$PACKET_RELEASE.bb49"]
+    let evidence = RegionEvidence { symbol: PACKET_RELEASE, targets: names.clone() }
+    check_region_evidence(proof, evidence)?
+    let _ = evidence.targets.try_pop()
+    assert (try check_region_evidence(proof, evidence)).is_err()
+    evidence.targets = [names[0].clone(), names[2].clone(), names[1].clone()]
+    assert (try check_region_evidence(proof, evidence)).is_err()
+}

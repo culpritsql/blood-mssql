@@ -1,0 +1,75 @@
+// A second extraction proves the instructions on either side of the
+// compiler memory barrier. The original, independently checked transfer
+// and destructor edges stay in the primary composition.
+namespace checks
+
+priv fn observes_storage(spec: CompositionProof) -> bool {
+    spec.boundary is .WipeAndDrop | .ReleaseEncoder
+}
+
+priv fn byte_extent_control(spec: CompositionProof) -> LoopMutation from {} {
+    let wrong = match spec.subject {
+        "tds.BulkPacket.release" => "(zero : [32][8]) # (drop initial : [32][8])",
+        "tds.BulkPackets.discard" => "[1] # (zero : [55][8]) # (drop initial : [8][8])",
+        _ => "(zero : [57][8]) # (drop initial : [7][8])",
+    }
+    .{ expected: "(zero : [56][8]) # (drop initial : [8][8])", incorrect: move wrong }
+}
+
+priv fn storage_regions(spec: CompositionProof) -> Vec<LoopRegion> {
+    let plans = spec.boundary == .ReleaseEncoder
+    [
+        .{
+            name: "wipe", goals: 3, transition: byte_extent_control(spec),
+            blocks: if plans { "bb31;bb41;bb43;bb44;bb46;bb49;bb53;bb55" }
+                else { "bb;bb32;bb34;bb35;bb37;bb40;bb44;bb46" },
+        },
+        .{
+            name: "dispose", blocks: if plans { "bb58" } else { "bb49" },
+            transition: .{ expected: "{{ capacity }}", incorrect: "{{ capacity + 1 }}" },
+        },
+    ]
+}
+
+priv fn composition_regions(spec: CompositionProof) -> Vec<LoopRegion> {
+    let all = spec.regions.clone()
+    if observes_storage(spec) { all.append_move(storage_regions(spec)) }
+    move all
+}
+
+priv fn storage_module(
+    modules: Modules, dir: str, spec: CompositionProof, symbol: str, parts: [LoopRegion],
+) -> str from {} needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let name = "${spec.subject}.storage"
+    let path = "$dir/$name"
+    let args: Vec<str> = ["llvm-extract", "--func=$symbol"]
+    args.append_move(retained_helpers(cleanup_helpers(spec.subject)))
+    args.append_move(["-o", "$path.linked.bc", LINKED_IR])
+    let _ = run(modules.directory, args)?
+    let _ = run(dir, optimizer(.UncachedWriter, symbol, "$name.linked.bc", "$name.inline.bc", .Expanded)?)?
+    let passes = "-passes=default<O2>,strip,function(instnamer),verify"
+    let _ = run(dir, ["opt", passes, "-S", "$name.inline.bc", "-o", "$name.owner.ll"])?
+    split_storage_blocks(dir, name, symbol, spec.boundary)?
+    let blocks = ""
+    for part in parts { blocks.push("$symbol ${part.blocks}\n") }
+    write_text("$path.blocks", blocks)?
+    let extract = "-passes=verify,extract-blocks,function(simplifycfg,instsimplify,dce),verify"
+    let _ = run(dir, ["opt", extract, "-extract-blocks-file=$name.blocks", "$name.split.ll", "-o", "$name.bc"])?
+    run(dir, ["opt", "-passes=verify", "-S", "$name.bc", "-o", "-"])?
+}
+
+priv fn prove_storage(
+    batch: Batch, modules: Modules, session: ProofRun, shared: SawLibrary, spec: CompositionProof, symbol: str,
+) -> Vec<str> from {} needs { std.sys.Fs, std.sys.Process } fails { Failure, ProofStopped } {
+    check_proof_launch(batch)?
+    let parts = storage_regions(spec)
+    let ir = storage_module(modules, session.directory, spec, symbol, parts)?
+    let reviewed = read_text("${session.root}/verification/composition/${spec.subject}.storage.cfg")?
+    require_storage_path(spec, reviewed)?
+    require_storage_bindings(spec.boundary == .ReleaseEncoder, spec.subject == "tds.BulkPackets.discard", ir)?
+    let names = require_region_control(ir, reviewed, spec.subject, parts, symbol)?
+    for i in 0..names.len() {
+        prove_fragment(batch, session, shared, parts[i], names[i], spec.subject, .Composition, .None, .Storage)?
+    }
+    move names
+}

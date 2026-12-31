@@ -104,3 +104,55 @@ The [packet constructor](../../tds/framing/bulk.blood) has three checks.
 The [release](../../verification/composition/tds.BulkPacket.release.cfg) and [discard](../../verification/composition/tds.BulkPackets.discard.cfg) callers use the [same transfer contract](../../verification/llvm/framing.saw). It checks every valid backing length, visible length and allocator capacity on this target. It requires the complete descriptor in the cleanup slot and clears the moved descriptor in the local staging area. Arbitrary packetizer state, including the issued flag, cannot alter the transfer. No payload byte is available to the proof.
 
 The [control checker](../../tools/llvm/composition_cleanup.blood) verifies the slot passed to the wipe, the subsequent destructor call and the final return. It also checks the exact 32-byte descriptor copy and lifetime for the inlined release on discard. [ABI checks](../../tools/llvm/composition_runtime.blood) pin both callees. The runtime still owns allocation, physical erasure and deallocation. These proofs establish the handoff under successful allocation and normal runtime returns. They do not prove resource availability, physical zeroization or that every higher-level error and cancellation reaches one of these callers.
+
+## Bulk release and byte clearing
+
+The [packet](../../verification/llvm/tds.BulkPacket.release.saw),
+[packetizer](../../verification/llvm/tds.BulkPackets.discard.saw) and
+[encoder](../../verification/llvm/tds.BulkEncoder.release.saw) also run
+directly with empty owned storage. The argument is read-only. Inactive
+fields outside the owned descriptors stay uninitialized. The empty
+path must return normally without calling the host deallocator.
+
+For each nonempty byte buffer, the [region checks](../../tools/llvm/storage.blood)
+retain the compiler barrier in the actual caller. SAW checks the
+instructions on either side separately. The [splitter](../../tools/llvm/storage_cut.blood)
+adds unconditional branches, requires an exact inverse and compares the
+original and split modules after LLVM simplifies control flow and
+renumbers local names. The checked wrappers for
+[release](../../verification/composition/tds.BulkPacket.release.storage.cfg),
+[discard](../../verification/composition/tds.BulkPackets.discard.storage.cfg)
+and [encoder cleanup](../../verification/composition/tds.BulkEncoder.release.storage.cfg)
+bind both region signatures and every intervening instruction.
+The [operand checks](../../tools/llvm/storage_control.blood) follow distinct
+slots for the scratch descriptor, its capacity address, the barrier
+pointer and both destructor arguments. They also require the encoder
+to release any plan allocation first, using a 56-byte stride.
+
+Let `C` be the capacity of an owned, eight-byte-aligned allocation
+and `B` the bytes exposed by its backing buffer. The
+[pre-barrier proof](../../verification/composition/tds.BulkPacket.release.wipe.saw)
+covers every `1 ≤ C < 2^48` with `0 ≤ B ≤ C`. The two symbolic cases
+cover `B = C` and `B < C` separately. Starting with arbitrary bytes
+in the block, the postcondition requires zeros throughout `[0,C)`,
+including the spare tail, and the original bytes in `[C,C+8)`.
+The returned edge selects the barrier and the scratch descriptor
+contains the original pointer and two copies of `C`. A separate
+typed readback uses 32 exposed bytes, capacity 56 and eight guard
+bytes. Counterexamples reject clearing only 32 bytes, writing a
+nonzero byte and clearing one byte of the guard.
+
+The barrier is the original empty inline assembly with the memory
+clobber and the same pointer passed to the volatile fill. SAW does
+not execute or replace it. Starting with the same descriptor and
+capacity address, the
+[post-barrier proof](../../verification/composition/tds.BulkEncoder.release.dispose.saw)
+checks that control reaches the sized release with the original
+pointer and capacity. The data need not be readable. The wrapper
+must pass a byte stride of one. Changing the capacity by one must fail.
+
+Joining the two observations depends on the empty compiler barrier
+preserving the descriptor and on normal runtime returns. The proofs
+do not establish the allocator’s implementation, physical erasure,
+machine instruction ordering, or cleanup for callers that never
+reach a release operation.
