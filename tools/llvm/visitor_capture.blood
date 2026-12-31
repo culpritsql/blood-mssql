@@ -1,0 +1,90 @@
+// Each incoming visitor has two edges. The fixture passes a literal
+// closure. The driver captures that closure's address in a second thunk.
+namespace checks
+
+priv fn visitor_site(ir: str, thunk: str) -> str from {} fails { Failure } {
+    let occurrence = "ptr @$thunk, 0"
+    let .Ok(site) = try std.text.split_once(ir, occurrence) else { fail .Evidence("unbound visitor") }
+    let .Ok(owner) = try std.text.rsplit_once(site.before, "\ndefine ") else { fail .Evidence("missing visitor issuer") }
+    let start = owner.before.len() + 1
+    let .Ok(body) = try std.text.split_once(ir[start..], "\n}") else { fail .Evidence("truncated visitor issuer") }
+    if site.after.contains(occurrence) || !body.before.contains(occurrence) { fail .Evidence("ambiguous visitor site") }
+    ir[start..start + body.before.len()].clone()
+}
+
+priv fn visitor_store(body: str, lines: [str], at: u64, thunk: str, environment: str) -> str from {} fails { Failure } {
+    if at + 2 >= lines.len() { fail .Evidence("truncated visitor capture") }
+    let seed = release_value(lines[at], "insertvalue { ptr, ptr } poison, ptr @$thunk, 0")?
+    let closure = release_value(lines[at + 1], "insertvalue { ptr, ptr } $seed, ptr $environment, 1")?
+    require_private_value(body, seed)?
+    require_private_value(body, closure)?
+    let store = lines[at + 2]
+    let prefix = "  store { ptr, ptr } $closure, ptr "
+    let suffix = ", align 8"
+    if store.len() <= prefix.len() + suffix.len() || !store.starts_with(prefix) || !store.ends_with(suffix) {
+        fail .Evidence("unexpected visitor store")
+    }
+    let slot = store[prefix.len()..store.len() - suffix.len()]
+    require_local_count(body, slot, 3)?
+    if !body.contains("\n  $slot = alloca { ptr, ptr }, align 8\n") { fail .Evidence("visitor storage escapes") }
+    slot.clone()
+}
+
+priv fn visitor_call(lines: [str], begin: u64, slot: str, input: VisitorInput) -> str from {} fails { Failure } {
+    let prefix = "  call fastcc void @"
+    for line in lines[begin..] {
+        if line.starts_with(prefix) {
+            let .Ok(callee) = try std.text.split_once(line[prefix.len()..], "(ptr sret(")
+                else { fail .Evidence("invalid visitor consumer") }
+            let .Ok(values) = try std.text.split_once(callee.after, ") align 8 ")
+                else { fail .Evidence("invalid visitor result alignment") }
+            let args = values.after.split(", ")
+            let trailing = if input == .Columns { 2u64 } else { 1u64 }
+            if args.len() < 4 + trailing || args[args.len() - trailing - 1] != "ptr $slot" {
+                fail .Evidence("visitor delivered in wrong parameter")
+            }
+            return move callee.before
+        }
+        // Only local value preparation may intervene before the call.
+        if !(line.starts_with("  %") || line.starts_with("  store ") || line.starts_with("  call void @llvm.")) {
+            fail .Evidence("interrupted visitor delivery")
+        }
+    }
+    fail .Evidence("unused visitor")
+}
+
+priv fn closure_start(lines: [str], thunk: str) -> u64 fails { Failure } {
+    for index in 0..lines.len() {
+        if lines[index].ends_with("ptr @$thunk, 0") { return index }
+    }
+    fail .Evidence("missing closure seed")
+}
+
+priv fn require_literal_capture(ir: str, entry: str, thunk: str, input: VisitorInput) fails { Failure } {
+    let body = visitor_site(ir, thunk)?
+    let lines = body.split("\n")
+    let at = closure_start(lines, thunk)?
+    let slot = visitor_store(body, lines, at, thunk, "null")?
+    if visitor_call(lines, at + 3, slot, input)? != entry { fail .Evidence("literal passed to another wrapper") }
+}
+
+priv fn require_visitor_capture(ir: str, entry: str, thunk: str, input: VisitorInput) fails { Failure } {
+    let body = visitor_site(ir, thunk)?
+    let lines = body.split("\n")
+    if !lines[0].contains(" fastcc void @$entry(") { fail .Evidence("wrong driver callback owner") }
+    let at = closure_start(lines, thunk)?
+    let .Some(label) = source_symbol(entry) else { fail .Evidence("invalid wrapper name") }
+    let .Ok(method) = try std.text.rsplit_once(label, ".") else { fail .Evidence("invalid wrapper method") }
+    let argument = if method.after == "stream_call" { "%arg_3" } else { "%arg_2" }
+    let env = "%call_arg_19_0_0"
+    if at < 2 || !body.contains("\n  $env = alloca [1 x ptr], align 8\n") ||
+        lines[at - 2] != "  %se_15_0 = getelementptr inbounds [1 x ptr], ptr $env, i64 0, i64 0" ||
+        lines[at - 1] != "  store ptr $argument, ptr %se_15_0, align 8"
+    { fail .Evidence("wrong visitor environment") }
+    require_local_count(body, env, 3)?
+    require_private_value(body, "%se_15_0")?
+    require_private_value(body, argument)?
+    let slot = visitor_store(body, lines, at, thunk, env)?
+    let consumer = visitor_call(lines, at + 3, slot, input)?
+    if source_symbol(consumer) != .Some("mssql.Conn.${method.after}") { fail .Evidence("wrong visitor consumer") }
+}

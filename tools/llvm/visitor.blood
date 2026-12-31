@@ -1,0 +1,67 @@
+// A concrete callback supplies a real function pointer to an indirect call.
+// Keep both pre-link thunk definitions unique, including linkonce_odr sites.
+namespace checks
+
+@derive(Copy, Eq)
+priv enum VisitorInput { Reply, Batch, Bytes, Columns }
+
+priv struct VisitorBinding {
+    priv input: VisitorInput,
+    priv routine: str,
+}
+
+priv fn visitor_symbol(routine: str) -> str from {} fails { Failure } {
+    let .Ok(fields) = try std.text.rsplit_once(routine, "$$") else { fail .Evidence("missing closure hash") }
+    if !lower_hex(fields.after, SYMBOL_KEY_LENGTH) { fail .Evidence("invalid closure hash") }
+    "qfnthunk_${fields.after}"
+}
+
+priv fn request_visitor(mut requested: RequestedModules, spec: Contract, visitor: VisitorBinding) fails { Failure } {
+    let .Some(target) = spec.specialization else { fail .Evidence("callback has no concrete target") }
+    let source = if target.source.starts_with("mssql.Tx.") { "mssql.sql.exercise_transaction" }
+        else { "mssql.sql.exercise_borrow" }
+    let result: Option<ReturnShape> = if visitor.input == .Columns { .Some(.Triple) } else { .None }
+    if !valid_specialization(spec, target) || spec.name != "${target.source}.visit" ||
+        source_symbol(visitor.routine) != .Some(source.clone()) || spec.extraction != .Packet ||
+        spec.inlining != .Standard || spec.thread.is_some() || spec.return_shape != result ||
+        spec.helpers != visitor_helpers(visitor)
+    { fail .Evidence("incorrect concrete visitor profile") }
+    for symbol in [visitor_symbol(target.symbol)?, visitor_symbol(visitor.routine)?, visitor.routine.clone()] {
+        if requested.support.contains(symbol) { fail .Evidence("repeated concrete visitor") }
+        requested.support.insert(symbol.clone(), true)
+    }
+}
+
+priv fn index_support(mut modules: Modules, symbol: str, path: str) fails { Failure } {
+    if modules.support.contains(symbol) { fail .Evidence("ambiguous LLVM callback definition") }
+    modules.support.insert(symbol.clone(), path.clone())
+}
+
+priv fn visitor_shard(modules: Modules, symbol: str) -> str from {} fails { Failure } {
+    let .Ok(file) = try modules.support.get(symbol) else { fail .Evidence("missing visitor definition") }
+    move file
+}
+
+priv fn require_visitor(
+    modules: Modules, spec: Contract, definition: Definition, visitor: VisitorBinding,
+) needs { std.sys.Fs } fails { Failure } {
+    let .Some(target) = spec.specialization else { fail .Evidence("missing visitor target") }
+    let .Ok(entry) = try modules.primary.get("${target.source}.entry") else { fail .Evidence("missing wrapper") }
+    let forwarder = visitor_symbol(target.symbol)?
+    if target.symbol != definition.symbol || definition.shard != entry.shard ||
+        visitor_shard(modules, forwarder)? != entry.shard || source_symbol(entry.symbol) != .Some(target.source.clone())
+    { fail .Evidence("misplaced visitor adapter") }
+    let root = modules.directory
+    let adapter = read_text("$root/${entry.shard}")?
+    require_visitor_thunk(adapter, visitor.input, target.symbol, true)?
+    require_visitor_abi(adapter, visitor.input, target.symbol, true)?
+    require_visitor_dispatch(adapter, visitor.input, target.symbol)?
+    require_visitor_capture(adapter, entry.symbol, forwarder, visitor.input)?
+
+    let thunk = visitor_symbol(visitor.routine)?
+    let fixture = read_text("$root/${visitor_shard(modules, thunk)?}")?
+    require_visitor_thunk(fixture, visitor.input, visitor.routine, false)?
+    require_literal_capture(fixture, entry.symbol, thunk, visitor.input)?
+    let source = read_text("$root/${visitor_shard(modules, visitor.routine)?}")?
+    require_visitor_abi(source, visitor.input, visitor.routine, false)?
+}

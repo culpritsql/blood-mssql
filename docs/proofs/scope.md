@@ -77,3 +77,24 @@ The [direct refusal checks](../../tools/llvm/targets/pins.blood) apply the empty
 | [Tx](../../mssql/connection/tx_scope.blood) | `simple_query`, `query`, `exec`, `call`, `prepare`, `rollback_to`, `save`, `ping`, `check_idle`, `update`, `column_metadata`, `bulk_insert` |
 
 The [argument checks](../../verification/llvm/pins.saw) give each slice a symbolic count with a non-overflowing extent at its compiled stride. They also cover the null pointer with count zero. The strides are 32 bytes per value, 128 per procedure parameter and three per prepared type. The nested transaction check covers all six isolation levels. [Bulk insertion](../../verification/llvm/mssql.Tx.bulk_insert.saw) consumes a zero-length, zero-capacity vector with an arbitrary first word. Its drop path must avoid scheduling heap disposal. These are refusal contracts. They leave accepted commands, invoked callbacks and cleanup of allocated row vectors to separate checks.
+
+### Streaming and bulk callbacks
+
+Six methods each emit two definitions under the same source name. The [visitor inventory](../../tools/llvm/targets/visitors.blood) names both exact symbols. The `entry` contracts check the same busy refusal as above, including the absent slice and every representable count for `Tx.stream_call`. The `visit` contracts execute the compiled callback adapter with a specific function pointer and a null fixture environment.
+
+The [reachability program](../../verification/llvm/reachable.blood) supplies the following visitors. Each row gives the entire identity suffix of the actual retained `qfnthunk_` function.
+
+| Method | Fixture routine | Visitor identity | Expected result |
+| --- | --- | --- | --- |
+| `PooledSession.stream` | `exercise_borrow` | `f9429277dfc29ecef2c7d2a52bf5876c` | Drain |
+| `Tx.stream` | `exercise_transaction` | `044e18a5cc988116ad76af73a8514ee4` | Drain |
+| `Tx.stream_call` | `exercise_transaction` | `f76c7e584811a0602369f881320a2e57` | Drain |
+| `Tx.simple_batch` | `exercise_transaction` | `0f72116c72013d291dda58dd41ea69dc` | Drain |
+| `Tx.stream_raw` | `exercise_transaction` | `82639f40697e9829c3a826ca67ef1888` | Drain |
+| `Tx.bulk_copy` | `exercise_transaction` | `dd141e73efc53307443d925a466243cc` | None |
+
+The [shared checks](../../verification/llvm/pins.saw) quantify over both values of the hidden call flag. They cover all three reply event tags and all six batch event tags. Metadata and row vectors have zero length and capacity. Message, server name and procedure fields in diagnostics must be locally droppable. The raw visitor consumes a zero-length, zero-capacity vector. The bulk producer accepts an empty null slice and arbitrary non-overflowing 56-byte column extents. It checks all three return words, including the distinction between absent data and a callback failure.
+
+A constant answer alone cannot establish that the call happened. Before optimization the tool checks the original [forwarding signatures and bodies](../../tools/llvm/visitor_abi.blood), [private closure slots](../../tools/llvm/visitor_capture.blood) and [indirect call operands](../../tools/llvm/visitor_dispatch.blood). The normal packet profile exports only the extra verified fixture thunk when a typed visitor binding requests it. No function is replaced. The bulk adapter uses the existing checked assembly of a three-word return. The controls change Drain to Continue and the bulk absence sentinel to the error sentinel.
+
+These are two local checks per method. Execution of an admitted operation through a live connection, arbitrary callback bodies, scheduling, persistence of callback state and heap-backed input disposal remain outside their scope.

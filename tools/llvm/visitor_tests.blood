@@ -1,0 +1,125 @@
+namespace checks
+
+test "visitor indexing distinguishes the entry, dispatch, both thunks and the concrete routine" {
+    let specs = visitor_contracts()
+    let requested = RequestedModules {}
+    for spec in specs { request_contract(mut requested, spec)? }
+    assert specs.len() == 12 && requested.instances.len() == 6 && requested.support.len() == 18
+
+    let spec = specs[1].clone()
+    let .Some(visitor) = spec.visitor else { assert false; return }
+    let symbol = visitor_symbol(visitor.routine)?
+    let ir = "\ndefine linkonce_odr hidden fastcc { i64 } @$symbol(ptr %p, i1 %b, ptr %env) alwaysinline #0 {\n"
+    let modules = Modules { directory: "" }
+    assert (try visitor_shard(modules, symbol)).is_err()
+    index_shard(mut modules, "first", ir, requested)?
+    assert visitor_shard(modules, symbol)? == "first"
+    assert (try index_shard(mut modules, "second", ir, requested)).is_err()
+    assert (try request_contract(mut requested, spec)).is_err()
+    assert (try visitor_symbol("missing_key")).is_err()
+    assert (try visitor_symbol("invalid$$1234")).is_err()
+}
+
+test "concrete visitors cannot change helpers, target class, extraction or answer ABI" {
+    let specs = visitor_contracts()
+    let spec = specs[1].clone()
+    let .Some(visitor) = spec.visitor else { assert false; return }
+    let wanted = RequestedModules {}
+    spec.helpers.push("--rfunc=^extra")
+    assert (try request_contract(mut wanted, spec)).is_err()
+    spec.helpers = visitor_helpers(visitor)
+    spec.extraction = .AggregateReader
+    assert (try request_contract(mut wanted, spec)).is_err()
+    spec.extraction = .Packet
+    spec.return_shape = .Some(.Triple)
+    assert (try request_contract(mut wanted, spec)).is_err()
+    spec.return_shape = .None
+    spec.name = "mssql.PooledSession.stream.entry"
+    assert (try request_contract(mut wanted, spec)).is_err()
+    spec.specialization = .None
+    assert (try request_contract(mut wanted, spec)).is_err()
+}
+
+test "literal visitor thunks must retain the exact callee, signature, empty captures and result" {
+    let fixtures = pinned_visitors()
+    let routine = fixtures[0].binding.routine
+    let name = visitor_symbol(routine)?
+    let tail = "  %r = tail call fastcc { i64 } @$routine(ptr %t_0, i1 %t_1)"
+    let ir = "\ndefine linkonce_odr hidden fastcc { i64 } @$name(ptr %t_0, i1 %t_1, ptr %env) alwaysinline #1 {\nentry:\n$tail\n  ret { i64 } %r\n}\n"
+    require_visitor_thunk(ir, .Reply, routine, false)?
+    assert (try require_visitor_thunk(ir, .Reply, routine, true)).is_err()
+    assert (try require_visitor_thunk("$ir$ir", .Reply, routine, false)).is_err()
+    for change in [
+        ("i1 %t_1, ptr %env", "i8 %t_1, ptr %env"),
+        ("i1 %t_1)", "i1 true)"),
+        ("ptr %t_0, i1 %t_1)", "ptr %env, i1 %t_1)"),
+        ("entry:\n", "entry:\n  store i8 1, ptr %env\n"),
+        ("ret { i64 } %r", "ret { i64 } poison"),
+    ] {
+        let (original, altered) = change
+        let changed = replace_once(ir, original, altered)?
+        assert (try require_visitor_thunk(changed, .Reply, routine, false)).is_err()
+    }
+    let wrong = replace_once(ir, routine, fixtures[1].binding.routine)?
+    assert (try require_visitor_thunk(wrong, .Reply, routine, false)).is_err()
+}
+
+test "each literal is delivered once from its private slot to the correct formal parameter" {
+    let fixture = "\ndefine hidden fastcc void @source() {\n  %slot = alloca { ptr, ptr }, align 8\n"
+    fixture.push("  %first = insertvalue { ptr, ptr } poison, ptr @literal, 0\n")
+    fixture.push("  %second = insertvalue { ptr, ptr } %first, ptr null, 1\n")
+    fixture.push("  store { ptr, ptr } %second, ptr %slot, align 8\n")
+    fixture.push("  call fastcc void @consume(ptr sret(%R) align 8 %out, ptr %arg_0, ptr %text, ptr %slot, ptr %services)\n  ret void\n}\n")
+    require_literal_capture(fixture, "consume", "literal", .Reply)?
+    assert (try require_literal_capture(fixture, "consume", "literal", .Columns)).is_err()
+    assert (try require_literal_capture(fixture, "another", "literal", .Reply)).is_err()
+    assert (try require_literal_capture("$fixture$fixture", "consume", "literal", .Reply)).is_err()
+    for change in [
+        ("ptr null", "ptr %env"), ("%first, ptr", "%wrong, ptr"),
+        ("ptr %text, ptr %slot", "ptr %slot, ptr %text"),
+        ("  call fastcc", "  store i8 1, ptr %slot\n  call fastcc"),
+    ] {
+        let (old, alternative) = change
+        let changed = replace_once(fixture, old, alternative)?
+        assert (try require_literal_capture(changed, "consume", "literal", .Reply)).is_err()
+    }
+}
+
+test "visitor dispatch requires an indirect call through the exact loaded function and environment" {
+    let signature = "\ndefine hidden fastcc { i64 } @invoke(ptr %arg_0, i1 %arg_1, ptr %arg_2) {\n"
+    let body = "$signature  %slot_1 = alloca i8, align 1\n"
+    body.push(visitor_flag_load(.Reply))
+    body.push(indirect_visitor_call(.Reply))
+    body.push("  ret { i64 } %callb_1\n}\n")
+    require_visitor_dispatch(body, .Reply, "invoke")?
+    for change in [
+        ("%fct_0(ptr", "@other(ptr"), ("ptr %fce_0)", "ptr null)"),
+        ("i1 %r_3,", "i1 true,"), ("ptr %arg_2,", "ptr %arg_0,"),
+        ("  ret", "  store ptr %fct_0, ptr %arg_0\n  ret"),
+    ] {
+        let (old, alternative) = change
+        let changed = replace_once(body, old, alternative)?
+        assert (try require_visitor_dispatch(changed, .Reply, "invoke")).is_err()
+    }
+}
+
+test "the adapter preserves the typed event, flag and captured visitor ABI" {
+    let fixtures = pinned_visitors()
+    let owner = fixtures[0].adapter
+    let args = "ptr noalias nonnull align 8 dereferenceable(32) %arg_0, i1 noundef %arg_1"
+    let record = "ptr noalias nonnull readonly align 8 dereferenceable(16) %arg_2"
+    let ir = "\ndefine hidden fastcc { i64 } @$owner($args, $record) inlinehint #7 {\n"
+    require_visitor_abi(ir, .Reply, owner, true)?
+    assert (try require_visitor_abi(ir, .Batch, owner, true)).is_err()
+    assert (try require_visitor_abi(ir, .Reply, owner, false)).is_err()
+    for change in [
+        ("dereferenceable(32)", "dereferenceable(16)"),
+        ("i1 noundef %arg_1", "i8 noundef %arg_1"),
+        ("readonly align 8", "align 8"),
+        ("dereferenceable(16)", "dereferenceable(8)"),
+    ] {
+        let (old, alternative) = change
+        let changed = replace_once(ir, old, alternative)?
+        assert (try require_visitor_abi(changed, .Reply, owner, true)).is_err()
+    }
+}
