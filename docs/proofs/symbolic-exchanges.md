@@ -4,18 +4,20 @@ A returned host operation can change whether a result is safe to deliver. These 
 
 | Evidence | Targets | Positive SAW obligations | Altered postconditions with witnesses |
 | --- | ---: | ---: | ---: |
-| [Direct function contracts](../../tools/llvm/targets/exchanges.blood) | 11 | 13 | 11 |
+| [Direct function contracts](../../tools/llvm/targets/exchanges.blood) | 15 | 23 | 15 |
 | [Returned effects](../../tools/llvm/continuation.blood) | 27 regions in 10 callers | 42 | 27 |
 
 The first row counts registrations in the exchange module. The second includes the [pull reader](owned-stream.md), whose direct contract belongs to the client module. Five callers have both a direct proof on a restricted path and a post-effect proof. A successful post-effect proof makes no claim that every path through its caller has been verified.
 
 ## Direct domains
 
-The domains quantify over every assignment of the admitted input bits. Layouts are for little-endian 64-bit Blood builds. An error cause varies over all 19 discriminants and arbitrary remaining bits where only data movement is tested. A static string or vector uses a non-owning representation on which the emitted drop skips dynamic release. Opaque words model values carried through memory. They do not prove heap validity or pointer provenance.
+The domains quantify over every assignment of the admitted input bits. Layouts are for little-endian 64-bit Blood builds. An error cause varies over all 20 discriminants and arbitrary remaining bits where only data movement is tested. A static string or vector uses a non-owning representation on which the emitted drop skips dynamic release. Opaque words model values carried through memory. They do not prove heap validity or pointer provenance.
 
 | [Stream cursor](../../mssql/connection/stream_cursor.blood) and [attention](../../mssql/connection/attention.blood) | Quantification and result |
 | --- | --- |
 | [open_cursor](../../verification/llvm/mssql.open_cursor.saw) | All five reply kinds and both text policies independently. No output contract, or a present empty one for a non-RPC. Check rejection stage and code, or initial grammar, policies, phase, stop flag, queue and EOM. Box allocation for an accepted named RPC has a separate [composition](../../verification/composition/tds.ReplyStream.for_procedure.cfg). |
+| [pull_reply](../../verification/llvm/mssql.pull_reply.saw) and [next_fragment](../../verification/llvm/mssql.next_fragment.saw) | Three contracts each on the first byte, a stopped decoder and a diagnostic. Check failure precedence and retention through the actual caller, with the correct absence representation on success. No raw delivery state is initialized for this check. |
+| [raw_fragment](../../verification/llvm/mssql.raw_fragment.saw) and [raw_cell](../../verification/llvm/mssql.raw_cell.saw) | Every raw phase, 64-bit total and padding, all metadata and end-of-set shapes described below, and every non-singleton row size in the compiler's 48-bit length range. Preserve the byte total and padding. Return the absent-vector sentinel, distinct from an empty payload. |
 | [cursor_error](../../verification/llvm/mssql.cursor_error.saw) | Each reply kind, with or without a saved diagnostic with static strings. Preserve the six cause words, the twelve diagnostic words, stage and outcome. |
 | [finish_cursor](../../verification/llvm/mssql.finish_cursor.saw) | Both EOM values, independent caller and decoder kinds in the four stream grammars and every terminal image described below. Missing EOM wins. A complete valid stream returns its exact reply with no procedure outputs. A failed finish selects the expected wire error and preserves the diagnosis. |
 | [drain_cursor](../../verification/llvm/mssql.drain_cursor.saw) and [interrupted_reply](../../verification/llvm/mssql.interrupted_reply.saw) | A stopped decoder before EOM, either cancellation grammar, arbitrary packet size and deadline. Check the original wire error and diagnostic before a read. If the primary error already has a diagnostic, preserve it. Otherwise copy the cursor diagnosis. Preserve all remaining primary error words. |
@@ -25,6 +27,12 @@ The domains quantify over every assignment of the admitted input bits. Layouts a
 | [interrupt_request](../../verification/llvm/mssql.interrupt_request.saw) | All reply kinds, session phases, transaction tags and IDs, with or without a cursor. For Query and RPC the cursor, if present, must still be before EOM. An eligible Reading state is restricted to invalid packet sizes. Only an attempted cancellation enters Cancelling. Check the returned error and unchanged primary error. |
 
 The [shared terminal image](../../verification/llvm/response.saw) has all four decoder phases, all text policy pairs, arbitrary DONE failure, severity and attention bits, optional status and diagnostic, and a healthy or sticky decoder. Cause strings and diagnostic copies can use any combination of static and inline storage. No partial field, unread queue, retained rows, environment vector, pending event or procedure box is present. The [cursor image](../../verification/llvm/exchanges.saw) adds the caller kind and EOM. These are bitwise contracts even for some combinations a public caller cannot reach.
+
+### Delivery boundaries
+
+The [decoder cases](../../verification/llvm/response.saw) run independently on each caller and on the decoder entries. The first uses zero or one queued byte with no pending row or named output. The second compares all 480 bytes of a stopped stream, including its original diagnostic and wire failure with inline or static strings. The diagnostic case admits every declared 16-bit length and every prefix through the next tag for one INFO or ERROR with empty names and text. It checks cursor progress, quota, storage for zero or one prior INFO with spare capacity, and the first error retained after a subsequent failure.
+
+A static metadata vector can enter Reading only from Awaiting with a single Text, Binary, LegacyText, NText, Image or Json column. Only its three SQL type bytes are initialized in the singleton case. EndSet completes Reading. A row of any other arity, an out-of-order event or an unsupported column invalidates delivery. The [byte sink](../../mssql/connection/raw.blood) still needs proofs for owned vector release, transfer of a singleton payload, repeated calls across packets and user callbacks.
 
 ### Buffered exchange
 
