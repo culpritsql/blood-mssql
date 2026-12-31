@@ -1,0 +1,112 @@
+// An admission failure may neither read through nor mutate the catalog
+// before lookup. For later fields grant just the empty-map length.
+set_path_sat_solver "z3";
+enable_what4_eval;
+
+let inspect row count lookup code width expected = do {
+    catalog <- llvm_alloc_readonly (llvm_array 16 (llvm_int 64));
+    if lookup then llvm_points_to (llvm_elem catalog 11) (llvm_term {{ 0 : [64] }})
+    else return ();
+    out <- result_buffer 6;
+    llvm_execute_func [out, catalog, row, llvm_term count];
+    message <- rejected_table out code;
+    binding_text message width expected;
+};
+
+let wrong_width vacant = verify_reader (do {
+    n <- llvm_fresh_var "values" (llvm_int 64);
+    llvm_precond {{ (n <= ~zero / 32) && (n != 7) }};
+    row <- if vacant then do {
+        llvm_precond {{ n == 0 }};
+        return llvm_null;
+    } else llvm_symbolic_alloc true 8 {{ n * 32 }};
+    inspect row n false {{ 16 : [8] }} 18 {{ "bulk catalog width" }};
+});
+bad_width <- wrong_width false;
+empty <- wrong_width true;
+
+let new_row = llvm_alloc_readonly (llvm_array 7 (llvm_array 4 (llvm_int 64)));
+let cell_word row k n = llvm_elem (llvm_elem row k) n;
+let field_tag row k tag = llvm_points_to_at_type (cell_word row k 0) (llvm_int 8) (llvm_term tag);
+let incorrect_kind row slot required = do {
+    tag <- llvm_fresh_var "wrong value type" (llvm_int 8);
+    llvm_precond {{ (tag < 28) && (tag != required) }};
+    field_tag row slot tag;
+};
+
+bad_name <- verify_reader (do {
+    row <- new_row;
+    incorrect_kind row 0 {{ 8 : [8] }};
+    inspect row {{ 7 : [64] }} false {{ 16 : [8] }} 17 {{ "bulk catalog name" }};
+});
+
+long_name <- verify_reader (do {
+    row <- new_row;
+    field_tag row 0 {{ 8 : [8] }};
+    n <- llvm_fresh_var "identifier bytes" (llvm_int 64);
+    llvm_precond {{ (n > 384) && (n <= 0x7fffffffffffffff) }};
+    bytes <- llvm_symbolic_alloc true 1 n;
+    llvm_points_to_at_type (cell_word row 0 1) (llvm_pointer (llvm_int 8)) bytes;
+    llvm_points_to (cell_word row 0 2) (llvm_term n);
+    llvm_points_to (cell_word row 0 3) (llvm_term {{ 0 : [64] }});
+    inspect row {{ 7 : [64] }} false {{ 0 : [8] }} 22 {{ "invalid SQL identifier" }};
+});
+
+let single row slot byte = do {
+    field_tag row slot {{ 8 : [8] }};
+    llvm_points_to (cell_word row slot 1) (llvm_term byte);
+    llvm_points_to (cell_word row slot 2) (llvm_term {{ 0 : [64] }});
+    llvm_points_to (cell_word row slot 3) (llvm_term {{ 0x8100000000000000 : [64] }});
+};
+nul <- verify_reader (do {
+    row <- new_row;
+    single row 0 {{ 0 : [64] }};
+    inspect row {{ 7 : [64] }} false {{ 0 : [8] }} 21 {{ "NUL in SQL identifier" }};
+});
+
+// The leading name 'x' is valid and the catalog is empty. Supply
+// correctly typed scalar values only through the preceding position.
+let bit_field row k = do {
+    value <- llvm_fresh_var "flag" (llvm_int 1);
+    field_tag row k {{ 1 : [8] }};
+    llvm_points_to_at_type (cell_word row k 1) (llvm_int 8) (llvm_term {{ (zero : [7]) # value }});
+};
+let int_field row k = do {
+    value <- llvm_fresh_var "catalog integer" (llvm_int 32);
+    field_tag row k {{ 4 : [8] }};
+    llvm_points_to_at_type (cell_word row k 1) (llvm_int 32) (llvm_term value);
+};
+let named row = single row 0 {{ 120 : [64] }};
+let identity row = do { named row; bit_field row 2; };
+let computed row = do { identity row; bit_field row 3; };
+let physical row = do { computed row; int_field row 4; };
+let generation row = do { physical row; int_field row 5; };
+let visible row = do { generation row; bit_field row 6; };
+
+let reject_field fill width expected = verify_reader (do {
+    row <- new_row;
+    fill row;
+    inspect row {{ 7 : [64] }} true {{ 16 : [8] }} width expected;
+});
+let malformed prefix slot required row = do {
+    prefix row;
+    incorrect_kind row slot required;
+};
+identity_type <- reject_field (malformed named 2 {{ 1 : [8] }}) 18 {{ "bulk identity flag" }};
+computed_type <- reject_field (malformed identity 3 {{ 1 : [8] }}) 18 {{ "bulk computed flag" }};
+physical_type <- reject_field (malformed computed 4 {{ 4 : [8] }}) 16 {{ "bulk system type" }};
+generation_type <- reject_field (malformed physical 5 {{ 4 : [8] }}) 20 {{ "bulk generation kind" }};
+visible_type <- reject_field (malformed generation 6 {{ 1 : [8] }}) 20 {{ "bulk visibility flag" }};
+
+collation_type <- reject_field (\row -> do {
+    visible row;
+    tag <- llvm_fresh_var "collation value tag" (llvm_int 8);
+    kind <- llvm_fresh_var "collation null tag" (llvm_int 8);
+    llvm_precond {{ (tag < 28) && (tag != 8) && (kind < 27) && ((tag != 0) || (kind != 7)) }};
+    field_tag row 1 tag;
+    llvm_points_to_at_type (cell_word row 1 1) (llvm_int 8) (llvm_term kind);
+}) 23 {{ "expected collation name" }};
+collation_text <- reject_field (\row -> do {
+    visible row;
+    single row 1 {{ 59 : [64] }};
+}) 22 {{ "invalid collation name" }};

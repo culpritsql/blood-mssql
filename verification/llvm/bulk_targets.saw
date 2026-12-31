@@ -102,3 +102,93 @@ let verify_table_rejections call = do {
     });
     return ();
 };
+
+// Bulk catalog dimensions are vector lengths. Model their complete
+// range without granting any access to candidate column or row data.
+let catalog_count label = do {
+    count <- llvm_fresh_var label (llvm_int 64);
+    llvm_precond {{ count < 2^^48 }};
+    return count;
+};
+
+let reject_catalog_dimensions rows wrong_width = do {
+    width <- catalog_count "catalog columns";
+    llvm_points_to (llvm_elem rows 1) (llvm_term width);
+    if wrong_width then llvm_precond {{ width != 7 }}
+    else do {
+        count <- catalog_count "catalog rows";
+        llvm_points_to (llvm_elem rows 4) (llvm_term count);
+        llvm_precond {{ (width == 7) && ((count == 0) || (count > 1024)) }};
+    };
+};
+
+let result_sets = do {
+    metadata <- llvm_alloc_readonly (llvm_array 10 (llvm_int 64));
+    sets <- llvm_alloc_readonly (llvm_array 2 (llvm_array 8 (llvm_int 64)));
+    llvm_points_to_at_type (llvm_elem metadata 0) (llvm_pointer (llvm_int 8)) sets;
+    llvm_points_to (llvm_elem metadata 1) (llvm_term {{ 2 : [64] }});
+    return (metadata, llvm_elem sets 0, llvm_elem sets 1);
+};
+
+let reject_projection kind invoke_projection = do {
+    let checked table metadata width expected = do {
+        options <- llvm_alloc_readonly (llvm_array 4 (llvm_int 64));
+        native <- llvm_alloc_readonly (llvm_array 2 (llvm_int 8));
+        out <- invoke_projection table metadata options native;
+        message <- rejected_table out kind;
+        binding_text message width expected;
+    };
+    number <- verify_reader (do {
+        table <- table_fields;
+        metadata <- llvm_alloc_readonly (llvm_array 10 (llvm_int 64));
+        n <- catalog_count "result sets";
+        llvm_precond {{ n != 2 }};
+        llvm_points_to (llvm_elem metadata 1) (llvm_term n);
+        checked table metadata 34 {{ "expected bulk metadata and catalog" }};
+    });
+    contents <- verify_reader (do {
+        table <- table_fields;
+        (metadata, first, _) <- result_sets;
+        n <- catalog_count "rows in metadata";
+        llvm_precond {{ n > 0 }};
+        llvm_points_to (llvm_elem first 4) (llvm_term n);
+        checked table metadata 34 {{ "expected bulk metadata and catalog" }};
+    });
+
+    // A view can be empty on a null or retained allocation. Both
+    // representations must honor explicit width before reading set two.
+    let dimensions vacant reject = verify_reader (do {
+        (sentinel,initial) <- runtime_empty_bytes;
+        table <- table_fields;
+        (metadata, first, catalog) <- result_sets;
+        llvm_points_to (llvm_elem first 4) (llvm_term {{ 0 : [64] }});
+        columns <- catalog_count "projected columns";
+        requested <- catalog_count "explicit columns";
+        ptr <- if vacant then do {
+            llvm_precond {{ columns == 0 }};
+            return llvm_null;
+        } else llvm_symbolic_alloc true 8 {{ columns * 56 }};
+        llvm_points_to_at_type (llvm_elem first 0) (llvm_pointer (llvm_int 8)) ptr;
+        llvm_points_to (llvm_elem first 1) (llvm_term columns);
+        llvm_points_to (llvm_elem table 10) (llvm_term requested);
+        let valid = {{ (columns <= 1024) && ((requested == 0) || (requested == columns)) }};
+        reject table metadata catalog valid;
+        llvm_points_to sentinel initial;
+    });
+    let candidate_width table metadata _ valid = do {
+        llvm_precond {{ ~valid }};
+        checked table metadata 27 {{ "wrong bulk projection width" }};
+    };
+    let invalid_catalog wrong_width table metadata catalog valid = do {
+        llvm_precond valid;
+        reject_catalog_dimensions catalog wrong_width;
+        checked table metadata 23 {{ "unexpected bulk catalog" }};
+    };
+    for [true,false] (\vacant -> do {
+        candidates <- dimensions vacant candidate_width;
+        layout <- dimensions vacant (invalid_catalog true);
+        records <- dimensions vacant (invalid_catalog false);
+        return ();
+    });
+    return ();
+};

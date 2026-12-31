@@ -1,0 +1,61 @@
+// The destination and collation entry are uninitialized, distinct and
+// read-only. Each rejected declaration must preserve the exact wire
+// failure without appending either a column or a declaration.
+set_path_sat_solver "z3";
+
+let reject_column negotiated supply fault width expected = verify_reader (do {
+    (native,bits) <- native_profile;
+    tag <- llvm_fresh_var "type" (llvm_int 8);
+    let allowed = {{ if tag == 25 then bits@0 else if tag == 26 then bits@1 else True }};
+    llvm_precond {{ (tag < 27) && (allowed == negotiated) }};
+    selected <- llvm_alloc_readonly (llvm_array 6 (llvm_int 64));
+    entry <- llvm_alloc_readonly (llvm_array 4 (llvm_int 64));
+    column <- llvm_alloc_readonly (llvm_array 7 (llvm_int 64));
+    let bytes = llvm_cast_pointer column (llvm_array 56 (llvm_int 8));
+    llvm_points_to (llvm_elem bytes 52) (llvm_term tag);
+    supply column bytes tag;
+    out <- result_buffer 6;
+    llvm_execute_func [out, selected, column, entry, native];
+    cause <- rejected_table out {{ 11 : [8] }};
+    llvm_points_to_at_type cause (llvm_int 8) (llvm_term fault);
+    binding_text (llvm_elem (llvm_elem out 1) 2) width expected;
+});
+unavailable <- reject_column {{False}} (\_ _ _ -> return ()) {{ 1 : [8] }} 40 {{ "native parameter type was not negotiated" }};
+
+// Only the two words carrying the inline or external length are
+// readable. No arm may inspect any pointed-to character data.
+let named_column column present = do {
+    name_length <- llvm_fresh_var "name length word" (llvm_int 64);
+    info <- llvm_fresh_var "name storage" (llvm_int 64);
+    llvm_points_to (llvm_elem column 1) (llvm_term name_length);
+    llvm_points_to (llvm_elem column 2) (llvm_term info);
+    let n = {{ if take `{3} info == 4 then (info >> 56) && 31 else name_length }};
+    llvm_precond {{ (n != 0) == present }};
+};
+missing <- reject_column {{True}} (\column _ _ -> named_column column {{False}})
+    {{ 3 : [8] }} 24 {{ "missing bulk column name" }};
+
+let with_flags condition column bytes tag = do {
+    named_column column {{True}};
+    flags <- llvm_fresh_var "flags" (llvm_int 16);
+    llvm_points_to_at_type (llvm_elem bytes 40) (llvm_int 16) (llvm_term flags);
+    let forbidden = {{ or [flags @ k | k <- ([2,3,4,5,8,9,10] : [7][8])] }};
+    let reserved = {{ (flags@12) && (flags@13) }};
+    condition bytes tag forbidden reserved {{flags@7}};
+};
+unsupported <- reject_column {{True}} (with_flags (\_ _ bad _ _ -> llvm_precond bad))
+    {{ 1 : [8] }} 17 {{ "bulk column flags" }};
+reserved <- reject_column {{True}} (with_flags (\_ _ bad both _ -> llvm_precond {{ ~bad && both }}))
+    {{ 3 : [8] }} 28 {{ "invalid column updateability" }};
+
+let with_user condition = with_flags (\bytes tag bad both fixed -> do {
+    llvm_precond {{ ~bad && ~both }};
+    user <- llvm_fresh_var "user type" (llvm_int 32);
+    llvm_points_to_at_type (llvm_elem bytes 36) (llvm_int 32) (llvm_term user);
+    let valid = {{ (user == 0) || ((user == 255) && (tag == 26)) }};
+    condition tag valid fixed;
+});
+user <- reject_column {{True}} (with_user (\_ valid _ -> llvm_precond {{ ~valid }}))
+    {{ 1 : [8] }} 24 {{ "user type in bulk column" }};
+clr <- reject_column {{True}} (with_user (\tag valid fixed -> llvm_precond {{ valid && fixed && (tag != 23) }}))
+    {{ 1 : [8] }} 19 {{ "unexpected CLR flag" }};

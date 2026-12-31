@@ -65,6 +65,45 @@ column count above 1,024 preempts any access to the order count. With at most
 array is readable. Per-owner controls change the error kind, rejection stage
 or diagnostic.
 
+### Catalog rejection paths
+
+The [catalog reader](../../verification/llvm/mssql.read_catalog.saw)
+checks both ways to reject the dimensions of a result set. A column
+count other than seven needs no row count. At seven columns, zero
+rows and every count above 1,024 reject. No elements are readable.
+The eight [projection checks](../../verification/llvm/mssql.project_table.saw)
+repeat these failures after the first result set, and cover wrong
+set count, nonempty metadata, excess projected width and a mismatched
+explicit width. [Planning](../../verification/llvm/mssql.plan_bulk.saw)
+must propagate the same eight results without inspecting the table
+address. Vector counts range from zero through 2⁴⁸ − 1. Both null
+and allocated empty candidate views are included.
+
+Twelve [single-row checks](../../verification/llvm/mssql.record_column.saw)
+require the precise error kind and diagnostic text, including its
+descriptor. They cover non-seven slice lengths that fit in a 64-bit
+address space, a null empty view, non-text name tags, an external
+name above 384 bytes, and an inline NUL. For the valid name `x` and
+an empty catalog, every wrong value tag at each of the five scalar
+positions must report the first invalid field. The compiler can
+read the map's empty-entry count, but cannot update the map or
+inspect an uninitialized later field. The last two checks reject
+collations of the wrong type, including every wrong typed NULL,
+and a string containing only a semicolon.
+
+Six [declaration checks](../../verification/llvm/mssql.project_column.saw)
+exercise the negotiated type, missing name, unsupported flags,
+reserved updateability, user type and unexpected CLR flag decisions
+in order. The checks cover every nominal SQL tag, both negotiation
+bits, both representations of the name length, all 16 flag bits and
+every 32-bit user type subject to the preceding decisions. The driver
+must preserve the exact nested wire diagnostic. The projection and
+catalog entry are unreadable and cannot be mutated.
+
+These checks start with decoded descriptors. Successful insertion,
+nonempty map lookup and completion of an accepted projection remain
+outside this proof.
+
 ### Boundaries of the table proofs
 
 SAW cannot load the compiler's `separate_storage` operand bundles. Before
@@ -72,7 +111,9 @@ optimization the [binding reader](../../tools/llvm/binding_reader.blood)
 checks the entry signature and [entire affected write blocks](../../tools/llvm/binding_writes.blood),
 including their guard, operands and outgoing edge. Stock LLVM outlines five
 identifier writes, a sixth when the catalog is included, or one projection
-write. LLVM can discard assumptions in the outlined bodies. The checks
+write. For column declarations the two affected writes are the
+single space before the type and the collation suffix. LLVM can
+discard assumptions in the outlined bodies. The checks
 therefore retain the original input and expose each outlined body only as an
 [unresolved call](../../tools/llvm/binding_calls.blood). Entering one fails
 verification. The independently extracted original-symbol and global closure
