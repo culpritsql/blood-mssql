@@ -166,8 +166,14 @@ Each failure or descriptor contract checks the [unsigned rendering
 rules](../../verification/llvm/display.saw) before reporting its width
 partition. Three separate arithmetic goals require every four-digit
 limb to parse correctly, two packed limbs to concatenate in order and
-the base-100,000,000 decomposition to stay in range. A shifted parsing
-claim must be rejected by that same decision. Only then can the
+the base-100,000,000 decomposition to stay in range. The high group
+is at most 42 and fits a single four-digit limb. Each number checks
+that exactly the widths up to eight digits fit one group. For failure
+messages, the heading length determines the byte offset of the number.
+SAW uses Z3 for this digit comparison at a symbolic offset and Yices
+for the other LLVM obligations. The descriptor uses Yices throughout
+its LLVM checks. A shifted parsing claim must be rejected by the
+arithmetic checks. Only then can the
 partition proof report that each 32-bit value has exactly one width.
 The failure and descriptor contracts each emit one partition receipt.
 The arithmetic goals and their regression are separate from the 29
