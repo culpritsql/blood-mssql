@@ -192,3 +192,118 @@ let reject_projection kind invoke_projection = do {
     });
     return ();
 };
+
+// A string or vector descriptor contains a borrowed or owned pointer,
+// length and capacity. Neither data address nor provenance may change
+// when an available slot is used.
+let sql_descriptor_type = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64];
+let sql_descriptor data len cap = llvm_struct_value [data, llvm_term len, llvm_term cap];
+
+let sql_vector_capacity staging empty_slots expected = verify_reader (do {
+    header <- llvm_alloc_readonly sql_descriptor_type;
+    data <- if empty_slots then return llvm_null else llvm_alloc (llvm_int 8);
+    len <- llvm_fresh_var "items" (llvm_int 64);
+    cap <- llvm_fresh_var "slots" (llvm_int 64);
+    if empty_slots then llvm_precond {{ (len == 0) && (cap == 0) }}
+    else llvm_precond {{ len < (1 << 48) }};
+    llvm_points_to header (sql_descriptor data len cap);
+    address <- llvm_alloc (llvm_pointer (llvm_int 8));
+    size <- llvm_alloc (llvm_int 64);
+    room <- llvm_alloc (llvm_int 64);
+    let params = [header, address, size, room];
+    if staging then do {
+        source <- llvm_alloc_readonly sql_descriptor_type;
+        text <- llvm_alloc_readonly (llvm_int 8);
+        value <- llvm_fresh_var "byte length" (llvm_int 64);
+        owner <- llvm_fresh_var "tag" (llvm_int 64);
+        let item = sql_descriptor text value owner;
+        llvm_points_to source item;
+        staged <- llvm_alloc sql_descriptor_type;
+        llvm_execute_func [staged, source, header, address, size, room];
+        llvm_points_to staged item;
+    } else llvm_execute_func params;
+    llvm_points_to address data;
+    llvm_points_to size (llvm_term len);
+    llvm_points_to room (llvm_term cap);
+    llvm_return (llvm_term {{ if len < cap then expected else ~expected }});
+});
+
+let sql_word bytes offset =
+    {{ join [arrayLookup bytes (offset + i) | i <- ([7,6..0] : [8][64])] }};
+
+let sql_append_field separate increment = verify_reader (do {
+    used <- llvm_fresh_var "filled" (llvm_int 64);
+    capacity <- llvm_fresh_var "capacity" (llvm_int 64);
+    llvm_precond {{ (used < (1 << 48) - 1) && (used < capacity) && (capacity < (1 << 58)) }};
+    let size = {{ 24 * capacity }};
+    prior <- llvm_fresh_cryptol_var "previous storage" {| Array [64] [8] |};
+    slots <- llvm_symbolic_alloc false 8 size;
+    llvm_points_to_array_prefix slots prior size;
+    header <- llvm_alloc sql_descriptor_type;
+    llvm_points_to header (sql_descriptor slots used capacity);
+    bytes <- llvm_fresh_cryptol_var "descriptor bytes" {| Array [64] [8] |};
+    let next = {{ arrayCopy prior (24 * used) bytes 0 24 }};
+    if separate then do {
+        let start = sql_word bytes {{ 0 : [64] }};
+        let len = sql_word bytes {{ 8 : [64] }};
+        let tag = sql_word bytes {{ 16 : [64] }};
+        llvm_execute_func [llvm_term used, slots, llvm_term start, llvm_term len, llvm_term tag, header];
+    } else do {
+        item <- llvm_symbolic_alloc true 8 {{ 24 : [64] }};
+        llvm_points_to_array_prefix item bytes {{ 24 : [64] }};
+        llvm_execute_func [llvm_term used, slots, item, header];
+    };
+    llvm_points_to header (sql_descriptor slots {{ used + increment }} capacity);
+    llvm_points_to_array_prefix slots next size;
+});
+
+// Check provenance explicitly where the destination has never held
+// a descriptor. The symbolic array case covers all offsets as bytes.
+let sql_first_field separate increment = verify_reader (do {
+    header <- llvm_alloc sql_descriptor_type;
+    slot <- llvm_alloc sql_descriptor_type;
+    llvm_points_to header (sql_descriptor slot {{ 0 : [64] }} {{ 1 : [64] }});
+    ptr <- llvm_alloc_readonly (llvm_int 8);
+    len <- llvm_fresh_var "length" (llvm_int 64);
+    cap <- llvm_fresh_var "tag" (llvm_int 64);
+    let value = sql_descriptor ptr len cap;
+    let first = llvm_term {{ 0 : [64] }};
+    if separate then llvm_execute_func [first, slot, ptr, llvm_term len, llvm_term cap, header]
+    else do {
+        source <- llvm_alloc_readonly sql_descriptor_type;
+        llvm_points_to source value;
+        llvm_execute_func [first, slot, source, header];
+    };
+    llvm_points_to header (sql_descriptor slot increment {{ 1 : [64] }});
+    llvm_points_to slot value;
+});
+
+let sql_string_room fits = verify_reader (do {
+    header <- llvm_alloc_readonly sql_descriptor_type;
+    len <- llvm_fresh_var "bytes" (llvm_int 64);
+    cap <- llvm_fresh_var "room" (llvm_int 64);
+    llvm_points_to (llvm_elem header 1) (llvm_term len);
+    llvm_points_to (llvm_elem header 2) (llvm_term cap);
+    address <- llvm_alloc (llvm_pointer (llvm_int 64));
+    size <- llvm_alloc (llvm_int 64);
+    let managed = {{ (cap < (1 << 63)) && (cap != 0) }};
+    llvm_execute_func [header, address, size];
+    llvm_points_to address (llvm_elem header 1);
+    llvm_points_to size (llvm_term len);
+    llvm_return (llvm_term {{ if managed && (len < cap) then fits else ~fits }});
+});
+
+let sql_append_byte literal = verify_reader (do {
+    used <- llvm_fresh_var "length" (llvm_int 64);
+    capacity <- llvm_fresh_var "room" (llvm_int 64);
+    llvm_precond {{ (used < capacity) && (capacity < (1 << 63)) }};
+    prior <- llvm_fresh_cryptol_var "previous text" {| Array [64] [8] |};
+    data <- llvm_symbolic_alloc false 1 capacity;
+    llvm_points_to_array_prefix data prior capacity;
+    header <- llvm_alloc sql_descriptor_type;
+    llvm_points_to header (sql_descriptor data used capacity);
+    let next = {{ used + 1 }};
+    llvm_execute_func [data, llvm_term used, llvm_term next, llvm_elem header 1];
+    llvm_points_to header (sql_descriptor data next capacity);
+    llvm_points_to_array_prefix data {{ arrayUpdate prior used literal }} capacity;
+});

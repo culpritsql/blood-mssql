@@ -211,6 +211,52 @@ The evidence stops at these early exits. Formatting valid qualified names,
 building nonempty projections and receiving catalog metadata remain outside
 the compiled checks here.
 
+## Building an ORDER clause
+
+The [checked caller](../../verification/continuation/mssql.order_sql.cfg)
+retains both loops, the allocation checks and the failure return.
+LLVM inlines the compiler's string retain operation. Internalization
+keeps the original named owner and global dead-code elimination removes
+the unused helper bodies. The [extraction check](../../tools/llvm/continuation_order_cut.blood)
+refuses a remaining retain or empty-vector constructor. Nine straight-line
+cuts have to be reversible and yield identical LLVM modules after the same
+control-flow simplification. In particular, the nonnull and separate-storage
+assumptions stay in the checked owner. SAW loads its extracted regions.
+
+The [region checks](../../tools/llvm/continuation_orders.blood) cover the following inputs.
+
+* For any index below a positive column count below `2^57`, read the
+  24-byte name at stride 56. Check all three words and the retain decision
+  for every tag. A separate first-column case carries a real pointer
+  with the remainder of the column unreadable.
+* Check vector room at every length below `2^48` and every capacity
+  word, including the null empty owner. Parts start empty at the supplied
+  address and capacity. Given a separate, writable grant with capacity
+  below `2^58` and a free slot, either append increments the length once.
+  The new length is below `2^48`. The output comparison covers every
+  allocated byte, including the old prefix and unused suffix. The first
+  slot is also checked with an uninitialized destination and a typed pointer.
+* For every in-range hint below `2^58` entries, the caller passes the
+  original name to membership lookup. A miss drops parts and names
+  and returns the configuration diagnostic. A hit passes the same name
+  to `bracket`. Given its returned descriptor, both legal discriminants
+  select the exact `ASC` or `DESC` spelling at stride 32.
+* Check signed ownership and unsigned spare room on both single-byte
+  writes. On the in-place branch, a space or closing parenthesis changes
+  only the selected byte and the length. The prefix is `ORDER(`. The
+  success path transfers the complete descriptor and writes the success
+  tag, with separate raw-word and pointer cases.
+
+The [edge checks](../../tools/llvm/continuation_order_control.blood) distinguish
+the two loop bounds, lookup result, drop guards and terminal destinations.
+The [runtime checks](../../tools/llvm/continuation_order_runtime.blood) bind
+the called symbols, signatures and site counts. Membership, quoting,
+formatting, joining, successful allocation, string cloning and destruction
+are returning effects. Their implementations, failure to obtain memory and
+the assembled bytes across all those calls remain outside these claims.
+In particular these checks do not establish database collation semantics
+or acceptance of an order hint by a server.
+
 ## Admission and release in the compiled client
 
 The [projection contract](../../verification/llvm/tds.BulkLayout.new.saw) supplies no readable column data. It checks the empty projection and every count above 4,096 that fits a 64-bit signed allocation of 56-byte columns. The [row contract](../../verification/llvm/tds.BulkLayout.row.saw) exposes only the layout's field count and no readable values. Every mismatched width fails with a value error. The layout has between one and 4,096 fields. The driver applies its own 1,024-column limit. The driver also uses a [reusable row encoder](bulk-format.md#row-storage-and-lifetime).
