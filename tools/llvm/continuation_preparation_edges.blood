@@ -1,0 +1,107 @@
+// Walk every branch by the status produced by the real region. The
+// signature is either discarded locally or transferred to accept_prepared.
+namespace checks
+
+priv fn require_preparation_edges(block: str) fails { Failure } {
+    let parts = block.split("\n\n")
+    if parts.len() != 22 { fail .Evidence("wrong preparation path count") }
+    let (active, done) = signature_edges(block, parts[0])?
+    require_stream_arm(block, done, ["ret void"])?
+    let (reply, rejected) = request_edges(block, active)?
+    let early = release_signature(block, rejected, .Plan)?
+    require_stream_arm(block, early, ["call void @\"<planerror.call>\"(ptr %arg)", "br label %$done"])?
+    let (failed, received) = submission_edges(block, reply)?
+    require_prepare_failure(block, failed, done)?
+    let (closed, open) = preparation_route(continuation_arm(block, received)?, [], "delivery",
+        "ptr %i54, ptr %i44, ptr %i41, ptr %arg31")?
+    let retired = release_signature(block, closed, .Closed)?
+    require_stream_arm(block, retired, ["call void @\"<closed.call>\"(ptr %arg)", "br label %$done"])?
+    require_prepare_adoption(block, open, done)?
+}
+
+priv fn preparation_route(arm: str, prefix: [str], role: str, arguments: str) -> (str, str) from {} fails { Failure } {
+    let lines = arm.split("\n")
+    let at = prefix.len()
+    if lines.len() != at + 2 { fail .Evidence("wrong preparation input count for $role") }
+    for i in 0..at {
+        if std.text.trim_view(lines[i]) != prefix[i] { fail .Evidence("wrong preparation input to $role") }
+    }
+    let status = release_value(lines[at], "call i1 @\"<$role.call>\"($arguments)")?
+    status_edges(lines[at + 1], status, false)?
+}
+
+priv fn preparation_storage() -> Vec<str> {
+    let slots: Vec<str> = [
+        "%i202.loc = alloca i64, align 8", "%i175.loc = alloca i64, align 8", "%i172.loc = alloca i8, align 1",
+        "%i159.loc = alloca i64, align 8", "%i60.loc = alloca i64, align 8", "%i = alloca %0, align 8",
+    ]
+    let types: Vec<str> = [
+        "%5", "%6", "%8", "[201 x i8]", "[6 x i8]", "%14", "%5", "{ ptr, i64, i64 }", "%14",
+        "%17", "%18", "%0", "%11",
+    ]
+    for i in 0..types.len() {
+        let alignment = match i { 4 => 2u64, 10 | 12 => 1u64, _ => 8u64 }
+        slots.push("%i${36 + i} = alloca ${types[i]}, align $alignment")
+    }
+    // The local scratch %i49 belongs solely to the signature region.
+    let results: Vec<str> = ["%3", "%3", "%10", "%4", "%4", "%10"]
+    for i in 0..results.len() { slots.push("%i${50 + i} = alloca ${results[i]}, align 8") }
+    move slots
+}
+
+priv fn ready_inputs() -> Vec<str> {
+    let steps = preparation_storage()
+    steps.append_move([
+        "%i56 = getelementptr inbounds nuw i8, ptr %arg, i64 8",
+        "%i57 = icmp sgt i64 %arg34, -1",
+        "call void @llvm.assume(i1 %i57)",
+        "call void @llvm.lifetime.start.p0(i64 -1, ptr %i60.loc)",
+        "call void @\"<budget.call>\"(ptr %arg31, ptr %i60.loc)",
+        "%i60.reload = load i64, ptr %i60.loc, align 8",
+        "call void @llvm.lifetime.end.p0(i64 -1, ptr %i60.loc)",
+        "%i61 = call fastcc i64 @\"<mssql.after_ms.effect>\"(i64 %i60.reload)",
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i50)",
+        "%i62 = getelementptr inbounds nuw i8, ptr %arg31, i64 800",
+        "call fastcc void @\"<mssql.require_ready.effect>\"(ptr sret(%3) align 8 %i50, ptr %i62, i8 0)",
+    ])
+    move steps
+}
+
+priv fn signature_edges(block: str, first: str) -> (str, str) from {} fails { Failure } {
+    let (inspect, early) = preparation_route(first, ready_inputs(), "ready", "ptr %i50, ptr %i")?
+    let (plan, expired) = preparation_route(continuation_arm(block, inspect)?, [
+        "call void @llvm.lifetime.end.p0(i64 56, ptr nonnull %i50)",
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i51)",
+        "call fastcc void @\"<mssql.checkpoint.effect>\"(ptr sret(%3) align 8 %i51, i64 %i61)",
+    ], "checkpoint", "ptr %i51, ptr %i")?
+    if expired != early { fail .Evidence("deadline bypasses preparation rejection") }
+    let types = "ptr sret(%10) align 8 %i52, ptr %arg33, i64 %arg34, ptr %i46"
+    let (active, done) = preparation_route(continuation_arm(block, plan)?, [
+        "call void @llvm.lifetime.end.p0(i64 56, ptr nonnull %i51)",
+        "call void @\"<options.call>\"(ptr %arg31, ptr %i46)",
+        "call void @llvm.lifetime.start.p0(i64 40, ptr nonnull %i52)",
+        "call fastcc void @\"<tds.prepared_signature.effect>\"($types)",
+    ], "signature", "ptr %i52, ptr %i43, ptr %i36, ptr %arg")?
+    require_stream_arm(block, early, ["call void @\"<rejected.call>\"(ptr %arg, ptr %i)", "br label %$done"])?
+    (move active, move done)
+}
+
+priv fn request_edges(block: str, active: str) -> (str, str) from {} fails { Failure } {
+    let plan = "ptr sret(%4) align 8 %i53, ptr %arg31, ptr %i47, i64 %i61, ptr %i48"
+    preparation_route(continuation_arm(block, active)?, [
+        "%targetBlock9 = call i1 @\"<operation.call>\"(ptr %i37, ptr %i43, ptr %arg32, ptr %i47, ptr %i48)",
+        "%0 = xor i1 %targetBlock9, true",
+        "call void @llvm.assume(i1 %0)",
+        "call void @llvm.lifetime.start.p0(i64 216, ptr nonnull %i53)",
+        "call fastcc void @\"<mssql.prepare_request.effect>\"($plan)",
+    ], "request", "ptr %i53, ptr %i38, ptr %i56")?
+}
+
+priv fn submission_edges(block: str, reply: str) -> (str, str) from {} fails { Failure } {
+    let inputs = "ptr sret(%4) align 8 %i54, ptr %arg31, ptr %i38, ptr %arg35"
+    preparation_route(continuation_arm(block, reply)?, [
+        "call void @llvm.lifetime.end.p0(i64 216, ptr nonnull %i53)",
+        "call void @llvm.lifetime.start.p0(i64 216, ptr nonnull %i54)",
+        "call fastcc void @\"<mssql.execute_request.effect>\"($inputs)",
+    ], "reply", "ptr %i54")?
+}

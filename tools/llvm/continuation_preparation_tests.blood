@@ -1,0 +1,124 @@
+namespace checks
+
+test "a prepared callback requires the server preparation proof and both clock handoffs" {
+    let source = server_preparation()
+    let selected = select_proofs(llvm_contracts(), outlined_proofs(), [STATEMENT_SCOPE.clone()])?
+    let plan = proof_plan(selected)?
+    let prepare = single_owner_job(selected, plan, source.subject)?
+    let prior = completed_parents(selected, plan, prepare)?
+    require_continuation_sources(source, prior.checked)?
+    require_prior_continuations(source, prior.continuations)?
+    assert prior.checked.contains(EXECUTE_REQUEST) && prior.checked.contains("tds.accept_prepared")
+    assert (try require_prior_continuations(source, ["mssql.after_ms"])).is_err()
+    assert (try require_prior_continuations(source, ["mssql.checkpoint"])).is_err()
+    for profile in [PreparedReturn.Unit, .Query] {
+        let callback = statement_scope(profile)
+        let id = single_owner_job(selected, plan, callback.subject)?
+        let parents = completed_parents(selected, plan, id)?
+        assert parents.continuations.contains(PREPARE_ON_SERVER)
+        assert !parents.checked.contains(PREPARE_ON_SERVER)
+        assert (try require_prior_continuations(callback, [TX_PIN.clone(), RELEASE_STATEMENT.clone()])).is_err()
+    }
+}
+
+test "signature admission and adoption have distinct 40-byte result ABIs" {
+    let result = "ptr noalias nonnull sret(%10) align 8 dereferenceable(40)"
+    let inputs = "ptr noalias readonly align 1, i64 noundef, ptr noalias nonnull readonly align 1 dereferenceable(9)"
+    let admission = "declare hidden fastcc void @\"types\"($result, $inputs) #3 align 64"
+    let signature = "{ i64, i64, i64 }, ptr noalias nonnull readonly align 8"
+    let adoption = "declare hidden fastcc void @\"accept\"($result, $signature) #1"
+    require_effect_abi(admission, "tds.prepared_signature", "types", .PrepareServer)?
+    require_effect_abi(adoption, "tds.accept_prepared", "accept", .PrepareServer)?
+    for changed in [
+        replace_once(admission, "dereferenceable(9)", "dereferenceable(8)")?,
+        replace_once(admission, "sret(%10)", "sret(%4)")?,
+        replace_once(admission, "align 64", "align 8")?,
+    ] {
+        assert (try require_effect_abi(changed, "tds.prepared_signature", "types", .PrepareServer)).is_err()
+    }
+    for changed in [
+        replace_once(adoption, "{ i64, i64, i64 }", "{ i64, i64 }")?,
+        replace_once(adoption, "dereferenceable(40)", "dereferenceable(32)")?,
+        replace_once(adoption, "readonly ", "")?,
+    ] {
+        assert (try require_effect_abi(changed, "tds.accept_prepared", "accept", .PrepareServer)).is_err()
+    }
+}
+
+test "preparation owns each of the three release sites for both allocations" {
+    let free = "${runtime_declaration(.DropBytes)?} #0 align 64"
+    let drop = "declare hidden void @$DROP_COMMAND_RESPONSE(ptr nonnull captures(none)) #1"
+    let dispose = "  call void @$DROP_COMMAND_RESPONSE(ptr nonnull %i41)"
+    let start = "$free\n$drop\ndefine hidden void @\"prepare\"() {\n"
+    let send = "  %used = call fastcc i8 @\"$FREE_PAYLOAD_SYMBOL\"(i64 4, i64 2, i64 16)"
+    let plan = replace_once(send, "%used", "%plan")?
+    let closed = replace_once(send, "%used", "%closed")?
+    let release = "$dispose\n$dispose\n$dispose"
+    let ir = "$start$plan\n$send\n$closed\n$release\n  ret void\n}"
+    let markers = "<signature.plan.free> <signature.sent.free> <signature.closed.free>"
+    let expected = "$FREE_PAYLOAD_SYMBOL $FREE_PAYLOAD_SYMBOL $FREE_PAYLOAD_SYMBOL"
+    assert bind_signature_runtime(ir, "prepare", markers)? == expected
+    assert (try bind_signature_runtime(ir, "other", markers)).is_err()
+    for changed in [
+        replace_once(ir, send, "")?,
+        replace_once(ir, closed, "$closed\n$send")?,
+        replace_once(ir, release, "$dispose\n$dispose")?,
+        replace_once(ir, release, "$release\n$dispose")?,
+        replace_once(ir, "captures(none)", "")?,
+        replace_once(ir, "align 64", "align 8")?,
+    ] {
+        assert (try bind_signature_runtime(changed, "prepare", markers)).is_err()
+    }
+}
+
+@tag("host")
+test "preparation rejects a reordered gate or a different signature and policy" {
+    provide { std.sys.Host } {
+        reject_channel_edits(server_preparation(), [
+            ("i64 %arg34, -1", "i64 %arg34, 0"),
+            ("ptr %i62, i8 0", "ptr %i62, i8 1"),
+            ("label %bb65, label %codeRepl4", "label %codeRepl4, label %bb65"),
+            ("ptr sret(%3) align 8 %i51, i64 %i61", "ptr sret(%3) align 8 %i51, i64 %i60.reload"),
+            ("ptr %arg33, i64 %arg34, ptr %i46", "ptr %arg33, i64 %arg34, ptr %i48"),
+            ("ptr %i37, ptr %i43, ptr %arg32", "ptr %i43, ptr %i37, ptr %arg32"),
+            ("i1 %targetBlock9, true", "i1 %targetBlock9, false"),
+            ("ptr %i47, i64 %i61, ptr %i48", "ptr %i47, i64 %i61, ptr %i46"),
+            ("ptr %arg31, ptr %i38, ptr %arg35", "ptr %arg31, ptr %i47, ptr %arg35"),
+        ])?
+    }
+}
+
+@tag("host")
+test "a refused preparation returns the original error after the right local release" {
+    provide { std.sys.Host } {
+        reject_channel_edits(server_preparation(), [
+            ("label %bb162, label %codeRepl14", "label %codeRepl14, label %bb162"),
+            ("i64 %i159.reload, i64 16", "i64 %i159.reload, i64 24"),
+            ("i64 %i175.reload, i64 16", "i64 %i159.reload, i64 16"),
+            ("i64 %i202.reload, i64 16", "i64 %i202.reload, i64 0"),
+            ("ptr %i39, ptr %i40, ptr %i37", "ptr %i40, ptr %i39, ptr %i37"),
+            ("<outcome.call>\"(i8 %i172.reload)", "<outcome.call>\"(i8 0)"),
+            ("label %codeRepl23, label %bb188", "label %bb188, label %codeRepl23"),
+            ("ptr %i39, i8 %i172.reload", "ptr %i39, i8 0"),
+            ("ptr %i37, i64 16\n  call void @llvm.lifetime.start.p0", "ptr %i37, i64 8\n  call void @llvm.lifetime.start.p0"),
+        ])?
+    }
+}
+
+@tag("host")
+test "a server handle consumes all three signature words and disposes the received owner once" {
+    provide { std.sys.Host } {
+        reject_channel_edits(server_preparation(), [
+            ("ptr %i54, ptr %i44, ptr %i41", "ptr %i54, ptr %i41, ptr %i44"),
+            ("label %bb200, label %bb216", "label %bb216, label %bb200"),
+            ("i64 %i217, 0", "i64 %i219, 0"),
+            ("i64 %i219, 1", "i64 %i219, 2"),
+            ("i64 %i221, 2", "i64 %i221, 1"),
+            ("} %i224, ptr %i41", "} %i223, ptr %i41"),
+            ("label %verified.succeed, label %verified.reject", "label %verified.reject, label %verified.succeed"),
+            ("${response_drop()}\n  call void @\"<success.call>\"", "call void @\"<success.call>\""),
+            ("<mssql.abandon.invalid.effect>", "<mssql.abandon.execution.effect>"),
+            ("ptr %i42, ptr %i234, ptr %i235", "ptr %i42, ptr %i235, ptr %i234"),
+        ])?
+    }
+}

@@ -150,3 +150,91 @@ let scope_callback accepted = do {
     rejected <- visited false false;
     return ();
 };
+
+// A ready or deadline failure moves the 48-byte ErrorKind into the
+// shared rejection slot. Neither successful result has an active body.
+let preparation_gate accepted = do {
+    available <- verify_reader (do {
+        result <- result_buffer 6;
+        result_tag result {{ 0 : [8] }};
+        untouched <- llvm_alloc_readonly (llvm_array 6 (llvm_int 64));
+        llvm_execute_func [result,untouched];
+        llvm_return (llvm_term accepted);
+    });
+    verify_send_cause (\payload -> do {
+        result <- result_buffer 6;
+        result_tag result {{ 1 : [8] }};
+        payload (llvm_elem result 1);
+        cause <- llvm_alloc (llvm_array 6 (llvm_int 64));
+        llvm_execute_func [result,cause];
+        payload cause;
+        llvm_return (llvm_term {{ ~accepted }});
+    });
+};
+
+let prepared_types typed = if typed then transferred_vector {{16 : [64]}} 0 1 2 else do {
+    let descriptor = llvm_array 3 (llvm_int 64);
+    image <- llvm_fresh_var "signature" descriptor;
+    return (\base -> llvm_points_to_at_type base descriptor (llvm_term image));
+};
+
+let preparation_wire typed = if typed then do {
+    message <- llvm_alloc_readonly (llvm_array 32 (llvm_int 8));
+    return (\slot -> do {
+        llvm_points_to_at_type (llvm_elem slot 0) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+        retain_vector slot 1 2 3 message {{ 32 : [64] }} {{ 0 : [64] }};
+    });
+} else do {
+    image <- llvm_fresh_var "TDS error" signature_layout;
+    return (\slot -> llvm_points_to_at_type slot signature_layout (llvm_term image));
+};
+
+let preparation_error out nested stage outcome = do {
+    let payload = llvm_elem out 1;
+    result_tag out {{ 1 : [8] }};
+    llvm_points_to_at_type (llvm_elem payload 0) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    llvm_points_to_at_type (llvm_elem payload 19) (llvm_int 8) (llvm_term {{ 11 : [8] }});
+    nested (llvm_cast_pointer (llvm_elem payload 20) signature_layout);
+    error_stage payload stage outcome;
+};
+
+// The executable separates the outcome byte from the remaining 207
+// bytes while disposing of the signature. Track the same complete
+// prefix, outcome and suffix before and after the conditional abandon.
+let execution_prefix typed = if typed then do {
+    stage <- llvm_fresh_var "stage" (llvm_int 8);
+    nested <- preparation_wire true;
+    return (\base -> do {
+        let prefix = llvm_cast_pointer base (llvm_array 201 (llvm_int 8));
+        llvm_points_to (llvm_elem prefix 0) (llvm_term {{ 0 : [8] }});
+        llvm_points_to (llvm_elem prefix 96) (llvm_term {{ 0 : [8] }});
+        llvm_points_to (llvm_elem prefix 152) (llvm_term {{ 11 : [8] }});
+        nested (llvm_cast_pointer (llvm_elem prefix 160) signature_layout);
+        llvm_points_to (llvm_elem prefix 200) (llvm_term stage);
+    });
+} else do {
+    let image = llvm_array 201 (llvm_int 8);
+    bytes <- llvm_fresh_var "diagnostic prefix" image;
+    return (\base -> llvm_points_to_at_type base image (llvm_term bytes));
+};
+
+let execution_error typed = do {
+    prefix <- execution_prefix typed;
+    status <- llvm_fresh_var "outcome" (llvm_int 8);
+    remaining <- llvm_fresh_var "last six bytes" (llvm_array 3 (llvm_int 16));
+    let whole base = do {
+        let bytes = llvm_cast_pointer base (llvm_array 208 (llvm_int 8));
+        prefix (llvm_cast_pointer base (llvm_array 201 (llvm_int 8)));
+        llvm_points_to (llvm_elem bytes 201) (llvm_term status);
+        llvm_points_to_at_type (llvm_elem bytes 202) (llvm_array 3 (llvm_int 16)) (llvm_term remaining);
+    };
+    return (whole,prefix,status,remaining);
+};
+
+let signature_capacity = do {
+    cap <- llvm_fresh_var "signature capacity" (llvm_int 64);
+    signature <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    llvm_points_to (llvm_elem signature 2) (llvm_term cap);
+    saved <- llvm_alloc (llvm_int 64);
+    return (signature,saved,cap);
+};
