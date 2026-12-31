@@ -38,6 +38,23 @@ The runner checks both destructor sites and both service calls against the emitt
 blood run --frozen -- symbolic --jobs 1 --subject mssql.rollback_uncommitted
 ~~~
 
+## The compiled transaction caller
+
+The [Conn.tx wrapper](../../verification/continuation/mssql.Conn.tx.cfg) checks the emitted `QueryResult` specialization reached from `PooledSession.tx`. The [registered regions](../../tools/llvm/continuation_scope.blood) have 26 obligations and ten altered postconditions.
+
+* A failed BEGIN copies the 208-byte diagnostic and returns tag 1 before pinning. On success the caller transfers a 1,040-byte pin and calls the visitor loaded from the closure with the original environment. The callback has an 88-byte tagged result.
+* Callback success preserves the 80-byte query until COMMIT. Commit success moves it to the publication slot. Commit failure saves its own diagnostic, leaves the provisional query intact and calls the query destructor once on that slot. Callback failure reads no query and attempts no commit.
+* Separate checks follow each of the three returning cleanup arms. Every arm copies the current pin to its own outgoing slot, zeros the complete intermediate slot and hands the outgoing pin to `restore_transaction`. The [edge checks](../../tools/llvm/continuation_scope_edges.blood) follow the defer counter on entry and exit, including saturation, preserving the runtime's upper word and restoring the saved low word. After release the caller publishes tag 0 with the confirmed query, tag 1 with the commit diagnostic, or tag 2 alone. In this specialization the callback error itself lives outside the returned union. The tag 2 check preserves all other bytes of the caller's result.
+
+The [region contracts](../../verification/llvm/exchanges.saw) compare arbitrary initialized images. Separate typed cases track three independent vector owners, a diagnostic with a live message pointer, and quiescent pins containing two retained string pointers. Cleanup also covers an absent owner with uninitialized payload. These checks do not read the backing arrays. They assume disjoint, live slots and valid effect results.
+
+The analysis checks the concrete emitted calls and their order. BEGIN, pin creation, callback behavior, COMMIT, destruction, thread storage and owner restoration remain effect boundaries. The runner requires the BEGIN and implicit rollback continuations and the individual pin, busy-commit and restoration checks within their own domains. It does not extend those contracts to arbitrary I/O, prove that a destructor frees every allocation, or establish concurrent or exceptional unwinding behavior. This evidence is conditional on returning effects and covers one emitted specialization.
+
+```sh
+cd tools
+blood run --frozen -- symbolic --jobs 1 --subject mssql.Conn.tx
+```
+
 ## Induction over a scope
 
 The last ten groups in [session.smt2](../../verification/smt/session.smt2) use the [session transition](session-decisions.md) for wire effects. One arbitrary nonzero 64-bit value identifies the transaction captured at entry. The invariant relates its current state to three occupancy bits. The slot holds the owner while the body can initiate a call and while restoration awaits cleanup. A visitor, COMMIT or implicit ROLLBACK checks out that owner. Restoration returns it once to the caller. A retired connection remains an owned value. The retired placeholder installed in the parent never has the original channel.

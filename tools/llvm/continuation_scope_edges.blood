@@ -1,0 +1,89 @@
+// Follow the physical result slots. Only a successful callback can
+// attempt commit, and only its failed commit drops the pending query.
+namespace checks
+
+priv fn require_scope_edges(block: str) fails { Failure } {
+    let arms = block.split("\n\n")
+    if arms.len() != 7 { fail .Evidence("wrong transaction arm count") }
+    let (visit, done) = tx_begin_edges(arms[0])?
+    require_stream_arm(block, done, ["ret void"])?
+    let (commit, failed) = tx_visit_edges(continuation_arm(block, visit)?)?
+    let (success, refused) = tx_commit_edges(continuation_arm(block, commit)?)?
+    let exits = tx_returns()
+    require_tx_return(continuation_arm(block, failed)?, exits[0], done)?
+    let discarded = continuation_arm(block, refused)?.split("\n")
+    if discarded.len() != 23 ||
+        discarded[0] != "  call void @llvm.lifetime.end.p0(i64 216, ptr nonnull %i22)" ||
+        discarded[1] != "  ${tx_drop()}" {
+        fail .Evidence("wrong provisional query disposal")
+    }
+    require_tx_release(discarded[2..], exits[1], done)?
+    require_tx_return(continuation_arm(block, success)?, exits[2], done)?
+}
+
+priv fn tx_begin_edges(frame: str) -> (str, str) from {} fails { Failure } {
+    let lines = frame.split("\n")
+    if lines.len() != 18 { fail .Evidence("unexpected transaction entry") }
+    let types: Vec<str> = [
+        "%1", "%1", "%1", "%1", "%8", "%1", "%11", "%8", "%3", "%3", "%3", "%0", "%15", "%0",
+    ]
+    for i in 0..types.len() {
+        let slot = if i == 0 { "%i" } else { "%i${i + 9}" }
+        if lines[i] != "  $slot = alloca ${types[i]}, align 8" { fail .Evidence("wrong transaction slot") }
+    }
+    let begin = "call fastcc void @\"<${transaction_owner(.Begin)}.effect>\""
+    if lines[14] != "  call void @llvm.lifetime.start.p0(i64 216, ptr nonnull %i20)" ||
+        lines[15] != "  $begin(ptr sret(%0) align 8 %i20, ptr %arg6, i8 %arg8, ptr %arg9)" {
+        fail .Evidence("wrong BEGIN arguments")
+    }
+    let admitted = release_value(lines[16], "call i1 @\"<begin.call>\"(ptr %i20, ptr %arg)")?
+    status_edges(lines[17], admitted, false)?
+}
+
+priv fn tx_visit_edges(body: str) -> (str, str) from {} fails { Failure } {
+    let lines = body.split("\n")
+    if lines.len() != 9 ||
+        lines[0] != "  call void @llvm.lifetime.end.p0(i64 216, ptr nonnull %i20)" ||
+        lines[1] != "  call fastcc void @\"<${TX_PIN}.effect>\"(ptr sret(%2) align 8 %i14, ptr %arg6)" ||
+        lines[2] != "  call void @\"<pin.call>\"(ptr %i12, ptr %i14)" ||
+        lines[3] != "  %i27 = load ptr, ptr %arg7, align 8" ||
+        lines[4] != "  %i28 = getelementptr inbounds nuw i8, ptr %arg7, i64 8" ||
+        lines[5] != "  %i29 = load ptr, ptr %i28, align 8" ||
+        lines[6] != "  ${tx_callback()}" {
+        fail .Evidence("wrong transaction closure or pin")
+    }
+    let accepted = release_value(lines[7], "call i1 @\"<callback.call>\"(ptr %i21, ptr %i13)")?
+    status_edges(lines[8], accepted, false)?
+}
+
+priv fn tx_commit_edges(body: str) -> (str, str) from {} fails { Failure } {
+    let lines = body.split("\n")
+    let commit = "call fastcc void @\"<${TX_COMMIT}.effect>\""
+    if lines.len() != 4 ||
+        lines[0] != "  call void @llvm.lifetime.start.p0(i64 216, ptr nonnull %i22)" ||
+        lines[1] != "  $commit(ptr sret(%0) align 8 %i22, ptr %i12, ptr %arg9)" {
+        fail .Evidence("wrong commit pin or service")
+    }
+    let route = release_value(lines[2], "call i1 @\"<commit.call>\"(ptr %i22, ptr %i16, ptr %i13, ptr %i15)")?
+    status_edges(lines[3], route, false)?
+}
+
+priv fn require_tx_return(arm: str, item: TxReturn, done: str) fails { Failure } {
+    require_tx_release(arm.split("\n"), item, done)?
+}
+
+priv fn require_tx_release(lines: [str], item: TxReturn, done: str) fails { Failure } {
+    if lines.len() != 21 { fail .Evidence("incomplete transaction release") }
+    let saved = enter_shield(lines[..10])?
+    let outgoing = item.outgoing
+    let transfer = "  call void @\"<return${item.role}.call>\""
+    if lines[10] != "$transfer(ptr ${item.temporary}, ptr %i12, ptr $outgoing)" {
+        fail .Evidence("wrong transaction owner")
+    }
+    let restore = "call fastcc i8 @\"${tx_restore_site(item)}\"(ptr %arg6, ptr $outgoing, ptr %arg9)"
+    let _ = release_value(lines[11], restore)?
+    leave_shield(lines[12..19], saved)?
+    if lines[19] != "  call void @\"${item.publication}" || lines[20] != "  br label %$done" {
+        fail .Evidence("wrong transaction publication")
+    }
+}
