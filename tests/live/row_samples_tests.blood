@@ -1,0 +1,75 @@
+/// Each process runs one shape and one public API, on one session.
+/// Peak RSS includes the process. Thread counters bracket the query only.
+namespace mssql.sql
+
+priv const SAMPLE_RUNS: u64 = 25
+priv const SAMPLE_WARMUPS: u64 = 3
+
+@derive(std.Json)
+priv struct RowSeries {
+    priv name: str,
+    priv peak_rss_bytes: u64,
+    priv samples: Vec<RowTrial>,
+}
+
+@derive(Copy, std.Json)
+priv struct RowTrial {
+    priv duration_ns: u64,
+    priv rows: u64,
+    priv digest: u64,
+    priv allocs: u64,
+    priv heap_bytes: u64,
+    priv copies: u64,
+}
+
+@derive(Copy)
+priv struct RowMeters {
+    priv thread: u64,
+    priv allocs: u64,
+    priv heap_bytes: u64,
+    priv copies: u64,
+}
+
+priv fn row_meters() -> RowMeters {
+    RowMeters {
+        thread: std.perf.thread_id(), allocs: std.perf.heap_allocs(),
+        heap_bytes: std.perf.heap_bytes(), copies: std.perf.buffer_copies(),
+    }
+}
+
+priv fn row_trial(first: RowMeters, start: u64, finish: u64, last: RowMeters, seen: RowObservation)
+    -> RowTrial fails { RowTimingFailure }
+{
+    if first.thread != last.thread || finish <= start || last.allocs < first.allocs
+        || last.heap_bytes < first.heap_bytes || last.copies < first.copies {
+        fail .Counters
+    }
+    RowTrial {
+        duration_ns: finish - start, rows: seen.rows, digest: seen.digest,
+        allocs: last.allocs - first.allocs, heap_bytes: last.heap_bytes - first.heap_bytes,
+        copies: last.copies - first.copies,
+    }
+}
+
+priv fn collect_rows(move c: mssql.Conn, job: RowWorkload) -> (mssql.Conn, Result<RowSeries, RowTimingFailure>) from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let samples: Vec<RowTrial> = []
+    for i in 0u64..(SAMPLE_WARMUPS + SAMPLE_RUNS) {
+        let first = row_meters()
+        let start = std.sys.Clock.now()
+        let (returned, result) = read_delivery(move c, job)
+        let finish = std.sys.Clock.now()
+        let last = row_meters()
+        c = move returned
+        let seen = match result {
+            .Ok(value) => value,
+            .Err(reason) => return (move c, .Err(reason)),
+        }
+        let .Ok(trial) = try row_trial(first, start, finish, last, seen) else { return (move c, .Err(.Counters)) }
+        if i >= SAMPLE_WARMUPS { samples.push(trial) }
+    }
+    let .Some(peak) = std.perf.peak_rss_bytes() else { return (move c, .Err(.Counters)) }
+    if peak == 0 { return (move c, .Err(.Counters)) }
+    (move c, .Ok(RowSeries { name: job.name.clone(), peak_rss_bytes: peak, samples: move samples }))
+}
