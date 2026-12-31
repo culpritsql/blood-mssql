@@ -55,6 +55,7 @@ const intN = metadata('2604', 'n');
 const big = metadata('7f', 'v');
 const bigN = metadata('2608', 'v');
 const text = metadata('e7401f0904d00034', 'v');
+const text256 = metadata('e700020904d00034', 'v');
 
 test('pinned driver decodes fixed, nullable and Unicode fixtures with exact types', () => {
   for (const [field, type, raw, expected] of [
@@ -63,6 +64,8 @@ test('pinned driver decodes fixed, nullable and Unicode fixtures with exact type
     [big, 'BigInt', '0000000001000000', '4294967296'],
     [bigN, 'IntN', '080000000001000000', '4294967296'],
     [text, 'NVarChar', '0400bb037a00', 'λz'],
+    [text256, 'NVarChar', '0000', ''],
+    [text256, 'NVarChar', '0600410000004200', 'A\0B'],
     [bigN, 'IntN', '00', null]
   ]) {
     const bytes = Buffer.from(raw, 'hex');
@@ -76,11 +79,22 @@ test('pinned driver decodes fixed, nullable and Unicode fixtures with exact type
 });
 
 const expectedText = 'λz'.repeat(128);
-function sendRows(request, numeric, nullable) {
-  request.emit('columnMetadata', [nullable ? intN : int, numeric ? (nullable ? bigN : big) : text]);
-  const count = numeric ? 65_536 : 8192;
+const mixed = [
+  'North '.repeat(24), '', 'caf\u00e9', 'A\u0000B', '東京港'.repeat(24),
+  'orbit \u{1f30d}/'.repeat(16), 'é|ß'.repeat(24), 'q'.repeat(255)
+];
+const cases = {
+  Numeric: { type: big, count: 65_536, digest: 93_829_287_247_872, value: n => String(n * n) },
+  Nullable: { type: bigN, count: 65_536, digest: 75_063_000_308_122, value: n => n % 5 ? String(n * n) : null },
+  Unicode: { type: text, count: 8192, digest: 36_704_256, value: () => expectedText },
+  MixedText: { type: text256, count: 8192, digest: 34_524_160, value: n => mixed[n % 8] }
+};
+
+function sendRows(request, name, variable = false) {
+  const { count, type, value } = cases[name];
+  request.emit('columnMetadata', [variable ? intN : int, variable && type === big ? bigN : type]);
   for (let n = 1; n <= count; n++)
-    request.emit('row', [{ value: n }, { value: numeric ? String(n * n) : expectedText }]);
+    request.emit('row', [{ value: n }, { value: value(n) }]);
   request.emit('done', count, false);
 }
 
@@ -118,12 +132,11 @@ class Session extends EventEmitter {
   }
 }
 
-for (const name of ['Numeric', 'Unicode']) {
+for (const [name, expected] of Object.entries(cases)) {
   test(name + ' checks every field, three warmups, 25 retained timings and two probes', async () => {
     const session = new Session();
-    const numeric = name === 'Numeric';
     session.send = request => {
-      sendRows(request, numeric, session.calls.length % 2 === 0);
+      sendRows(request, name, session.calls.length % 2 === 0);
       queueMicrotask(() => request.callback());
     };
     const report = await session.run(name);
@@ -139,11 +152,23 @@ for (const name of ['Numeric', 'Unicode']) {
     for (const sample of report.samples) {
       assert.deepEqual(Object.keys(sample), ['duration_ns', 'rows', 'digest']);
       assert.ok(Number.isSafeInteger(sample.duration_ns) && sample.duration_ns > 0);
-      assert.equal(sample.rows, numeric ? 65_536 : 8192);
-      assert.equal(sample.digest, numeric ? 93_829_287_247_872 : 36_704_256);
+      assert.equal(sample.rows, expected.count);
+      assert.equal(sample.digest, expected.digest);
     }
   });
 }
+
+test('absence, embedded zeroes, combining marks and trailing blanks are exact', () => {
+  for (const [name, n, value] of [
+    ['Nullable', 1, null], ['Nullable', 5, '0'], ['Nullable', 10, '100'],
+    ['MixedText', 1, null], ['MixedText', 3, 'AB'], ['MixedText', 6, 'é|ß'.repeat(24)],
+    ['MixedText', 8, mixed[0].trimEnd()], ['MixedText', 8, mixed[0].slice(0, -1) + 'x']
+  ]) {
+    const check = workload(name)();
+    assert.equal(check.row([{ value: n }, { value }], n), false);
+    assert.equal(check.result, 0);
+  }
+});
 
 test('mislabelled, mistyped, null and noncanonical fields fail', () => {
   const numeric = workload('Numeric')();
@@ -167,7 +192,7 @@ for (const [label, change] of [
   test(label + ' rejects complete-looking data and releases the connection', async () => {
     const session = new Session();
     session.send = request => {
-      sendRows(request, false, false);
+      sendRows(request, 'Unicode');
       change(request, session);
       if (label !== 'late SQL error') request.callback();
     };
@@ -181,7 +206,7 @@ test('a server error waits for the terminal callback before closing', async () =
   const session = new Session();
   let callbackBeforeClose = false;
   session.send = request => {
-    sendRows(request, false, false);
+    sendRows(request, 'Unicode');
     session.emit('errorMessage', {});
     setImmediate(() => {
       callbackBeforeClose = session.closed === 0;
@@ -196,7 +221,7 @@ test('a server error waits for the terminal callback before closing', async () =
 test('changed session after measurements and failed login both release the connection', async () => {
   const reconnected = new Session();
   reconnected.send = request => {
-    sendRows(request, false, false);
+    sendRows(request, 'Unicode');
     reconnected.facts[0] = 14;
     request.callback();
   };
@@ -224,7 +249,7 @@ test('invalid configuration reports a fixed stage without driver or server data'
 test('CPU accounting brackets only successful timed batches and converts microseconds', async t => {
   const session = new Session();
   session.send = request => {
-    sendRows(request, false, false);
+    sendRows(request, 'Unicode');
     request.callback();
   };
   const boundaries = [];
@@ -245,7 +270,7 @@ test('CPU accounting brackets only successful timed batches and converts microse
 test('a late failure on sample 25 discards every prior observation', async () => {
   const session = new Session();
   session.send = request => {
-    sendRows(request, false, false);
+    sendRows(request, 'Unicode');
     request.callback(session.calls.length === 29 ? new Error('test') : undefined);
   };
   await assert.rejects(session.run('Unicode'));

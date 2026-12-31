@@ -9,7 +9,7 @@ pub enum Shape {
 
 pub trait Fields {
     fn int(&self, index: usize) -> Result<i32>;
-    fn bigint(&self, index: usize) -> Result<i64>;
+    fn bigint(&self, index: usize) -> Result<Option<i64>>;
     fn text(&self, index: usize) -> Result<&str>;
 }
 
@@ -58,28 +58,59 @@ impl Batch for Probe {
     }
 }
 
+pub struct TextField {
+    expected: String,
+    bytes: u64,
+}
+
+impl TextField {
+    fn new(expected: String) -> Self {
+        let bytes = expected.len() as u64;
+        Self { expected, bytes }
+    }
+
+    fn check(&self, text: &str, mismatch: &'static str) -> Result<u64> {
+        if text != self.expected {
+            return Err(mismatch);
+        }
+        Ok(self.bytes)
+    }
+}
+
 pub enum Workload {
     Numeric,
-    Unicode { expected: String, bytes: u64 },
+    Nullable,
+    Unicode(TextField),
+    MixedText(Box<[TextField; 8]>),
 }
 
 impl Workload {
     pub fn parse(name: &str) -> Result<Self> {
         match name {
             "Numeric" => Ok(Self::Numeric),
-            "Unicode" => {
-                let expected = "λz".repeat(128);
-                let bytes = expected.len() as u64;
-                Ok(Self::Unicode { expected, bytes })
-            }
+            "Nullable" => Ok(Self::Nullable),
+            "Unicode" => Ok(Self::Unicode(TextField::new("λz".repeat(128)))),
+            "MixedText" => Ok(Self::MixedText(Box::new(
+                [
+                    "North ".repeat(24),
+                    String::new(),
+                    "café".into(),
+                    "A\0B".into(),
+                    "東京港".repeat(24),
+                    "orbit 🌍/".repeat(16),
+                    "e\u{301}|ß".repeat(24),
+                    "q".repeat(255),
+                ]
+                .map(TextField::new),
+            ))),
             _ => Err("unknown workload"),
         }
     }
 
     fn count(&self) -> u32 {
         match self {
-            Self::Numeric => 65_536,
-            Self::Unicode { .. } => 8192,
+            Self::Numeric | Self::Nullable => 65_536,
+            Self::Unicode(_) | Self::MixedText(_) => 8192,
         }
     }
 
@@ -107,8 +138,8 @@ impl Batch for RowCheck<'_> {
 
     fn shape(&self) -> Shape {
         match self.workload {
-            Workload::Numeric => Shape::Numeric,
-            Workload::Unicode { .. } => Shape::Unicode,
+            Workload::Numeric | Workload::Nullable => Shape::Numeric,
+            Workload::Unicode(_) | Workload::MixedText(_) => Shape::Unicode,
         }
     }
 
@@ -119,18 +150,27 @@ impl Batch for RowCheck<'_> {
             return Err("row ordinal");
         }
         let value = match self.workload {
-            Workload::Numeric => {
-                let square = row.bigint(1)?;
-                if square != i64::from(n) * i64::from(n) {
-                    return Err("numeric value");
+            Workload::Numeric | Workload::Nullable => {
+                let nullable = matches!(self.workload, Workload::Nullable);
+                let expected = if nullable && n % 5 == 0 {
+                    None
+                } else {
+                    Some(i64::from(n) * i64::from(n))
+                };
+                let actual = row.bigint(1)?;
+                if actual != expected {
+                    return Err(if nullable {
+                        "nullable value"
+                    } else {
+                        "numeric value"
+                    });
                 }
-                square as u64
+                actual.unwrap_or(0) as u64
             }
-            Workload::Unicode { expected, bytes } => {
-                if row.text(1)? != expected {
-                    return Err("unicode value");
-                }
-                *bytes
+            Workload::Unicode(field) => field.check(row.text(1)?, "unicode value")?,
+            Workload::MixedText(fields) => {
+                let field = &fields[n as usize % fields.len()];
+                field.check(row.text(1)?, "mixedtext value")?
             }
         };
         self.result.rows = next;

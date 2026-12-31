@@ -69,8 +69,8 @@ macro_rules! typed_events {
                 required(self.try_get(index))
             }
 
-            fn bigint(&self, index: usize) -> Result<i64> {
-                required(self.try_get(index))
+            fn bigint(&self, index: usize) -> Result<Option<i64>> {
+                self.try_get(index).map_err(|_| "field type")
             }
 
             fn text(&self, index: usize) -> Result<&str> {

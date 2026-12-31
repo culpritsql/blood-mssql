@@ -66,23 +66,28 @@ the request before sending the same bytes to every driver. Packet size is
 | --- | --- | ---: | ---: |
 | Numeric | INT ordinal starting at 1, BIGINT square | 65,536 | 852,860 |
 | Unicode | INT ordinal starting at 1, NVARCHAR(256) containing 128 copies of `λz` | 8,192 | 4,255,947 |
+| Nullable | INT ordinal, nullable BIGINT square with NULL every fifth row | 65,536 | 839,740 |
+| MixedText | INT ordinal, NVARCHAR(256) cycling through eight texts | 8,192 | 1,529,387 |
 
 The [workload catalog](../../tools/comparison/catalog.blood) pins SHA-256
-for both replies independently of the fixture builder. The applications
+for all four replies independently of the fixture builder. The applications
 check each ordinal and value, the total row count, a digest and successful
-completion. The Unicode check compares the entire string. Reading only
-the length would miss the deliberately changed final character.
+completion. Nullable alternates ROW and NBCROW, exercising both length
+prefixes and null bitmaps. MixedText includes empty text, an embedded
+NUL, ASCII, accented and decomposed characters, Japanese text and emoji.
+Both text checks compare every character. The changed final field keeps
+the same byte length and digest.
 
-1. Before timing, prove that each client rejects a changed last value and
+1. Before timing, verify that each client rejects a changed last value and
    an error after the last row. Each control injects its fault on the final
    measured request. A startup error, timeout, partial injection or crash
-   fails the check. The full comparison requires all 24 rejections.
+   fails the check. The full comparison requires all 48 rejections.
 2. Run one client at a time in the order above, then repeat in reverse.
    Each client, workload and direction gets a fresh process. Exclude
    connection setup, a session probe and three warm-up queries.
 3. Time 25 complete queries on that connection, then check a final probe.
-   Both probes use synthetic session values. Each full run measures 600
-   queries and validates 22,118,400 rows, excluding controls and warm-up.
+   Both probes use synthetic session values. Each full run measures 1,200
+   queries and validates 44,236,800 rows, excluding controls and warm-up.
 
 ## Reading the evidence
 
@@ -111,7 +116,7 @@ and cannot be used to infer allocations per row.
 Compare TLS versions and cipher suites in the report before ranking results.
 Platform defaults vary. Repeat on an idle host and record the hardware,
 CPU limits and architecture. CI checks integrity and completion without
-a speed threshold. These two sequential read workloads say little about
+a speed threshold. These four sequential read workloads say little about
 writes, parallel calls, connection setup or real database latency. Use
 [decoder benchmarks](../../docs/performance.md) to isolate parsing and
 [live tests](../../docs/row-performance.md) to include a real server.

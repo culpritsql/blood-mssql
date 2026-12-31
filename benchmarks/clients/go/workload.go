@@ -17,17 +17,39 @@ const (
 
 var invalidResult = errors.New("unexpected result")
 
+type expectedText struct {
+	value string
+	bytes int64
+}
+
 type workload struct {
-	rows int64
-	text string
+	rows     int64
+	nullable bool
+	texts    []expectedText
+}
+
+func textWorkload(values ...string) workload {
+	texts := make([]expectedText, len(values))
+	for i, value := range values {
+		texts[i] = expectedText{value, int64(len(value))}
+	}
+	return workload{rows: 8192, texts: texts}
 }
 
 func selectWorkload(name string) (workload, error) {
 	switch name {
 	case "Numeric":
 		return workload{rows: 65536}, nil
+	case "Nullable":
+		return workload{rows: 65536, nullable: true}, nil
 	case "Unicode":
-		return workload{rows: 8192, text: strings.Repeat("λz", 128)}, nil
+		return textWorkload(strings.Repeat("λz", 128)), nil
+	case "MixedText":
+		return textWorkload(
+			strings.Repeat("North ", 24), "", "café", "A\x00B",
+			strings.Repeat("東京港", 24), strings.Repeat("orbit 🌍/", 16),
+			strings.Repeat("e\u0301|ß", 24), strings.Repeat("q", 255),
+		), nil
 	default:
 		return workload{}, errors.New("unknown workload")
 	}
@@ -39,28 +61,36 @@ type sample struct {
 	Digest   int64 `json:"digest"`
 }
 
-func (s *sample) accept(job workload, n, square int64, text string) error {
+func (s *sample) accept(job workload, n int64, number sql.NullInt64, text string) error {
 	if n != s.Rows+1 || n > job.rows {
 		return invalidResult
 	}
-	if job.text == "" {
-		if square != n*n {
+	var value int64
+	switch {
+	case len(job.texts) > 0:
+		expected := job.texts[n%int64(len(job.texts))]
+		if text != expected.value {
 			return invalidResult
 		}
-		s.Digest += n + square
-	} else {
-		if text != job.text {
+		value = expected.bytes
+	case job.nullable && n%5 == 0:
+		if number.Valid {
 			return invalidResult
 		}
-		s.Digest += n + int64(len(text))
+	default:
+		if !number.Valid || number.Int64 != n*n {
+			return invalidResult
+		}
+		value = number.Int64
 	}
+	s.Digest += n + value
 	s.Rows = n
 	return nil
 }
 
 func (job workload) checkColumns(columns []*sql.ColumnType) error {
 	expected := "BIGINT"
-	if job.text != "" {
+	if len(job.texts) > 0 {
 		expected = "NVARCHAR"
 	}
 	if len(columns) != 2 || columns[0].Name() != "n" || columns[1].Name() != "v" ||
@@ -90,18 +120,21 @@ func consumeRows(rows *sql.Rows, job workload) (sample, error) {
 	}
 
 	var result sample
-	var ordinal, square int64
+	var ordinal int64
+	number := sql.NullInt64{Valid: true}
 	var text string
 	// Keep typed scan destinations stable over the whole result.
-	var value any = &square
-	if job.text != "" {
+	var value any = &number.Int64
+	if job.nullable {
+		value = &number
+	} else if len(job.texts) > 0 {
 		value = &text
 	}
 	for rows.Next() {
 		if err := rows.Scan(&ordinal, value); err != nil {
 			return sample{}, err
 		}
-		if err := result.accept(job, ordinal, square, text); err != nil {
+		if err := result.accept(job, ordinal, number, text); err != nil {
 			// A mismatched final value can still precede a DONE or ERROR
 			// token. Drain it before Close so the driver need not cancel.
 			for rows.Next() {

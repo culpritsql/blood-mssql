@@ -26,6 +26,29 @@ func controlPayload(t *testing.T, data []byte, err error) []byte {
 	return out
 }
 
+func TestNullableEncodingOverOneCompleteCycle(t *testing.T) {
+	// Fixed INT plus nullable BIGINT (INTN width 8). The fifth ROW has a
+	// zero length. The tenth NBCROW sets bit 1 and omits the field entirely.
+	want := []byte{
+		0x81, 2, 0,
+		0, 0, 0, 0, 0, 0, 0x38, 1, 'n', 0,
+		0, 0, 0, 0, 1, 0, 0x26, 8, 1, 'v', 0,
+		0xd1, 1, 0, 0, 0, 8, 1, 0, 0, 0, 0, 0, 0, 0,
+		0xd2, 0, 2, 0, 0, 0, 8, 4, 0, 0, 0, 0, 0, 0, 0,
+		0xd1, 3, 0, 0, 0, 8, 9, 0, 0, 0, 0, 0, 0, 0,
+		0xd2, 0, 4, 0, 0, 0, 8, 16, 0, 0, 0, 0, 0, 0, 0,
+		0xd1, 5, 0, 0, 0, 0,
+		0xd2, 0, 6, 0, 0, 0, 8, 36, 0, 0, 0, 0, 0, 0, 0,
+		0xd1, 7, 0, 0, 0, 8, 49, 0, 0, 0, 0, 0, 0, 0,
+		0xd2, 0, 8, 0, 0, 0, 8, 64, 0, 0, 0, 0, 0, 0, 0,
+		0xd1, 9, 0, 0, 0, 8, 81, 0, 0, 0, 0, 0, 0, 0,
+		0xd2, 2, 10, 0, 0, 0,
+	}
+	if got := numberRows(10, intNType); !bytes.Equal(got, want) {
+		t.Fatalf("unexpected nullable cycle %x", got)
+	}
+}
+
 func TestRowControls(t *testing.T) {
 	// Independent wire values for the last field, the final SELECT DONE
 	// and the complete ERROR body. These do not use the fixture writers.
@@ -41,6 +64,11 @@ func TestRowControls(t *testing.T) {
 	}{
 		{"Numeric", []byte{0, 0, 0, 0, 1, 0, 0, 0}, []byte{1, 0, 0, 0, 1, 0, 0, 0},
 			[]byte{0xfd, 16, 0, 0xc1, 0, 0, 0, 1, 0, 0, 0, 0, 0}},
+		{"Nullable", []byte{0xd2, 0, 0, 0, 1, 0, 8, 0, 0, 0, 0, 1, 0, 0, 0},
+			[]byte{0xd2, 0, 0, 0, 1, 0, 8, 1, 0, 0, 0, 1, 0, 0, 0},
+			[]byte{0xfd, 16, 0, 0xc1, 0, 0, 0, 1, 0, 0, 0, 0, 0}},
+		{"MixedText", []byte{'h', 0, ' ', 0}, []byte{'h', 0, 'x', 0},
+			[]byte{0xfd, 16, 0, 0xc1, 0, 0, 32, 0, 0, 0, 0, 0, 0}},
 		{"Unicode", []byte{0xbb, 3, 'z', 0}, []byte{0xbb, 3, 'x', 0},
 			[]byte{0xfd, 16, 0, 0xc1, 0, 0, 32, 0, 0, 0, 0, 0, 0}},
 	}

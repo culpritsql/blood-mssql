@@ -67,7 +67,7 @@ fn both_driver_getters_preserve_typed_null_and_reject_wrong_values() {
 }
 
 #[test]
-fn both_workloads_validate_every_row_and_their_exact_digest() {
+fn numeric_and_unicode_validate_every_row_and_their_exact_digest() {
     use mssql_rs::ColumnValues::{BigInt, Int};
     let workload = Workload::Numeric;
     let mut check = workload.check();
@@ -110,6 +110,81 @@ fn both_workloads_validate_every_row_and_their_exact_digest() {
         Summary {
             rows: 8192,
             digest: 36_704_256
+        }
+    );
+}
+
+#[test]
+fn nullable_distinguishes_null_from_zero_and_a_missing_value_from_a_wrong_value() {
+    use mssql_rs::ColumnValues::{BigInt, Int, Null};
+    let workload = Workload::parse("Nullable").unwrap();
+    let mut check = workload.check();
+    for n in 1..=65_536 {
+        let row = |v| mssql_rs::Row::from_tds(&[], vec![Int(n), v]);
+        let square = i64::from(n).pow(2);
+        if n == 1 {
+            assert_eq!(check.accept(&row(Null)), Err("nullable value"));
+        }
+        if n == 5 || n == 10 {
+            assert_eq!(check.accept(&row(BigInt(0))), Err("nullable value"));
+            assert_eq!(check.accept(&row(BigInt(square))), Err("nullable value"));
+        }
+        if n == 65_536 {
+            assert_eq!(
+                check.accept(&row(BigInt(4_294_967_297))),
+                Err("nullable value")
+            );
+        }
+        check
+            .accept(&row(if n % 5 == 0 { Null } else { BigInt(square) }))
+            .unwrap();
+    }
+    assert_eq!(
+        check.finish().unwrap(),
+        Summary {
+            rows: 65_536,
+            digest: 75_063_000_308_122
+        }
+    );
+}
+
+#[test]
+fn mixed_text_requires_ordinal_equality_even_when_byte_lengths_match() {
+    let workload = Workload::parse("MixedText").unwrap();
+    let mut check = workload.check();
+    let fields = [
+        "North ".repeat(24),
+        String::new(),
+        "café".into(),
+        "A\0B".into(),
+        "東京港".repeat(24),
+        "orbit 🌍/".repeat(16),
+        "e\u{301}|ß".repeat(24),
+        "q".repeat(255),
+    ];
+    for n in 1..=8192 {
+        let row = |value: String| {
+            Row::builder()
+                .column("n", Kind::Int4, Data::I32(Some(n)))
+                .column("v", Kind::NVarchar, Data::String(Some(value.into())))
+                .build()
+        };
+        let incorrect = match n {
+            3 => Some("A".into()),
+            6 => Some("é|ß".repeat(24)),
+            8192 => Some(format!("{}Northx", "North ".repeat(23))),
+            _ => None,
+        };
+        if let Some(value) = incorrect {
+            assert_eq!(check.accept(&row(value)), Err("mixedtext value"));
+        }
+        check.accept(&row(fields[n as usize % 8].clone())).unwrap();
+    }
+    assert_eq!(
+        check.finish().unwrap(),
+        Summary {
+            rows: 8192,
+            digest: 34_524_160
         }
     );
 }

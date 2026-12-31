@@ -17,6 +17,9 @@ const (
 	queryCount   = 28
 	intType      = 0x38
 	bigIntType   = 0x7f
+	intNType     = 0x26
+	rowToken     = 0xd1
+	nbcRowToken  = 0xd2
 	nvarcharType = 0xe7
 	doneCount    = 0x0010
 	doneError    = 0x0002
@@ -45,8 +48,15 @@ func shortName(buf []byte, name string) []byte {
 func metadata(columns ...column) []byte {
 	data := binary.LittleEndian.AppendUint16([]byte{0x81}, uint16(len(columns)))
 	for _, c := range columns {
-		data = append(data, 0, 0, 0, 0, 0, 0, c.tag) // UserType and Flags
-		if c.tag == nvarcharType {
+		var flags byte
+		if c.tag == intNType {
+			flags = 1 // fNullable
+		}
+		data = append(data, 0, 0, 0, 0, flags, 0, c.tag)
+		switch c.tag {
+		case intNType:
+			data = append(data, 8)
+		case nvarcharType:
 			data = append(data, 0, 2, 9, 4, 0xd0, 0, 52) // 512 bytes and a SQL collation
 		}
 		data = shortName(data, c.name)
@@ -62,7 +72,7 @@ func done(data []byte, status uint16, count uint64) []byte {
 
 func probeReply() []byte {
 	data := metadata(column{"sid", intType}, column{"protocol", intType}, column{"packet", intType}, column{"encrypted", intType})
-	data = append(data, 0xd1)
+	data = append(data, rowToken)
 	for _, v := range []uint32{sessionID, 0x08000000, packetSize, 1} {
 		data = binary.LittleEndian.AppendUint32(data, v)
 	}
@@ -78,27 +88,68 @@ func dataReply(shape string) ([]byte, error) {
 }
 
 func dataRows(shape string) ([]byte, uint64, error) {
-	var count uint64
-	var value column
+	const numberCount, textCount = 65536, 8192
 	switch shape {
 	case "Numeric":
-		count, value = 65536, column{"v", bigIntType}
+		return numberRows(numberCount, bigIntType), numberCount, nil
+	case "Nullable":
+		return numberRows(numberCount, intNType), numberCount, nil
 	case "Unicode":
-		count, value = 8192, column{"v", nvarcharType}
+		return textRows(textCount, strings.Repeat("λz", 128)), textCount, nil
+	case "MixedText":
+		return textRows(textCount,
+			strings.Repeat("North ", 24), "", "café", "A\x00B",
+			strings.Repeat("東京港", 24), strings.Repeat("orbit 🌍/", 16),
+			strings.Repeat("e\u0301|ß", 24), strings.Repeat("q", 255),
+		), textCount, nil
 	default:
 		return nil, 0, errors.New("unknown shape")
 	}
-	text := wide(strings.Repeat("λz", 128))
-	data := metadata(column{"n", intType}, value)
+}
+
+// An INTN NULL has a zero length in ROW. In NBCROW the second bitmap
+// bit carries the NULL and there is no length or value for that field.
+func numberRows(count uint64, valueType byte) []byte {
+	data := metadata(column{"n", intType}, column{"v", valueType})
 	for n := uint64(1); n <= count; n++ {
-		data = binary.LittleEndian.AppendUint32(append(data, 0xd1), uint32(n))
-		if value.tag == bigIntType {
-			data = binary.LittleEndian.AppendUint64(data, n*n)
+		compressed := valueType == intNType && n%2 == 0
+		null := valueType == intNType && n%5 == 0
+		if compressed {
+			var bitmap byte
+			if null {
+				bitmap = 2
+			}
+			data = append(data, nbcRowToken, bitmap)
 		} else {
-			data = append(binary.LittleEndian.AppendUint16(data, uint16(len(text))), text...)
+			data = append(data, rowToken)
 		}
+		data = binary.LittleEndian.AppendUint32(data, uint32(n))
+		if null {
+			if !compressed {
+				data = append(data, 0)
+			}
+			continue
+		}
+		if valueType == intNType {
+			data = append(data, 8)
+		}
+		data = binary.LittleEndian.AppendUint64(data, n*n)
 	}
-	return data, count, nil
+	return data
+}
+
+func textRows(count uint64, values ...string) []byte {
+	fields := make([][]byte, len(values))
+	for i, value := range values {
+		text := wide(value)
+		fields[i] = append(binary.LittleEndian.AppendUint16(nil, uint16(len(text))), text...)
+	}
+	data := metadata(column{"n", intType}, column{"v", nvarcharType})
+	for n := uint64(1); n <= count; n++ {
+		data = binary.LittleEndian.AppendUint32(append(data, rowToken), uint32(n))
+		data = append(data, fields[n%uint64(len(fields))]...)
+	}
+	return data
 }
 
 // MS-TDS packet IDs wrap modulo 256, including during the Unicode reply.

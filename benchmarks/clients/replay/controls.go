@@ -21,12 +21,12 @@ func controlReply(shape string, control rowControl) ([]byte, error) {
 	}
 	switch control {
 	case wrongValue:
-		// The last field ends exactly at the end of dataRows. The Unicode
+		// The last field ends exactly at the end of dataRows. Each text
 		// change preserves both UTF-16 and UTF-8 length, including the digest.
 		switch shape {
-		case "Numeric":
+		case "Numeric", "Nullable":
 			binary.LittleEndian.PutUint64(data[len(data)-8:], count*count+1)
-		case "Unicode":
+		case "Unicode", "MixedText":
 			binary.LittleEndian.PutUint16(data[len(data)-2:], 'x')
 		default:
 			return nil, errors.New("no control value for shape")

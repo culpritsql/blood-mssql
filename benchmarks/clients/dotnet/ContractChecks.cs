@@ -10,7 +10,9 @@ internal static class ContractChecks
         Settings();
         Probe();
         Numeric();
+        Nullable();
         Unicode();
+        MixedText();
         Output();
     }
 
@@ -111,6 +113,47 @@ internal static class ContractChecks
         data.Rows[0][0] = 1;
         data.Columns[0].ColumnName = "N";
         Reject(() => Consume("Unicode", data));
+    }
+
+    private static void Nullable()
+    {
+        using var data = Columns(typeof(long));
+        for (long n = 1; n <= 65_536; n++)
+            data.Rows.Add((int)n, n % 5 == 0 ? DBNull.Value : n * n);
+        Require(Consume("Nullable", data) == 75_063_000_308_122L);
+        data.Rows[65_535][1] = 4_294_967_297L;
+        Reject(() => Consume("Nullable", data));
+        data.Rows[65_535][1] = 4_294_967_296L;
+        data.Rows[9][1] = 100L;
+        Reject(() => Consume("Nullable", data));
+        data.Rows[9][1] = DBNull.Value;
+        data.Rows[4][1] = 0L;
+        Reject(() => Consume("Nullable", data));
+        data.Rows[4][1] = DBNull.Value;
+        data.Rows[0][1] = DBNull.Value;
+        Reject(() => Consume("Nullable", data));
+    }
+
+    private static void MixedText()
+    {
+        using var data = Columns(typeof(string));
+        string[] values = [string.Concat(Enumerable.Repeat("North ", 24)), "", "café", "A\0B",
+            string.Concat(Enumerable.Repeat("東京港", 24)), string.Concat(Enumerable.Repeat("orbit 🌍/", 16)),
+            string.Concat(Enumerable.Repeat("e\u0301|ß", 24)), new string('q', 255)];
+        for (int n = 1; n <= 8192; n++)
+            data.Rows.Add(n, values[n % 8]);
+        Require(Consume("MixedText", data) == 34_524_160);
+        data.Rows[8191][1] = values[0][..^1] + "x";
+        Reject(() => Consume("MixedText", data));
+        data.Rows[8191][1] = values[0];
+        data.Rows[5][1] = values[6].Normalize();
+        Reject(() => Consume("MixedText", data));
+        data.Rows[5][1] = values[6];
+        data.Rows[2][1] = "A";
+        Reject(() => Consume("MixedText", data));
+        data.Rows[2][1] = values[3];
+        data.Rows[0][1] = DBNull.Value;
+        Reject(() => Consume("MixedText", data));
     }
 
     private static void Output()

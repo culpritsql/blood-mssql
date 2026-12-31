@@ -5,21 +5,28 @@ namespace mssql.sql
 @derive(Copy, Eq)
 priv enum RowForm { Buffered, Callback, Pull }
 
+priv enum RowValues { Squares, NullableSquares, Uniform(str), Mixed([str; 8]) }
+
 priv struct RowWorkload {
     priv name: str,
     priv form: RowForm,
     priv query: str,
     priv count: u64,
-    priv text: Option<str> = .None,
+    priv values: RowValues = .Squares,
 }
 
 @derive(Copy, Eq, Show)
 priv enum RowTimingFailure { Workload, Query, Contents, Counters }
 
-priv fn row_text() -> str {
-    let text = ""
-    for _ in 0..128 { text.push("λz") }
-    move text
+priv fn row_text() -> str { std.text.repeat("λz", 128) }
+
+// Construct expected strings before timing starts. Equality checks the
+// complete UTF-8 bytes, including NUL and the decomposed combining mark.
+priv fn mixed_text() -> [str; 8] {
+    [
+        std.text.repeat("North ", 24), "", "café", "A\0B", std.text.repeat("東京港", 24),
+        std.text.repeat("orbit 🌍/", 16), std.text.repeat("e\u{301}|ß", 24), std.text.repeat("q", 255),
+    ]
 }
 
 priv fn row_workload(name: str, query: str) -> RowWorkload from {} fails { RowTimingFailure } {
@@ -30,7 +37,9 @@ priv fn row_workload(name: str, query: str) -> RowWorkload from {} fails { RowTi
     }
     match parts.before {
         "Numeric" => RowWorkload { name: name.clone(), form, query: query.clone(), count: 65536 },
-        "Unicode" => RowWorkload { name: name.clone(), form, query: query.clone(), count: 8192, text: .Some(row_text()) },
+        "Unicode" => RowWorkload { name: name.clone(), form, query: query.clone(), count: 8192, values: .Uniform(row_text()) },
+        "Nullable" => RowWorkload { name: name.clone(), form, query: query.clone(), count: 65536, values: .NullableSquares },
+        "MixedText" => RowWorkload { name: name.clone(), form, query: query.clone(), count: 8192, values: .Mixed(mixed_text()) },
         _ => fail .Workload,
     }
 }
@@ -50,15 +59,24 @@ priv fn observe_header(mut seen: RowObservation, columns: [tds.Column]) {
     seen.stage = if valid { RowStage.Values } else { RowStage.Rejected }
 }
 
+priv fn verified_text(expected: str, field: tds.Value) -> Option<u64> {
+    if field is .Text(value) && value == expected { return .Some(value.len()) }
+    .None
+}
+
 priv fn verified_field(job: RowWorkload, n: u64, field: tds.Value) -> Option<u64> {
-    match job.text {
-        .Some(expected) => {
-            if field is .Text(value) && value == expected { return .Some(value.len()) }
+    match job.values {
+        .Uniform(text) => return verified_text(text, field),
+        .Mixed(texts) => return verified_text(texts[n % 8], field),
+        .NullableSquares => {
+            if n % 5 == 0 {
+                if field is .Null(.BigInt) { return .Some(0) }
+                return .None
+            }
         },
-        .None => {
-            if field is .BigInt(value) && value == (n * n).to_i64() { return .Some(value.to_u64()) }
-        },
+        .Squares => {},
     }
+    if field is .BigInt(value) && value == (n * n).to_i64() { return .Some(value.to_u64()) }
     .None
 }
 

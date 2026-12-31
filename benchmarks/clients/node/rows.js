@@ -21,27 +21,55 @@ export function probe() {
   };
 }
 
+function expectedText(name) {
+  let values;
+  switch (name) {
+    case 'Numeric':
+    case 'Nullable':
+      return null;
+    case 'Unicode':
+      values = ['λz'.repeat(128)];
+      break;
+    case 'MixedText':
+      values = [
+        'North '.repeat(24), '', 'café', 'A\0B', '東京港'.repeat(24),
+        'orbit 🌍/'.repeat(16), 'e\u0301|ß'.repeat(24), 'q'.repeat(255)
+      ];
+      break;
+    default:
+      throw new Error();
+  }
+  return values.map(text => ({ text, bytes: Buffer.byteLength(text, 'utf8') }));
+}
+
 export function workload(name) {
-  if (name !== 'Numeric' && name !== 'Unicode') throw new Error();
-  const numeric = name === 'Numeric';
-  const text = numeric ? '' : 'λz'.repeat(128);
-  const bytes = Buffer.byteLength(text, 'utf8');
-  const count = numeric ? 65_536 : 8_192;
+  const values = expectedText(name);
+  const nullable = name === 'Nullable';
   return () => ({
-    count,
+    count: values ? 8_192 : 65_536,
     result: 0,
     columns(fields) {
       return fields.length === 2 && fields[0].colName === 'n' && fields[1].colName === 'v' &&
         integer(fields[0], 4) &&
-        (numeric ? integer(fields[1], 8) : fields[1].type.name === 'NVarChar');
+        (values ? fields[1].type.name === 'NVarChar' : integer(fields[1], 8));
     },
     row(fields, ordinal) {
       if (fields.length !== 2 || fields[0].value !== ordinal) return false;
-      // BIGINT arrives as a decimal string. The maximum square is 2^32
-      // and the largest complete sum is 93,829,287,247,872, both exact.
-      const value = numeric ? ordinal * ordinal : bytes;
-      if (fields[1].value !== (numeric ? String(value) : text)) return false;
-      this.result += ordinal + value;
+      const actual = fields[1].value;
+      if (values) {
+        const expected = values[ordinal % values.length];
+        if (actual !== expected.text) return false;
+        this.result += ordinal + expected.bytes;
+      } else if (nullable && ordinal % 5 === 0) {
+        if (actual !== null) return false;
+        this.result += ordinal;
+      } else {
+        // BIGINT arrives as a decimal string. Each square and complete
+        // sum is exact in Number, even for the 65,536th row.
+        const square = ordinal * ordinal;
+        if (actual !== String(square)) return false;
+        this.result += ordinal + square;
+      }
       return true;
     }
   });

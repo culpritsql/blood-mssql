@@ -26,6 +26,8 @@ func TestFixtureIdentity(t *testing.T) {
 		digest string
 	}{
 		{"Numeric", 852860, "d95b04cbad9dbbd4c476d98bda03c0f0c2a24686c8b3680391d351f29065f87c"},
+		{"Nullable", 839740, "e43085aeb235c831f008cd20e1d3aa5e8cb2b64002787cfeb062bb7c8f13e0c7"},
+		{"MixedText", 1529387, "62c28ee466cbe8fb912b74e6b578960fe6f3b93908237d6c0902a49157eafaf0"},
 		{"Unicode", 4255947, "6b1960f9926ce0a79c0808c99924f5ad06f8486cde614dab21b6b43eeac02707"},
 	}
 	for _, test := range tests {
