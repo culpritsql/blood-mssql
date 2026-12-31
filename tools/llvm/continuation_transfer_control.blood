@@ -1,0 +1,116 @@
+// Check the exact offer and retry operands on the real loop, separately
+// from the reviewed CFG and from the proofs of each outlined region.
+namespace checks
+
+priv fn require_send_edges(block: str, boundary: ReturnBoundary) fails { Failure } {
+    let parts = block.split("\n\n")
+    if (boundary is .SendAll | .SendBulk) && parts.len() == 4 {
+        return require_send_checkpoint(block, parts[0], boundary == .SendBulk)?
+    }
+    if boundary != .Transfer || parts.len() != 13 { fail .Evidence("unexpected transfer shape") }
+    require_transfer_admission(parts[0])?
+    require_transfer_pending(block)?
+    require_transfer_offer(block)?
+    require_transfer_advance(block)?
+}
+
+priv fn require_send_checkpoint(block: str, entry: str, bulk: bool) fails { Failure } {
+    let (success, failed) = channel_arms(entry, [
+        "%i = alloca %0, align 8",
+        "%i7 = icmp sgt i64 %arg4, -1",
+        "call void @llvm.assume(i1 %i7)",
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i)",
+        "call fastcc void @\"<mssql.checkpoint.effect>\"(ptr sret(%0) align 8 %i, i64 %arg5)",
+    ], "%i", 1)?
+    require_channel_failure(block, failed, "%i")?
+    let packet = if bulk { "%i12" } else { "4096" }
+    let result = "ptr sret(%0) align 8 %arg"
+    let bytes = "ptr %arg2, ptr %arg3, i64 %arg4"
+    let inputs = "$result, $bytes, i16 $packet, i64 %arg5, ptr %arg6"
+    let transfer = "call fastcc void @\"<mssql.transfer.effect>\"($inputs)"
+    let done = "call void @llvm.lifetime.end.p0(i64 56, ptr nonnull %i)"
+    if bulk {
+        return require_stream_arm(block, success, [
+            done, "%i12 = trunc i64 %arg4 to i16", transfer, "br label %common.ret",
+        ])?
+    }
+    require_stream_arm(block, success, [done, transfer, "br label %common.ret"])?
+}
+
+priv fn require_transfer_admission(entry: str) fails { Failure } {
+    require_transport_block(entry, "admit", [
+        "%i90.loc = alloca i64, align 8",
+        "%i66.loc = alloca i64, align 8",
+        "%i = alloca %0, align 8",
+        "%i18 = alloca %0, align 8",
+        "%i19 = alloca %0, align 8",
+        "%i20 = icmp sgt i64 %arg14, -1",
+        "call void @llvm.assume(i1 %i20)",
+        "%targetBlock = call i1 @\"<admit.call>\"(i16 %arg15, ptr %arg)",
+        "br i1 %targetBlock, label %common.ret, label %bb28",
+    ])?
+}
+
+priv fn require_transfer_pending(block: str) fails { Failure } {
+    let cursor = "ptr %arg12, i1 %i29, ptr %arg, i64 %i31, i64 %arg14"
+    require_stream_arm(block, "bb28", [
+        "%i29 = phi i1 [ false, %bb ], [ true, %bb100 ]",
+        "%i30 = phi i64 [ 0, %bb ], [ %i66.reload, %bb100 ]",
+        "%i31 = phi i64 [ 0, %bb ], [ %i101, %bb100 ]",
+        "%targetBlock109 = call i16 @\"<pending.call>\"($cursor)",
+        "switch i16 %targetBlock109, label %common.ret [",
+        "i16 0, label %bb45",
+        "i16 1, label %codeRepl111",
+        "]",
+    ])?
+    let (ready, failed) = channel_arms(continuation_arm(block, "bb45")?, [
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i)",
+        "call fastcc void @\"<mssql.checkpoint.effect>\"(ptr sret(%0) align 8 %i, i64 %arg16)",
+    ], "%i", 1)?
+    require_failed_return(block, failed, "call void @\"<expired.call>\"(ptr %arg, ptr %i)")?
+    require_stream_arm(block, ready, [
+        "call void @llvm.lifetime.end.p0(i64 56, ptr nonnull %i)",
+        "br label %codeRepl111",
+    ])?
+}
+
+priv fn require_transfer_offer(block: str) fails { Failure } {
+    let inputs = "ptr sret(%0) align 8 %i18, ptr %arg12, ptr %i72, i64 %i73, ptr %arg17"
+    let (success, failed) = channel_arms(continuation_arm(block, "codeRepl111")?, [
+        "call void @llvm.lifetime.start.p0(i64 -1, ptr %i66.loc)",
+        "call void @\"<offer.call>\"(i64 %i31, i64 %i30, i16 %arg15, i64 %arg14, ptr %i66.loc)",
+        "%i66.reload = load i64, ptr %i66.loc, align 8",
+        "call void @llvm.lifetime.end.p0(i64 -1, ptr %i66.loc)",
+        "%i72 = getelementptr inbounds i8, ptr %arg13, i64 %i31",
+        "%i73 = sub nuw i64 %i66.reload, %i31",
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i18)",
+        "call fastcc void @\"<mssql.try_send.effect>\"($inputs)",
+    ], "%i18", 1)?
+    require_failed_return(block, failed, "call void @\"<rejected.call>\"(ptr %arg, ptr %i18)")?
+    if success != "codeRepl113" { fail .Evidence("wrong accepted-byte handoff") }
+    require_stream_arm(block, success, [
+        "call void @llvm.lifetime.start.p0(i64 -1, ptr %i90.loc)",
+        "%targetBlock114 = call i1 @\"<advance.call>\"(ptr %i18, i64 %i31, ptr %i90.loc)",
+        "%i90.reload = load i64, ptr %i90.loc, align 8",
+        "call void @llvm.lifetime.end.p0(i64 -1, ptr %i90.loc)",
+        "br i1 %targetBlock114, label %bb100, label %bb91",
+    ])?
+}
+
+priv fn require_transfer_advance(block: str) fails { Failure } {
+    let inputs = "ptr sret(%0) align 8 %i19, ptr %arg12, i64 %arg16, ptr %arg17"
+    let (ready, failed) = channel_arms(continuation_arm(block, "bb91")?, [
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i19)",
+        "call fastcc void @\"<mssql.relieve_backpressure.effect>\"($inputs)",
+    ], "%i19", 1)?
+    require_failed_return(block, failed, "call void @\"<blocked.call>\"(ptr %arg, ptr %i19)")?
+    if ready != "bb94" { fail .Evidence("wrong blocked-byte handoff") }
+    require_stream_arm(block, ready, [
+        "call void @llvm.lifetime.end.p0(i64 56, ptr nonnull %i19)",
+        "br label %bb100",
+    ])?
+    require_stream_arm(block, "bb100", [
+        "%i101 = phi i64 [ %i90.reload, %codeRepl113 ], [ %i31, %bb94 ]",
+        "br label %bb28",
+    ])?
+}

@@ -156,6 +156,62 @@ storage for the claimed data, distinct live owners, and valid return tags.
 Poll results and allocator growth remain outside these regions.
 
 
+## Plaintext windows and send retries
+
+Nine [compiled regions](../../tools/llvm/continuation_transfer.blood)
+have twelve positive checks and nine witnessed counterexamples. The
+[send](../../verification/continuation/mssql.send_all.cfg) and
+[bulk](../../verification/continuation/mssql.send_bulk_packet.cfg) wrappers
+check the original deadline. A failed checkpoint publishes its cause and
+cannot reach the writer. Success passes the original channel, bytes,
+length, deadline and services to
+[transfer](../../mssql/connection/channel.blood). The former chooses the
+4096-byte default. The latter narrows the actual packet length to 16 bits.
+That conversion is exact for a single valid TDS packet. The caller must
+establish this length bound. An ordinary SQL exchange can call transfer
+directly with the negotiated capacity.
+
+The [loop](../../verification/continuation/mssql.transfer.cfg) is checked
+at its real backedge. The [routing checks](../../tools/llvm/continuation_transfer_control.blood)
+bind the entry values, the two packet cursors, the retry flag and the
+effect operands. Each return takes the branch selected by its status.
+The checkpoint, send and backpressure failure regions publish the original
+48-byte cause. Send and backpressure also have separate checks using a
+typed pointer for the diagnostic allocation.
+
+* The [admission check](../../verification/continuation/mssql.transfer.admit.saw)
+  rejects exactly zero across all unsigned 16-bit widths. For every
+  64-bit sent position, length and pair of TLS write cursors the
+  [pending test](../../verification/continuation/mssql.transfer.pending.saw)
+  exits if neither plaintext nor ciphertext remains. Otherwise the first
+  attempt proceeds immediately and every retry requires a checkpoint.
+  Remaining plaintext alone suffices even with no readable cursor fields.
+* For every ordered triple of 64-bit sent position, old packet end and
+  total length, [offer](../../verification/continuation/mssql.transfer.offer.saw)
+  reuses an incomplete packet's end. At a boundary it chooses the lesser
+  of the packet width and the remaining plaintext. The wrapper offers
+  exactly this suffix. The earlier send checks limit each nonempty TLS
+  write to 16384 bytes.
+* [Advance](../../verification/continuation/mssql.transfer.advance.saw)
+  adds the accepted count when representable. It leaves the result slot
+  untouched on a blocked send. The wrapper only credits the returned
+  position on the accepted edge. Following successful backpressure
+  relief it retries from the same position, including on an empty flush.
+
+The [integer induction](../../verification/smt/transfer.smt2) covers all
+positive 16-bit widths, including final bulk packets under 512 bytes.
+It establishes the order and addition bounds above using the checked
+accepted-count limit. Its ghost packet start tracks partial acceptance
+across arbitrarily many retries. An empty flush cannot advance the
+plaintext cursor. The induction assumes an initially valid framed input
+with the selected packet boundaries. The compiled wrappers also require
+the emitted nonnegative slice length, live disjoint storage, valid
+returned variants and a valid initial checkpoint at a direct transfer
+call. The service operations themselves remain external. There is no
+claim of eventual progress, delivery or recovery of an uncertain send.
+[Control tests](../../tools/llvm/continuation_transfer_tests.blood)
+substitute wrong cursors, deadlines, checkpoint branches and loop inputs.
+
 ## Host contracts
 
 * A monotonic unsigned 64-bit clock can return equal samples and can jump past the deadline. The caller retains one absolute deadline for the operation. Successful, interrupted or empty waits can return late. A poll timeout bounds the requested wait only.

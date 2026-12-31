@@ -7,7 +7,9 @@
 (declare-const total Int)
 (declare-const packet Int)
 (assert (<= 0 total maximum))
-(assert (<= 512 packet 32767))
+; transfer rejects zero. Bulk sends choose the actual packet length,
+; which can be shorter than the minimum negotiated packet capacity.
+(assert (<= 1 packet 65535))
 
 ; lo is a ghost variable recording the last TDS packet start. The
 ; validated frame is partitioned at multiples of packet with a short tail.
@@ -79,9 +81,9 @@
 (pop 1)
 
 ; A blocked write delivers zero additional bytes. No adjacent packet
-; opens on a retry while the original still has data.
+; opens on a retry while the original still has data. A blocked or
+; completed flush leaves the plaintext cursor at the exact end.
 (push 1)
-(assert (< sent total))
 (define-fun retry-stop () Int (ite (= sent stop) (+ stop advance) stop))
 (echo "transfer.retry")
 (check-sat)
@@ -93,7 +95,7 @@
 (pop 1)
 ; Mutant restarts at the beginning of a partially accepted packet.
 (push 1)
-(assert (< start sent))
+(assert (< start sent total))
 (check-sat)
 (pop 1)
 (pop 1)
@@ -107,7 +109,7 @@
 (push 1)
 (assert (not (and (= (not looping) (and (= sent total) (not pending)))
                   (=> (and looping (= offered 0)) (and pending (= sent total)))
-                  (=> (= sent total) (= stop sent)))))
+                  (=> (= sent total) (and (= stop sent) (= offered 0))))))
 (check-sat)
 (pop 1)
 ; Mutant reports completion with queued ciphertext.
