@@ -1,0 +1,168 @@
+set_path_sat_solver "z3";
+enable_what4_eval;
+
+// Model the uncached, non-migrating thread. Three allocations cover the
+// column list, the ordinal array, and (for nonempty input) the records.
+let batch_budget = {{ 3 : [64] }};
+let empty_word = llvm_term {{ 0 : [64] }};
+let pair_count = llvm_term {{ 2 : [64] }};
+let vector_type = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64];
+let row_owner = do {
+    uncached_with_limit batch_budget;
+    llvm_alloc_global "__blood_rt_root";
+    llvm_alloc_global "__blood_buf_empty";
+    llvm_points_to (llvm_global "__blood_buf_empty") (llvm_global_initializer "__blood_buf_empty");
+    let root = llvm_cast_pointer (llvm_global "__blood_rt_root") (llvm_array 128 (llvm_int 64));
+    llvm_points_to root (llvm_term {{ zero : [128][64] }});
+    llvm_alloc_readonly (llvm_array 6 (llvm_int 64));
+};
+
+// Each name is a separate immutable external string.
+let row_names input swapped duplicate = do {
+    names <- llvm_alloc_readonly (llvm_array 2 vector_type);
+    key <- llvm_alloc_readonly (llvm_array 3 (llvm_int 8));
+    label <- llvm_alloc_readonly (llvm_array 6 (llvm_int 8));
+    llvm_points_to key (llvm_term {{ "id" # [0] }});
+    llvm_points_to label (llvm_term {{ "label" # [0] }});
+    let key_slot = llvm_struct_value [key,pair_count,empty_word];
+    let label_slot = llvm_struct_value [label,llvm_term {{ 5 : [64] }},empty_word];
+    llvm_points_to (llvm_elem names 0) (if swapped then label_slot else key_slot);
+    llvm_points_to (llvm_elem names 1) (if swapped then key_slot else if duplicate then key_slot else label_slot);
+    llvm_points_to (llvm_elem input 0) names;
+    llvm_points_to (llvm_elem input 1) pair_count;
+    llvm_points_to (llvm_elem input 2) pair_count;
+};
+
+let no_records input = llvm_points_to_at_type
+    (llvm_elem input 3) (llvm_array 3 (llvm_int 64)) (llvm_term {{ zero : [3][64] }});
+let records input (count : Int) = do {
+    rows <- llvm_alloc_readonly (llvm_array count vector_type);
+    llvm_points_to (llvm_elem input 3) rows;
+    let size = llvm_term {{ `count : [64] }};
+    llvm_points_to (llvm_elem input 4) size;
+    llvm_points_to (llvm_elem input 5) size;
+    return rows;
+};
+let row_cells rows position swapped key label = do {
+    cells <- llvm_alloc_readonly (llvm_array 12 (llvm_int 64));
+    let payload = if swapped then {{ label # key }} else {{ key # label }};
+    llvm_points_to cells (llvm_term payload);
+    llvm_points_to (llvm_elem rows position) (llvm_struct_value [cells,pair_count,pair_count]);
+};
+let id_words id = {{ [2,id,0,0,0,0] : [6][64] }};
+let missing_label = {{ zero : [6][64] }};
+let absent_text = {{ [0,0,~0] : [3][64] }};
+let row_rejection = llvm_return (llvm_struct_value [llvm_term {{ 8 : [64] }},empty_word,llvm_term {{ ~0 : [64] }}]);
+
+// Resolution and cleanup precede the first access to row data.
+let resolve_only input = do {
+    llvm_execute_func [input];
+    check_uncached_state batch_budget {{ 2 : [64] }} {{ 136 : [64] }};
+};
+
+// Map the same logical row type in reverse physical order. The second
+// identifier is independent of the first, so dropping or swapping a
+// successful row changes the required postcondition.
+let pair_of_rows second = do {
+    input <- row_owner;
+    row_names input true false;
+    rows <- records input 2;
+    x <- llvm_fresh_var "first id" (llvm_int 64);
+    y <- llvm_fresh_var "second id" (llvm_int 64);
+    row_cells rows 0 true (id_words x) missing_label;
+    row_cells rows 1 true (id_words y) second;
+    llvm_execute_func [input];
+    check_uncached_state batch_budget {{ 3 : [64] }} {{ 208 : [64] }};
+    return (x,y);
+};
+ordered <- verify_reader (do {
+    (x,y) <- pair_of_rows missing_label;
+    output <- llvm_alloc (llvm_array 9 (llvm_int 64));
+    let records_out = {{ absent_text # [x] # absent_text # [y,0] : [9][64] }};
+    llvm_points_to output (llvm_term records_out);
+    llvm_return (llvm_struct_value [output,pair_count,pair_count]);
+});
+missing <- verify_reader (do {
+    input <- row_owner;
+    llvm_points_to input (llvm_term {{ zero : [6][64] }});
+    resolve_only input;
+    row_rejection;
+});
+ambiguous <- verify_reader (do {
+    input <- row_owner;
+    row_names input false true;
+    resolve_only input;
+    row_rejection;
+});
+empty_batch <- verify_reader (do {
+    input <- row_owner;
+    row_names input true false;
+    no_records input;
+    resolve_only input;
+    llvm_return (llvm_struct_value [empty_word,empty_word,empty_word]);
+});
+
+// A single successful conversion must return the actual new buffer,
+// including all output words and the zero guard after its only record.
+let single_case swapped = do {
+    input <- row_owner;
+    row_names input swapped false;
+    rows <- records input 1;
+    let decode key label = do {
+        row_cells rows 0 swapped key label;
+        llvm_execute_func [input];
+        check_uncached_state batch_budget {{ 3 : [64] }} {{ 200 : [64] }};
+    };
+    let accept text id = do {
+        output <- llvm_alloc (llvm_array 5 (llvm_int 64));
+        llvm_points_to output (llvm_term {{ text # [id,0] : [5][64] }});
+        let one = llvm_term {{ 1 : [64] }};
+        llvm_return (llvm_struct_value [output,one,one]);
+    };
+    return (decode,accept);
+};
+row_null <- verify_reader (do {
+    (decode,accept) <- single_case true;
+    id <- llvm_fresh_var "id" (llvm_int 64);
+    decode (id_words id) missing_label;
+    accept absent_text id;
+});
+wrong_id <- verify_reader (do {
+    (decode,_) <- single_case false;
+    tag <- llvm_fresh_var "wrong id" (llvm_int 8);
+    llvm_precond {{ (tag < 7) && (tag != 2) }};
+    decode {{ [zero # tag] # (zero : [5][64]) : [6][64] }} missing_label;
+    row_rejection;
+});
+
+row_text <- verify_reader (do {
+    (decode,accept) <- single_case false;
+    id <- llvm_fresh_var "id" (llvm_int 64);
+    size <- llvm_fresh_var "inline bytes" (llvm_int 8);
+    raw <- llvm_fresh_var "text" (llvm_array 23 (llvm_int 8));
+    llvm_precond {{ (size <= 23) && ((size == 0) || (((raw@0) && 0xc0) != 0x80)) }};
+    let label = {{ raw # [size + 128] }};
+    let clean = {{ [if i < size then b else 0 | i <- [0 .. 22] | b <- raw] # [size + 128] }};
+    let little = {{ \(bytes : [24][8]) -> [join (reverse part) | part <- split bytes] : [3][64] }};
+    decode (id_words id) {{ [4] # little label # [0,0] : [6][64] }};
+    accept {{ little clean }} id;
+});
+late_failure <- verify_reader (do {
+    tag <- llvm_fresh_var "wrong label on second row" (llvm_int 8);
+    llvm_precond {{ (tag < 7) && (tag != 0) && (tag != 4) }};
+    _ <- pair_of_rows {{ [zero # tag] # (zero : [5][64]) : [6][64] }};
+    row_rejection;
+});
+
+// The allocator uses integer tests over actual addresses. In the memory
+// model the release probe checks an aligned load of the guard. Its offset
+// preserves the address's low three bits, even for wrapping multiplication.
+address <- fresh_symbolic "base" {| [64] |};
+capacity <- fresh_symbolic "capacity" {| [64] |};
+width <- fresh_symbolic "element width" {| [64] |};
+low <- fresh_symbolic "low" {| [64] |};
+high <- fresh_symbolic "high" {| [64] |};
+growth <- growth_word_identities address capacity low high;
+let aligned_offset = {{ (capacity * width) && ~7 }};
+let alignment = {{ ((address + aligned_offset) && 7) == (address && 7) }};
+prove_partition "mssql.sql.record_storage.part-1" (abstract_symbolic {{ growth && alignment }});

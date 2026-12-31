@@ -1,0 +1,59 @@
+/// Lower only the explicit pointer facts SAW cannot parse. The original
+/// allocation calls, capacity checks and trapping branches stay in place.
+namespace checks
+
+priv const ROW_SLOT: str = "alloca %S_d03c78b5634f05cd35e6843faa921918, align 8"
+priv const POINTER_LOCAL: str = "%blood.rows.pointer."
+priv const NONNULL_HINT: str = "  call void @llvm.assume(i1 true) [ \"nonnull\"(ptr "
+
+priv fn lower_record_nonnull(body: str) -> str from {} fails { Failure } {
+    let count = 0u64
+    let lowered = body.clone()
+    for line in body.split("\n") {
+        if !line.starts_with(NONNULL_HINT) { continue }
+        let .Ok(value) = try std.text.split_once(line[NONNULL_HINT.len()..], ") ]") else {
+            fail .Evidence("malformed record pointer")
+        }
+        let address = value.before
+        if !value.after.is_empty() || !local_value(address) { fail .Evidence("invalid nonnull operand") }
+        let name = "$POINTER_LOCAL$count"
+        let check = "  $name = icmp ne ptr $address, null\n  call void @llvm.assume(i1 $name)"
+        lowered = replace_once(lowered, "\n$line\n", "\n$check\n")?
+        count += 1
+    }
+    if count != 3 { fail .Evidence("wrong record pointer count") }
+    move lowered
+}
+
+// Only the start of the fresh 2-name allocation and the start of
+// the private stack slot qualify. Comparing interior pointers could
+// admit two different offsets into the same allocation.
+priv fn separate_record_storage(body: str) -> str from {} fails { Failure } {
+    if body.contains(POINTER_LOCAL) || body.contains("%\"blood.rows.pointer.") {
+        fail .Evidence("reserved record local")
+    }
+    let .Ok(entry) = try std.text.split_once(body, "\nentry_alloca:\n") else {
+        fail .Evidence("missing record entry")
+    }
+    let lines = entry.after.split("\n")
+    if entry.before.contains("\n") || lines.len() < 2 + SLOT_PREFIX_LINES { fail .Evidence("short record entry") }
+    let names = release_value(lines[0], ROW_SLOT)?
+    let _ = release_value(lines[1], ROW_SLOT)?
+    let grant = slot_grant(lines[2..], FRESH_VECTOR_SYMBOL, .FreshVector)?
+    let operands = "ptr ${grant.data}, ptr $names"
+    let original = "  call void @llvm.assume(i1 true) [ \"separate_storage\"($operands) ]"
+    let .Ok(site) = try std.text.split_once(entry.after, "\n$original\n") else {
+        fail .Evidence("unexpected record storage pair")
+    }
+    for line in site.before.split("\n")[2 + SLOT_PREFIX_LINES..] {
+        let op = composition_operation(line)?
+        if !op.starts_with("store ") && !op.starts_with("getelementptr ") &&
+            op != "icmp ne i64 ${grant.address}, 0" && !op.starts_with("call void @llvm.assume(i1 %")
+        {
+            fail .Evidence("intervening record storage effect")
+        }
+    }
+    let result = "${POINTER_LOCAL}distinct"
+    let check = "  $result = icmp ne ptr ${grant.data}, $names\n  call void @llvm.assume(i1 $result)"
+    replace_once(body, "\n$original\n", "\n$check\n")?
+}

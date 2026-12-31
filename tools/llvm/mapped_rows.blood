@@ -1,0 +1,81 @@
+/// Keep name resolution, record conversion and all frees in the module.
+/// The proof is specific to the AdapterRecord instance and its allocator.
+namespace checks
+
+priv fn require_record_scope(spec: Contract) fails { Failure } {
+    if spec.name != RECORD_OWNER || spec.extraction != .MappedRows ||
+        spec.partition_law != .Some(ROW_STORAGE_LAW) || spec.thread != .Some(record_thread()) ||
+        !spec.groups.is_empty() || spec.return_shape.is_some() || spec.inlining != .Standard
+    {
+        fail .Evidence("wrong mapped row contract")
+    }
+}
+
+// Four result transfers and two inline string transfers feed aggregate
+// PHIs. The only other triple is the caller's single return.
+priv fn assembled_records(body: str) -> str from {} fails { Failure } {
+    let transfers = 0u64
+    let strings = 0u64
+    let returns = 0u64
+    let complete = body.clone()
+    let triple = " = insertvalue ${aggregate_type(.Triple)} poison, "
+    let text = " = insertvalue ${aggregate_type(.StringDescriptor)} poison, "
+    let lines = body.split("\n")
+    for i in 0..lines.len() {
+        let field = lines[i]
+        if field.contains(text) {
+            require_complete_aggregate(body, lines[i..], .StringDescriptor, .Transfer)?
+            strings += 1
+        } else if field.contains(triple) {
+            if lines.len() - i < 4 { fail .Evidence("short record aggregate") }
+            if lines[i+3].starts_with("  ret ") {
+                require_complete_return(body, lines[i..], .Triple)?
+                returns += 1
+            } else {
+                require_complete_aggregate(body, lines[i..], .Triple, .Transfer)?
+                transfers += 1
+            }
+        } else { continue }
+        complete = complete_seed(complete, field)?
+    }
+    if strings != 2 || transfers != 4 || returns != 1 { fail .Evidence("wrong record aggregate inventory") }
+    move complete
+}
+
+priv fn checked_record_body(body: str) -> str from {} fails { Failure } {
+    let slots = separate_record_storage(body)?
+    let pointers = lower_record_nonnull(slots)?
+    if pointers.contains("@llvm.assume(i1 true) [") { fail .Evidence("unreviewed record assumption") }
+    assembled_records(pointers)?
+}
+
+priv fn checked_row_runtime(ir: str) -> str from {} fails { Failure } {
+    let growth = checked_growth_ir(ir)?
+    let aligned = growth_body(growth, ALIGNED_VECTOR_SYMBOL, aggregate_type(.Pair))?
+    let words = replace_once(growth, aligned, separate_growth_words(aligned)?)?
+    let sized = growth_body(words, FREE_PAYLOAD_SYMBOL, "i8")?
+    let released = replace_once(words, sized, checked_release_alignment(sized)?)?
+    normalize_return(released, REGROW_SLOW, .Triple, true)?
+}
+
+priv fn checked_mapped_rows(ir: str, symbol: str) -> str from {} fails { Failure } {
+    let signature = "define hidden fastcc ${aggregate_type(.Triple)} @\"$symbol\"("
+    let input = "ptr noalias nonnull readonly align 8 dereferenceable(48) %arg_0"
+    require_declaration(ir, "$signature$input) #", " align 64 {")?
+    let checked = checked_row_runtime(ir)?
+    let .Ok(owner) = try std.text.split_once(checked, "\n$signature") else { fail .Evidence("missing row owner") }
+    let .Ok(body) = try std.text.split_once(owner.after, "\n}") else { fail .Evidence("missing row owner end") }
+    let complete = checked_record_body(body.before)?
+    let module = "${owner.before}\n$signature$complete\n}${body.after}"
+    bind_name_comparisons(module, complete)?
+}
+
+priv fn prepare_mapped_rows(dir: str, spec: Contract, symbol: str) needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    require_record_scope(spec)?
+    let ir = verified_ir(dir, spec.name, .Aggregate)?
+    write_verified_ir(dir, spec.name, .Aggregate, checked_mapped_rows(ir, symbol)?)?
+    let name = spec.name
+    let staged = "$name.widths.bc"
+    let _ = run(dir, ["opt", "-passes=function(expand-memcmp),globaldce", "$name.bc", "-o", staged.clone()])?
+    let _ = run(dir, ["opt", "-passes=verify", staged, "-o", "$name.bc"])?
+}

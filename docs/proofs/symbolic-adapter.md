@@ -58,7 +58,7 @@ The [binding profile](../../tools/llvm/binding_reader.blood) exists because SAW 
 
 ## Typed row conversion
 
-The [composition](../../tools/llvm/composition_typed.blood) checks [`typed_rows`](../../mssql.sql/rows.blood) instantiated for [`AdapterRecord`](../../verification/llvm/reachable.blood), with `id: i64` and `label: Option<str>`. Seven conditional regions have 15 LLVM obligations and seven registered negative controls. Two additional checks and controls exercise the complete allocator and column creator called at the first grant. These checks cover separate functions. The complete caller remains outside direct and iteration coverage.
+The [composition](../../tools/llvm/composition_typed.blood) checks [`typed_rows`](../../mssql.sql/rows.blood) instantiated for [`AdapterRecord`](../../verification/llvm/reachable.blood), with `id: i64` and `label: Option<str>`. Seven conditional regions have 15 LLVM obligations and seven registered negative controls. Two additional checks and controls exercise the complete allocator and column creator called at the first grant. These checks cover separate functions. The [whole call](#checking-a-complete-typed-batch) now also has bounded direct coverage.
 
 The checker confirms the original caller, its 48-byte read-only input and the actual constructor, decoder and insertion calls. The derived constructor runs even for an empty result. Its vector request uses a null address, highest requested index one, zero previous capacity and 24 bytes per element. The emitted allocator check requires at least two elements and a non-null data pointer. The initializer can appear only once in the caller and has exactly nine stores.
 
@@ -82,3 +82,70 @@ The insertion check also observes an arbitrary byte of an arbitrary reserved slo
 The [induction check](../../verification/smt/adapter-iteration.smt2) links these contracts over every 48-bit row count and every sufficient reservation below 2⁵⁸ slots. It starts with length and cursor zero. Each live iteration selects one in-bounds descriptor. On successful mapping it appends exactly the decoded record at that cursor. Cursor and length stay equal, the remaining count strictly decreases, and the reservation outside the prefix retains its original contents. At the end, every byte in the returned prefix agrees with the reference collection and its length equals the input count. A mapping failure exits before the append. The SMT step uses the byte update proved in the insertion region and the checked backedge. Each named clause includes a satisfiable domain and a separately refuted change to the result.
 
 The argument assumes disjoint valid storage, an immutable input, the name resolver’s contract and a reservation of an empty vector with room for all rows. It leaves allocation of the ordinal and output buffers, release and name resolution bodies, longer text, arbitrary-width rows with external text and other record specializations open. The wrapper and rank checks establish the connections between the obligations. SAW checks each region independently.
+
+## Checking a complete typed batch
+
+The unit of observation is the emitted `typed_rows<AdapterRecord>` call.
+The adapter borrows the input. The call owns the requested names,
+resolved ordinals and any output storage until it returns. A mapping
+failure must discard partial records. A successful call must preserve
+logical row order, including when the two input columns are reversed.
+
+The [region checks](#typed-row-conversion) prove a wider range of
+individual operations. The [full call](../../verification/llvm/mssql.sql.typed_rows.saw)
+adds concrete paths through the column creator, SQL package resolver,
+derived decoder, vector growth and release in the same execution.
+It retains each original loop. Outlining the loop can introduce reads
+of inactive exit slots and obstruct checking the complete call.
+
+1. Exercise missing and duplicate names before touching any row.
+   Resolve a reversed pair with no rows. Require two allocations and
+   136 charged bytes including the guard words.
+2. Check an arbitrary 64-bit identifier with a null label or any inline
+   length through 23 bytes. Check every other identifier tag. A single
+   row uses three allocations and 200 charged bytes.
+3. Return two arbitrary identifiers in logical order through reversed
+   physical columns. Reject every wrong active label tag in the second
+   row after the first succeeded. Both paths charge 208 bytes. Require
+   the complete successful output, its length, capacity and zero guard.
+4. Refute exchanged identifiers and an incorrect publication length.
+   Require a separate arithmetic law for address tests. A disabled
+   alignment check, unreviewed assumption or observable partial return
+   would invalidate this proof.
+
+The proof starts with an initialized, uncached thread, a zeroed runtime
+root and a budget of three successful grants. The thread cannot migrate.
+The two names point to separate immutable strings. In the duplicate case
+both slots point to the same `id`. Nonempty inline text begins at a scalar
+boundary. All other bytes can vary independently. This tests copying and
+field placement. It does not establish UTF-8 validity.
+
+[Storage checks](../../tools/llvm/row_storage.blood) recognize the fresh
+column vector and the stack slot that owns its header before expressing
+their separation as distinct addresses. Three other pointer hints become
+explicit checks against null. Only complete private aggregate construction
+can hide an uninitialized seed. The proof rejects other operand bundles.
+
+The [comparison check](../../tools/llvm/row_comparison.blood) preserves
+the four name comparisons and each test against zero. The only reachable
+widths are two and five, the byte lengths of `id` and `label`. A dispatcher
+forwards both original addresses to the original `memcmp` at each fixed
+width. LLVM expands these constant comparisons into loads. The normal
+call graph check still rejects any remaining comparator. A third width
+would reach a declaration with no implementation and fail simulation.
+
+The memory model uses abstract addresses. To check the runtime alignment
+test, [the verifier](../../tools/llvm/release_alignment.blood) first
+matches the original mask, conditional branch and trap. It then requires
+an aligned eight-byte read of zero at a multiple of eight from that base.
+A separate law proves that adding this offset preserves exactly the three
+low address bits for all 64-bit inputs. The original failure edge remains.
+LLVM reassembles the module and checks the full text, including relative
+use order, before simulation.
+
+The allocation counters track cumulative grants. They do not measure
+live bytes after cleanup. The call exercises the compiled releases on
+these paths. A proof that every allocation is freed exactly once, the
+indexed resolver for large column lists, general user-defined row types,
+arbitrarily many records, long text, concurrent runtime changes and
+failed allocation remain open.

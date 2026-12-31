@@ -1,0 +1,113 @@
+namespace checks
+
+test "record conversion requires its arithmetic checks, measured thread layout and owner" {
+    let checked = typed_rows_contract()
+    require_record_scope(checked)?
+    let profile = checked.clone()
+    profile.partition_law = .None
+    assert (try require_record_scope(profile)) is .Err(.Evidence(_))
+    profile = checked.clone()
+    profile.thread = .Some(growth_thread())
+    assert (try require_record_scope(profile)) is .Err(.Evidence(_))
+    profile = checked.clone()
+    profile.name = "mssql.sql.record"
+    assert (try require_record_scope(profile)) is .Err(.Evidence(_))
+    profile = checked.clone()
+    profile.groups = [4,4]
+    assert (try require_record_scope(profile)) is .Err(.Evidence(_))
+    profile = checked.clone()
+    profile.extraction = .GrowingVector
+    assert (try require_record_scope(profile)) is .Err(.Evidence(_))
+}
+
+test "partial aggregates cannot escape even when a branch joins the complete value" {
+    let first = "  %first = insertvalue { ptr, i64, i64 } poison, ptr %base, 0"
+    let second = "  %second = insertvalue { ptr, i64, i64 } %first, i64 %size, 1"
+    let third = "  %record = insertvalue { ptr, i64, i64 } %second, i64 %capacity, 2"
+    let finish = "  br label %publish\npublish:\n  %mapped = phi { ptr, i64, i64 } [ %record, %start ]"
+    let body = "$first\n$second\n$third\n$finish"
+    require_complete_aggregate(body, body.split("\n"), .StringDescriptor, .Transfer)?
+    assert (try require_complete_return(body, body.split("\n"), .StringDescriptor)) is .Err(.Evidence(_))
+    for mutation in [
+        ("ptr %base, 0", "ptr %base, 2"),
+        ("i64 %capacity, 2", "i64 %capacity, 1"),
+        ("  br label", "  %copy = extractvalue { ptr, i64, i64 } %first, 0\n  br label"),
+        ("[ %record", "[ %first"),
+    ] {
+        let (before, after) = mutation
+        let changed = replace_once(body, before, after)?
+        assert (try require_complete_aggregate(changed, changed.split("\n"), .StringDescriptor, .Transfer)) is .Err(.Evidence(_))
+    }
+}
+
+priv fn release_entry_example() -> str {
+    let source = "i64 noundef %arg_0, i64 noundef %arg_1, i64 noundef %arg_2) #6 align 64 {\nentry_alloca:\n"
+    source.push("  %masked = and i64 %arg_0, 7\n  %valid = icmp eq i64 %masked, 0\n")
+    source.push("  br i1 %valid, label %bb_12, label %bb_2\n\nbb_2:  ; preds = %entry_alloca\n")
+    source.push("  call void @__blood_rt_trap(i8 19, i64 0) #12\n  unreachable\n\nbb_12:\n  ret i8 0")
+    move source
+}
+
+test "release alignment remains a checked load and the original failure edge stays fatal" {
+    let input = release_entry_example()
+    let checked = checked_release_alignment(input)?
+    let assert .Ok(original) = try std.text.split_once(input, "  %masked = and i64 %arg_0, 7\n")
+    let probe = "  %blood.rows.align.base = inttoptr i64 %arg_0 to ptr\n"
+    probe.push("  %blood.rows.align.span = mul i64 %arg_1, %arg_2\n")
+    probe.push("  %blood.rows.align.offset = and i64 %blood.rows.align.span, -8\n")
+    probe.push("  %blood.rows.align.guard = getelementptr i8, ptr %blood.rows.align.base, i64 %blood.rows.align.offset\n")
+    probe.push("  %masked = load i64, ptr %blood.rows.align.guard, align 8\n")
+    assert checked == "${original.before}$probe${original.after}"
+    for mutation in [
+        ("i64 %arg_0, 7", "i64 %arg_0, 3"),
+        ("i64 %arg_0, 7", "i64 %arg_1, 7"),
+        ("icmp eq i64", "icmp ne i64"),
+        ("label %bb_12, label %bb_2", "label %bb_2, label %bb_12"),
+        ("  %masked =", "  call void @free(ptr %base)\n  %masked ="),
+        ("  unreachable", "  ret i8 1"),
+        ("  ret i8 0", "  %extra = add i64 %masked, 1\n  ret i8 0"),
+        ("i8 19, i64 0", "i8 0, i64 0"),
+        ("  ret i8 0", "  %blood.rows.align.span = add i64 0, 1\n  ret i8 0"),
+    ] {
+        let (before, after) = mutation
+        assert (try checked_release_alignment(replace_once(input, before, after)?)) is .Err(.Evidence(_))
+    }
+    assert (try checked_release_alignment(checked)) is .Err(.Evidence(_))
+}
+
+priv fn row_entry_example() -> str from {} fails { Failure } {
+    let .Ok(block) = try std.text.split_once(column_cut_fixture(), "\n\nbb18:\n") else { fail .Evidence("missing column block") }
+    let .Ok(grant) = try std.text.split_once(block.after, "  store ptr") else { fail .Evidence("missing first column") }
+    let source = "ptr %arg) #3 {\nentry_alloca:\n  %names = $ROW_SLOT\n  %out = $ROW_SLOT\n"
+    source.push(grant.before)
+    source.push("  store i64 %address, ptr %names, align 8\n")
+    source.push("  call void @llvm.assume(i1 true) [ \"separate_storage\"(ptr %data, ptr %names) ]\n")
+    source.push("${NONNULL_HINT}%ordinals) ]\n${NONNULL_HINT}%records) ]\n")
+    move source
+}
+
+test "record storage separates the original fresh grant from its own stack header" {
+    let original = row_entry_example()?
+    let checked = separate_record_storage(original)?
+    assert checked.contains("  %blood.rows.pointer.distinct = icmp ne ptr %data, %names\n")
+    let explicit = lower_record_nonnull(checked)?
+    assert !explicit.contains("@llvm.assume(i1 true)")
+    for pointer in ["data", "ordinals", "records"] {
+        assert explicit.contains("icmp ne ptr %$pointer, null\n")
+    }
+    for mutation in [
+        ("ptr %data, ptr %names", "ptr %data, ptr %out"),
+        ("ptr %data, ptr %names", "ptr %interior, ptr %names"),
+        ("  store i64", "  call void @free(ptr %data)\n  store i64"),
+        ("  %out = alloca", "  %out = load"),
+        ("i64 0, i64 1, i64 0, i64 24", "i64 0, i64 1, i64 0, i64 16"),
+        ("%out =", "%blood.rows.pointer.distinct ="),
+    ] {
+        let (before, after) = mutation
+        let changed = replace_once(original, before, after)?
+        assert (try separate_record_storage(changed)) is .Err(.Evidence(_))
+    }
+    let other = replace_once(checked, "ptr %ordinals", "ptr %ordinals), \"align\"(i32 8")?
+    assert (try lower_record_nonnull(other)) is .Err(.Evidence(_))
+    assert (try lower_record_nonnull(explicit)) is .Err(.Evidence(_))
+}
