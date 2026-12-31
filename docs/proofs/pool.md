@@ -30,6 +30,14 @@ Deliberately duplicating a loan, returning a permit too early, returning a dirty
 | [check_reuse](../../verification/llvm/mssql.check_reuse.saw) | All 84 combinations of legal session phases, channel presence, transaction states and a cancellation sample. Only the three corresponding bytes are initialized in the connection. |
 | [admission_error](../../verification/llvm/mssql.admission_error.saw) | All four policy error tags. Only the capacity error maps to full. No shutdown entries are fabricated. |
 | [checkout_error](../../verification/llvm/mssql.checkout_error.saw) | Copy the 216 initialized bytes of a refusal unchanged and initialize the empty shutdown descriptor. This byte-level check makes no claim about pointer provenance in a nested error. |
+| [checked_limits](../../verification/llvm/mssql.checked_limits.saw) | A zero maximum produces InvalidLimits with no shutdown owners. The remaining limits and configuration are uninitialized. |
+| [open_reserved](../../verification/llvm/mssql.open_reserved.saw) | A healthy semaphore with no permits returns Full with empty shutdown storage. The entire pool is read-only and the only initialized fields are the semaphore words. |
+| [dispose_connection](../../verification/llvm/mssql.dispose_connection.saw) | A connection that has spent its channel transfers its exact 56-byte shutdown report and returns one physical permit. |
+| [close_session](../../verification/llvm/mssql.close_session.saw) | The same release plus a Closed result carrying every initialized byte of the retirement reason, scoped rollback and shutdown in order. Swapping the two 216-byte slots fails. |
+
+The [permit checks](../../verification/llvm/pool.saw) run the emitted semaphore logic on the calling thread. Admission has no available permit. Disposal starts with any count below the unsigned 64-bit maximum, no waiting task and a healthy semaphore. The wake sequence is arbitrary. The actual atomic compare and exchange increments the count and leaves the other semaphore words unchanged. The caller's eight defer-mask bytes are arbitrary, the rest of the runtime slot starts clear, and the complete slot is restored. These checks cover one uninterrupted transition. The ownership model handles interleavings separately.
+
+Both disposal checks start with an absent channel. They execute the consuming close, including rollback diagnostic handling. The [connection predicates](../../verification/llvm/sessions.saw) constrain dropped strings to non-owning or inline storage and retained strings to forms that require no clone allocation. The reports are initialized words. Copying these words does not establish pointer validity or prove host shutdown of a live channel.
 
 Each contract must reject its own modified postcondition. Separate [production edits](../../tools/proofs/pool_mutants.blood) exercise the ordinary executable through a named test and assertion.
 
