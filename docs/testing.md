@@ -10,14 +10,14 @@
 | --- | --- | --- |
 | Native tests and SMT | Ubuntu ARM64 | `blood run --frozen -- quick --jobs 3` |
 | Package installation | Ubuntu ARM64 | `blood run --frozen -- published` on `main`, `blood run --frozen -- consumers` before merge |
-| Offline verification | macOS ARM64 | `blood run --frozen -- verify --jobs 3` |
-| Function coverage | macOS ARM64 | `blood run --frozen -- coverage` |
+| Offline verification | Ubuntu ARM64 | `blood run --frozen -- verify --jobs 3` |
+| Function coverage | Ubuntu ARM64 | `blood run --frozen -- coverage` |
 | SQL Server | Ubuntu x86-64 | `ACCEPT_EULA=Y blood run --frozen -- live --with-dialect` |
 | Compiled contracts | macOS ARM64 | `blood run --frozen -- symbolic --jobs 3` |
 
 The [workflow](../.github/workflows/ci.yml) uses a read-only checkout and a fresh package cache. Each job supplies `--reports` and checks that one complete report matches the event's Git tree. A filtered run, a changed lock file or a result from another tree fails the job. Raw reports stay on the disposable runner.
 
-The [toolchain installer](../.github/actions/toolchain/action.yml) reads the compiler version from [the workspace](../workspace.blood). Update the [archive checksums](../.github/actions/toolchain/SHA256SUMS) when changing a pinned release. The compiled contracts also require a review of the emitted layout. The [live job](#live-sql-server) accepts the Developer terms for the disposable test container only.
+The [toolchain installer](../.github/actions/toolchain/action.yml) reads the compiler version from [the workspace](../workspace.blood). Update the [archive checksums](../.github/actions/toolchain/SHA256SUMS) when changing a pinned release. Linux coverage uses the corresponding Clang profile runtime and `llvm-profdata`. The compiled contracts use Apple silicon because their layouts and control flow were checked against that compiler target. The [live job](#live-sql-server) accepts the Developer terms for the disposable test container only.
 
 ## Offline checks
 
