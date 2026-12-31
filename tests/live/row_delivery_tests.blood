@@ -1,0 +1,152 @@
+/// The three APIs consume the same ordered batch. Validate each field
+/// while its row is alive. Never accumulate a second copy of the result.
+namespace mssql.sql
+
+@derive(Copy, Eq)
+priv enum RowForm { Buffered, Callback, Pull }
+
+priv struct RowWorkload {
+    priv name: str,
+    priv form: RowForm,
+    priv query: str,
+    priv count: u64,
+    priv text: Option<str> = .None,
+}
+
+@derive(Copy, Eq, Show)
+priv enum RowTimingFailure { Workload, Query, Contents, Counters }
+
+priv fn row_text() -> str {
+    let text = ""
+    for _ in 0..128 { text.push("λz") }
+    move text
+}
+
+priv fn row_workload(name: str) -> RowWorkload from {} fails { RowTimingFailure } {
+    let .Ok(parts) = try std.text.split_once(name, ".") else { fail .Workload }
+    let form: RowForm = match parts.after {
+        "Buffered" => .Buffered, "Callback" => .Callback, "Pull" => .Pull,
+        _ => fail .Workload,
+    }
+    let ordering = " ORDER BY value OPTION (MAXDOP 1)"
+    match parts.before {
+        "Numeric" => {
+            let query = "SELECT value AS n, CONVERT(bigint, value) * value AS v FROM GENERATE_SERIES(1,65536)"
+            RowWorkload { name: name.clone(), form, query: "$query$ordering", count: 65536 }
+        },
+        "Unicode" => {
+            let query = "SELECT value AS n, REPLICATE(N'λz',128) AS v FROM GENERATE_SERIES(1,8192)"
+            RowWorkload { name: name.clone(), form, query: "$query$ordering", count: 8192, text: .Some(row_text()) }
+        },
+        _ => fail .Workload,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum RowStage { Columns, Values, Ended, Rejected }
+
+@derive(Copy)
+priv struct RowObservation {
+    priv stage: RowStage = .Columns,
+    priv rows: u64 = 0,
+    priv digest: u64 = 0,
+}
+
+priv fn observe_header(mut seen: RowObservation, columns: [tds.Column]) {
+    let valid = seen.stage == .Columns && columns.len() == 2 && columns[0].name == "n" && columns[1].name == "v"
+    seen.stage = if valid { RowStage.Values } else { RowStage.Rejected }
+}
+
+priv fn verified_field(job: RowWorkload, n: u64, field: tds.Value) -> Option<u64> {
+    match job.text {
+        .Some(expected) => {
+            if field is .Text(value) && value == expected { return .Some(value.len()) }
+        },
+        .None => {
+            if field is .BigInt(value) && value == (n * n).to_i64() { return .Some(value.to_u64()) }
+        },
+    }
+    .None
+}
+
+priv fn observe_values(job: RowWorkload, mut seen: RowObservation, fields: [tds.Value]) {
+    if seen.stage != .Values || seen.rows >= job.count || fields.len() != 2 {
+        seen.stage = .Rejected
+        return
+    }
+    let next = seen.rows + 1
+    let .Int(ordinal) = fields[0] else { seen.stage = .Rejected; return }
+    if ordinal != next.to_i32() { seen.stage = .Rejected; return }
+    let .Some(value) = verified_field(job, next, fields[1]) else { seen.stage = .Rejected; return }
+    seen.digest += ordinal.to_u64() + value
+    seen.rows = next
+}
+
+priv fn observe_end(job: RowWorkload, mut seen: RowObservation, count: Option<u64>) {
+    let valid = seen.stage == .Values && seen.rows == job.count && count == .Some(job.count)
+    seen.stage = if valid { RowStage.Ended } else { RowStage.Rejected }
+}
+
+priv fn observe_event(job: RowWorkload, mut seen: RowObservation, event: tds.ReplyEvent) {
+    match event {
+        .Metadata(columns) => observe_header(mut seen, columns),
+        .Row(fields) => observe_values(job, mut seen, fields),
+        .EndSet(count) => observe_end(job, mut seen, count),
+    }
+}
+
+priv fn observe_buffered(job: RowWorkload, result: tds.QueryResult) -> RowObservation {
+    let seen = RowObservation {}
+    if result.sets.len() != 1 { return seen }
+    let rows = result.sets[0]
+    observe_header(mut seen, rows.columns)
+    for row in rows.rows { observe_values(job, mut seen, row) }
+    observe_end(job, mut seen, rows.row_count)
+    seen
+}
+
+priv fn completed_rows(seen: RowObservation) -> Result<RowObservation, RowTimingFailure> {
+    if seen.stage != .Ended { return .Err(.Contents) }
+    .Ok(seen)
+}
+
+priv fn stream_observation(seen: RowObservation, result: Result<tds.QueryResult, mssql.Error>)
+    -> Result<RowObservation, RowTimingFailure>
+{
+    let .Ok(summary) = result else { return .Err(.Query) }
+    if !summary.sets.is_empty() { return .Err(.Contents) }
+    completed_rows(seen)
+}
+
+priv fn read_pull(move c: mssql.Conn, job: RowWorkload) -> (mssql.Conn, Result<RowObservation, RowTimingFailure>) from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let stream = match move c.query_stream(.Batch(job.query)) {
+        .Opened(stream) => move stream,
+        .Failed { conn, .. } => return (move conn, .Err(.Query)),
+    }
+    let seen = RowObservation {}
+    while stream.next() is .Some(event) { observe_event(job, mut seen, event) }
+    let (returned, summary) = stream.finish()
+    (move returned, stream_observation(seen, summary))
+}
+
+priv fn read_delivery(move c: mssql.Conn, job: RowWorkload) -> (mssql.Conn, Result<RowObservation, RowTimingFailure>) from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    match job.form {
+        .Buffered => {
+            let .Ok(result) = try c.simple_query(job.query) else { return (move c, .Err(.Query)) }
+            (move c, completed_rows(observe_buffered(job, result)))
+        },
+        .Callback => {
+            let seen = RowObservation {}
+            let summary = try c.stream(.Batch(job.query), |move event: tds.ReplyEvent| -> mssql.StreamAction {
+                observe_event(job, mut seen, event)
+                .Continue
+            })
+            (move c, stream_observation(seen, summary))
+        },
+        .Pull => read_pull(move c, job),
+    }
+}

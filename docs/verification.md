@@ -135,6 +135,7 @@ A live test goes through the package’s public entry point, real TCP, verified 
 | L91 [Pool reuse](../tests/live/pool_tests.blood) | Exhaust a one-session pool. Leave a temporary table, read-only context and changed database, language, date settings and isolation. | Verify immediate refusal at capacity, the same SPID on reuse and no inherited changes. |
 | L92 Pooled transaction | Throw inside a scoped transaction and issue a new bound RPC on the same connection. | Preserve error 51092 and verify the original SPID, zero transaction count, idle state before the next SELECT and the expected parameter. |
 | L93 Overlapping checkouts | Hold two sessions and attempt another checkout. | Confirm distinct SPIDs, bounded admission and reuse of the idle session while its peer stays borrowed. |
+| L94 [Result delivery](../tests/live/row_probe_tests.blood) | Compare buffered, callback and pull readers on complete, incomplete, extra and altered results. Include a late SQL error after a valid first result. | Check numeric and Unicode checksums. Reject the wrong column name, type, count, value, order or terminal status. Verify the same idle SPID after all three readers finish. |
 
 For L54–L58, first prove the session remains usable at the limit with a new command and the same session ID. Cross the limit in a separate request. Require the exact limit name, a receive-stage error, unknown outcome and a retired connection. L59 checks reuse at the supported width.
 

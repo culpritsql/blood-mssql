@@ -1,0 +1,70 @@
+/// Check that the measurement rejects plausible but incomplete results on
+/// the same three paths it times. Always resolve the final command status.
+namespace mssql.sql
+
+priv struct RowProbe {
+    priv sql: str,
+    priv count: u64 = 1,
+    priv unicode: bool = false,
+    priv expected: Result<u64, RowTimingFailure> = .Err(.Contents),
+}
+
+priv fn row_probes() -> Vec<RowProbe> {
+    let one = "SELECT 1 AS n, CONVERT(bigint, 1) AS v"
+    [
+        .{ sql: one.clone(), expected: .Ok(2) },
+        .{ sql: "SELECT n, CONVERT(bigint, n) * n AS v FROM (VALUES (2), (1)) t(n) ORDER BY n", count: 2, expected: .Ok(8) },
+        .{ sql: "SELECT 1 AS n, REPLICATE(N'λz',128) AS v", unicode: true, expected: .Ok(385) },
+        .{ sql: "SELECT 1 AS n, REPLICATE(N'zλ',128) AS v", unicode: true },
+        .{ sql: "SELECT 1 AS n, 1 AS v" },
+        .{ sql: "SELECT 1 AS n, CONVERT(bigint, 2) AS v" },
+        .{ sql: "SELECT 1 AS id, CONVERT(bigint, 1) AS v" },
+        .{ sql: one.clone(), count: 2 },
+        .{ sql: "$one UNION ALL $one", count: 2 },
+        .{ sql: "$one; $one" },
+        .{ sql: "SET NOCOUNT ON; $one; SET NOCOUNT OFF" },
+        .{ sql: "$one; THROW 51094, 'later error', 1", expected: .Err(.Query) },
+    ]
+}
+
+priv fn probe_delivery(move c: mssql.Conn, form: RowForm, probe: RowProbe)
+    -> (mssql.Conn, Result<u64, RowTimingFailure>) from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let job = RowWorkload { name: "fixture", form, query: probe.sql.clone(), count: probe.count }
+    if probe.unicode {
+        job.text = .Some(row_text())
+    }
+    let (returned, result) = read_delivery(move c, job)
+    let observed: Result<u64, RowTimingFailure> = match result {
+        .Ok(seen) => .Ok(seen.digest),
+        .Err(reason) => .Err(reason),
+    }
+    (move returned, observed)
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L94 complete result measurements reject short, altered and provisional rows in every delivery API" {
+    provide { LiveHost } {
+        let c = open_large_response()?
+        let before: Option<i32> = try spid(mut c)
+        let probes = row_probes()
+        let observed: Vec<Result<u64, RowTimingFailure>> = []
+        let expected: Vec<Result<u64, RowTimingFailure>> = []
+        for form in [RowForm.Buffered, RowForm.Callback, RowForm.Pull] {
+            for probe in probes {
+                let (returned, receipt) = probe_delivery(move c, form, probe)
+                c = move returned
+                observed.push(receipt)
+                expected.push(probe.expected)
+            }
+        }
+        let after: Option<i32> = try spid(mut c)
+        let idle = c.tx_status() == .Idle && !c.is_closed()
+        let shutdown = c.close_checked()
+        assert shutdown.is_none()
+        assert observed == expected
+        assert idle && before.is_some() && before == after
+    }
+}
