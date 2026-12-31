@@ -151,6 +151,49 @@ The [release](../../verification/composition/tds.BulkPacket.release.cfg) and [di
 
 The [control checker](../../tools/llvm/composition_cleanup.blood) verifies the slot passed to the wipe, the subsequent destructor call and the final return. It also checks the exact 32-byte descriptor copy and lifetime for the inlined release on discard. [ABI checks](../../tools/llvm/composition_runtime.blood) pin both callees. The runtime still owns allocation, physical erasure and deallocation. These proofs establish the handoff under successful allocation and normal runtime returns. They do not prove resource availability, physical zeroization or that every higher-level error and cancellation reaches one of these callers.
 
+## Entering bulk mode
+
+The [setup path](../../verification/continuation/mssql.enter_bulk.cfg)
+uses a SQL batch before sending a bulk token. Its
+[control checks](../../tools/llvm/continuation_bulk_setup_control.blood)
+require completed proofs for the original request sender and response
+receiver. The call operands bind one channel, session, immutable request,
+cleanup budget and service context to the setup exchange.
+
+1. A send failure returns the same 208-byte diagnostic and bypasses
+   receive. An unsuccessful receive reaches the
+   [disposition proof](../../verification/continuation/mssql.enter_bulk.diagnosis.saw).
+   Across the 20 error-kind tags, three outcomes and every admitted input
+   phase and pin, exactly `Server` with `Completed` preserves that session.
+   All other combinations retire it. The comparison uses the compiled
+   equality functions and the destructor for the literal `Server` value.
+   The proof tracks every error word through two temporaries, then
+   separately checks all four pairings of direct and nested primary and
+   cleanup pointers alongside the three server text addresses.
+2. On receipt, the [copy proof](../../verification/continuation/mssql.enter_bulk.copy.saw)
+   checks all 104 bytes and each of the four owned vector addresses.
+   The inlined vector test loads the 48-bit-bounded result-set count from
+   byte eight of the moved reply, compares it with zero and drops that
+   reply once. The wrapper checks the exact load, comparison, branch
+   targets and [compiler destructor](../../tools/llvm/continuation_bulk_setup.blood)
+   name, argument, call count and declaration. The destructor is a
+   returning boundary. Its internal allocator and recursive disposal
+   of populated result sets remain outside this check.
+3. Only a zero count and a [Ready session](../../verification/continuation/mssql.enter_bulk.phase.saw)
+   permit the `Start` event. Any other reply shape retires the session
+   with an [unknown receive outcome](../../verification/continuation/mssql.enter_bulk.shape.saw).
+   The postcondition checks the exact static diagnostic, including its
+   terminal zero. A [failed start](../../verification/continuation/mssql.enter_bulk.start.saw)
+   retires and preserves the cause as an unknown send outcome. Only a
+   successful transition publishes readiness for bulk data.
+
+The [tests](../../tools/llvm/continuation_bulk_setup_tests.blood)
+alter branch targets, the count comparison, the cleanup budget and the
+owner and occurrence of the drop. Each compiled region also rejects a
+wrong result. All checks assume valid status tags, disjoint owned
+allocations and returning effects. Acceptance by a live peer is a
+separate obligation.
+
 ## Staging bulk tokens
 
 The [client token writer](../../verification/llvm/mssql.write_bulk_token.saw)
