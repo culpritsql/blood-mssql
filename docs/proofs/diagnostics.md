@@ -15,6 +15,8 @@ server message. The default `std.Show` path has a narrower contract.
 | [ReplyFailure](../../tds/response/failure.blood) | A fixed phrase for the wire category and an optional server error number. |
 | [ErrorKind](../../mssql/error.blood) | A fixed category. A wire cause adds only the wire category, for example `Wire(Protocol)`. Transport errors retain `DNS`, `I/O`, `TLS` or `routing requested` without payloads. |
 | [Driver error](../../mssql/error.blood) | Operation stage, safe cause, optional server error number, outcome and a marker if cleanup failed. |
+| [Pool error](../../mssql/pool/policy.blood) | The refusal or wrapped driver error. A nonempty shutdown list adds one marker. |
+| [Notification read error](../../mssql/connection/notification.blood) | The commit state and driver error. The message and provisional receipt stay private. |
 | [Adapter error](../../mssql.sql/error.blood) | Portable code and, when available, driver stage, optional server error number and outcome. |
 
 The category tables use exhaustive matches. A new variant must be assigned
@@ -94,6 +96,38 @@ the exact final length and the specified byte at every index.
 Each [registered target](../../tools/llvm/targets/display.blood) also has
 a same-length wrong postcondition. The seven targets cover 33 successful
 obligations and seven witnessed counterexamples.
+
+## Driver, pool and notification errors
+
+These compiled checks begin after three arbitrary bytes in an external
+destination. Each check requires every visible byte, the original prefix
+and all unused bytes, as well as the final length and original storage.
+Only the observed fields of each read-only input are initialized. Cleanup
+presence is symbolic in every driver observation. There is no cleanup
+payload, endpoint, free-form prose, shutdown element or broker message
+to read.
+
+* [Driver error](../../verification/llvm/mssql.Show_for_Error.saw)
+  checks 24 selected situations in 128 bytes. A separate law over the
+  completed checks requires all 13 stages, all 3 outcomes and all 19
+  categories, including the 4 nested wire labels. The server cases
+  require the decimal spellings of 0, 18456 and 4294967295. The other
+  cases have no server diagnostic. These selections give coverage of
+  individual labels. The full Cartesian product remains open.
+* [Pool error](../../verification/llvm/mssql.Show_for_PoolError.saw)
+  checks the five ordinary refusal labels in 64 bytes and two wrapped
+  causes in 256 bytes. The wrapped cases use configuration failure at
+  Trust and server error 18456 at Login. Each accepts every shutdown
+  count from zero through 2⁴⁸ − 1. Only a nonzero count adds the marker.
+* [Notification read error](../../verification/llvm/mssql.Show_for_NotificationReadError.saw)
+  checks all three headings in 256 bytes. The corresponding causes are
+  a server error before commit, timeout after a confirmed commit and an
+  I/O failure with an unconfirmed outcome. Only the cause is visible
+  after each heading.
+
+The registered controls alter the stage heading, shutdown marker and
+before-commit heading respectively. The [adapter checks](symbolic-adapter.md)
+use the same tables for stage and outcome spellings.
 
 ## Numbered diagnostics, dimensions and column metadata
 
