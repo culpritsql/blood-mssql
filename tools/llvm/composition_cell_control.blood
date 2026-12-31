@@ -1,0 +1,119 @@
+// Check the argument flow independently of the complete reviewed CFG.
+// All names below come from the emitted storage declarations.
+namespace checks
+
+priv struct CellSlots {
+    priv output: Vec<str>,
+    priv present: str,
+    priv scratch: str,
+    priv row: str,
+    priv original: str,
+    priv bridge: str,
+    priv copy: str,
+    priv value: str,
+}
+
+priv fn cell_storage(lines: [str]) -> CellSlots from {} fails { Failure } {
+    let layouts = [
+        "i64, align 8", "i64, align 8", "i64, align 8", "i8, align 1",
+        "%0, align 8", "%1, align 8", "%2, align 8", "[39 x i8], align 1",
+        "%2, align 8", "%0, align 8",
+    ]
+    let slots: Vec<str> = []
+    for i in 0..layouts.len() {
+        let local = release_value(lines[i], "alloca ${layouts[i]}")?
+        if local == "%arg" || slots.contains(local) { fail .Evidence("aliased raw cell storage") }
+        slots.push(move local)
+    }
+    .{
+        output: [slots[2].clone(), slots[1].clone(), slots[0].clone()],
+        present: slots[3].clone(), scratch: slots[4].clone(), row: slots[5].clone(),
+        original: slots[6].clone(), bridge: slots[7].clone(), copy: slots[8].clone(), value: slots[9].clone(),
+    }
+}
+
+priv fn cell_width_gate(entry: [str], slots: CellSlots) -> str from {} fails { Failure } {
+    if entry[10] != row_clear(slots.original, 40) { fail .Evidence("uncleared raw cell") }
+    let field = "getelementptr inbounds nuw i8, ptr ${slots.row}, i64"
+    let offset = 11u64
+    for i in 0..3 {
+        let value = release_value(entry[offset], "extractvalue $ROW_TUPLE %arg, $i")?
+        offset += 1
+        let destination = slots.row.clone()
+        if i > 0 {
+            destination = release_value(entry[offset], "$field ${i * 8}")?
+            offset += 1
+        }
+        if entry[offset] != "  store i64 $value, ptr $destination, align 8" {
+            fail .Evidence("detached raw row descriptor")
+        }
+        offset += 1
+    }
+    let length = release_value(entry[19], "$field 8")?
+    let count = release_value(entry[20], "load i64, ptr $length, align 8, !range !0, !noundef !1")?
+    let single = release_value(entry[21], "icmp eq i64 $count, 1")?
+    let branch = "  br i1 $single, label %codeRepl, label %"
+    if !entry[22].starts_with(branch) { fail .Evidence("wrong raw row width test") }
+    let absent = entry[22][branch.len()..]
+    if !absent.starts_with("bb") || absent.len() == 2 || !local_value("%$absent") {
+        fail .Evidence("invalid raw row refusal block")
+    }
+    absent.clone()
+}
+
+priv fn unbox_cell(lines: [str], slots: CellSlots) -> str from {} fails { Failure } {
+    check_projection_lifetime(lines[1..4], "start", [slots.present.clone(), slots.bridge.clone(), slots.scratch.clone()])?
+    let inputs = "ptr ${slots.bridge}, ptr ${slots.scratch}, ptr ${slots.row}, ptr ${slots.present}"
+    if lines[4] != "  call void @\"<remove.call>\"($inputs)" {
+        fail .Evidence("wrong raw cell removal operands")
+    }
+    let tag = release_value(lines[5], "load i8, ptr ${slots.present}, align 1")?
+    check_projection_lifetime(lines[6..7], "end", [slots.present.clone()])?
+    if lines[7] != "  call void @llvm.lifetime.end.p0(i64 32, ptr nonnull ${slots.scratch})" ||
+        lines[8] != "  call void @<depleted.release>(ptr nonnull ${slots.row})" {
+        fail .Evidence("wrong depleted raw row release")
+    }
+    move tag
+}
+
+priv fn raw_cell_words(lines: [str], slots: CellSlots) -> Vec<str> from {} fails { Failure } {
+    let tag = unbox_cell(lines, slots)?
+    check_projection_lifetime(lines[9..12], "start", slots.output)?
+    check_projection_lifetime(lines[12..13], "start", [slots.value.clone()])?
+    let cell = "i8 $tag, ptr ${slots.original}, ptr ${slots.bridge}, ptr ${slots.copy}, ptr ${slots.value}"
+    let fields = "ptr ${slots.output[0]}, ptr ${slots.output[1]}, ptr ${slots.output[2]}"
+    if lines[13] != "  call void @\"<publish.call>\"($cell, $fields)" {
+        fail .Evidence("detached raw payload")
+    }
+    check_projection_lifetime(lines[17..20], "end", slots.output)?
+    row_words(lines[14..17], slots.output)?
+}
+
+priv fn require_cell_edges(spec: CompositionProof, reviewed: str) fails { Failure } {
+    if spec.subject != RAW_CELL || spec.success_code.is_some() || spec.fixed_capacity.is_some() ||
+        spec.propagate_admission || !spec.calls.is_empty() || spec.regions.len() != 2 ||
+        spec.regions[0].name != "remove" || spec.regions[1].name != "publish" ||
+        spec.regions[0].split_header || spec.regions[1].split_header {
+        fail .Evidence("invalid raw cell profile")
+    }
+    let layouts = "%0 = type { i8, [3 x i64] }\n%1 = type { { ptr, i64, i64 } }\n%2 = type { i8, [4 x i64] }"
+    let owner = "define hidden fastcc $ROW_TUPLE @\"<SUBJECT>\"($ROW_TUPLE %arg) #"
+    if !reviewed.starts_with("$layouts\n$owner") { fail .Evidence("wrong raw cell ABI") }
+    let blocks = composition_body(reviewed)?.split("\n\n")
+    if blocks.len() != 4 { fail .Evidence("invalid raw cell branch") }
+    let entry = blocks[0].split("\n")
+    let refusal = blocks[1].split("\n")
+    let transfer = blocks[2].split("\n")
+    if entry.len() != 23 || refusal.len() != 3 || transfer.len() != 21 {
+        fail .Evidence("unexpected raw cell operation")
+    }
+    let slots = cell_storage(entry)?
+    let absent = cell_width_gate(entry, slots)?
+    if !has_block_label(refusal[0], absent) || !has_block_label(transfer[0], "codeRepl") ||
+        refusal[1] != "  call void @<refused.release>(ptr nonnull ${slots.row})" {
+        fail .Evidence("wrong raw row refusal")
+    }
+    let fields = raw_cell_words(transfer, slots)?
+    let finish = merged_row(blocks[3], "codeRepl", absent, fields)?
+    if refusal[2] != finish || transfer[20] != finish { fail .Evidence("missing raw row return") }
+}

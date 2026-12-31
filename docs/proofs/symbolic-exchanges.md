@@ -42,7 +42,15 @@ The fourth case starts with a Query in either Batch or InProcedure and a pending
 
 The typed caller returns EndSet before inspecting an optional zero byte after DONE. The raw caller consumes EndSet, preserving the byte total and completing only from Reading. Each other raw phase becomes Invalid and stops event publication. The second decoder iteration sees an empty queue or rejects the zero byte. It retains Unsupported after MORE and Protocol after a final DONE. The extra controls check these two distinct transitions by changing EndSet to Row or Complete to Reading. Each control puts the changed check first and keeps both calls in the script.
 
-A static metadata vector can enter Reading only from Awaiting with a single Text, Binary, LegacyText, NText, Image or Json column. Only its three SQL type bytes are initialized in the singleton case. EndSet completes Reading. A row of any other arity, an out-of-order event or an unsupported column invalidates delivery. The [byte sink](../../mssql/connection/raw.blood) still needs proofs for owned vector release, transfer of a singleton payload, repeated calls across packets and user callbacks.
+A static metadata vector can enter Reading only from Awaiting with a single Text, Binary, LegacyText, NText, Image or Json column. Only its three SQL type bytes are initialized in the singleton case. EndSet completes Reading. A row of any other arity, an out-of-order event or an unsupported column invalidates delivery.
+
+### Raw cell ownership
+
+The [checked wrapper](../../verification/composition/mssql.raw_cell.cfg) rebuilds the row descriptor from its three input words and tests for exactly one cell. The [data flow check](../../tools/llvm/composition_cell_control.blood) follows both paths to the returned triple. At any other width, the original descriptor goes to the generated row destructor exactly once and the result denotes absence. This refusal consumes the row. The direct proof also executes that path for zero capacity.
+
+For a uniquely owned singleton with positive capacity below 2⁴⁸, [removal](../../verification/composition/mssql.raw_cell.remove.saw) transfers all 32 cell bytes to a temporary and preserves the source bytes up to release. It passes the same row address and capacity with length zero to the destructor. [Publication](../../verification/composition/mssql.raw_cell.publish.saw) receives the transferred cell after that release. Binary and Image return the exact payload address, length and capacity, including empty and static payloads. NULL, other scalar values and static strings and vectors return the absent sentinel. The transfer bytes remain unchanged on either outcome and the moved option payload is cleared. The altered checks leave a live element at release or suppress the Image capacity.
+
+The [byte sink](../../mssql/connection/raw.blood) depends on valid, disjoint storage and the runtime releasing only the row allocation when its length is zero. The wrapper check pins both destructor calls and their ABI. Allocator behavior, copy-on-write singletons, rejected inline and owned strings, owned rejected vectors, boxed variants, delivery across packets and user callbacks remain outside these checks.
 
 ### Buffered exchange
 

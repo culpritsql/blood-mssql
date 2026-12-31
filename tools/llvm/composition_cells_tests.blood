@@ -1,0 +1,140 @@
+namespace checks
+
+// Alternate SSA names force the checker to follow each input and output.
+priv fn raw_owner_fixture() -> str {
+    let source = "%0 = type { i8, [3 x i64] }\n%1 = type { { ptr, i64, i64 } }\n%2 = type { i8, [4 x i64] }\n"
+    let triple = "{ i64, i64, i64 }"
+    source.push("define hidden fastcc $triple @\"<SUBJECT>\"($triple %arg) #3 {\nbb:\n")
+    for slot in ["%r2", "%r1", "%r0"] { source.push("  $slot = alloca i64, align 8\n") }
+    source.push("  %tag = alloca i8, align 1\n  %saved = alloca %0, align 8\n")
+    source.push("  %row = alloca %1, align 8\n  %opt = alloca %2, align 8\n")
+    source.push("  %bridge = alloca [39 x i8], align 1\n")
+    source.push("  %copy = alloca %2, align 8\n  %value = alloca %0, align 8\n")
+    let target = "ptr noundef nonnull align 8 dereferenceable(40) %opt"
+    source.push("  call void @llvm.memset.p0.i64($target, i8 0, i64 40, i1 false)\n")
+    let gep = "getelementptr inbounds nuw i8, ptr %row, i64"
+    for i in 0..3 {
+        source.push("  %in$i = extractvalue $triple %arg, $i\n")
+        let dest = if i == 0 { "%row" } else { "%addr$i" }
+        if i > 0 { source.push("  $dest = $gep ${i * 8}\n") }
+        source.push("  store i64 %in$i, ptr $dest, align 8\n")
+    }
+    source.push("  %at = $gep 8\n  %size = load i64, ptr %at, align 8, !range !0, !noundef !1\n")
+    source.push("  %single = icmp eq i64 %size, 1\n  br i1 %single, label %codeRepl, label %bb1\n\n")
+    source.push("bb1:\n  call void @<refused.release>(ptr nonnull %row)\n  br label %bb2\n\n")
+    source.push(cell_transfer_fixture())
+    source.push("bb2:\n")
+    for i in 0..3 {
+        let empty = if i == 2 { "-1" } else { "0" }
+        source.push("  %f$i = phi i64 [ $empty, %bb1 ], [ %word$i, %codeRepl ]\n")
+    }
+    let previous = "poison"
+    for i in 0..3 {
+        source.push("  %v$i = insertvalue $triple $previous, i64 %f$i, $i\n")
+        previous = "%v$i"
+    }
+    source.push("  ret $triple %v2\n}\n")
+    move source
+}
+
+priv fn cell_transfer_fixture() -> str {
+    let body = "codeRepl:\n"
+    let start = "call void @llvm.lifetime.start.p0(i64 -1, ptr"
+    let end = "call void @llvm.lifetime.end.p0"
+    for slot in ["%tag", "%bridge", "%saved"] { body.push("  $start $slot)\n") }
+    body.push("  call void @\"<remove.call>\"(ptr %bridge, ptr %saved, ptr %row, ptr %tag)\n")
+    body.push("  %ok = load i8, ptr %tag, align 1\n  $end(i64 -1, ptr %tag)\n")
+    body.push("  $end(i64 32, ptr nonnull %saved)\n  call void @<depleted.release>(ptr nonnull %row)\n")
+    for slot in ["%r0", "%r1", "%r2", "%value"] { body.push("  $start $slot)\n") }
+    let params = "i8 %ok, ptr %opt, ptr %bridge, ptr %copy, ptr %value"
+    body.push("  call void @\"<publish.call>\"($params, ptr %r0, ptr %r1, ptr %r2)\n")
+    for i in 0..3 { body.push("  %word$i = load i64, ptr %r$i, align 8\n") }
+    for i in 0..3 { body.push("  $end(i64 -1, ptr %r$i)\n") }
+    body.push("  br label %bb2\n\n")
+    move body
+}
+
+test "raw cell ownership follows the original descriptor and single row decision" {
+    let spec = consumed_cell()
+    let owner = raw_owner_fixture()
+    require_composition_edges(spec, owner)?
+    for changed in [
+        replace_once(owner, "[3 x i64]", "[2 x i64]")?,
+        replace_once(owner, "%opt = alloca", "%copy = alloca")?,
+        replace_once(owner, "%arg, 2", "%arg, 0")?,
+        replace_once(owner, "store i64 %in1", "store i64 %in2")?,
+        replace_once(owner, "%at = getelementptr inbounds nuw i8, ptr %row, i64 8", "%at = getelementptr inbounds nuw i8, ptr %row, i64 16")?,
+        replace_once(owner, "%size, 1", "%size, 2")?,
+        replace_once(owner, "br i1 %single", "br i1 true")?,
+        replace_once(owner, "%codeRepl, label %bb1", "%bb1, label %codeRepl")?,
+        replace_once(owner, "<refused.release>", "<depleted.release>")?,
+        replace_once(owner, "<refused.release>(ptr nonnull %row)", "<refused.release>(ptr nonnull %saved)")?,
+        replace_once(owner, "  call void @<refused.release>(ptr nonnull %row)\n", "")?,
+        replace_once(owner, "[ -1, %bb1 ]", "[ 0, %bb1 ]")?,
+    ] { assert (try require_composition_edges(spec, changed)).is_err() }
+}
+
+test "raw cell ownership follows the transferred payload through the merge" {
+    let spec = consumed_cell()
+    let owner = raw_owner_fixture()
+    require_composition_edges(spec, owner)?
+    for changed in [
+        replace_once(owner, "[39 x i8]", "[32 x i8]")?,
+        replace_once(owner, "ptr %saved, ptr %row", "ptr %row, ptr %saved")?,
+        replace_once(owner, "%ok = load i8, ptr %tag", "%ok = load i8, ptr %value")?,
+        replace_once(owner, "<depleted.release>(ptr nonnull %row)", "<depleted.release>(ptr nonnull %value)")?,
+        replace_once(owner, "<depleted.release>", "<refused.release>")?,
+        replace_once(owner, "  call void @<depleted.release>", "  call void @other()\n  call void @<depleted.release>")?,
+        replace_once(owner, "<remove.call>", "<publish.call>")?,
+        replace_once(owner, "i8 %ok, ptr %opt", "i8 1, ptr %opt")?,
+        replace_once(owner, "ptr %bridge, ptr %copy", "ptr %value, ptr %copy")?,
+        replace_once(owner, "ptr %r0, ptr %r1", "ptr %r1, ptr %r0")?,
+        replace_once(owner, "%word2 = load i64, ptr %r2", "%word2 = load i64, ptr %r1")?,
+        replace_once(owner, "[ %word1, %codeRepl ]", "[ %word2, %codeRepl ]")?,
+        replace_once(owner, "i64 %f2, 2", "i64 %f0, 2")?,
+        replace_once(owner, "} %v2\n", "} %v1\n")?,
+    ] { assert (try require_composition_edges(spec, changed)).is_err() }
+}
+
+test "raw cell ownership binds two locations to one release ABI" {
+    let spec = consumed_cell()
+    let owner = raw_owner_fixture()
+    let bound = bind_composition(spec, owner, Modules { directory: "" }, Map.new(), [])?
+    let symbol = "__blood_drop_t_2eac9ceab0b362cce6b791cd694b2aed"
+    assert bound.split("call void @$symbol(ptr nonnull %row)").len() == 3
+    let declaration = "declare hidden void @$symbol(ptr nonnull captures(none)) #2"
+    require_runtime_declaration(declaration, .DropCells)?
+    for changed in [
+        "", "$declaration\n$declaration",
+        replace_once(declaration, "hidden", "internal")?,
+        replace_once(declaration, "captures(none)", "")?,
+        replace_once(declaration, symbol, DROP_ROWS_SYMBOL)?,
+    ] { assert (try require_runtime_declaration(changed, .DropCells)).is_err() }
+    spec.success_code = .Some(0)
+    assert (try require_composition_edges(spec, owner)).is_err()
+    spec.success_code = .None
+    spec.regions[1].name = "remove"
+    assert (try require_composition_edges(spec, owner)).is_err()
+}
+
+test "raw cell ownership adds only one edge after the depleted release" {
+    let drop = "  call void @$DROP_CELLS_SYMBOL(ptr nonnull %row)"
+    let end = "  call void @llvm.lifetime.end.p0(i64 32, ptr nonnull %tmp)"
+    let before = "define hidden fastcc void @\"cell\"() {\nbb:\n$drop\n$end\n$drop\n  ret void\n}\n"
+    let marked = mark_cell_transfer(before, "cell")?
+    let inserted = "  br label %verified.cells\n\nverified.cells:\n"
+    assert marked == replace_once(before, "  ret void", "${inserted}  ret void")?
+    assert (try mark_cell_transfer(before, "other")).is_err()
+    for changed in [
+        marked.clone(), "$before$before", "$before blockaddress(",
+        replace_once(before, "$drop\n$end", end)?,
+        replace_once(before, "$drop\n$end", "$drop\n$drop\n$end")?,
+        replace_once(before, "$end\n$drop", "$end\n  call void @$DROP_CELLS_SYMBOL(ptr nonnull %other)")?,
+        replace_once(before, "i64 32", "i64 24")?,
+        replace_once(before, "%tmp", "%row")?,
+        replace_once(before, end, "$end\n  call void @intervening()")?,
+    ] { assert (try mark_cell_transfer(changed, "cell")).is_err() }
+    let last = "$end\n$drop"
+    let altered = replace_once(marked, "i64 32", "i64 24")?
+    assert (try check_outline_split(before, altered, last, .CellTransfer)).is_err()
+}
