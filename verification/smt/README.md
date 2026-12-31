@@ -59,11 +59,11 @@ The [manifest](../../tools/proofs/solver.blood) lists every property and negativ
 | [Ownership](ownership.smt2) | 14 | 14 | 13 | Descriptor, poller, registration, shutdown and failure transitions | [Evidence and limitations](../../docs/proofs/opening-ownership.md) |
 | [Release reports](release.smt2) | 3 | 3 | 3 | Preserve the ordered cause sequence, primary failure and identity of the affected TLS socket | [Scope](../../docs/proofs/release-failures.md) |
 | [Concurrent dials](parallel.smt2) | 5 | 5 | 5 | Attempt registration, selection, release and transfer to the winner | [Evidence and limitations](../../docs/proofs/parallel-dial.md) |
-| [Bulk framing](bulk.smt2) | 13 | 13 | 12 | Charge conservation, packet numbering, row stops, ownership and progress | [Evidence and limitations](../../docs/proofs/bulk-client.md) |
+| [Bulk framing](bulk.smt2) | 17 | 17 | 16 | Charge conservation, packet numbering, row order, stops, ownership and progress | [Evidence and limitations](../../docs/proofs/bulk-client.md) |
 | [Adapter iteration](adapter-iteration.smt2) | 5 | 5 | 5 | Cursor, capacity and byte preservation across row decoding | [Iteration proof](../../docs/proofs/symbolic-adapter.md) |
 | [REAL conversion](adapter-widen.smt2) | 3 | 3 | 3 | Exact widening of finite binary32 values to binary64 | [Value conversion](../../docs/proofs/symbolic-adapter.md) |
 | [Adapter](adapter.smt2) | 4 | 4 | 3 | [Affected count](../../mssql.sql/rows.blood), [statement and slots](../../mssql.sql/binding.blood), [parameter budget](../../mssql.sql/parameters.blood), [comment depth](../../mssql.sql/lexer.blood) | [Rows](../../mssql.sql/rows_tests.blood), [binding](../../mssql.sql/binding_tests.blood), [slot model](../../mssql.sql/slot_model_tests.blood) |
-| **Total** | 313 | 313 | 293 | 43 suites | 919 solver queries |
+| **Total** | 317 | 317 | 297 | 43 suites | 931 solver queries |
 
 ## Assumptions and composition
 

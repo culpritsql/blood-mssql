@@ -356,3 +356,137 @@
              (not (= (unit live) (+ (unit (<= 3 code 6)) retained-count)))))
 (check-sat)
 (pop 1)
+
+; Conn.bulk_insert materializes a callback over one captured vector.
+; Assume the pinned Vec.reverse effect maps slot k to input n - 1 - k,
+; and leaves a private writable vector for nonempty input. The verified
+; pop and owner effects are linked here by descriptor size and stop code.
+; A slot labels an owner, so equal or duplicate row values are allowed.
+(declare-const materialized Int)
+(declare-const allocated-slots Int)
+(declare-const slot Int)
+(assert (<= 0 materialized allocated-slots 281474976710655))
+(define-fun in-source ((i Int)) Bool (and (<= 0 i) (< i materialized)))
+(define-fun original-index ((i Int)) Int (- materialized 1 i))
+(define-fun row-offset ((i Int)) Int (* 24 i))
+(define-fun balanced ((done Int) (available Int)) Bool
+    (and (<= 0 done maxrows) (<= 0 available materialized)
+         (= (+ done available) materialized)))
+
+; Base case, inverse index and complete descriptor extent.
+(echo "bulk.insert_order")
+(push 1)
+(assert (and (= materialized 281474976710655) (= slot 0)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (and
+    (balanced 0 materialized)
+    (< (row-offset allocated-slots) mod64)
+    (=> (in-source slot) (and
+        (in-source (original-index slot))
+        (=> (> slot 0) (= (+ (original-index slot) 1) (original-index (- slot 1))))
+        (= (original-index (original-index slot)) slot)
+        (<= 0 (row-offset slot))
+        (<= (+ (row-offset slot) 24) (row-offset materialized)))))))
+(check-sat)
+(pop 1)
+; Omitting the reversal swaps the first two rows of a two-row input.
+(push 1)
+(assert (and (= materialized 2) (= slot 1) (not (= (original-index slot) slot))))
+(check-sat)
+(pop 1)
+
+; 'rows' is the submitted count before the next checkpoint. The producer
+; shortens the vector before encoding. Even the last permitted row may
+; be consumed before a failed send. Do not equate popping with charging.
+(declare-const available Int)
+(assert (balanced rows available))
+(define-fun pop-row () Bool (and called (> available 0)))
+(define-fun residual () Int (- available (unit pop-row)))
+(declare-const cell-capacity Int)
+; Each owned cell needs 32 addressable bytes. A static backing may carry
+; capacity zero. No sentinel inequality is assumed for the inner row.
+(assert (and (<= 0 cell-capacity) (< (* cell-capacity 32) mod64)))
+(assert (=> called (= capacity-word (ite (= available 0) 18446744073709551615 cell-capacity))))
+
+(echo "bulk.insert_step")
+(push 1)
+(assert (and (= materialized maxrows) (= available 1) (= code 7)
+             (= cell-capacity 576460752303423487)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (and
+    (<= 0 residual available)
+    (= (+ rows residual (unit pop-row)) materialized)
+    (=> pop-row (and
+        (= (original-index residual) rows)
+        (= (+ (row-offset residual) 24) (row-offset available))
+        (<= (row-offset available) (row-offset allocated-slots))))
+    (=> (= code 7) (and
+        (balanced next-rows residual)
+        (= residual (- available 1))
+        (< rows next-rows))))))
+(check-sat)
+(pop 1)
+; Reading at the old length would cross the initialized prefix.
+(push 1)
+(assert (and pop-row (= materialized 1) (= available allocated-slots)
+             (> (+ (row-offset available) 24) (row-offset allocated-slots))))
+(check-sat)
+(pop 1)
+
+(echo "bulk.insert_status")
+(push 1)
+(assert (and (= materialized 0) (= allocated-slots 0) (= code 6)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (and
+    (< cell-capacity (- mod64 2))
+    (= has-row pop-row)
+    (= writes-done (and called (= available 0)))
+    (not (= code 3))
+    (=> (and called (= rows maxrows) (> available 0)) (= code 4))
+    (=> (= code 6) (= next-rows materialized)))))
+(check-sat)
+(pop 1)
+; Treating a static row with zero capacity as exhaustion would finish
+; the transfer while one row is still pending.
+(push 1)
+(assert (and (= materialized maxrows) (= available 1) (= cell-capacity 0) (= code 7)
+             (not (= writes-done (and called (= capacity-word 0))))))
+(check-sat)
+(pop 1)
+
+; The row-loop owner drops a transferred row on both exits 4 and 7.
+; On a backedge only the prefix is still live. On a terminal return
+; the pinned residual-vector destructor receives the same prefix.
+(define-fun prior-row () Bool (< (original-index slot) rows))
+(define-fun consumed-row () Bool (and (exits 4 7) (= slot residual)))
+(define-fun in-prefix () Bool (< slot residual))
+(define-fun keep-slot () Bool (and in-prefix (= code 7)))
+(define-fun drop-slot () Bool (and in-prefix (not (= code 7))))
+(define-fun slot-owners ((moved Bool)) Int
+    (+ (unit prior-row) (unit moved) (unit keep-slot) (unit drop-slot)))
+(echo "bulk.insert_release")
+(push 1)
+(assert (and (= materialized 2) (= available 2) (= code 2) (= slot 1) drop-slot))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (and (in-source slot) (not (and
+    (= (slot-owners consumed-row) 1)
+    (= consumed-row (and pop-row (= (original-index slot) rows)))
+    (=> (= code 7) (= keep-slot (>= (original-index slot) next-rows)))
+    (=> (and (not called) (not prior-row)) drop-slot)))))
+(check-sat)
+(pop 1)
+; Interrupted after pop but before charging. A success-only row drop
+; would lose the selected descriptor from both cleanup paths.
+(push 1)
+(assert (and (= materialized 2) (= available 2) (= slot 1) called (not encoded)
+             (= code 4) (not (= (slot-owners (and consumed-row (= code 7))) 1))))
+(check-sat)
+(pop 1)

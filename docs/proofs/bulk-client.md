@@ -244,6 +244,32 @@ copy-on-write storage and arbitrary callback behavior are outside these
 checks. Interpreting a returned descriptor as a row requires a legal
 inner vector capacity distinct from the exhaustion and failure tags.
 
+### Row order and disposal
+
+The four insert obligations in [bulk.smt2](../../verification/smt/bulk.smt2)
+connect these observations to the [row loop](../../verification/continuation/mssql.write_bulk_rows.cfg).
+They assume reversal maps slot `k` to original ordinal `n − 1 − k`,
+leaves private storage for a nonempty vector, and respects the
+producer's capacity bound. The slot identity works even with duplicate
+row values.
+
+At every live checkpoint, the submitted count plus the remaining
+length equals the original count. The next pop selects the submitted
+ordinal, keeps all 24 bytes inside the initialized prefix, and reduces
+the length before charging or sending the row. A live backedge
+restores the count invariant. Addressability of the inner vector in
+32-byte cells excludes both reserved capacity words. A static row
+with capacity zero remains an ordinary row.
+
+For every original slot, exactly one applies. It was submitted
+earlier, it moves to the current row cleanup, it stays with the
+backedge, or it belongs to residual-vector cleanup. This uses the
+observed release calls as ownership transfers, with terminating
+destructors assumed. The proof covers stopping at a checkpoint and
+stopping after a pop, including failure before charging. Controls
+exercise the reversed order, an offset one past the end, capacity
+zero mistaken for exhaustion, and a missing row drop on interruption.
+
 ## Entering bulk mode
 
 The [setup path](../../verification/continuation/mssql.enter_bulk.cfg)
