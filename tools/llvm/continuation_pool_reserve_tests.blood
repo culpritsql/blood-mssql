@@ -1,0 +1,99 @@
+namespace checks
+
+@tag("host")
+test "admission cancellation precedes the clock and the mutex protects the single current policy" {
+    provide { std.sys.Host } {
+        reject_channel_edits(reservation_decision(), [
+            ("i1 %i48,", "i1 false,"),
+            ("store i8 2, ptr %i41", "store i8 4, ptr %i41"),
+            ("ptr %arg29, i64 240", "ptr %arg29, i64 248"),
+            ("ptr %i39, i64 %i54", "ptr %i39, i64 0"),
+            ("<handoff.call>\"(ptr %i40", "<handoff.call>\"(ptr %i41"),
+            ("%i148.reload = load i8, ptr %i148.loc", "%i148.reload = load i8, ptr %i146.loc"),
+            ("<restore.call>\"(ptr %i46, ptr %i39", "<restore.call>\"(ptr %i46, ptr %i40"),
+            ("i64 %i129, i64 %i144", "i64 %i129, i64 0"),
+            ("%i201 = and i64 %i178, 4294967295", "%i201 = and i64 %i178, 0"),
+        ])?
+    }
+}
+
+@tag("host")
+test "reservation binds the retired list, original permit counter and any shutdown errors" {
+    provide { std.sys.Host } {
+        reject_channel_edits(reservation_decision(), [
+            ("ptr %arg29, i64 536", "ptr %arg29, i64 528"),
+            ("%i159.reload, 0", "%i161.reload, 0"),
+            ("i64 %i163.reload, 2", "i64 %i163.reload, 1"),
+            ("ptr %i56, { i64, i64, i64 }", "ptr %arg29, { i64, i64, i64 }"),
+            ("store i64 %i62, ptr %i63", "store i64 %i64, ptr %i63"),
+            ("switch i8 %i146.reload", "switch i8 %i148.reload"),
+            ("%i34, i8 %i148.reload", "%i34, i8 %i146.reload"),
+            ("(24) %i70, ptr", "(24) %i111, ptr"),
+            ("(24) %i111, ptr", "(24) %i70, ptr"),
+            ("(240) %i34, i64 240", "(240) %i44, i64 240"),
+        ])?
+    }
+}
+
+@tag("host")
+test "reservation requires cleared shutdown then no cancellation to issue a ticket" {
+    provide { std.sys.Host } {
+        reject_channel_edits(reservation_decision(), [
+            ("i64 %i157.reload, i64 %i152.reload", "i64 %i152.reload, i64 %i157.reload"),
+            ("i1 %targetBlock,", "i1 false,"),
+            ("i1 %i95,", "i1 false,"),
+            ("<reason.call>\"(ptr %i31", "<reason.call>\"(ptr %i34"),
+            ("store i8 %i109.ce.reload", "store i8 2"),
+            ("ptrtoint ptr %arg29 to i64", "ptrtoint ptr %arg30 to i64"),
+            ("i64 %i80.reload, 0", "i64 %i79.reload, 0"),
+            ("%i115, ptr %i37, ptr %i44", "%i115, ptr %i36, ptr %i44"),
+            ("%i79.reload, ptr %arg29, ptr %i37", "%i79.reload, ptr %arg29, ptr %i36"),
+        ])?
+    }
+}
+
+test "checkout requires the admission proof and exactly two cancellation returns" {
+    let issuance = checkout_decision()
+    assert (try require_prior_continuations(issuance, [])).is_err()
+    require_prior_continuations(issuance, ["mssql.reserve_connection"])?
+    let cancel = "@\"$SCOPE_CANCELLED\"()"
+    let header = "declare hidden fastcc noundef i1 $cancel #1"
+    let drop = "declare hidden void @$DROP_SHUTDOWN_LIST(ptr nonnull captures(none)) #4"
+    let checks = "  %x = call fastcc i1 $cancel\n  %y = call fastcc i1 $cancel"
+    let releases = "  call void @$DROP_SHUTDOWN_LIST(ptr nonnull %a)\n  call void @$DROP_SHUTDOWN_LIST(ptr nonnull %b)"
+    let ir = "$header\n$drop\ndefine void @\"caller\"(ptr %a, ptr %b) {\n$checks\n$releases\n  ret void\n}"
+    let markers = std.text.join(admission_checks(), " ")
+    let bound = bind_admission_checks(ir, "caller", markers.clone())?
+    assert bound == "$SCOPE_CANCELLED $SCOPE_CANCELLED"
+    for (before, after) in [
+        ("hidden fastcc noundef i1", "hidden fastcc noundef i8"),
+        ("captures(none)", "captures(address)"),
+        ("  %y = call fastcc i1 $cancel", ""),
+        ("  call void @$DROP_SHUTDOWN_LIST(ptr nonnull %b)", ""),
+    ] {
+        let changed = replace_once(ir, before, after)?
+        assert (try bind_admission_checks(changed, "caller", markers.clone())).is_err()
+    }
+}
+
+test "policy call ABI cannot alias the checkout return or lose retired owners" {
+    let output = "ptr noalias nonnull sret"
+    let slot = "ptr noalias nonnull align 8 dereferenceable"
+    let services = "ptr noalias nonnull readonly align 8 dereferenceable(8)"
+    let error = "$output(%2) align 8 dereferenceable(240)"
+    let reserve = "$output({ %8, %1 }) align 8 dereferenceable(1072), $slot(160), i64 noundef"
+    let close = "ptr nonnull align 8 dereferenceable(32), $ROW_TUPLE, $services"
+    for (name, kind, args, suffix, field) in [
+        ("mssql.checkout_error", "void", "$error, $slot(216)", "", "%2"),
+        ("mssql.refuse_slot", "void", "$error, $ROW_TUPLE, $slot(1024), $slot(240), $services", " align 64", "%2"),
+        ("mssql.admission_error", "void", "$error, i8 noundef", " align 64", "%2"),
+        ("mssql.reserve_slot", "void", reserve, "", "%8"),
+        ("mssql.close_connections", ROW_TUPLE.clone(), close, " align 64", "(32)"),
+    ] {
+        let ir = "declare hidden fastcc $kind @\"effect\"($args) #7$suffix"
+        require_admission_abi(ir, name, "effect")?
+        let altered = replace_once(ir, field, "%12")?
+        assert (try require_admission_abi(altered, name, "effect")).is_err()
+        assert (try require_checkout_abi(ir, name, "effect")).is_err()
+    }
+}
