@@ -309,6 +309,66 @@ the assembled bytes across all those calls remain outside these claims.
 In particular these checks do not establish database collation semantics
 or acceptance of an order hint by a server.
 
+## Building the INSERT BULK statement
+
+The [compiled statement builder](../../verification/continuation/mssql.insert_bulk.cfg)
+has a mandatory dependency on the ORDER owner above. The proof checks
+34 regions with 54 positive goals and one witnessed wrong postcondition
+per region. The [17 splits](../../tools/llvm/continuation_clause_cut.blood)
+preserve every storage assumption and effect. LLVM verifies the modules
+and checks that simplifying the original and split paths yields the same
+body. No compiler allocation or destruction is replaced by a no-op.
+
+The initial join receives the declaration vector at offset 24 in the
+projection and the two bytes `, `. The prefix is `INSERT BULK `, followed
+by the table SQL, ` (`, the joined declarations and `)`. Moving the 24-byte
+statement into its owner also creates an empty clause vector. For both
+truth values of each option below, its reader has access only to the
+indicated byte of the 32-byte options object. Other option fields are
+uninitialized. The independent [branch and storage checks](../../tools/llvm/continuation_clause_slots.blood)
+require every true edge to append the corresponding literal once and
+every false edge to pass directly to the next decision.
+
+| Byte | Clause | Verified zero-based insertion slots |
+| ---: | --- | --- |
+| 24 | `CHECK_CONSTRAINTS` | 0 |
+| 25 | `TABLOCK` | 0, 1 |
+| 26 | `KEEP_NULLS` | 0, 1, 2 |
+| 27 | `FIRE_TRIGGERS` | 0, 1, 2, 3 |
+
+The separate `keep_identity` option controls column selection. It
+does not add an SQL clause. The literal checks expose exactly the live
+prefix and one writable descriptor. For every capacity word above the
+selected slot they preserve the arbitrary prior words, check all literal
+bytes and the static tag, and increment the count once.
+
+The [ORDER handoff](../../tools/llvm/continuation_clause_order.blood)
+requires the original hint and column slices with the compiler's empty
+slice sentinel. A nonzero hint count calls the ORDER owner exactly once.
+A failed result transfers all 48 payload bytes, with a second check on
+the active configuration tag and message pointer. The vector is released
+and only an owned statement is dropped. A success transfers a raw or
+pointer-bearing text descriptor into staging. All capacity decisions check
+counts below 2⁴⁸, arbitrary capacity words and the null empty case. For
+ORDER insertion the shared byte model checks every offset with count below
+2⁴⁸−1 and strictly below capacity, and capacity below 2⁵⁸. A separate
+typed check establishes pointer identity in the first slot.
+
+A nonempty clause list adds ` WITH (`, the second comma-separated join
+and `)`. The [owner checks](../../tools/llvm/continuation_clause_control.blood)
+pin both joins, formatting calls, literal extents and addresses, and
+cleanup on the empty, nonempty and failed paths. Success transfers the
+complete final descriptor with status zero. The same suffix and append
+contracts as the metadata query cover distinct and same-base byte copies.
+
+The proof assumes well-formed incoming descriptors and slices, a grant
+with space for the next element after growth, and the compiler's
+separate-storage and arithmetic preconditions. For valid signed capacities
+the in-place additions cannot wrap. External joins, formatting, growth
+and drops retain responsibility for their contracts. These checks cover
+the compiled decisions and writes between those calls. They do not prove
+arbitrary runtime allocator behavior or server acceptance of the SQL.
+
 ## Admission and release in the compiled client
 
 The [projection contract](../../verification/llvm/tds.BulkLayout.new.saw) supplies no readable column data. It checks the empty projection and every count above 4,096 that fits a 64-bit signed allocation of 56-byte columns. The [row contract](../../verification/llvm/tds.BulkLayout.row.saw) exposes only the layout's field count and no readable values. Every mismatched width fails with a value error. The layout has between one and 4,096 fields. The driver applies its own 1,024-column limit. The driver also uses a [reusable row encoder](bulk-format.md#row-storage-and-lifetime).
