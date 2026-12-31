@@ -1,0 +1,70 @@
+/// Check the values and ownership transfers separately from wall time.
+/// Derive all aggregate measurements from the released client's samples.
+namespace checks
+
+priv const POOL_WARMUPS: u64 = 3
+priv const POOL_PARALLELISM: u64 = 4
+
+@derive(std.Json)
+priv struct PoolSamples {
+    priv name: str,
+    priv commands: u64,
+    priv digest: u64,
+    priv durations: Vec<u64>,
+    priv hits: u64,
+    priv misses: u64,
+    priv expired: u64,
+}
+
+priv fn pool_series_names() -> Vec<str> {
+    ["Fresh", "Direct", "Pooled", "Scoped", "Parallel", "Retire"]
+}
+
+// Every measured command binds a distinct positive integer, continuing
+// from the warm-up sequence. Use the arithmetic series as a second oracle.
+priv fn expected_digest(width: u64) -> u64 {
+    let count = width * BENCHMARK_SAMPLES
+    let first = width * POOL_WARMUPS + 1
+    count * (first + first + count - 1) / 2
+}
+
+priv fn expected_counter_totals(series: PoolSamples) -> bool {
+    let rounds = POOL_WARMUPS + BENCHMARK_SAMPLES
+    match series.name {
+        "Fresh" | "Direct" => series.hits == 0 && series.misses == 0 && series.expired == 0,
+        "Pooled" | "Scoped" => series.hits == rounds - 1 && series.misses == 1 && series.expired == 0,
+        "Parallel" => series.misses > 0 && series.misses <= POOL_PARALLELISM &&
+            series.hits == rounds * POOL_PARALLELISM - series.misses && series.expired == 0,
+        "Retire" => series.hits == 0 && series.misses == rounds && series.expired == rounds,
+        _ => false,
+    }
+}
+
+priv fn checked_pool_series(series: PoolSamples, expected: str) -> std.perf.BenchStats fails { Failure } {
+    let width = if expected is "Parallel" | "Scoped" { POOL_PARALLELISM } else { 1u64 }
+    if series.name != expected || series.commands != width || series.digest != expected_digest(width) {
+        fail .Evidence("unexpected pool workload or checksum for $expected")
+    }
+    if !expected_counter_totals(series) { fail .Evidence("unexpected pool occupancy for $expected") }
+    checked_batches(series.durations, 1)?
+}
+
+priv fn pool_timings_table(raw: str) -> str from {} fails { Failure } {
+    let .Ok(samples) = try std.json.decode<Vec<PoolSamples>>(raw) else { fail .Evidence("invalid pool timings") }
+    let names = pool_series_names()
+    if samples.len() != names.len() || std.json.encode(samples) != raw {
+        fail .Evidence("incomplete or noncanonical pool measurements")
+    }
+    let table = "case\tcommands_per_sample\tsamples\tmedian_ns\tp95_ns\tcommands_per_second\thits\tmisses\texpired\tchecksum\n"
+    for i in 0..names.len() {
+        let series = samples[i]
+        let stats = checked_pool_series(series, names[i])?
+        let rate = series.commands.to_f64() * 1_000_000_000.0 / stats.mean_ns_per_iter
+        require_counter(rate)?
+        append_cells(mut table, [
+            series.name.clone(), "${series.commands}", "${stats.samples}", "${stats.median_ns_per_iter}",
+            "${stats.p95_ns_per_iter}", "$rate", "${series.hits}", "${series.misses}", "${series.expired}", "${series.digest}",
+        ])?
+    }
+    move table
+}

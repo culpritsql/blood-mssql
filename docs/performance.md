@@ -5,6 +5,8 @@ This separate command measures time to execute driver operations. Keep
 the two reports separate. A fast compiler run tells us little about the
 cost of decoding a large result.
 
+For the cost of login, reset and reuse on SQL Server, see the [live pool measurements](pool-performance.md).
+
 ## Run the benchmarks
 
 From `tools`, run one [catalog entry](../verification/performance/inventory.json)

@@ -1,0 +1,165 @@
+/// Separate release-only measurements. The ordinary live inventory never
+/// selects this tag. All inputs come from the disposable SQL Server lab.
+namespace mssql.sql
+
+priv const SAMPLE_SQL: str = "SELECT @P1"
+priv const SAMPLE_RUNS: u64 = 25
+priv const SAMPLE_WARMUPS: u64 = 3
+priv const SAMPLE_WIDTH: u64 = 4
+
+@derive(Copy, Eq)
+priv enum BorrowPattern { Single, Scoped, Parallel, Retire }
+
+@derive(Copy, Eq, Show)
+priv enum MeasurementFailure { Value, Open, Query, Cleanup, Scope, Elapsed }
+
+@derive(std.Json)
+priv struct SampleSeries {
+    priv name: str,
+    priv commands: u64,
+    priv digest: u64 = 0,
+    priv durations: Vec<u64> = [],
+    priv hits: u64 = 0,
+    priv misses: u64 = 0,
+    priv expired: u64 = 0,
+}
+
+priv fn sample_integer(rows: tds.QueryResult, expected: u64) -> u64 fails { MeasurementFailure } {
+    if rows.sets.len() != 1 || rows.sets[0].rows.len() != 1 || rows.sets[0].rows[0].len() != 1 {
+        fail .Value
+    }
+    let .Int(value) = rows.sets[0].rows[0][0] else { fail .Value }
+    if value != expected.to_i32() { fail .Value }
+    value.to_u64()
+}
+
+// Reading the monotonic clock surrounds only the measured call. Neither
+// the schedule nor copying the samples into a report is in this interval.
+@inline
+priv fn collect_timings(name: str, width: u64, execute: |u64| -> u64 fails E) -> SampleSeries from {}
+    needs { std.sys.Clock } fails { MeasurementFailure, E }
+{
+    let samples = SampleSeries { name: name.clone(), commands: width }
+    for i in 0u64..(SAMPLE_RUNS + SAMPLE_WARMUPS) {
+        let first = 1 + width * i
+        let start = std.sys.Clock.now()
+        let digest = execute(first)?
+        let finish = std.sys.Clock.now()
+        if finish <= start { fail .Elapsed }
+        if i >= SAMPLE_WARMUPS {
+            samples.durations.push(finish - start)
+            samples.digest += digest
+        }
+    }
+    move samples
+}
+
+priv fn direct_sample(mut c: mssql.Conn, value: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { MeasurementFailure }
+{
+    let .Ok(result) = try c.query(SAMPLE_SQL, [.Int(value.to_i32())]) else { fail .Query }
+    sample_integer(result, value)?
+}
+
+priv fn fresh_sample(config: mssql.Config, roots: tls.TrustStore, value: u64) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { MeasurementFailure, mssql.Error }
+{
+    let c = mssql.connect_with_roots(config, roots.clone())?
+    let result = try direct_sample(mut c, value)
+    if c.close_checked().is_some() { fail MeasurementFailure.Cleanup }
+    result?
+}
+
+priv fn sample_scope(s: mssql.PooledSession, first: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { MeasurementFailure }
+{
+    let digest = 0u64
+    for value in first..(first + SAMPLE_WIDTH) {
+        let .Ok(rows) = try s.query(SAMPLE_SQL, [.Int(value.to_i32())]) else { fail .Query }
+        digest += sample_integer(rows, value)?
+    }
+    digest
+}
+
+priv fn sample_checkout(p: view mssql.Pool, value: u64, expire: bool) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { MeasurementFailure }
+{
+    let .Ok(receipt) = try p.query(SAMPLE_SQL, [.Int(value.to_i32())]) else { fail .Open }
+    let .Ok(rows) = receipt.value else { fail .Query }
+    if expire {
+        if receipt.release != (.Closed { reason: .Expired, rollback: .None, shutdown: .None }) { fail .Cleanup }
+    } else if receipt.release != .Idle { fail .Cleanup }
+    sample_integer(rows, value)?
+}
+
+priv fn sample_borrowers(p: view mssql.Pool, pattern: BorrowPattern, first: u64) -> u64
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks }
+    fails { MeasurementFailure }
+{
+    match pattern {
+        .Single | .Retire => sample_checkout(p, first, pattern == .Retire)?,
+        .Scoped => {
+            let receipt = try p.with_session<Result<u64, MeasurementFailure>>(|s: mssql.PooledSession| {
+                try sample_scope(s, first)
+            })
+            let .Ok(result) = receipt else { fail .Open }
+            if result.release != .Idle { fail .Cleanup }
+            result.value?
+        },
+        .Parallel => {
+            let attempts = std.tasks.for_n_bounded<Result<u64, MeasurementFailure>>(SAMPLE_WIDTH, SAMPLE_WIDTH) { i =>
+                try sample_checkout(p, first + i, false)
+            }
+            if attempts.len() != SAMPLE_WIDTH { fail .Scope }
+            let digest = 0u64
+            for result in move attempts { digest += result? }
+            digest
+        },
+    }
+}
+
+priv fn measure_borrowers(name: str, pattern: BorrowPattern) -> SampleSeries from {}
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks,
+    } fails { MissingFixtureSetting, FixtureFailure, mssql.PoolError, MeasurementFailure }
+{
+    let limits = mssql.PoolLimits {
+        max_size: if pattern == .Parallel { SAMPLE_WIDTH } else { 1u64 },
+        max_lifetime_ns: if pattern == .Retire { 1u64 } else { 0u64 },
+    }
+    let p = mssql.Pool.open_with_roots(fixture_config()?, limits, fixture_roots()?)?
+    let width = if pattern is .Parallel | .Scoped { SAMPLE_WIDTH } else { 1u64 }
+    let result = try collect_timings(name, width, |value| { sample_borrowers(p, pattern, value)? })
+    let stats = p.stats()
+    if !p.close().is_empty() { fail MeasurementFailure.Cleanup }
+    let series = result?
+    if stats.in_use != 0 || stats.invalidated != 0 || stats.rejected_full != 0 || stats.evicted_idle != 0 {
+        fail MeasurementFailure.Scope
+    }
+    series.hits = stats.hits
+    series.misses = stats.misses
+    series.expired = stats.evicted_lifetime
+    move series
+}
+
+@tag("poolbench")
+@timeout(ms: 180000)
+test "pool timing samples against the disposable server" {
+    provide { LiveHost, std.tasks.PoolTasks } {
+        let path = setting("BLOOD_TEST_POOL_REPORT")?
+        let config = fixture_config()?
+        let roots = fixture_roots()?
+        let samples: Vec<SampleSeries> = []
+        samples.push(collect_timings("Fresh", 1, |n| { fresh_sample(config, roots, n)? })?)
+        let c = mssql.connect_with_roots(config, move roots)?
+        let direct = try collect_timings("Direct", 1, |n| { direct_sample(mut c, n)? })
+        assert c.close_checked().is_none()
+        samples.push(direct?)
+        samples.push(measure_borrowers("Pooled", .Single)?)
+        samples.push(measure_borrowers("Scoped", .Scoped)?)
+        samples.push(measure_borrowers("Parallel", .Parallel)?)
+        samples.push(measure_borrowers("Retire", .Retire)?)
+        std.sys.Fs.write(path, std.bytes.of_str(std.json.encode(samples)))?
+    }
+}

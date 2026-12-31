@@ -41,4 +41,6 @@ ACCEPT_EULA=Y blood run --frozen -- live --reports ../.blood/evidence
 ACCEPT_EULA=Y blood run --frozen -- live --with-dialect --reports ../.blood/evidence
 ```
 
+Add `--measure-pool` to either live command for a [release benchmark of session reuse](pool-performance.md).
+
 Each run creates an isolated database, random credentials and a private certificate on a temporary loopback endpoint. A separate SQL client observes the running requests, checks protocol, encryption and committed data, and verifies that the application sessions ended. The verifier removes its container and volumes. It never uses an existing database. The [live case inventory](verification.md#4-real-sql-server-end-to-end) includes the response limits, rejection paths, and recovery checks. See [the image pin and host limitations](verification-tool.md#sql-server-runtime) when interpreting a run.

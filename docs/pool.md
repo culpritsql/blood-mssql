@@ -2,7 +2,7 @@
 
 Use a pool when multiple operations share the same login, endpoint and trust anchors. Each healthy return costs one [reset round trip](proofs/reset.md). The next checkout also performs a nonblocking [input probe](proofs/liveness.md).
 
-[What is verified](proofs/pool.md) · [Runnable server examples](../tests/live/pool_tests.blood) · [Failure examples](../mssql/fault/pool_tests.blood)
+[Live measurements](pool-performance.md) · [What is verified](proofs/pool.md) · [Runnable server examples](../tests/live/pool_tests.blood) · [Failure examples](../mssql/fault/pool_tests.blood)
 
 ## Public boundary
 
