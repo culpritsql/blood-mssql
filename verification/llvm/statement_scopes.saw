@@ -189,7 +189,7 @@ let preparation_wire typed = if typed then do {
     return (\slot -> llvm_points_to_at_type slot signature_layout (llvm_term image));
 };
 
-let preparation_error out nested stage outcome = do {
+let wire_failure out nested stage outcome = do {
     let payload = llvm_elem out 1;
     result_tag out {{ 1 : [8] }};
     llvm_points_to_at_type (llvm_elem payload 0) (llvm_int 8) (llvm_term {{ 0 : [8] }});
@@ -268,3 +268,59 @@ let preparation_status failed = verify_reader (do {
     llvm_execute_func [result];
     llvm_return (llvm_term {{ [status == failed] }});
 });
+
+// A second image places real, distinct string pointers at offsets 800
+// and 824. Their bytes remain unreadable and the descriptor limits stay
+// active across the move into the loan and back into the parent.
+let borrowed_connection typed utf8 = do {
+    owner <- llvm_fresh_var "connection" connection_layout;
+    llvm_precond {{ take `{8} (drop `{32} (owner@109)) == utf8 }};
+    if typed then do {
+        database <- llvm_alloc_readonly (llvm_array 32 (llvm_int 8));
+        language <- llvm_alloc_readonly (llvm_array 32 (llvm_int 8));
+        return (\conn -> do {
+            llvm_points_to_at_type (llvm_elem conn 0) (llvm_array 100 (llvm_int 64)) (llvm_term {{ take `{100} owner }});
+            retain_vector conn 100 101 102 database {{ 32 : [64] }} {{ 0 : [64] }};
+            retain_vector conn 103 104 105 language {{ 32 : [64] }} {{ 0 : [64] }};
+            llvm_points_to_at_type (llvm_elem conn 106) (llvm_array 21 (llvm_int 64))
+                (llvm_term {{ drop `{106} owner }});
+        });
+    } else return (\conn -> llvm_points_to conn (llvm_term owner));
+};
+
+let refused_loan cause = do {
+    message <- llvm_fresh_pointer (llvm_int 8);
+    llvm_points_to_at_type cause (llvm_int 8) (llvm_term {{ 1 : [8] }});
+    retain_vector cause 1 2 3 message {{ 12 : [64] }} {{ 0 : [64] }};
+    llvm_points_to (llvm_cast_pointer message (llvm_array 13 (llvm_int 8)))
+        (llvm_term {{ "UTF8_SUPPORT" # [0] }});
+};
+
+let loan_case thunk typed utf8 post = verify_reader (do {
+    out <- result_buffer 26;
+    conn <- llvm_alloc connection_layout;
+    original <- borrowed_connection typed utf8;
+    original conn;
+    callback <- literal_callback thunk;
+    services <- llvm_alloc_readonly (llvm_int 64);
+    (mask,marker) <- pool_lock_ready;
+    (mode,runtime) <- pin_runtime;
+    llvm_execute_func [out,conn,callback,services];
+    original conn;
+    pool_unlock mask marker;
+    llvm_points_to mode (llvm_term runtime);
+    post out;
+});
+
+let check_loan thunk payload stage outcome = do {
+    let accepted out = do {
+        result_tag out {{ 0 : [8] }};
+        payload (llvm_elem out 1);
+    };
+    let rejected out = wire_failure out refused_loan stage outcome;
+    denied_image <- loan_case thunk false {{ 0 : [8] }} rejected;
+    denied_login <- loan_case thunk true {{ 0 : [8] }} rejected;
+    allowed_image <- loan_case thunk false {{ 1 : [8] }} accepted;
+    allowed_login <- loan_case thunk true {{ 1 : [8] }} accepted;
+    return ();
+};

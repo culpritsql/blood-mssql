@@ -107,6 +107,16 @@ The [session registry](../../tools/llvm/continuation_sessions.blood) covers seve
 
 These are continuation contracts. The symbolic checks start with initialized, disjoint storage and returned results. The enclosing calls, field offsets, copy sizes, argument identities and control flow are checked against the emitted instructions. Calls to the borrower, pooled commands, checkout and settlement remain opaque here. None of the regions establishes callback termination, unwind behavior, the validity of arbitrary nested data, pointer provenance within raw payload words, or ownership of storage referenced by the returned vectors.
 
+### Calling a borrower and restoring the owner
+
+The three direct proofs of [invoke_session](../../mssql/connection/pooled_session.blood) call the actual compiled [verification callbacks](../../verification/llvm/reachable_mssql.blood) through their function pointers. The [binding checks](../../tools/llvm/loan_callback.blood) match the issuing pool call, result type, environment, argument order and exact loaded function. A common byte count alone cannot identify the three 216-byte results. Each callback reads the negotiated UTF-8 setting inside the loan's guarded slot.
+
+With UTF-8 enabled the callbacks return [unit](../../verification/llvm/mssql.invoke_session.unit.saw), an [empty vector of counts](../../verification/llvm/mssql.invoke_session.exec.saw) or an [empty query result](../../verification/llvm/mssql.invoke_session.query.saw). Each empty descriptor has a null address, zero length and zero capacity. The query also has no status. With UTF-8 disabled the callback deliberately returns a wire error. The proof checks the exact unsupported-feature string including its terminator, the absent server and cleanup diagnostics, and the Bind and NotSent fields. Changing either field must fail on the first case.
+
+The [shared checks](../../verification/llvm/statement_scopes.saw) exercise each branch on two connection images. One uses 1,016 initialized bytes with only the UTF-8 byte constrained. The other gives the session database and language distinct read-only allocations, each of length 32 and zero capacity. The allocations have no initialized contents. Both images must return intact, including those pointers when present. The single-thread mutex assumptions above apply. The mode word, thread identity marker and thread storage, including all eight mask bytes, must be restored.
+
+These checks cover the driver's actual pin, callback and deferred return for those callbacks. They do not establish the validity of arbitrary connection images, the provenance of raw words, general user callback behavior, unwinding or service effects. Checkout and settlement remain separate obligations.
+
 ### Release after reset
 
 The [publication wrapper](../../verification/continuation/mssql.publish_session.cfg) takes a clock sample, locates the mutex in the ticket issuer, and acquires it. The [lock checks](../../tools/llvm/continuation_pool_lock.blood) trace the original lock words and handle through unlock. They check separate defer shields around policy reinstallation and unlock. The [publication checks](../../tools/llvm/continuation_pool_publish.blood) pin the policy offsets, the order of the ticket and clock inputs, the changed counters and the two return arms.
