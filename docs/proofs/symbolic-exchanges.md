@@ -4,7 +4,7 @@ A returned host operation can change whether a result is safe to deliver. These 
 
 | Evidence | Targets | Positive SAW obligations | Altered postconditions with witnesses |
 | --- | ---: | ---: | ---: |
-| [Direct function contracts](../../tools/llvm/targets/exchanges.blood) | 15 | 25 | 17 |
+| [Direct function contracts](../../tools/llvm/targets/exchanges.blood) | 17 | 28 | 19 |
 | [Returned effects](../../tools/llvm/continuation.blood) | 27 regions in 10 callers | 42 | 27 |
 
 The first row counts registrations in the exchange module. The second includes the [pull reader](owned-stream.md), whose direct contract belongs to the client module. Five callers have both a direct proof on a restricted path and a post-effect proof. A successful post-effect proof makes no claim that every path through its caller has been verified.
@@ -15,7 +15,7 @@ The domains quantify over every assignment of the admitted input bits. Layouts a
 
 | [Stream cursor](../../mssql/connection/stream_cursor.blood) and [attention](../../mssql/connection/attention.blood) | Quantification and result |
 | --- | --- |
-| [open_cursor](../../verification/llvm/mssql.open_cursor.saw) | All five reply kinds and both text policies independently. No output contract, or a present empty one for a non-RPC. Check rejection stage and code, or initial grammar, policies, phase, stop flag, queue and EOM. Box allocation for an accepted named RPC has a separate [composition](../../verification/composition/tds.ReplyStream.for_procedure.cfg). |
+| [open_cursor](../../verification/llvm/mssql.open_cursor.saw) | All five reply kinds and both text policies independently. No output contract, or an empty one outside a typed RPC. Check rejection stage and code, or initial grammar, policies, phase, stop flag, queue and EOM. Box allocation for an accepted named RPC has a separate [composition](../../verification/composition/tds.ReplyStream.for_procedure.cfg). |
 | [pull_reply](../../verification/llvm/mssql.pull_reply.saw) and [next_fragment](../../verification/llvm/mssql.next_fragment.saw) | Four checks each on the first byte, a stopped decoder, a diagnostic and a complete DONE. Check failure precedence and retention through the actual caller, with the correct absence representation on success. Only the DONE case supplies raw delivery state. |
 | [raw_fragment](../../verification/llvm/mssql.raw_fragment.saw) and [raw_cell](../../verification/llvm/mssql.raw_cell.saw) | Every raw phase, 64-bit total and padding, all metadata and end-of-set shapes described below, and every non-singleton row size in the compiler's 48-bit length range. Preserve the byte total and padding. Return the absent-vector sentinel, distinct from an empty payload. |
 | [cursor_error](../../verification/llvm/mssql.cursor_error.saw) | Each reply kind, with or without a saved diagnostic with static strings. Preserve the six cause words, the twelve diagnostic words, stage and outcome. |
@@ -27,6 +27,12 @@ The domains quantify over every assignment of the admitted input bits. Layouts a
 | [interrupt_request](../../verification/llvm/mssql.interrupt_request.saw) | All reply kinds, session phases, transaction tags and IDs, with or without a cursor. For Query and RPC the cursor, if present, must still be before EOM. An eligible Reading state is restricted to invalid packet sizes. Only an attempted cancellation enters Cancelling. Check the returned error and unchanged primary error. |
 
 The [shared terminal image](../../verification/llvm/response.saw) has all four decoder phases, all text policy pairs, arbitrary DONE failure, severity and attention bits, optional status and diagnostic, and a healthy or sticky decoder. Cause strings and diagnostic copies can use any combination of static and inline storage. No partial field, unread queue, retained rows, environment vector, pending event or procedure box is present. The [cursor image](../../verification/llvm/exchanges.saw) adds the caller kind and EOM. These are bitwise contracts even for some combinations a public caller cannot reach.
+
+### Refusal before sending
+
+The compiled [stream dispatcher](../../verification/llvm/mssql.start_delivery.saw) checks the binding before taking the channel. The two cases use the same unboxed binding domain as `open_cursor`. A rejected binding preserves the entire connection, including a present channel, and reports the Bind error. A valid binding and a missing channel give Closed at Send. Both report NotSent, empty the output slot and frame, and preserve the request policy, deadline, command and reply kind.
+
+The [buffered dispatcher](../../verification/llvm/mssql.execute_request.saw) consumes a request when the channel is absent. It reports Closed at Send with NotSent across all command and reply tags, text and incoming policies, and absent or empty output declarations. Both dispatchers leave the channel absent after a failed take and preserve all connection words outside its inactive storage. Neither receives readable host services. The proof checks restoration of the entire 512-byte unwind record on one non-migrating thread, including saturation of its depth counter. These are local denial paths with empty frames. They do not establish nonempty frame erasure, transport effects or reachability through a public operation.
 
 ### Delivery boundaries
 

@@ -550,6 +550,76 @@ let unsolicited_reply out prior symbol text size = do {
     llvm_points_to (llvm_global symbol) (llvm_term text);
 };
 
+// Policy and enum ranges follow the request ABI. Only typed RPC with
+// a declared output contract can allocate while creating a cursor.
+let request_policy = do {
+    kind <- llvm_fresh_var "reply kind" (llvm_int 8);
+    policy <- llvm_fresh_var "decoding" (llvm_array 2 (llvm_int 8));
+    features <- llvm_fresh_var "incoming types" (llvm_array 2 (llvm_int 8));
+    llvm_precond {{ (features@0 < 3) && (features@1 < 2) }};
+    declared <- llvm_fresh_var "output contract" (llvm_int 8);
+    llvm_precond {{ (kind < 5) && (policy@0 < 2) && (policy@1 < 2) && (declared <= 1) }};
+    return (kind,policy,features,declared);
+};
+
+let unboxed_binding kind declared = do {
+    mode <- llvm_fresh_var "stream mode" (llvm_int 8);
+    llvm_precond {{ mode < 2 }};
+    llvm_precond {{ (kind != 2) || (declared == 0) || (mode == 1) }};
+    let raw = {{ (kind == 1) || (kind == 2) }};
+    let allowed = {{ (declared == 0) && (if mode == 0 then kind != 0 else raw) }};
+    return (mode,allowed);
+};
+
+// A rejected binding preserves even a present channel. Taking a missing
+// channel can overwrite the inactive payload, never the discriminant or
+// the rest of the owner. Every dispatch must restore its unwind record.
+let dispatch_inputs policy features declared kind takeChannel = do {
+    thread <- llvm_fresh_var "runtime" (llvm_array 512 (llvm_int 8));
+    llvm_alloc_global "__blood_rt_tls";
+    llvm_points_to (llvm_global "__blood_rt_tls") (llvm_term thread);
+    prior <- llvm_fresh_var "connection" connection_layout;
+    let active = {{ drop `{56} (prior@0) }};
+    llvm_precond {{ active <= 1 }};
+    if takeChannel then llvm_precond {{ active == 0 }} else return ();
+    owner <- llvm_alloc connection_layout;
+    llvm_points_to owner (llvm_term prior);
+    deadline <- llvm_fresh_var "deadline" (llvm_int 64);
+    cmd <- command_input;
+    padding <- llvm_fresh_var "request padding" (llvm_int 48);
+    spare <- llvm_fresh_var "plan padding" (llvm_int 32);
+    let options = {{ spare # join (reverse (policy # features)) }};
+    let suffix = {{ [deadline,padding # kind # cmd] }};
+    let outputs = {{ [(zero : [56]) # declared,0,0,0,0] : [5][64] }};
+    let frame = {{ zero : [4][64] }};
+    request <- llvm_alloc (llvm_array 12 (llvm_int 64));
+    llvm_points_to request (llvm_term {{ outputs # [options] # frame # suffix }});
+    services <- llvm_alloc_readonly (llvm_int 64);
+    let preserved = do {
+        llvm_points_to (llvm_global "__blood_rt_tls") (llvm_term thread);
+        if takeChannel then do {
+            llvm_points_to_at_type owner (llvm_int 8) (llvm_term active);
+            llvm_points_to_at_type (llvm_elem owner 73) (llvm_array 54 (llvm_int 64))
+                (llvm_term {{ drop `{73} prior }});
+        } else llvm_points_to owner (llvm_term prior);
+    };
+    let emptied = do {
+        llvm_points_to_at_type request (llvm_int 8) (llvm_term {{ 0 : [8] }});
+        llvm_points_to_at_type (llvm_elem request 5) (llvm_array 7 (llvm_int 64))
+            (llvm_term {{ [options] # frame # suffix }});
+    };
+    return (owner,request,services,preserved,emptied);
+};
+
+let dispatch_refusal out stage cause = do {
+    result_tag out {{ 1 : [8] }};
+    let err = llvm_cast_pointer (llvm_elem out 1) (llvm_array 26 (llvm_int 64));
+    llvm_points_to_at_type err (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    llvm_points_to_at_type (llvm_elem err 19) (llvm_int 8) (llvm_term cause);
+    error_stage err stage {{ 0 : [8] }};
+    return err;
+};
+
 let buffered_channel = do {
     ch <- llvm_alloc_readonly (llvm_array 72 (llvm_int 64));
     buffered <- llvm_fresh_var "received" (llvm_int 64);
