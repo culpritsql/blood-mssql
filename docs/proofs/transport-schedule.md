@@ -29,6 +29,133 @@ fields to the compiled functions. The service table and application bytes
 are unreadable. The checks cover exits before I/O. Receiving a buffered
 record, making a write and executing a wait require separate evidence.
 
+## Stream ownership across TLS calls
+
+Six [outlined regions](../../tools/llvm/continuation_transport.blood) from
+[the driver](../../mssql/transport/transport.blood) have thirteen positive LLVM
+checks and six altered postconditions with counterexamples. These claims
+apply when the named TLS operation returns. Its behavior and the contents
+it supplies remain external inputs.
+
+* The [read handoff](../../verification/continuation/mssql.try_receive.take.saw)
+  captures the input length, moves the stream and clears the old slot.
+  The [wrapper](../../verification/continuation/mssql.try_receive.cfg)
+  selects the socket or buffered read from the two source tags. For every
+  pair of unsigned 64-bit lengths and every reported count,
+  [read completion](../../verification/continuation/mssql.try_receive.restore.saw)
+  accepts a move exactly when the buffer grew by that positive count.
+  Blocked and ended return waiting and closed. All four outcomes restore
+  the returned stream and clear the returned tuple.
+* The [write window](../../verification/continuation/mssql.try_send.window.saw)
+  covers every slice length from zero through 2⁶³−1, including a separate
+  empty case with a null pointer and uninitialized width slot. The
+  [wrapper](../../verification/continuation/mssql.try_send.cfg) retains
+  the signed-length assumption. Only nonempty writes use the width, the
+  smaller of the remaining length and 16,384. The wrapper moves both
+  returned fields and clears their source slots. For every issued width
+  from 1 through 16,384, [write completion](../../verification/continuation/mssql.try_send.restore.saw)
+  accepts only positive counts through that width. Blocked leaves no count
+  and ended reports end of stream. The stream returns on all four outcomes.
+* An empty send flushes the stream in place. The
+  [done and pending paths](../../verification/continuation/mssql.try_send.flush.saw)
+  return a present zero and an absent count, respectively. The wrapper
+  reloads the same tag before each conditional destructor. The tag must be
+  0 or 1 there and the destructor requires 2. A
+  [flush failure](../../verification/continuation/mssql.try_send.failed.saw)
+  forwards all 40 error bytes, as do the read and write failure paths.
+
+The three stream transfers each run once with all 144 bytes symbolic
+and once tracking the receive, send and ALPN storage as three distinct
+opaque pointers with arbitrary other words. Both checks preserve all 320
+watch bytes. The pointer checks preserve allocation identities without
+reading their contents. The word checks assume initialized memory and
+cover arbitrary bit patterns. Host ownership discipline, valid slice
+storage and exclusivity during each call remain preconditions.
+
+[Effect checks](../../tools/llvm/continuation_transport_abi.blood) bind
+each package specialization and ABI. [Wrapper tests](../../tools/llvm/continuation_transport_tests.blood)
+alter routes, slots, widths, releases and signatures. The six symbolic
+controls reverse the read source, permit a zero-byte move, shorten the
+write cap, reverse flush disposition, shift the failure payload and reject
+a full-width write. TLS engine behavior and progress over a sequence of
+service calls remain external assumptions.
+
+## Cancellation and I/O error routing
+
+The [TLS error route](../../verification/continuation/mssql.tls_failure.route.saw)
+covers all six valid error tags with arbitrary payloads. The five non-I/O
+tags preserve all 40 bytes. Tag 4 alone passes the embedded 32-byte fault
+to [I/O error handling](../../mssql/transport/dial.blood) with the result
+slot untouched. A separate [direct contract](../../verification/llvm/mssql.tls_failure.saw)
+covers the entire non-I/O return. Read, write and flush failures each have
+an additional LLVM obligation for an I/O fault whose detail refers to a
+distinct unreadable allocation. The route checks this pointer independently
+through the two 39-byte temporaries in the emitted code.
+
+The [I/O wrapper](../../verification/continuation/mssql.io_failure.cfg)
+asks the runtime for cancellation once. Its true branch drops the fault
+and publishes `Cancelled` without inspecting the kind. On the false branch
+the [classifier](../../verification/continuation/mssql.io_failure.classify.saw)
+checks all 13 valid I/O kinds. Only `TimedOut` asks the wrapper to release
+the original fault before [publishing the timeout](../../verification/continuation/mssql.io_failure.timeout.saw).
+The other 12 retain all 32 bytes and the original detail pointer in the
+I/O error. Results include all padding bits in initialized input records.
+
+The two error owners contribute five LLVM checks in three regions.
+Counterexamples reject routing a different TLS variant to I/O, changing
+the timeout discriminator and returning cancellation after a timeout.
+[Independent controls](../../tools/llvm/continuation_fault_tests.blood)
+pin the cancellation branch, direct calls, release ordering, ABI, and
+the requirement to verify the I/O continuation before its TLS caller.
+The cancellation arm is checked structurally in the exact wrapper.
+Runtime cancellation, the memory manager and the two compiler destructor
+calls remain outside symbolic execution. The wrapper requires a single
+destructor call on each replacement path and none on the retained path.
+
+
+## Channel input and backpressure
+
+Five [channel owners](../../tools/llvm/continuation_channel.blood) contribute
+19 checks and 12 counterexamples in 12 LLVM regions. The checked wrappers
+pin each status branch, source and destination, and require the appropriate
+earlier proofs before using the next continuation.
+
+* [Socket input](../../verification/continuation/mssql.receive_available.cfg)
+  clears only the scratch length before calling `try_receive` with the
+  socket source. The [progress region](../../verification/continuation/mssql.receive_available.status.saw)
+  returns true for bytes and false for waiting. A closed stream reports
+  end of stream. The generated wrapper supplies the clearing store and
+  call arguments. The symbolic region checks all three progress tags.
+* [Frame collection](../../verification/continuation/mssql.collect_bytes.cfg)
+  calls the reader exactly once after progress. Its
+  [scratch view](../../verification/continuation/mssql.collect_bytes.view.saw)
+  accepts any logical length through a nonzero backing length below 2⁴⁸.
+  A second check covers a null pointer and zero backing length. The
+  former forwards the original pointer and logical length. The latter
+  returns the empty-buffer sentinel. The pointer proof never reads data.
+  [Push](../../verification/llvm/tds.MessageReader.push.saw) is a separate
+  direct prerequisite with its own disjoint storage and capacity conditions.
+  The channel publishes true on success and preserves all four wire-error
+  variants, including the diagnostic pointer, on failure.
+* [Supply](../../verification/continuation/mssql.supply_input.wait.saw)
+  waits when a read makes no progress. [Backpressure](../../verification/continuation/mssql.relieve_backpressure.wait.saw)
+  also requires pending output. A positive read bypasses the queue even
+  when its cursor fields are unreadable. Across all pairs of unsigned
+  64-bit cursor and queue values, [interest](../../verification/continuation/mssql.wait_for_stream.interest.saw)
+  includes read readiness and adds write readiness exactly when the cursor
+  precedes the queue end. The wrapper retains the borrowed descriptor,
+  watch, original deadline and result slot at the `wait_ready` call.
+
+All four fallible transfers preserve the earlier failure's 48 bytes.
+A separate obligation in each tracks the original I/O detail allocation.
+The altered postconditions cover flags, error tags, the logical length
+versus the backing length, inverted readiness and equality at the output
+cursor. [Control tests](../../tools/llvm/continuation_channel_tests.blood)
+alter the wrappers and declarations. The checks assume valid descriptors,
+storage for the claimed data, distinct live owners, and valid return tags.
+Poll results and allocator growth remain outside these regions.
+
+
 ## Host contracts
 
 * A monotonic unsigned 64-bit clock can return equal samples and can jump past the deadline. The caller retains one absolute deadline for the operation. Successful, interrupted or empty waits can return late. A poll timeout bounds the requested wait only.

@@ -1,0 +1,84 @@
+// I/O cancellation has priority over the fault kind. This is the only
+// part of TLS error routing that reads the runtime task state.
+namespace checks
+
+priv const SCOPE_CANCELLED: str = "blood$$std.tasks.scope_cancelled$$4c8b848fe3e881010e966990a80ae654"
+priv const DROP_IO_FAULT: str = "__blood_drop_t_2cfc6e36308d5ebf82db6228b4203ac0"
+
+priv fn io_fault() -> ContinuationProof {
+    .{
+        subject: "mssql.io_failure", boundary: .IoFailure, helpers: [],
+        regions: [
+            LoopRegion {
+                name: "classify", blocks: "bb5;bb3;bb6;bb9;bb12;bb13", goals: 2,
+                transition: .{ expected: "kind == 8", incorrect: "kind == 7" },
+            },
+            LoopRegion {
+                name: "timeout", blocks: "bb10",
+                transition: .{ expected: "(13 : [8])", incorrect: "(14 : [8])" },
+            },
+        ],
+    }
+}
+
+priv fn tls_fault() -> ContinuationProof {
+    .{
+        subject: "mssql.tls_failure", boundary: .TlsFailure, helpers: [],
+        regions: [LoopRegion {
+            name: "route", blocks: "bb6;bb13;bb15;bb10", goals: 2,
+            transition: .{ expected: "tag == 4", incorrect: "tag == 5" },
+        }],
+    }
+}
+
+priv fn require_io_error_abi(ir: str, symbol: str, result: str) fails { Failure } {
+    let output = "ptr noalias nonnull sret($result) align 8 dereferenceable(48)"
+    let fault = "ptr noalias nonnull align 8 dereferenceable(32)"
+    require_declaration(ir, "declare hidden fastcc void @\"$symbol\"($output, $fault) #", " align 64")?
+}
+
+priv fn bind_cancellation_check(ir: str, reviewed: str, owner: str) -> str from {} fails { Failure } {
+    require_declaration(ir, "declare hidden fastcc noundef i1 @\"$SCOPE_CANCELLED\"() #", "")?
+    require_opaque_call(ir, owner, SCOPE_CANCELLED)?
+    require_declaration(ir, "declare hidden void @$DROP_IO_FAULT(ptr nonnull captures(none)) #", "")?
+    require_effect_count(ir, owner, DROP_IO_FAULT, 2, .Destructor)?
+    replace_once(reviewed, "<std.tasks.scope_cancelled.effect>", SCOPE_CANCELLED)?
+}
+
+// Neither destructor enters an outlined region. Each consumes the same
+// fault slot before the replacement tag is published.
+priv fn require_io_failure(block: str) fails { Failure } {
+    let parts = block.split("\n\n")
+    let probe = "  %i = call fastcc i1 @\"<std.tasks.scope_cancelled.effect>\"()"
+    if parts.len() != 5 || parts[0] != "$probe\n  br i1 %i, label %bb4, label %codeRepl" {
+        fail .Evidence("I/O cancellation must precede classification")
+    }
+    let dispose = "call void @$DROP_IO_FAULT(ptr nonnull %arg1)"
+    require_stream_arm(block, "bb4", [dispose.clone(), "store i8 14, ptr %arg, align 1", "br label %common.ret"])?
+    require_stream_arm(block, "codeRepl", [
+        "%targetBlock = call i1 @\"<classify.call>\"(ptr %arg1, ptr %arg)",
+        "br i1 %targetBlock, label %bb11, label %common.ret",
+    ])?
+    require_stream_arm(block, "bb11", [dispose, "call void @\"<timeout.call>\"(ptr %arg)", "br label %common.ret"])?
+    require_stream_arm(block, "common.ret", ["ret void"])?
+}
+
+priv fn require_tls_failure(block: str) fails { Failure } {
+    let parts = block.split("\n\n")
+    let input = "ptr %arg2, ptr %i, ptr %i5, ptr %i3, ptr %i4, ptr %arg"
+    let entry = parts[0].split("\n")
+    if parts.len() != 3 || entry.len() != 7 ||
+        entry[0] != "  %i = alloca [39 x i8], align 1" || entry[1] != "  %i3 = alloca %1, align 8" ||
+        entry[2] != "  %i4 = alloca [39 x i8], align 1" || entry[3] != "  %i5 = alloca [39 x i8], align 1" ||
+        entry[4] != "  call void @llvm.lifetime.start.p0(i64 -1, ptr %i5)" ||
+        entry[5] != "  %targetBlock = call i1 @\"<route.call>\"($input)" ||
+        entry[6] != "  br i1 %targetBlock, label %bb9, label %bb16"
+    {
+        fail .Evidence("incorrect TLS fault routing")
+    }
+    require_stream_arm(block, "bb9", [
+        "call fastcc void @\"<mssql.io_failure.effect>\"(ptr sret(%0) align 8 %arg, ptr %i3)",
+        "br label %bb16",
+    ])?
+    require_stream_arm(block, "bb16", ["ret void"])?
+}

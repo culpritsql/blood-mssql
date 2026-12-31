@@ -1,0 +1,100 @@
+// Check the routing and the exact slot used for each handoff independently
+// of the full reviewed wrapper, including every transfer on the write path.
+namespace checks
+
+priv fn require_stream_arm(block: str, label: str, expected: [str]) fails { Failure } {
+    let instructions = continuation_arm(block, label)?.split("\n")
+    if instructions.len() != expected.len() { fail .Evidence("unexpected TLS block $label") }
+    for i in 0..instructions.len() {
+        if std.text.trim_view(instructions[i]) != expected[i] {
+            fail .Evidence("incorrect TLS transfer in $label")
+        }
+    }
+}
+
+priv fn require_stream_entry(block: str, reading: bool) fails { Failure } {
+    let parts = block.split("\n\n")
+    let entry = parts[0].split("\n")
+    let storage: Vec<str> = if reading {
+        ["%i13.loc = alloca i64", "%i = alloca %1", "%i7 = alloca { %1, %6 }", "%i8 = alloca %1",
+            "%i9 = alloca %6", "%i10 = alloca %7", "%i11 = alloca %6"]
+    } else {
+        ["%i99.ce.loc = alloca i64", "%i = alloca %1", "%i13 = alloca %2", "%i14 = alloca %3",
+            "%i15 = alloca { %3, %1 }", "%i16 = alloca %3", "%i17 = alloca %1", "%i18 = alloca %2",
+            "%i19 = alloca %1", "%i20 = alloca %1"]
+    }
+    let slots = storage.len()
+    let routing = if reading { 6u64 } else { 8u64 }
+    let arms = if reading { 6u64 } else { 14u64 }
+    if parts.len() != arms || entry.len() != slots + routing { fail .Evidence("unexpected TLS wrapper shape") }
+    for i in 0..slots {
+        if entry[i] != "  ${storage[i]}, align 8" { fail .Evidence("unexpected TLS stack slot") }
+    }
+    let result = if reading { "%i7" } else { "%i15" }
+    if entry[slots] != row_clear(result, 192) { fail .Evidence("uninitialized TLS tuple") }
+    if !reading && (entry[slots+1] != "  %i21 = icmp sgt i64 %arg11, -1" ||
+        entry[slots+2] != "  call void @llvm.assume(i1 %i21)") {
+        fail .Evidence("missing signed length constraint on TLS write")
+    }
+    require_stream_choice(entry, reading)?
+    require_stream_arm(block, "common.ret", ["ret void"])?
+}
+
+priv fn require_stream_choice(entry: [str], reading: bool) fails { Failure } {
+    let slot = if reading { "%i13" } else { "%i99.ce" }
+    let prepare = if reading { "<take.call>\"(ptr %arg4, ptr %arg3, ptr %i, i8 %arg5" }
+                  else { "<window.call>\"(ptr %arg10, i64 %arg11" }
+    let routes = if reading { "label %bb16, label %bb17" } else { "label %bb25, label %bb98" }
+    let start = entry.len() - 5
+    if entry[start] != "  call void @llvm.lifetime.start.p0(i64 -1, ptr $slot.loc)" ||
+        entry[start+1] != "  %targetBlock = call i1 @\"$prepare, ptr $slot.loc)" ||
+        entry[start+2] != "  $slot.reload = load i64, ptr $slot.loc, align 8" ||
+        entry[start+3] != "  call void @llvm.lifetime.end.p0(i64 -1, ptr $slot.loc)" ||
+        entry[start+4] != "  br i1 %targetBlock, $routes"
+    {
+        fail .Evidence("incorrect stream choice or length routing")
+    }
+}
+
+@derive(Copy)
+priv enum StreamErrorSite { Read, Flush, Write }
+
+priv fn require_stream_error(block: str, site: StreamErrorSite) fails { Failure } {
+    let (label, sink, marker, cause) = match site {
+        .Read => ("bb53", "%i54", "call", "%i10"),
+        .Flush => ("codeRepl103", "%i34", "0.call", "%i13"),
+        .Write => ("bb72", "%i73", "1.call", "%i18"),
+    }
+    let arm = continuation_arm(block, label)?.split("\n")
+    let offset = if site is .Flush { 1u64 } else { 0u64 }
+    let result = if site is .Read { "%6" } else { "%1" }
+    let report = "  call fastcc void @\"<mssql.tls_failure.$marker>\"(ptr sret($result) align 8"
+    if arm.len() != offset + 4 ||
+        (offset == 1 && arm[0] != "  call void @\"<failed.call>\"(ptr %i19, ptr %i13)") ||
+        arm[offset] != "  $sink = getelementptr inbounds nuw i8, ptr %arg, i64 8" ||
+        arm[offset+1] != "$report $sink, ptr $cause)" ||
+        arm[offset+2] != "  store i8 1, ptr %arg, align 1" ||
+        arm[offset+3] != "  br label %common.ret"
+    {
+        fail .Evidence("incorrect TLS error publication")
+    }
+}
+
+priv fn require_stream_read(block: str) fails { Failure } {
+    require_stream_entry(block, true)?
+    let arguments = "ptr sret({ %1, %6 }) align 8 %i7, ptr %i, ptr %arg4, ptr %arg6"
+    require_stream_arm(block, "bb16", [
+        "call fastcc void @\"<tls.read.effect>\"($arguments)", "br label %codeRepl74",
+    ])?
+    require_stream_arm(block, "bb17", [
+        "call fastcc void @\"<tls.read_buffered.effect>\"($arguments)", "br label %codeRepl74",
+    ])?
+    let restored = "ptr %i8, ptr %i7, ptr %i9, ptr %arg3, ptr %i11, ptr %arg4, i64 %i13.reload, ptr %arg, ptr %i10"
+    require_stream_arm(block, "codeRepl74", [
+        "call void @llvm.lifetime.start.p0(i64 -1, ptr %i11)",
+        "%targetBlock75 = call i16 @\"<restore.call>\"($restored)",
+        "%cond = icmp eq i16 %targetBlock75, 1",
+        "br i1 %cond, label %bb53, label %common.ret",
+    ])?
+    require_stream_error(block, .Read)?
+}

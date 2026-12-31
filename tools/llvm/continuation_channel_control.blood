@@ -1,0 +1,151 @@
+// Check each returning call and dispatch independently of the complete
+// reviewed wrapper. A changed status bit must never open the input gate.
+namespace checks
+
+priv fn require_channel_abi(ir: str, name: str, target: str) fails { Failure } {
+    let output = "declare hidden fastcc void $target(ptr noalias nonnull sret"
+    let slot = "ptr noalias nonnull align 8 dereferenceable"
+    let host = "ptr noalias nonnull readonly align 8 dereferenceable(8)"
+    if name == "tds.MessageReader.push" {
+        let view = "ptr noalias readonly align 1, i64 noundef"
+        return require_declaration(ir, "$output(%2) align 8 dereferenceable(40), $slot(80), $view) #", " align 64")?
+    }
+    let inputs = match name {
+        "mssql.try_receive" => "$slot(464), $slot(32), i8 noundef, $host",
+        "mssql.receive_available" | "mssql.collect_bytes" => "$slot(576), $host",
+        "mssql.wait_for_stream" => "$slot(464), i64 noundef",
+        "mssql.wait_ready" => "$slot(320), i32 noundef, i8 noundef, i64 noundef",
+        _ => fail .Evidence("unexpected channel effect"),
+    }
+    require_declaration(ir, "$output(%0) align 8 dereferenceable(56), $inputs) #", " align 64")?
+}
+
+priv fn channel_arms(
+    body: str, operations: [str], slot: str, metadata: u64,
+) -> (str, str) from {} fails { Failure } {
+    let lines = body.split("\n")
+    if operations.is_empty() || lines.len() != operations.len() + 4 {
+        fail .Evidence("unexpected channel call shape")
+    }
+    for i in 0..operations.len() {
+        if std.text.trim_view(lines[i]) != operations[i] { fail .Evidence("incorrect channel handoff") }
+    }
+    let call = operations[operations.len() - 1]
+    let .Ok(site) = try std.text.split_once(body, call) else { fail .Evidence("missing channel call") }
+    status_arms(site.after, slot, metadata, metadata + 1)?
+}
+
+priv fn require_channel_failure(block: str, label: str, slot: str) fails { Failure } {
+    require_stream_arm(block, label, [
+        "call void @\"<failed.call>\"(ptr %arg, ptr $slot)",
+        "br label %common.ret",
+    ])?
+    require_stream_arm(block, "common.ret", ["ret void"])?
+}
+
+priv fn check_socket_input(block: str, entry: str) fails { Failure } {
+    let args = "ptr sret(%0) align 8 %i, ptr %arg1, ptr %i5, i8 0, ptr %arg2"
+    let (progress, failed) = channel_arms(entry, [
+        "%i = alloca %0, align 8",
+        "%i4 = getelementptr inbounds nuw i8, ptr %arg1, i64 568",
+        "store i64 0, ptr %i4, align 8, !alias.scope !1",
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i)",
+        "%i5 = getelementptr inbounds nuw i8, ptr %arg1, i64 544",
+        "call fastcc void @\"<mssql.try_receive.effect>\"($args)",
+    ], "%i", 2)?
+    require_stream_arm(block, progress, [
+        "%targetBlock = call i1 @\"<status.call>\"(ptr %i, ptr %arg)",
+        "br label %common.ret",
+    ])?
+    require_channel_failure(block, failed, "%i")?
+}
+
+priv fn check_frame_input(block: str, entry: str) fails { Failure } {
+    let args = "ptr sret(%0) align 8 %i4, ptr %arg2, ptr %arg3"
+    let (input, failed) = channel_arms(entry, [
+        "%i36.ce.loc = alloca ptr, align 8",
+        "%i23.loc = alloca i64, align 8",
+        "%i = alloca %1, align 8",
+        "%i4 = alloca %0, align 8",
+        "%i5 = alloca %2, align 8",
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i4)",
+        "call fastcc void @\"<mssql.receive_available.effect>\"($args)",
+    ], "%i4", 1)?
+    require_channel_failure(block, failed, "%i4")?
+    require_stream_arm(block, input, [
+        "%targetBlock = call i1 @\"<input.call>\"(ptr %i4, ptr %arg)",
+        "br i1 %targetBlock, label %codeRepl50, label %common.ret",
+    ])?
+    check_frame_push(block, continuation_arm(block, "codeRepl50")?)?
+}
+
+priv fn check_frame_push(block: str, feed: str) fails { Failure } {
+    let args = "ptr sret(%2) align 8 %i5, ptr %i37, ptr %i36.ce.reload, i64 %i23.reload"
+    let (accepted, failed) = channel_arms(feed, [
+        "call void @llvm.lifetime.start.p0(i64 -1, ptr %i23.loc)",
+        "call void @llvm.lifetime.start.p0(i64 -1, ptr %i36.ce.loc)",
+        "call void @\"<view.call>\"(ptr %arg2, ptr %i23.loc, ptr %i36.ce.loc)",
+        "%i23.reload = load i64, ptr %i23.loc, align 8",
+        "%i36.ce.reload = load ptr, ptr %i36.ce.loc, align 8",
+        "call void @llvm.lifetime.end.p0(i64 -1, ptr %i23.loc)",
+        "call void @llvm.lifetime.end.p0(i64 -1, ptr %i36.ce.loc)",
+        "call void @llvm.lifetime.start.p0(i64 40, ptr nonnull %i5)",
+        "%i37 = getelementptr inbounds nuw i8, ptr %arg2, i64 464",
+        "call fastcc void @\"<tds.MessageReader.push.effect>\"($args)",
+    ], "%i5", 1)?
+    require_stream_arm(block, accepted, [
+        "call void @\"<pushed.call>\"(ptr %i5, ptr %arg)", "br label %common.ret",
+    ])?
+    require_stream_arm(block, failed, [
+        "call void @\"<wire.call>\"(ptr %i5, ptr %i, ptr %arg)", "br label %common.ret",
+    ])?
+}
+
+priv fn check_wait_interest(block: str) fails { Failure } {
+    let args = "ptr sret(%0) align 8 %arg, ptr %arg2, i32 %i13, i8 %i11.ce.reload, i64 %arg3"
+    let instructions = block.split("\n")
+    if instructions.len() != 9 || instructions[0] != "  %i11.ce.loc = alloca i8, align 1" ||
+        instructions[1] != "  call void @llvm.lifetime.start.p0(i64 -1, ptr %i11.ce.loc)" ||
+        instructions[2] != "  call void @\"<interest.call>\"(ptr %arg2, ptr %i11.ce.loc)" ||
+        instructions[3] != "  %i11.ce.reload = load i8, ptr %i11.ce.loc, align 1" ||
+        instructions[4] != "  call void @llvm.lifetime.end.p0(i64 -1, ptr %i11.ce.loc)" ||
+        instructions[5] != "  %i12 = getelementptr inbounds nuw i8, ptr %arg2, i64 400" ||
+        instructions[6] != "  %i13 = load i32, ptr %i12, align 4" ||
+        instructions[7] != "  call fastcc void @\"<mssql.wait_ready.effect>\"($args)" ||
+        instructions[8] != "  ret void"
+    {
+        fail .Evidence("wrong stream, watch, descriptor, interest or deadline")
+    }
+}
+
+priv fn check_input_wait(block: str, entry: str, writer: bool) fails { Failure } {
+    let inputs = "ptr sret(%0) align 8 %i, ptr %arg1, ptr %arg3"
+    let (progress, failed) = channel_arms(entry, [
+        "%i = alloca %0, align 8",
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i)",
+        "call fastcc void @\"<mssql.collect_bytes.effect>\"($inputs)",
+    ], "%i", 1)?
+    require_channel_failure(block, failed, "%i")?
+    let choice = if writer { "ptr %i, ptr %arg1, ptr %arg" } else { "ptr %i, ptr %arg" }
+    let wait = if writer { "bb18" } else { "bb15" }
+    require_stream_arm(block, progress, [
+        "%targetBlock = call i1 @\"<wait.call>\"($choice)",
+        "br i1 %targetBlock, label %$wait, label %common.ret",
+    ])?
+    require_stream_arm(block, wait, [
+        "call fastcc void @\"<mssql.wait_for_stream.effect>\"(ptr sret(%0) align 8 %arg, ptr %arg1, i64 %arg2)",
+        "br label %common.ret",
+    ])?
+}
+
+priv fn require_channel_edges(block: str, boundary: ReturnBoundary) fails { Failure } {
+    let parts = block.split("\n\n")
+    let entry = parts[0]
+    if boundary == .SocketInput && parts.len() == 4 { return check_socket_input(block, entry)? }
+    if boundary == .FrameInput && parts.len() == 7 { return check_frame_input(block, entry)? }
+    if boundary == .WaitInterest && parts.len() == 1 { return check_wait_interest(block)? }
+    if (boundary is .SupplyInput | .Backpressure) && parts.len() == 5 {
+        return check_input_wait(block, entry, boundary == .Backpressure)?
+    }
+    fail .Evidence("unexpected channel control flow")
+}

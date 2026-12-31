@@ -1,0 +1,77 @@
+namespace checks
+
+@tag("host")
+test "I/O classification cannot outrank cancellation or release the wrong fault" {
+    provide { std.sys.Host } {
+        let control = read_text("../verification/continuation/mssql.io_failure.cfg")?
+        let spec = io_fault()
+        require_continuation_edges(spec, control)?
+        let cleanup = "call void @$DROP_IO_FAULT(ptr nonnull %arg1)"
+        let timeout = "call void @\"<timeout.call>\"(ptr %arg)"
+        for (original, changed) in [
+            ("<std.tasks.scope_cancelled.effect>", "<unchecked.effect>"),
+            ("br i1 %i,", "br i1 false,"),
+            ("label %bb4, label %codeRepl", "label %codeRepl, label %bb4"),
+            ("$cleanup\n  store i8 14", "store i8 14"),
+            ("store i8 14", "store i8 13"),
+            ("ptr %arg1, ptr %arg", "ptr %arg, ptr %arg1"),
+            ("label %bb11, label %common.ret", "label %common.ret, label %bb11"),
+            ("$cleanup\n  $timeout", "$timeout\n  $cleanup"),
+            ("ptr nonnull %arg1)\n  $timeout", "ptr nonnull %arg)\n  $timeout"),
+        ] {
+            reject_continuation_change(spec, control, original, changed)?
+        }
+    }
+}
+
+@tag("host")
+test "TLS only hands the routed I/O slot to its prior error policy" {
+    provide { std.sys.Host } {
+        let control = read_text("../verification/continuation/mssql.tls_failure.cfg")?
+        let spec = tls_fault()
+        require_continuation_edges(spec, control)?
+        for (original, changed) in [
+            ("%i4 = alloca [39", "%i4 = alloca [38"),
+            ("ptr %arg2, ptr %i,", "ptr %arg, ptr %i,"),
+            ("ptr %i5, ptr %i3", "ptr %i5, ptr %i4"),
+            ("label %bb9, label %bb16", "label %bb16, label %bb9"),
+            ("<mssql.io_failure.effect>", "<mssql.tls_failure.effect>"),
+            ("align 8 %arg, ptr %i3", "align 8 %arg, ptr %i4"),
+        ] {
+            reject_continuation_change(spec, control, original, changed)?
+        }
+        assert (try require_prior_continuations(spec, [])).is_err()
+        require_prior_continuations(spec, ["mssql.io_failure"])?
+        for step in [transport_read(), transport_write()] {
+            assert (try require_prior_continuations(step, ["mssql.io_failure"])).is_err()
+            require_prior_continuations(step, ["mssql.tls_failure"])?
+        }
+    }
+}
+
+test "I/O cancellation and disposal are exact external boundaries" {
+    let probe = "  %i = call fastcc i1 @\"$SCOPE_CANCELLED\"()"
+    let drop = "  call void @$DROP_IO_FAULT(ptr nonnull %arg1)"
+    let owner = "define void @\"owner\"() {\n$probe\n$drop\n$drop\n}"
+    let io = "declare hidden void @$DROP_IO_FAULT(ptr nonnull captures(none)) #1"
+    let state = "declare hidden fastcc noundef i1 @\"$SCOPE_CANCELLED\"() #0"
+    let ir = "$owner\n$io\n$state"
+    let marker = "<std.tasks.scope_cancelled.effect>"
+    assert bind_cancellation_check(ir, marker, "owner")? == SCOPE_CANCELLED
+    for altered in [
+        replace_once(ir, "$drop\n$drop", drop)?,
+        replace_once(ir, "$drop\n$drop", "$drop\n$drop\n$drop")?,
+        replace_once(ir, "noundef i1", "i1")?,
+        replace_once(ir, probe, "$probe\n$probe")?,
+        "$ir\ndefine void @\"fragment\"() {\n$drop\n}",
+    ] {
+        assert (try bind_cancellation_check(altered, marker, "owner")).is_err()
+    }
+    let output = "ptr noalias nonnull sret(%0) align 8 dereferenceable(48)"
+    let fault = "ptr noalias nonnull align 8 dereferenceable(32)"
+    let declaration = "declare hidden fastcc void @\"route\"($output, $fault) #0 align 64"
+    require_io_error_abi(declaration, "route", "%0")?
+    assert (try require_io_error_abi(declaration, "route", "%1")).is_err()
+    let smaller = replace_once(declaration, "(32)", "(24)")?
+    assert (try require_io_error_abi(smaller, "route", "%0")).is_err()
+}

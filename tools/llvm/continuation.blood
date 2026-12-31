@@ -4,13 +4,17 @@
 namespace checks
 
 @derive(Copy, Eq, Show)
-priv enum ReturnBoundary { CursorCheck, CleanupAttempt, ResultCheck, DrainEvent, Receive, Shutdown, Release, Attention, PullEvent, PullStop }
+priv enum ReturnBoundary {
+    CursorCheck, CleanupAttempt, ResultCheck, DrainEvent, Receive, Shutdown, Release, Attention, PullEvent, PullStop,
+    IoFailure, TlsFailure, TransportRead, TransportWrite, SocketInput, FrameInput, WaitInterest, SupplyInput, Backpressure,
+}
 
 priv struct ContinuationProof {
     priv subject: str,
     priv boundary: ReturnBoundary,
     priv regions: Vec<LoopRegion>,
     priv helpers: Vec<str>,
+    priv inline_selection: Vec<str> = [],
     priv final_profile: Extraction = .AggregateReader,
 }
 
@@ -125,6 +129,8 @@ priv fn continuation_proofs() -> Vec<ContinuationProof> {
     [
         cursor_check(), cleanup_attempt(), result_check(), drain_event(),
         receive_handoff(), shutdown_record(), release_decision(), attention_exchange(), pull_event(), interrupt_pull(),
+        io_fault(), tls_fault(), transport_read(), transport_write(),
+        socket_input(), frame_input(), stream_interest(), supply_input_step(), relieve_writer(),
     ]
 }
 
@@ -134,10 +140,27 @@ priv fn opaque_calls(spec: ContinuationProof) -> Vec<str> {
         .Receive => ["mssql.read_reply", "mssql.recover_interruption", "mssql.finish_response"],
         .Shutdown => ["mssql.release_channel"],
         .Release => ["mssql.replace_channel", "mssql.discard_channel"],
+        .TlsFailure => ["mssql.io_failure"],
+        .SocketInput => ["mssql.try_receive"],
+        .FrameInput => ["mssql.receive_available", "tds.MessageReader.push"],
+        .WaitInterest => ["mssql.wait_ready"],
+        .SupplyInput | .Backpressure => ["mssql.collect_bytes", "mssql.wait_for_stream"],
+        .IoFailure | .TransportRead | .TransportWrite => [],
         .PullStop => ["mssql.cursor_error", "mssql.stop_delivery", "mssql.release_exchange"],
         .DrainEvent | .PullEvent => ["mssql.next_event"],
         .CleanupAttempt => ["mssql.after_ms", "mssql.interrupt_request"],
         .CursorCheck | .ResultCheck => ["mssql.checkpoint"],
+    }
+}
+
+// The driver inventory indexes project-owned effects. Package calls have
+// their own exact ABI checks and are still named in the boundary report.
+priv fn reported_effects(spec: ContinuationProof) -> Vec<str> {
+    match spec.boundary {
+        .IoFailure => ["std.tasks.scope_cancelled"],
+        .TransportRead => ["tls.io.Stream.read", "tls.io.Stream.read_buffered"],
+        .TransportWrite => ["tls.io.Stream.flush", "tls.io.Stream.write"],
+        _ => opaque_calls(spec),
     }
 }
 
@@ -151,6 +174,10 @@ priv fn continuation_sources(spec: ContinuationProof) -> Vec<str> {
         .Shutdown => ["mssql.Conn.close_checked"],
         .Release => ["mssql.release_exchange", "mssql.retire"],
         .PullStop => ["mssql.cursor_error", "mssql.stop_delivery", "mssql.release_exchange", "mssql.can_interrupt"],
+        .IoFailure | .SocketInput | .SupplyInput => [],
+        .FrameInput => ["tds.MessageReader.push", "mssql.wire_error"],
+        .WaitInterest | .Backpressure => ["mssql.has_pending_output"],
+        .TlsFailure | .TransportRead | .TransportWrite => ["mssql.tls_failure"],
         .PullEvent => ["mssql.QueryStream.next"],
         .DrainEvent => ["mssql.drain_cursor", "mssql.finish_cursor", "tds.ReplyStream.interrupt"],
         .CursorCheck => ["mssql.cursor_error"],
@@ -186,6 +213,15 @@ priv fn check_continuation_roles(spec: ContinuationProof) fails { Failure } {
         .Receive => ("mssql.receive_response", ["copy", "recover", "failed", "publish", "withhold"]),
         .Shutdown => ("mssql.discard_channel", ["record"]),
         .Release => ("mssql.release_exchange", ["select"]),
+        .SocketInput => ("mssql.receive_available", ["status", "failed"]),
+        .FrameInput => ("mssql.collect_bytes", ["input", "failed", "view", "pushed", "wire"]),
+        .WaitInterest => ("mssql.wait_for_stream", ["interest"]),
+        .SupplyInput => ("mssql.supply_input", ["wait", "failed"]),
+        .Backpressure => ("mssql.relieve_backpressure", ["wait", "failed"]),
+        .IoFailure => ("mssql.io_failure", ["classify", "timeout"]),
+        .TlsFailure => ("mssql.tls_failure", ["route"]),
+        .TransportRead => ("mssql.try_receive", ["take", "restore"]),
+        .TransportWrite => ("mssql.try_send", ["window", "flush", "failed", "restore"]),
         .PullStop => ("mssql.interrupt_query", ["unpack", "choose", "publish"]),
         .PullEvent => ("mssql.QueryStream.next", ["select", "accept", "failed"]),
         .DrainEvent => ("mssql.drain_cursor", ["admit", "advance", "failed", "finish"]),
@@ -219,6 +255,7 @@ priv fn continuation_inventory(
             fail .Evidence("unsupported continuation profile")
         }
         check_selectors(spec.helpers)?
+        check_selectors(spec.inline_selection)?
         register_region_files(mut files, spec.subject, spec.regions)?
     }
     close_region_inventory(mut files, entries)?

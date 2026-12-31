@@ -107,3 +107,105 @@ let pending_diagnostic bytes progress = do {
     llvm_points_to_at_type (llvm_elem progress 0) (llvm_int 8) (llvm_term {{ 2 : [8] }});
     pull_heap_error bytes (progress_failure progress);
 };
+
+// A second pass over the TLS transfers tracks the independent receive,
+// send and ALPN storage pointers as pointers. The first pass covers
+// arbitrary bit patterns for all 144 bytes, including zero descriptors.
+let tls_stream_image typed state = do {
+    let image owner base = llvm_points_to_at_type (llvm_elem owner base)
+        (llvm_array 18 (llvm_int 64)) (llvm_term state);
+    if typed then do {
+        rx <- llvm_alloc_readonly (llvm_int 8);
+        tx <- llvm_alloc_readonly (llvm_int 8);
+        alpn <- llvm_alloc_readonly (llvm_int 8);
+        let pointers owner base = do {
+            let at = llvm_elem (llvm_cast_pointer (llvm_elem owner base) (llvm_array 18 (llvm_int 64)));
+            let backing index value = llvm_points_to_at_type (at index) (llvm_pointer (llvm_int 8)) value;
+            let fields index size value = llvm_points_to_at_type (at index) (llvm_array size (llvm_int 64)) (llvm_term value);
+            backing 0 rx;
+            fields 1 3 {{ take `{3} (drop `{1} state) }};
+            backing 4 tx;
+            fields 5 6 {{ take `{6} (drop `{5} state) }};
+            backing 11 alpn;
+            fields 12 6 {{ drop `{12} state }};
+        };
+        return pointers;
+    } else return image;
+};
+
+// The first word of std.sys.IoError is the detail string's data pointer.
+// Check it independently from the arbitrary-word contracts. None of the
+// regions needs to see bytes in the transferred allocation.
+let io_detail_at storage detail fields = do {
+    llvm_points_to_at_type (llvm_elem storage 0) (llvm_pointer (llvm_int 8)) detail;
+    llvm_points_to_at_type (llvm_elem storage 1) (llvm_array 3 (llvm_int 64)) (llvm_term fields);
+};
+let fault_words base = llvm_cast_pointer base (llvm_array 4 (llvm_int 64));
+let tls_io_flow flow tag = do {
+    detail <- llvm_alloc_readonly (llvm_int 8);
+    fields <- llvm_fresh_var "length, capacity and kind" (llvm_array 3 (llvm_int 64));
+    bits <- llvm_fresh_var "tag padding" (llvm_array 2 (llvm_int 56));
+    llvm_points_to (llvm_elem flow 0) (llvm_term {{ (bits@0) # tag }});
+    llvm_points_to (llvm_elem flow 1) (llvm_term {{ (bits@1) # (4 : [8]) }});
+    io_detail_at (fault_words (llvm_elem flow 2)) detail fields;
+    return (detail, fields);
+};
+let forwarded_fault slot detail fields = do {
+    llvm_points_to_at_type (llvm_elem slot 0) (llvm_int 8) (llvm_term {{ 4 : [8] }});
+    io_detail_at (fault_words (llvm_elem slot 1)) detail fields;
+};
+
+// The four error continuations copy the complete ErrorKind into a
+// fallible result, independently of the caller's success type.
+let channel_failure flag = do {
+    cause <- llvm_fresh_var "error" (llvm_array 6 (llvm_int 64));
+    source <- llvm_alloc_readonly (llvm_array 7 (llvm_int 64));
+    llvm_points_to_at_type (llvm_elem source 1) (llvm_array 6 (llvm_int 64)) (llvm_term cause);
+    prior <- llvm_fresh_var "result flag word" (llvm_int 64);
+    out <- llvm_alloc (llvm_array 7 (llvm_int 64));
+    llvm_points_to (llvm_elem out 0) (llvm_term prior);
+    llvm_execute_func [out, source];
+    llvm_points_to out (llvm_term {{ [(take `{56} prior) # flag] # cause }});
+};
+
+// Separately track ownership of the detail allocation in a moved I/O
+// fault. Neither its contents nor any field outside the error is needed.
+let channel_failure_detail = do {
+    detail <- llvm_alloc_readonly (llvm_int 8);
+    fields <- llvm_fresh_var "fault fields" (llvm_array 3 (llvm_int 64));
+    source <- llvm_alloc_readonly (llvm_array 7 (llvm_int 64));
+    llvm_points_to (llvm_elem source 1) (llvm_term {{ 4 : [64] }});
+    io_detail_at (fault_words (llvm_elem source 2)) detail fields;
+    llvm_points_to (llvm_elem source 6) (llvm_term {{ 0 : [64] }});
+    out <- llvm_alloc (llvm_array 7 (llvm_int 64));
+    llvm_execute_func [out, source];
+    llvm_points_to_at_type (llvm_elem out 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+    llvm_points_to (llvm_elem out 1) (llvm_term {{ 4 : [64] }});
+    io_detail_at (fault_words (llvm_elem out 2)) detail fields;
+};
+
+let collected_input flag = do {
+    status <- llvm_alloc_readonly (llvm_array 7 (llvm_int 64));
+    llvm_points_to_at_type (llvm_elem status 1) (llvm_int 8) (llvm_term flag);
+    return status;
+};
+
+let channel_destination = do {
+    extent <- llvm_fresh_var "prior result" (llvm_array 7 (llvm_int 64));
+    out <- llvm_alloc (llvm_array 7 (llvm_int 64));
+    llvm_points_to out (llvm_term extent);
+    return (out, extent);
+};
+
+let channel_publish prior failed value = {{
+    [ (take `{56} (prior@0)) # failed, (take `{56} (prior@1)) # value ] # (drop `{2} prior)
+}};
+
+let write_cursor = do {
+    queued <- llvm_fresh_var "queued" (llvm_int 64);
+    sent <- llvm_fresh_var "sent" (llvm_int 64);
+    transport <- llvm_alloc_readonly (llvm_array 58 (llvm_int 64));
+    llvm_points_to (llvm_elem transport 47) (llvm_term queued);
+    llvm_points_to (llvm_elem transport 49) (llvm_term sent);
+    return (transport, queued, sent);
+};
