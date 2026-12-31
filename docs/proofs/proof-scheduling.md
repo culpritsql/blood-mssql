@@ -91,6 +91,7 @@ The external clock includes startup and publication.
 | `6dfa727` (revision `e22b409`) | 10 | 583 | 3,023 | 925 | 26m25.06s | 26m37.25s |
 | `bcf95e2` (revision `8eb3c2f`) | 10 | 595 | 3,147 | 949 | 36m49.49s | 36m54.21s |
 | `4323180` (revision `34e929a`) | 10 | 616 | 3,206 | 978 | 23m27.18s | 23m30.82s |
+| `8a46537` (revision `59b5ac3`) | 10 | 635 | 3,312 | 1,027 | 23m05.63s | 23m09.49s |
 
 The first run started 1,403 SAW processes. The second started 834.
 Running a changed expectation in an isolated scope inside the same
@@ -129,13 +130,23 @@ The fifth run checked 2,665 direct, 377 loop, 117 composition, 42
 continuation and five allocation goals. It also checked 58 partition
 laws. The 990 proof transcripts exclude the declaration preflight.
 Eighteen existing subjects gained their first direct contract. All
-three new subjects have one. The [file inventory](contract-backlog.md)
-lists the 211 remaining gaps in the native client and adapter.
+three new subjects have one. That left 211 native client and adapter subjects without a direct contract.
 
 The offline suite finished before this measurement began. Other builds
 still shared the host. Reported CPU time fell from 6,019.89 to 5,773.40
 seconds while elapsed time fell by 13m23s. The ten-minute goal remains
 13m31s away.
+
+The sixth run checked 2,723 direct, 376 loop, 117 composition, 91
+continuation and five allocation goals, plus 59 partition laws. The
+1,039 proof transcripts exclude the declaration preflight. Nineteen
+client subjects gained their first direct contracts. All 588 previously
+covered subjects retained theirs. The [file inventory](contract-backlog.md)
+lists the 192 remaining direct gaps.
+
+This run followed the offline suite on the shared machine. Reported CPU
+time grew to 5,941.74 seconds while elapsed time fell by 21.33 seconds.
+The external clock exceeded the ten-minute goal by 13m09s.
 
 ## Acceptance
 

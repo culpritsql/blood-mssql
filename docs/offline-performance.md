@@ -227,6 +227,7 @@ time gives the average number of busy cores attributed to this run.
 | Connection pool | 912 | 650 | 275 | 2,303.07 | 4.46 | 8m36s |
 | Checkout error paths and benchmark validation at `8eb3c2f` | 913 | 650 | 275 | 2,431.59 | 3.25 | 12m29s |
 | Browser and transport at `34e929a` | 916 | 653 | 286 | 2,439.45 | 8.08 | 5m02s |
+| Pool and channel contracts at `59b5ac3` | 916 | 653 | 286 | 2,158.47 | 6.50 | 5m32s |
 
 The two pool runs executed exactly 5,588,932,304 VM instructions each.
 All 650 test names and 755 case counts matched. The run at `8eb3c2f`
@@ -239,6 +240,12 @@ instructions in total and three new tests added 31,173,153. The 758 cases
 used 5,619,854,225 instructions. The longest VM group took 175.2 seconds.
 Higher CPU availability accounts for most of the elapsed improvement.
 The machine was shared with other builds during these measurements.
+
+At `59b5ac3` the offline suite again finished before the compiled proofs
+started. Each of the 653 VM tests used exactly the same number of
+instructions and cases as at `34e929a`. The longest VM group took 250.8
+seconds. Reported CPU time fell by 280.98 seconds across the entire
+suite, while elapsed time rose by 30.36 seconds.
 
 ## Measuring work inside a test
 
