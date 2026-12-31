@@ -228,10 +228,9 @@ let deferred_cause save delta = do {
 
 // Retain actual storage identity for a moved detail at either pointer
 // position. The transfer needs neither the referent nor its length.
-let deferred_detail save index = do {
+let diagnostic_fields index = do {
     let next = eval_int {{ (`index + 1) : [64] }};
     let rest = eval_int {{ (5 - `index) : [64] }};
-    (result, slot, source, destination) <- deferred_storage save;
     detail <- llvm_alloc_readonly (llvm_int 8);
     prefix <- llvm_fresh_var "leading fields" (llvm_array index (llvm_int 64));
     suffix <- llvm_fresh_var "trailing fields" (llvm_array rest (llvm_int 64));
@@ -240,9 +239,112 @@ let deferred_detail save index = do {
         llvm_points_to_at_type (llvm_elem storage index) (llvm_pointer (llvm_int 8)) detail;
         llvm_points_to_at_type (llvm_elem storage next) (llvm_array rest (llvm_int 64)) (llvm_term suffix);
     };
+    return owned_cause;
+};
+
+let deferred_detail save index = do {
+    (result, slot, source, destination) <- deferred_storage save;
+    owned_cause <- diagnostic_fields index;
     owned_cause source;
     llvm_execute_func [result, slot];
     owned_cause destination;
+};
+
+// Bulk send errors use two unaligned temporary payloads. Both copies
+// start seven bytes in. Initialize only the cause at a read site and
+// require the saved payload and compiler scratch at the write site.
+let bulk_error_slot pointer = llvm_cast_pointer pointer (llvm_array 6 (llvm_int 64));
+
+let transfer_bulk_error save bind publish = do {
+    let byte = llvm_int 8;
+    let word = llvm_int 64;
+    let packed = llvm_array 55 byte;
+    slot <- if save then llvm_alloc packed else llvm_alloc_readonly packed;
+    let payload = bulk_error_slot (llvm_elem slot 7);
+    if save then do {
+        status <- llvm_alloc_readonly (llvm_array 7 word);
+        scratch <- llvm_alloc (llvm_array 6 word);
+        bind (bulk_error_slot (llvm_elem status 1));
+        llvm_execute_func [status, scratch, slot];
+        bind scratch;
+        publish payload;
+    } else do {
+        cause <- llvm_alloc (llvm_array 6 word);
+        bind payload;
+        llvm_execute_func [slot, cause];
+        publish cause;
+    };
+};
+
+
+let bulk_error_copy save offset = do {
+    cause <- llvm_fresh_var "original error" (llvm_array 6 (llvm_int 64));
+    let expected = {{ [(cause@0) + offset] # (drop `{1} cause) }};
+    let input = \slot -> llvm_points_to slot (llvm_term cause);
+    let output = \slot -> llvm_points_to slot (llvm_term expected);
+    transfer_bulk_error save input output;
+};
+let bulk_error_detail save index = do {
+    bind <- diagnostic_fields index;
+    transfer_bulk_error save bind bind;
+};
+
+// Result vectors and out-of-line diagnostic strings both occupy three
+// adjacent descriptors. Keep three distinct live addresses so swapping
+// owners cannot pass a bit-only copy check.
+let descriptor_trio = do {
+    let ptr = llvm_pointer (llvm_int 8);
+    let extent = llvm_array 2 (llvm_int 64);
+    let memory = llvm_struct_type [ptr, extent, ptr, extent, ptr, extent];
+    a <- llvm_alloc_readonly (llvm_int 64);
+    b <- llvm_alloc_readonly (llvm_int 64);
+    c <- llvm_alloc_readonly (llvm_int 64);
+    sizes <- llvm_fresh_var "descriptor fields" (llvm_array 6 (llvm_int 64));
+    let image = llvm_struct_value [
+        a, llvm_term {{ take `{2} sizes }},
+        b, llvm_term {{ take `{2} (drop `{2} sizes) }},
+        c, llvm_term {{ drop `{4} sizes }}
+    ];
+    let bind location = llvm_points_to_at_type location memory image;
+    return bind;
+};
+
+let forward_response_error bind flag = do {
+    let status = llvm_array 27 (llvm_int 64);
+    received <- llvm_alloc_readonly status;
+    bind received;
+    out <- llvm_alloc status;
+    llvm_execute_func [out, received];
+    llvm_points_to_at_type (llvm_elem out 0) (llvm_int 8) (llvm_term flag);
+    bind out;
+};
+
+let forward_error_words flag = do {
+    let payload = llvm_array 26 (llvm_int 64);
+    error <- llvm_fresh_var "complete error" payload;
+    let bind storage = llvm_points_to_at_type (llvm_elem storage 1) payload (llvm_term error);
+    forward_response_error bind flag;
+};
+
+// Independently retain the three server text addresses and pointers in
+// both the primary and cleanup causes. Other fields are arbitrary.
+let forward_error_detail index = do {
+    server <- descriptor_trio;
+    primary <- diagnostic_fields index;
+    cleanup <- diagnostic_fields index;
+    let metadata = llvm_array 3 (llvm_int 64);
+    flags <- llvm_fresh_var "server flag" (llvm_int 64);
+    fields <- llvm_fresh_var "server details and cleanup flag" metadata;
+    disposition <- llvm_fresh_var "stage and outcome" (llvm_int 64);
+    let bind status = do {
+        llvm_points_to (llvm_elem status 1) (llvm_term flags);
+        server (llvm_elem status 2);
+        llvm_points_to_at_type (llvm_elem status 11) metadata (llvm_term fields);
+        cleanup (bulk_error_slot (llvm_elem status 14));
+        primary (bulk_error_slot (llvm_elem status 20));
+        llvm_points_to (llvm_elem status 26) (llvm_term disposition);
+    };
+    forward_response_error bind {{ 1 : [8] }};
 };
 
 let write_cursor = do {

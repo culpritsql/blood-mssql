@@ -1,0 +1,95 @@
+namespace checks
+
+@tag("host")
+test "final packet send borrows the detached descriptor and always releases the same allocation" {
+    provide { std.sys.Host } {
+        reject_channel_edits(bulk_tail(), [
+            ("ptr %arg8, ptr %i10, ptr %i22.loc", "ptr %arg8, ptr %i15, ptr %i22.loc"),
+            ("<tds.BulkPacket.view_of.effect>\"(ptr %i10)", "<tds.BulkPacket.view_of.effect>\"(ptr %i15)"),
+            ("ptr %arg6, i64 80", "ptr %arg6, i64 72"),
+            ("ptr %i27, i64 %i28", "ptr %arg8, i64 %i28"),
+            ("i64 %i28, i64 %i26", "i64 %i26, i64 %i28"),
+            ("label %bb31, label %codeRepl64", "label %codeRepl64, label %bb31"),
+            ("[ false, %bb31 ]", "[ true, %bb31 ]"),
+            ("dereferenceable(32) %i10, i64 32", "dereferenceable(32) %i, i64 32"),
+            ("<tds.BulkPacket.release.effect>\"(ptr %i15)", "<tds.BulkPacket.release.effect>\"(ptr %i10)"),
+            ("dereferenceable(55) %i12, i64 55", "dereferenceable(55) %i12, i64 54"),
+            ("i1 true, label %codeRepl65", "i1 true, label %bb42"),
+        ])?
+    }
+}
+
+@tag("host")
+test "bulk completion preserves send uncertainty and publishes only a successful terminal response" {
+    provide { std.sys.Host } {
+        reject_channel_edits(bulk_tail(), [
+            ("<hold.call>\"(ptr %i17, ptr %i11, ptr %i12)", "<hold.call>\"(ptr %i17, ptr %i11, ptr %i16)"),
+            ("<recover.call>\"(ptr %i16, ptr %i13)", "<recover.call>\"(ptr %i12, ptr %i13)"),
+            ("ptr %arg5, i8 2", "ptr %arg5, i8 1"),
+            ("label %bb46, label %codeRepl66", "label %codeRepl66, label %bb46"),
+            ("<transition.call>\"(ptr %i18, ptr %i13)", "<transition.call>\"(ptr %i18, ptr %i11)"),
+            ("<uncertain.call>\"(ptr %arg, ptr %i13)", "<uncertain.call>\"(ptr %arg, ptr %i11)"),
+            ("ptr %arg6, i64 %arg7, ptr %arg9", "ptr %arg6, i64 %i26, ptr %arg9"),
+            ("label %codeRepl68, label %codeRepl69", "label %codeRepl69, label %codeRepl68"),
+            ("ptr %i14, i64 %i22.reload", "ptr %i14, i64 %i28"),
+            ("<failed.call>\"(ptr %arg, ptr %i19)", "<failed.call>\"(ptr %arg, ptr %i18)"),
+        ])?
+    }
+}
+
+priv fn single_owner_job(selected: ProofSelection, plan: [ProofNode], name: str) -> u64 fails { Failure } {
+    let found = plan.len()
+    for i in 0..plan.len() {
+        let .Outline(owner) = plan[i].job else { continue }
+        if outline_subject(selected.regions[owner]) != name { continue }
+        if found < plan.len() { fail .Evidence("duplicate job for $name") }
+        found = i
+    }
+    if found == plan.len() { fail .Evidence("missing job for $name") }
+    found
+}
+
+test "bulk completion waits for one live release proof even with overlapping focuses" {
+    let release = "tds.BulkPacket.release"
+    let selection = select_proofs(llvm_contracts(), outlined_proofs(), [
+        "mssql.finish_bulk", release.clone(), "mssql.write_bulk_row", "mssql.finish_bulk",
+    ])?
+    let plan = proof_plan(selection)?
+    let wipe = single_owner_job(selection, plan, release)?
+    let finish = single_owner_job(selection, plan, "mssql.finish_bulk")?
+    let send = single_owner_job(selection, plan, "mssql.send_bulk_packet")?
+    let writer = single_owner_job(selection, plan, "mssql.write_bulk_token")?
+    assert plan[finish].requires_jobs.contains(send) && plan[writer].requires_jobs.contains(send)
+    assert wipe < finish && plan[finish].requires_jobs.contains(wipe)
+    let prior = completed_parents(selection, plan, finish)?
+    assert prior.storage == [release.clone()]
+    assert prior.checked.contains(release)
+    let omitted: Vec<u64> = []
+    for id in plan[finish].requires_jobs { if id != wipe { omitted.push(id) } }
+    let complete = plan[finish].requires_jobs.clone()
+    plan[finish].requires_jobs = move omitted
+    assert (try completed_parents(selection, plan, finish)).is_err()
+    plan[finish].requires_jobs = complete.clone()
+    plan[finish].requires_jobs.push(wipe)
+    assert (try completed_parents(selection, plan, finish)).is_err()
+    plan[finish].requires_jobs = move complete
+    plan[finish].requires_jobs.reverse()
+    assert (try completed_parents(selection, plan, finish)).is_err()
+}
+
+test "only a checked storage composition can satisfy the packet release prerequisite" {
+    let selection = select_proofs(llvm_contracts(), outlined_proofs(), ["mssql.finish_bulk"])?
+    let plan = proof_plan(selection)?
+    let wipe = single_owner_job(selection, plan, "tds.BulkPacket.release")?
+    let finish = single_owner_job(selection, plan, "mssql.finish_bulk")?
+    let .Outline(index) = plan[wipe].job else { fail Failure.Evidence("wrong release job") }
+    let release = selection.regions[index].clone()
+    let other = packet_cleanup(false)
+    other.boundary = .DropRows
+    selection.regions[index] = .Composition(move other)
+    assert (try completed_parents(selection, plan, finish)).is_err()
+    let _ = selection.regions.try_remove(index)
+    assert (try outline_batches(selection.regions)).is_err()
+    selection.regions.push(move release)
+    assert (try outline_batches(selection.regions)).is_err()
+}

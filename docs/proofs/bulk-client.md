@@ -213,6 +213,50 @@ cursor boundary, accepted byte count, error payload and publication
 flags. [Wrapper tests](../../tools/llvm/continuation_bulk_tests.blood)
 also redirect the charge, send, cleanup and restore edges.
 
+### Sending the final packet
+
+The [finish path](../../verification/continuation/mssql.finish_bulk.cfg)
+detaches a single packet and its submitted-row count. The
+[unpack proof](../../verification/continuation/mssql.finish_bulk.unpack.saw)
+tracks the real pointer, all three 64-bit buffer fields and all 64-bit
+counts. The [caller check](../../tools/llvm/continuation_bulk_tail_control.blood)
+passes this descriptor's view, channel and request deadline to the
+packet sender. Both send outcomes transfer exactly the same 32-byte
+descriptor to the release function before advancing or failing.
+The selected proof graph requires the earlier live
+[packet release](../../verification/composition/tds.BulkPacket.release.storage.cfg)
+and the verified send and response continuations. Test cases remove,
+duplicate, reorder and substitute unrelated evidence in the
+[proof schedule](../../tools/llvm/continuation_bulk_tail_tests.blood).
+
+Send failure saves the six-word cause at byte seven of a 55-byte
+temporary. The wrapper binds the whole transfer across release. The
+[hold](../../verification/continuation/mssql.finish_bulk.hold.saw)
+and [recover](../../verification/continuation/mssql.finish_bulk.recover.saw)
+proofs check every error byte and also retain ownership at each of the
+two diagnostic-pointer offsets. Only a successful send admits the
+`Flushed` transition. A failed send or transition becomes
+[unknown at the send stage](../../verification/continuation/mssql.finish_bulk.uncertain.saw)
+with the original cause and absent optional server and cleanup details.
+
+The [success case](../../verification/continuation/mssql.finish_bulk.publish.saw)
+assumes an allocation-free procedure output vector with length and
+capacity zero. A bulk statement expects no output parameters. The
+proof follows the actual destructor on this path and checks all ten
+result words, the submitted count, three distinct result vector pointers
+and a cleared temporary. The
+[failure case](../../verification/continuation/mssql.finish_bulk.failed.saw)
+forwards all 208 bytes. Separate pointer checks cover the three server
+text descriptors and both causes with either direct or nested details.
+
+Each region rejects an altered value, including replacing an unknown
+outcome by a definite local rejection. The wrapper checks cover the
+returning calls, their order and the actual value transfers. The scope
+assumes a valid packet and valid returned statuses, disjoint owned
+allocations and the stated send, release and response boundaries.
+The producer, remote execution and deallocation of a populated
+procedure output vector remain outside these checks.
+
 ### Clearing a reusable encoder
 
 The row writer also requires the
