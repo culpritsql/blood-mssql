@@ -24,6 +24,12 @@ The [independent observer](../../tests/sql/observer.sql) identifies an executing
 
 These are four concrete schedules. The proof still needs every relative order of deadline, cancellation, callback completion, packet arrival and release failure.
 
+## Compiled query preparation
+
+The [stream preparation wrapper](../../verification/continuation/mssql.prepare_stream.cfg) hands a 48-byte operation to statement planning from a 40-byte `StreamQuery`. The [six checks](../../verification/continuation/mssql.prepare_stream.operation.saw) partition the two wire choices and each combination of null-empty and live SQL and parameter pointers. A live descriptor has an arbitrary 64-bit length, including zero. The backing byte and argument arrays are deliberately unreadable. The RPC proof checks both pointer identities and counts. The batch proof initializes only the SQL field and checks the active batch payload. Inactive payload and padding bytes are unconstrained. A changed output tag yields a solver counterexample.
+
+The caller contract checks the statement planning call, the borrowed connection, the output slot and the forwarded operation. It depends on the [statement preparation](../../verification/continuation/mssql.prepare_statement.cfg) and [command selection](../../verification/llvm/mssql.operation_command.saw) checks within their own domains. No SQL validation, I/O or callback behavior is inferred from this transfer.
+
 ## Evidence required
 
 - Compare packet and buffered output under all splits, coalescing, partial headers and alternating modes at boundaries. Check rejected mode changes leave the original reader usable.
