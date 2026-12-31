@@ -1,0 +1,73 @@
+// An append chooses retention or one packet send. The row owner charges
+// the entire borrowed encoding and clears its storage on all three exits.
+namespace checks
+
+priv fn bulk_token_writer() -> ContinuationProof {
+    .{
+        subject: "mssql.write_bulk_token", boundary: .BulkToken,
+        helpers: bulk_packet_helpers(),
+        regions: [
+            LoopRegion {
+                name: "pending", blocks: "bb13;bb16;bb30;bb51", split_header: true,
+                transition: .{ expected: "offset >= total", incorrect: "offset > total" },
+            },
+            LoopRegion {
+                name: "append", blocks: "bb17;bb24;bb25;bb31;bb39;bb40;bb45;bb46;bb48;bb49", goals: 4,
+                transition: .{ expected: "{{ offset + count }}", incorrect: "{{ count }}" },
+            },
+            channel_failure("bb42"),
+        ],
+    }
+}
+
+priv fn bulk_cause(blocks: str, role: str) -> LoopRegion from {} {
+    .{
+        name: role.clone(), blocks: blocks.clone(), goals: 3,
+        transition: .{ expected: "{{ 0 : [64] }}", incorrect: "{{ 1 : [64] }}" },
+    }
+}
+
+priv fn bulk_row_writer() -> ContinuationProof {
+    .{
+        subject: "mssql.write_bulk_row", boundary: .BulkRow,
+        helpers: wire_error_helpers(),
+        regions: [
+            channel_failure("bb27", "expired", false),
+            LoopRegion {
+                name: "encoded", blocks: "bb30",
+                transition: .{ expected: "count (llvm_term size)", incorrect: "count (llvm_term {{ size + 1 }})" },
+            },
+            frame_error("bb35;bb37;bb38;bb39"),
+            bulk_cause("bb47", "capture"), bulk_cause("bb59", "over"),
+            bulk_cause("bb62", "retain"), bulk_cause("bb74", "failed"),
+            LoopRegion {
+                name: "complete", blocks: "bb86",
+                transition: .{ expected: "(0 : [8])", incorrect: "(1 : [8])" },
+            },
+        ],
+    }
+}
+
+priv fn require_bulk_abi(ir: str, name: str, target: str) fails { Failure } {
+    let fast = "declare hidden fastcc"
+    let slot = "ptr noalias nonnull align 8 dereferenceable"
+    let output = "$fast void $target(ptr noalias nonnull sret"
+    if name == "tds.BulkEncoder.clear" {
+        let encoder = "ptr noalias nonnull align 8 captures(none) dereferenceable(72)"
+        return require_declaration(ir, "$fast i8 $target($encoder) #", "")?
+    }
+    if name == "tds.BulkEncoder.row" {
+        let fields = "$slot(72), ptr noalias readonly align 8, i64 noundef"
+        return require_declaration(ir, "$output(%3) align 8 dereferenceable(40), $fields) #", " align 64")?
+    }
+    let bytes = "ptr noalias readonly align 1, i64 noundef"
+    let host = "ptr noalias nonnull readonly align 8 dereferenceable(8)"
+    let inputs = match name {
+        "mssql.send_bulk_packet" => "$slot(576), $bytes, i64 noundef, $host",
+        "mssql.write_bulk_token" => "$slot(576), $slot(40), $bytes, i64 noundef, $host",
+        "mssql.charge_row" => "$slot(24), i64 noundef, i64 noundef",
+        _ => fail .Evidence("unexpected bulk write effect"),
+    }
+    let alignment = if name == "mssql.send_bulk_packet" { "" } else { " align 64" }
+    require_declaration(ir, "$output(%0) align 8 dereferenceable(56), $inputs) #", alignment)?
+}

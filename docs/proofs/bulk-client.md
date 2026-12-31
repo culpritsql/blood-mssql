@@ -164,6 +164,57 @@ owner unread. Neither path has a readable channel or service table.
 A one-byte undercount gives a counterexample. These cases stop before a
 token would require a network send.
 
+The [token loop](../../verification/continuation/mssql.write_bulk_token.cfg)
+also has three separate region proofs. The loop test covers every pair of
+64-bit cursors. For a live suffix, the
+[append region](../../verification/continuation/mssql.write_bulk_token.append.saw)
+takes a readable input of length `n`, disjoint from the packet and control
+slots, with `offset < n ≤ 2^63 − 1`. It uses the same packet domain as the
+direct append. The capacity equals the packet size. The initialized length
+lies between eight bytes and capacity, and a pending rotation requires a
+full packet. The byte image, padding and packet number are arbitrary.
+
+Four cases cover rotation or reuse and send or retain. Each checks the
+interior slice, every backing byte, the returned pointer and length,
+the advanced cursor, the branch code and the untouched caller result.
+A send is necessary precisely when the suffix exceeds the available
+space. Retaining consumes the entire nonempty suffix. Only a full held
+packet can cause a send without consuming input. Its successful send
+leaves a pending rotation with positive capacity on the next append.
+The [bulk arithmetic](../../verification/smt/bulk.smt2) proves this
+decrease for admitted messages. The
+[edge check](../../tools/llvm/continuation_bulk_token.blood) follows
+the actual loop backedge and forwards the same channel, borrowed packet,
+deadline and services to [the send path](transport-schedule.md#plaintext-windows-and-send-retries).
+Send failure returns the original error without another append.
+
+### Encoded row lifetime
+
+The [row owner](../../verification/continuation/mssql.write_bulk_row.cfg)
+checks the deadline before encoding and charges the returned byte count
+and original cell count before the first send. Eight region proofs cover
+checkpoint failure, slice publication, wire rejection, saving and
+restoring the two possible failures across cleanup, and normal completion.
+Each error move checks all 48 bytes and also checks allocation identity
+separately at the two pointer positions for socket and wire diagnostics.
+The [control checks](../../tools/llvm/continuation_bulk_row.blood)
+require one clear of the same encoder under a cancellation shield on
+each exit after successful encoding. The shield restores the original
+depth while preserving the runtime's current high word.
+
+These proofs bind actual calls and cover their returned continuations.
+They assume ABI-valid results, the ordinary borrow rules and synchronous
+return on the same thread. The independent direct checks of
+[encoding](../../verification/llvm/tds.BulkEncoder.row.saw) and
+[clear](../../verification/llvm/tds.BulkEncoder.clear.saw) cover wrong
+width and empty storage respectively. The continuation proofs do not
+establish every successful cell conversion, execution of a nonempty
+clear, callback behavior, or network progress. Controls alter the
+cursor boundary, accepted byte count, error payload and publication
+flags. [Wrapper tests](../../tools/llvm/continuation_bulk_tests.blood)
+also redirect the charge, send, cleanup and restore edges.
+
+
 ## Bulk release and byte clearing
 
 The [packet](../../verification/llvm/tds.BulkPacket.release.saw),

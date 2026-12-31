@@ -201,6 +201,50 @@ let channel_publish prior failed value = {{
     [ (take `{56} (prior@0)) # failed, (take `{56} (prior@1)) # value ] # (drop `{2} prior)
 }};
 
+// An ErrorKind occupies six words. The compiler preserves it in a
+// separate slot across deferred cleanup, then publishes the result.
+let deferred_storage save = do {
+    let words = llvm_array 6 (llvm_int 64);
+    let status = llvm_array 7 (llvm_int 64);
+    result <- if save then llvm_alloc_readonly status else llvm_alloc status;
+    slot <- if save then llvm_alloc words else llvm_alloc_readonly words;
+    let payload = llvm_cast_pointer (llvm_elem result 1) words;
+    let source = if save then payload else slot;
+    let destination = if save then slot else payload;
+    return (result, slot, source, destination);
+};
+
+let deferred_cause save delta = do {
+    (result, slot, source, destination) <- deferred_storage save;
+    cause <- llvm_fresh_var "original error" (llvm_array 6 (llvm_int 64));
+    llvm_points_to source (llvm_term cause);
+    prior <- llvm_fresh_var "prior tag word" (llvm_int 64);
+    if save then return () else llvm_points_to (llvm_elem result 0) (llvm_term prior);
+    llvm_execute_func [result, slot];
+    llvm_points_to destination (llvm_term {{ [(cause@0) + delta] # (drop `{1} cause) }});
+    if save then return () else
+        llvm_points_to (llvm_elem result 0) (llvm_term {{ (take `{56} prior) # (1 : [8]) }});
+};
+
+// Retain actual storage identity for a moved detail at either pointer
+// position. The transfer needs neither the referent nor its length.
+let deferred_detail save index = do {
+    let next = eval_int {{ (`index + 1) : [64] }};
+    let rest = eval_int {{ (5 - `index) : [64] }};
+    (result, slot, source, destination) <- deferred_storage save;
+    detail <- llvm_alloc_readonly (llvm_int 8);
+    prefix <- llvm_fresh_var "leading fields" (llvm_array index (llvm_int 64));
+    suffix <- llvm_fresh_var "trailing fields" (llvm_array rest (llvm_int 64));
+    let owned_cause storage = do {
+        llvm_points_to_at_type (llvm_elem storage 0) (llvm_array index (llvm_int 64)) (llvm_term prefix);
+        llvm_points_to_at_type (llvm_elem storage index) (llvm_pointer (llvm_int 8)) detail;
+        llvm_points_to_at_type (llvm_elem storage next) (llvm_array rest (llvm_int 64)) (llvm_term suffix);
+    };
+    owned_cause source;
+    llvm_execute_func [result, slot];
+    owned_cause destination;
+};
+
 let write_cursor = do {
     queued <- llvm_fresh_var "queued" (llvm_int 64);
     sent <- llvm_fresh_var "sent" (llvm_int 64);

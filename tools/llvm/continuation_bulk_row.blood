@@ -1,0 +1,99 @@
+// Checkpoint before encoding. A borrowed result must be charged before
+// the first packet write and stay live through the last return.
+namespace checks
+
+priv fn require_bulk_row_edges(block: str) fails { Failure } {
+    let parts = block.split("\n\n")
+    if parts.len() != 10 { fail .Evidence("unexpected bulk row control") }
+    let (active, expired) = channel_arms(parts[0], [
+        "%i34.loc = alloca i64, align 8",
+        "%i32.loc = alloca ptr, align 8",
+        "%i = alloca %1, align 8",
+        "%i14 = alloca %2, align 8",
+        "%i15 = alloca %2, align 8",
+        "%i16 = alloca %0, align 8",
+        "%i17 = alloca %3, align 8",
+        "%i18 = alloca %0, align 8",
+        "%i19 = alloca %0, align 8",
+        "%i20 = icmp sgt i64 %arg10, -1",
+        "call void @llvm.assume(i1 %i20)",
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i16)",
+        "call fastcc void @\"<mssql.checkpoint.effect>\"(ptr sret(%0) align 8 %i16, i64 %arg12)",
+    ], "%i16", 1)?
+    require_failed_return(block, expired, "call void @\"<expired.call>\"(ptr %arg, ptr %i16)")?
+    let encoded = require_row_encoding(block, active)?
+    let charged = require_row_charge(block, encoded)?
+    require_row_write(block, charged)?
+}
+
+priv fn require_row_encoding(block: str, active: str) -> str from {} fails { Failure } {
+    let fields = "ptr sret(%3) align 8 %i17, ptr %arg8, ptr %arg9, i64 %arg10"
+    let (encoded, rejected) = channel_arms(continuation_arm(block, active)?, [
+        "call void @llvm.lifetime.end.p0(i64 56, ptr nonnull %i16)",
+        "call void @llvm.lifetime.start.p0(i64 40, ptr nonnull %i17)",
+        "call fastcc void @\"<tds.BulkEncoder.row.effect>\"($fields)",
+    ], "%i17", 1)?
+    require_failed_return(block, rejected, "call void @\"<wire.call>\"(ptr %i17, ptr %i, ptr %arg)")?
+    move encoded
+}
+
+priv fn require_row_charge(block: str, encoded: str) -> str from {} fails { Failure } {
+    let budget = "ptr sret(%0) align 8 %i18, ptr %arg11, i64 %i34.reload, i64 %arg10"
+    let (charged, rejected) = channel_arms(continuation_arm(block, encoded)?, [
+        "call void @llvm.lifetime.start.p0(i64 -1, ptr %i32.loc)",
+        "call void @llvm.lifetime.start.p0(i64 -1, ptr %i34.loc)",
+        "call void @\"<encoded.call>\"(ptr %i17, ptr %i32.loc, ptr %i34.loc)",
+        "%i32.reload = load ptr, ptr %i32.loc, align 8",
+        "%i34.reload = load i64, ptr %i34.loc, align 8",
+        "call void @llvm.lifetime.end.p0(i64 -1, ptr %i32.loc)",
+        "call void @llvm.lifetime.end.p0(i64 -1, ptr %i34.loc)",
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i18)",
+        "call fastcc void @\"<mssql.charge_row.effect>\"($budget)",
+    ], "%i18", 1)?
+    require_row_cleanup(block, rejected, .Budget)?
+    move charged
+}
+
+priv fn require_row_write(block: str, charged: str) fails { Failure } {
+    let result = "ptr sret(%0) align 8 %i19, ptr %arg6, ptr %arg7"
+    let bytes = "ptr %i32.reload, i64 %i34.reload, i64 %arg12, ptr %arg13"
+    let (sent, failed) = channel_arms(continuation_arm(block, charged)?, [
+        "call void @llvm.lifetime.end.p0(i64 56, ptr nonnull %i18)",
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i19)",
+        "call fastcc void @\"<mssql.write_bulk_token.effect>\"($result, $bytes)",
+    ], "%i19", 1)?
+    require_row_cleanup(block, sent, .Success)?
+    require_row_cleanup(block, failed, .Send)?
+}
+
+@derive(Copy)
+priv enum RowExit { Budget, Success, Send }
+
+// Require an independent shield on each exit, with the original error
+// stored outside the encoder across the deferred clear.
+priv fn require_row_cleanup(block: str, label: str, outcome: RowExit) fails { Failure } {
+    let body = continuation_arm(block, label)?
+    let lines = body.split("\n")
+    let (prepare, marker, publish) = match outcome {
+        .Budget => (
+            "call void @\"<capture.call>\"(ptr %i18, ptr %i14)", "budget",
+            "call void @\"<over.call>\"(ptr %arg, ptr %i14)",
+        ),
+        .Success => (
+            "call void @llvm.lifetime.end.p0(i64 56, ptr nonnull %i19)", "success",
+            "call void @\"<complete.call>\"(ptr %arg)",
+        ),
+        .Send => (
+            "call void @\"<retain.call>\"(ptr %i19, ptr %i15)", "send",
+            "call void @\"<failed.call>\"(ptr %arg, ptr %i15)",
+        ),
+    }
+    if lines.len() != 21 || lines[0] != "  $prepare" ||
+        lines[19] != "  $publish" || lines[20] != "  br label %common.ret"
+    {
+        fail .Evidence("wrong result across bulk row cleanup")
+    }
+    let saved = enter_shield(lines[1..11])?
+    let _ = release_value(lines[11], "call fastcc i8 @\"<tds.BulkEncoder.clear.$marker.effect>\"(ptr %arg8)")?
+    leave_shield(lines[12..19], saved)?
+}
