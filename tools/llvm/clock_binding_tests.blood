@@ -1,0 +1,85 @@
+namespace checks
+
+test "host sampling is restricted to the reviewed catalog and has no callback or helper substitutions" {
+    let specs = clock_contracts()
+    check_clock_catalog(specs)?
+    let source = clock_binding()
+    assert source.split("llvm_unsafe_assume_spec").len() == 2
+    assert source.contains("llvm_unsafe_assume_spec m \"clock_gettime_nsec_np\"")
+    assert source.contains("llvm_execute_func [llvm_term {{ 8 : [32] }}];\n        llvm_return (llvm_term now);")
+    assert !source.contains("llvm_points_to") && !source.contains("llvm_precond")
+    for spec in specs { assert direct_bindings(spec)? == source }
+    specs[0].host_clock = false
+    assert (try check_clock_catalog(specs)).is_err()
+    specs[0].host_clock = true
+    specs[0].groups.push(1)
+    assert (try direct_bindings(specs[0])).is_err()
+    specs[0].helpers.push("unexpected")
+    assert (try check_clock_catalog(specs)).is_err()
+    let extra = deadline_contract()
+    extra.name = "mssql.unrelated"
+    let current = clock_contracts()
+    current.push(move extra)
+    assert (try check_clock_catalog(current)).is_err()
+}
+
+test "every simulation applies exactly one named host override including failed postconditions" {
+    let start = "Assume override clock_gettime_nsec_np\n$IR_SIMULATION"
+    let calls = "Registering overrides for `clock_gettime_nsec_np`\n  variant `Symbol \"clock_gettime_nsec_np\"`\n"
+    calls.push("Matching 1 overrides of clock_gettime_nsec_np...\nBranching on 1 override variants of clock_gettime_nsec_np...\n")
+    calls.push("Applied override! clock_gettime_nsec_np\n")
+    let trace = "$start$calls"
+    let proof = sample_proof(1, 1)
+    proof.host_clock = true
+    let out = with_control(sample_witness())
+    let original = out.stdout.clone()
+    out.stdout = original.replace(IR_SIMULATION, trace)
+    check_symbolic_result(out, proof)?
+    assert (try check_symbolic_result(out, sample_proof(1, 1))).is_err()
+    for incorrect in [
+        IR_SIMULATION, start.clone(), "$trace$calls", trace.replace("clock_gettime_nsec_np", "time"),
+        trace.replace("Matching 1", "Matching 2"), trace.replace("Applied override!", "Skipped override!"),
+    ] {
+        out.stdout = original.replace(IR_SIMULATION, incorrect)
+        assert (try check_symbolic_result(out, proof)).is_err()
+    }
+    out.stdout = original.replace("BLOOD_CONTROL_1\n$IR_SIMULATION", "BLOOD_CONTROL_1\n$trace")
+    assert (try check_symbolic_result(out, proof)).is_err()
+    out.stdout = original.replace("$IR_TRACE_HEADER$IR_SIMULATION", "$IR_TRACE_HEADER$trace")
+    assert (try check_symbolic_result(out, proof)).is_err()
+}
+
+test "clock evidence stays separate in direct records, coverage and prerequisite jobs" {
+    let spec = deadline_contract()
+    let modules = Modules { directory: "" }
+    modules.primary.insert(spec.name.clone(), Definition { symbol: "owner", shard: "unit" })
+    let result = direct_evidence([spec.clone()], modules)?
+    assert result.clock.functions == 1 && result.clock.goals == 1 && result.clock.controls == 2
+    assert result.table.ends_with("\t$CLOCK_ASSUMPTION\n")
+    let status = ProofStatus {}
+    record_status(mut status, .{
+        source: "mssql/clock.blood", symbol: "mssql.after_ms", requirements: "T01", note: "clock",
+    }, result.proved)?
+    assert status.table.ends_with("\t1\t2\t$CLOCK_ASSUMPTION\n")
+    assert contract_summary(status)?.ends_with("all\t1\t1\t0\t0\t1\t100.0\n")
+    status.client.with_clock += 1
+    assert (try contract_summary(status)).is_err()
+
+    let selected = grouped_selection()
+    let ordinary = proof_plan(selected)?
+    selected.contracts[0].host_clock = true
+    selected.contracts[1].host_clock = true
+    assert (try proof_plan(selected)).is_err()
+    assert (try completed_parents(selected, ordinary, ordinary.len() - 1)).is_err()
+    assert (try check_proof_plan(selected.contracts, [acknowledgement_loop()], [])).is_err()
+}
+
+test "only Darwin ARM64 runs the clock catalog and an incompatible focused request fails" {
+    let selected = ProofSelection { contracts: [deadline_contract(), contract("tds.fake", .Direct, 1, "x", "y")] }
+    assert restrict_clocks(mut selected, DARWIN_ARM64, ["mssql.after_ms"])? == 0
+    assert selected.contracts.len() == 2
+    let target = "x86_64-unknown-linux-gnu"
+    assert (try restrict_clocks(mut selected, target, ["mssql.after_ms"])) is .Err(.Usage(_))
+    assert restrict_clocks(mut selected, target, [])? == 1
+    assert selected.contracts.len() == 1 && selected.contracts[0].name == "tds.fake"
+}

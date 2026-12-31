@@ -470,14 +470,16 @@ let request_denied phase tx kind action = do {
                    else (kind == 3) && (action == 2) }};
     llvm_precond {{ (phase != 1) || (~allowed) }};
 };
-let bind_denial out phase transaction_cause = do {
+let denial_at_stage out phase transaction_cause stage = do {
     let cause = {{ (if phase == 6 then 17 else if phase == 1 then transaction_cause else 11) : [8] }};
     result_tag out {{ 1 : [8] }};
     let error = llvm_elem out 1;
     llvm_points_to (llvm_cast_pointer error (llvm_int 8)) (llvm_term {{ 0 : [8] }});
     llvm_points_to (llvm_cast_pointer (llvm_elem error 19) (llvm_int 8)) (llvm_term cause);
-    error_stage error {{ 7 : [8] }} {{ 0 : [8] }};
+    error_stage error stage {{ 0 : [8] }};
 };
+
+let bind_denial out phase transaction_cause = denial_at_stage out phase transaction_cause {{ 7 : [8] }};
 
 // A reset starts only on a Ready connection with an idle transaction.
 // Leave the timeout, service state and the rest of the connection unread.
@@ -593,3 +595,51 @@ let count_result = do {
     llvm_points_to source (llvm_term fields);
     return (source,fields);
 };
+
+// These callers sample the host before consulting their admission gate.
+// Read-only state makes any write to the connection fail. Budget indices
+// are 64-bit words. Rollback uses the cleanup budget in word 125.
+let refused_connection budget kind action = do {
+    phase <- llvm_fresh_var "phase" (llvm_int 8);
+    tx <- llvm_fresh_var "transaction" (llvm_int 8);
+    duration <- llvm_fresh_var "milliseconds" (llvm_int 64);
+    request_denied phase tx kind action;
+    c <- llvm_alloc_readonly connection_layout;
+    let bytes = llvm_cast_pointer c (llvm_array 1016 (llvm_int 8));
+    llvm_points_to (llvm_elem bytes 874) (llvm_term phase);
+    llvm_points_to (llvm_elem bytes 848) (llvm_term tx);
+    llvm_points_to (llvm_elem c budget) (llvm_term duration);
+    out <- result_buffer 26;
+    return (out, c, phase);
+};
+
+let refused_control check budget action cause stage = check (\_ -> do {
+    (out,c,phase) <- refused_connection budget {{ 3 : [8] }} action;
+    services <- llvm_alloc_readonly (llvm_int 64);
+    llvm_execute_func [out, c, services];
+    denial_at_stage out phase cause stage;
+});
+
+let refused_marker check action cause stage compact absent = check (\_ -> do {
+    (out,c,phase) <- refused_connection 124 {{ 3 : [8] }} action;
+    input <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    (_,_) <- command_text input compact absent;
+    services <- llvm_alloc_readonly (llvm_int 64);
+    llvm_execute_func [out, c, input, services];
+    denial_at_stage out phase cause stage;
+});
+
+let refused_statement check execute cause stage = check (\_ -> do {
+    kind <- llvm_fresh_var "kind" (llvm_int 8);
+    action <- llvm_fresh_var "action" (llvm_int 8);
+    (out,c,phase) <- refused_connection 124 kind action;
+    op <- llvm_alloc_readonly operation_layout;
+    let at n = llvm_cast_pointer (llvm_elem op n) (llvm_int 8);
+    llvm_points_to (at 0) (llvm_term kind);
+    llvm_conditional_points_to {{ kind == 3 }} (at 1) (llvm_term action);
+    if execute then do {
+        services <- llvm_alloc_readonly (llvm_int 64);
+        llvm_execute_func [out, c, op, services];
+    } else llvm_execute_func [out, c, op];
+    denial_at_stage out phase cause stage;
+});

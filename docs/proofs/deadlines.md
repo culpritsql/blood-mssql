@@ -18,6 +18,23 @@ blood run --frozen -- symbolic --jobs 1 --subject mssql.after_ms --subject mssql
 
 These are continuation checks. The host clock, cancellation implementation, task scheduling and wake-up latency stay outside the proof. Calls must return according to their ABI. No upper bound on real elapsed time follows from the arithmetic.
 
+## Direct caller checks with the Darwin clock assumption
+
+On ARM64 Darwin, the [registered driver contracts](../../tools/llvm/targets/clock.blood) execute the emitted clock wrappers all the way to one host call. The [binding](../../tools/llvm/clock_binding.blood) assumes that `clock_gettime_nsec_np(8)` returns an arbitrary 64-bit value and writes no memory. Each proof and each negative control gets a fresh value. There is no monotonicity or accuracy assumption. The host implementation, system call and scheduler remain outside the proof.
+
+The [origin check](../../tools/llvm/clock_origin.blood) matches the compiler target and linked layout, exact external declaration, argument, use count and control flow after standard LLVM simplification. The host call must occur in the entry block. For `run_statement` and `prepare_stream` the runner also checks the sole forwarding call into the emitted `prepare_statement`, including both arms of the one-bit stream tag. [Transcript checks](../../tools/llvm/transcript.blood) require one named application of the assumption for every simulation. There is no override of a driver or runtime implementation.
+
+| Caller | Direct guarantees under this assumption |
+| --- | --- |
+| [after_ms](../../verification/llvm/mssql.after_ms.saw) | For all 64-bit durations and readings, an 85-bit reference adds the reading to the duration in nanoseconds, then clamps at the maximum 64-bit result. |
+| [time_left](../../verification/llvm/mssql.time_left.saw), [checkpoint](../../verification/llvm/mssql.checkpoint.saw) | All deadlines and readings with cancellation masked. A deadline at or before the reading yields Timeout. Otherwise `time_left` returns the exact remaining duration and `checkpoint` succeeds. Both preserve the modeled thread state. |
+| `Conn.begin`, `commit`, `rollback`, `save`, `rollback_to` | Every refusal by the session and transaction gate, all six isolation levels for begin, the two nonempty marker storage forms and the null empty view. |
+| `prepare_statement`, `run_statement`, `prepare_stream` | All nine operation tags and five control actions applicable to statement refusal. Stream checks cover batch and RPC with symbolic SQL and argument views, including all null empty combinations. |
+
+The two masked callers use the [single-thread runtime layout](../../verification/llvm/pool.saw). Only the eight bytes at offset 280 vary. The low 32 bits must exceed the low 31 bits of the upper word. Unmasked cancellation is covered separately by the continuations above. Local refusals cover the [authorization predicate](../../verification/llvm/sessions.saw) on seven phases and three transaction states. Only those two fields and the applicable 64-bit budget are initialized in the read-only connection. The expected error records the binding stage and distinguishes closed, unavailable and transaction-invalid states. These contracts stop at the public refusal result. They do not prove successful sends, server execution or the contents of borrowed SQL and argument buffers.
+
+The 11 caller contracts contribute 21 checks and 22 altered expectations. The [runner](../../tools/llvm/run.blood) reports them separately and excludes them from unconditional prerequisites. On another host, use `--target aarch64-apple-darwin` to verify this profile. A focused request for one of these callers on another target fails. Other targets retain the separate continuation checks.
+
 ## Transaction budgets and command storage
 
 The five [public transaction operations](../../mssql/connection/tx.blood) select a timeout, invoke after_ms, construct a request on the stack and dispatch control. Each compiled continuation checks the [budget and command construction](../../tools/llvm/continuation_transaction.blood) in separate LLVM regions. Only the two timeout words are initialized in the 1,016-byte connection for the load. Their 64-bit values vary independently.

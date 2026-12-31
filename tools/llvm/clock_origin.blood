@@ -1,0 +1,105 @@
+/// Inspect the verified post-pass module. A successful simulation with an
+/// override on one path would say nothing about another path that skips
+/// it. Require one unavoidable call in the emitted control flow as well.
+namespace checks
+
+priv fn require_clock_declaration(ir: str) fails { Failure } {
+    let lines = ir.split("\n")
+    require_shard_target(lines, DARWIN_ARM64, true)?
+    if ir.split(CLOCK_PRIMITIVE).len() != 3 { fail .Evidence("wrong clock use count") }
+    let head = "declare i64 @$CLOCK_PRIMITIVE(i32) #"
+    require_declaration(ir, head, "")?
+    for line in lines {
+        if line.starts_with(head) {
+            let group = line[head.len()..]
+            if !lines.contains("attributes #$group = { nounwind }") {
+                fail .Evidence("unexpected clock attributes")
+            }
+        }
+    }
+}
+
+priv fn straight_clock_operation(line: str) -> bool fails { Failure } {
+    if !line.starts_with("  ") { return false }
+    let op = composition_operation(line)?
+    for prefix in [
+        "alloca ", "getelementptr ", "load ", "store ", "icmp ", "mul ", "select ", "trunc ", "phi ",
+        "call void @llvm.lifetime.start.p0(", "call void @llvm.experimental.noalias.scope.decl(",
+        "call void @llvm.memset.p0.i64(",
+    ] {
+        if op.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn clock_route(prefix: str) -> Vec<str> from {} fails { Failure } {
+    let route: Vec<str> = []
+    for line in prefix.split("\n") {
+        if line.is_empty() || straight_clock_operation(line)? { continue }
+        // LLVM annotates labels with predecessor lists.
+        let .Ok(label) = try std.text.split_once(line, ": ") else {
+            route.push(line.clone())
+            continue
+        }
+        route.push("${label.before}:")
+    }
+    move route
+}
+
+priv fn entry_prefix(body: str, marker: str) -> str from {} fails { Failure } {
+    let .Ok(entry) = try std.text.split_once(body, "\nentry_alloca:\n") else { fail .Evidence("missing clock entry") }
+    let .Ok(call) = try std.text.split_once(entry.after, marker) else { fail .Evidence("missing clock dispatch") }
+    if entry.before.contains("\n") { fail .Evidence("clock entry displaced") }
+    move call.before
+}
+
+priv fn require_clock_read(body: str, masked: bool) fails { Failure } {
+    let call = "call i64 @$CLOCK_PRIMITIVE(i32 8)"
+    let prefix = entry_prefix(body, call)?
+    let noalias = if masked { ", !noalias !0" } else { "" }
+    let lines = prefix.split("\n")
+    let result = lines[lines.len() - 1]
+    if !body.contains("\n$result$call$noalias\n") { fail .Evidence("wrong clock operand") }
+    let _ = release_value("$result$call", call)?
+    if !clock_route(prefix[..(prefix.len() - result.len())].clone())?.is_empty() {
+        fail .Evidence("clock read can be skipped")
+    }
+}
+
+priv fn require_statement_dispatch(body: str, preparation: str, stream: bool) fails { Failure } {
+    let output = if stream { "%__sret" } else { "%areg_8" }
+    let operation = if stream { "%slot_6" } else { "%arg_1" }
+    let args = "ptr sret(%E_9d5f0a0959b82025a95d938e0b4bc374) align 8 $output, ptr %arg_0, ptr $operation"
+    let dispatch = "  call fastcc void @\"$preparation\"($args)\n"
+    let prefix = entry_prefix(body, dispatch)?
+    let route = clock_route(prefix)?
+    // Both values of the one-bit discriminant converge on bb_5. The
+    // default block is unreachable for every value in this LLVM domain.
+    let expected: Vec<str> = if stream {
+        [
+            "  switch i1 %trunc, label %sw_unr_0 [", "    i1 false, label %bb_5", "    i1 true, label %bb_4", "  ]",
+            "sw_unr_0:", "  unreachable", "bb_4:", "  br label %bb_5", "bb_5:",
+        ]
+    } else { [] }
+    if route != expected || (stream && !body.contains("${dispatch}  ret void\n")) {
+        fail .Evidence("statement can bypass or repeat its clock dispatch")
+    }
+}
+
+priv fn check_clock_origin(ir: str, modules: Modules, name: str, symbol: str) fails { Failure } {
+    require_clock_declaration(ir)?
+    if modules.triple != DARWIN_ARM64 || ir.split(symbol).len() != 2 {
+        fail .Evidence("unexpected clock target")
+    }
+    let owner = anonymous_body(ir, "@\"$symbol\"")?
+    if name != "mssql.run_statement" && name != "mssql.prepare_stream" {
+        return require_clock_read(owner, name == "mssql.checkpoint")?
+    }
+    let .Ok(preparation) = try modules.primary.get("mssql.prepare_statement") else {
+        fail .Evidence("missing statement preparation")
+    }
+    if ir.split(preparation.symbol).len() != 3 { fail .Evidence("wrong statement preparation count") }
+    require_statement_dispatch(owner, preparation.symbol, name == "mssql.prepare_stream")?
+    let helper = anonymous_body(ir, "@\"${preparation.symbol}\"")?
+    require_clock_read(helper, false)?
+}

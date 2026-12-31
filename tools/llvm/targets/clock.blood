@@ -1,0 +1,58 @@
+// The sole assumed callee is Darwin's host clock. The compiler-generated
+// wrappers, arithmetic, admission checks and masked cancellation run in LLVM.
+namespace checks
+
+priv const MONOTONIC_NS: str = "--rfunc=^blood[$$]std[.]rt[.]monotonic_ns[$$]"
+priv const SATURATING_TIME: str = "--rfunc=^blood[$$]std[.]u64[.]saturating_(mul|add)[$$]"
+
+priv fn sampled_clock(move proof: Contract, expected: str, incorrect: str) -> Contract from {} {
+    proof.host_clock = true
+    proof.secondary_control = .Some(.{ expected: expected.clone(), incorrect: incorrect.clone() })
+    move proof
+}
+
+priv fn deadline_contract() -> Contract {
+    let proof = contract("mssql.after_ms", .Packet, 1, "* 1000000", "* 1000001",
+        [exact_function_selector(LIVE_CLOCK), MONOTONIC_NS.clone(), SATURATING_TIME.clone()])
+    sampled_clock(move proof, "llvm_term expected",
+        "llvm_term {{ if (ms == 0) && (now == ~zero) then 0 else expected }}")
+}
+
+priv fn sampled_budget(subject: str, goals: u64, old: str, replacement: str) -> Contract from {} {
+    let helpers: Vec<str> = [exact_function_selector(LIVE_CLOCK), MONOTONIC_NS.clone()]
+    select_mask_check(mut helpers)
+    helpers.push("--rfunc=^blood[$$]mssql_mssql[.]remaining_ns[$$]")
+    if subject == "mssql.checkpoint" { helpers.push("--rfunc=^blood[$$]mssql_mssql[.]time_left_") }
+    let proof = contract(subject, .LoopReader, goals, old, replacement, move helpers)
+    on_calling_thread(.{ runtime: 1 }, move proof)
+}
+
+priv fn sampled_refusal(subject: str, goals: u64, caller: Option<str> = .None) -> Contract from {} {
+    let helpers: Vec<str> = [
+        exact_function_selector(LIVE_CLOCK), MONOTONIC_NS.clone(), SATURATING_TIME.clone(), REQUEST_AUTHORITY.clone(),
+        "--rfunc=^blood[$$]mssql_mssql[.](after_ms_|prepare_request_)",
+    ]
+    if caller is .Some(extra) { helpers.push(extra.clone()) }
+    let proof = contract(subject, .Packet, goals, "{{ 15 : [8] }}", "{{ 17 : [8] }}", move helpers)
+    sampled_clock(move proof, "{{ 7 : [8] }}", "{{ 12 : [8] }}")
+}
+
+priv fn clock_contracts() -> Vec<Contract> {
+    let specs: Vec<Contract> = [
+        deadline_contract(),
+        sampled_clock(sampled_budget("mssql.time_left", 2, "limit - now", "limit"),
+            "zero # [now >= limit]", "zero # [now < limit]"),
+        sampled_clock(sampled_budget("mssql.checkpoint", 1, "zero # [now >= limit]", "zero # [now > limit]"),
+            "13 : [8]", "14 : [8]"),
+    ]
+    let controls = [TxAction.Begin, TxAction.Commit, TxAction.Rollback, TxAction.Save, TxAction.RollbackTo]
+    for action in controls {
+        let cases = if marker_request(action) { 3u64 } else { 1u64 }
+        specs.push(sampled_refusal(transaction_owner(action), cases, .Some("--rfunc=^blood[$$]mssql_mssql[.]control_")))
+    }
+    let prepare = "--rfunc=^blood[$$]mssql_mssql[.]prepare_statement_"
+    specs.push(sampled_refusal("mssql.prepare_statement", 1))
+    specs.push(sampled_refusal("mssql.run_statement", 1, .Some(prepare.clone())))
+    specs.push(sampled_refusal("mssql.prepare_stream", 6, .Some(move prepare)))
+    move specs
+}
