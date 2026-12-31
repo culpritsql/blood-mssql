@@ -1,0 +1,75 @@
+// The producer is an external, returning effect with a pinned closure
+// ABI. Neither the producer body nor recursive row destruction is proved.
+namespace checks
+
+priv const ROW_DROP: str = "__blood_drop_t_2eac9ceab0b362cce6b791cd694b2aed"
+priv const OPTION_DROP: str = "__blood_drop_t_513e816d0600fe5ab377513aabd750ae"
+priv const ROW_PRODUCER: str = "call fastcc { i64, i64, i64 } %i143(ptr readonly align 8 %i142.ce.reload, i64 %i133.reload, i1 true, ptr %i145) #"
+
+priv fn row_runtime(op: str) -> bool {
+    op == THREAD_CONTROL || op.starts_with("call void @llvm.memcpy.p0.p0.i64(") || op == "${ROW_PRODUCER}4" ||
+        op == "call void @$ROW_DROP(ptr nonnull %i23)" || op == "call void @$OPTION_DROP(ptr nonnull %i31)"
+}
+
+priv fn require_producer(ir: str, owner: str) fails { Failure } {
+    let edge = "  %i146 = $ROW_PRODUCER"
+    require_declaration(ir, edge, "")?
+    let current = ""
+    let in_body = false
+    for line in ir.split("\n") {
+        if line.starts_with("define ") {
+            current = effect_function(line)
+            in_body = true
+        }
+        if line == "}" { in_body = false }
+        // Module-level string literals may contain ordinary words like call.
+        if !in_body { continue }
+        if line.contains(" invoke ") || line.contains(" callbr ") { fail .Evidence("unexpected producer edge") }
+        if !line.contains(" call ") { continue }
+        let .Ok(call) = try std.text.split_once(line, "(") else { fail .Evidence("unexpected call shape") }
+        if call.before.contains("@") { continue }
+        if current != owner || !line.starts_with(edge) { fail .Evidence("unexpected indirect call") }
+    }
+}
+
+priv fn require_row_runtime(ir: str, owner: str) fails { Failure } {
+    require_producer(ir, owner)?
+    for name in [ROW_DROP.clone(), OPTION_DROP.clone()] {
+        require_declaration(ir, "declare hidden void @$name(ptr nonnull captures(none)) #", "")?
+        require_effect_count(ir, owner, name, if name == ROW_DROP { 2 } else { 1 }, .Destructor)?
+    }
+}
+
+priv fn require_row_writer_abi(ir: str, target: str, row: bool) fails { Failure } {
+    let output = "ptr noalias nonnull sret(%10) align 8 dereferenceable(56)"
+    let slot = "ptr noalias nonnull align 8 dereferenceable"
+    let prefix = "declare hidden fastcc void $target($output, $slot(576), $slot(40)"
+    let inputs = if row {
+        "$slot(72), ptr noalias readonly align 8, i64 noundef, $slot(24)"
+    } else {
+        "ptr noalias readonly align 1, i64 noundef"
+    }
+    let rest = "i64 noundef, ptr noalias nonnull readonly align 8 dereferenceable(8)"
+    require_declaration(ir, "$prefix, $inputs, $rest) #", " align 64")?
+}
+
+priv fn require_rows_abi(ir: str, name: str, target: str) fails { Failure } {
+    if name == "mssql.checkpoint" { return require_channel_abi(ir, name, target, 10)? }
+    if name is "mssql.write_bulk_token" | "mssql.write_bulk_row" {
+        return require_row_writer_abi(ir, target, name == "mssql.write_bulk_row")?
+    }
+    let slot = "ptr noalias nonnull align 8 dereferenceable"
+    let result = "ptr noalias nonnull sret"
+    let layout = "ptr noalias nonnull readonly align 8 dereferenceable(56)"
+    let signature = match name {
+        "tds.BulkPackets.new" => "void $target($result(%5) align 8 dereferenceable(48), i16 noundef)",
+        "tds.bulk_done" => "{ i64, i64 } $target()",
+        "tds.BulkLayout.header" => "{ ptr, i64 } $target($layout)",
+        "tds.BulkLayout.encoder" => "void $target($result(%6) align 8 dereferenceable(72), $layout)",
+        "tds.BulkPackets.discard" => "i8 $target($slot(40))",
+        "tds.BulkEncoder.release" => "i8 $target($slot(72))",
+        "tds.BulkPackets.finish" => "void $target($result(%12) align 8 dereferenceable(32), $slot(40))",
+        _ => fail .Evidence("unknown bulk loop effect"),
+    }
+    require_declaration(ir, "declare hidden fastcc $signature #", "")?
+}

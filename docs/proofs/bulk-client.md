@@ -256,6 +256,63 @@ cursor boundary, accepted byte count, error payload and publication
 flags. [Wrapper tests](../../tools/llvm/continuation_bulk_tests.blood)
 also redirect the charge, send, cleanup and restore edges.
 
+### Producing rows and transferring the final packet
+
+The [producer loop](../../verification/continuation/mssql.write_bulk_rows.cfg)
+has 17 compiled regions with 50 positive checks and 17 witnessed changes
+to their conclusions. The [caller checks](../../tools/llvm/continuation_bulk_rows_control.blood)
+connect them at the actual calls and branches.
+
+* Packet allocation precedes the header. The byte budget starts at the
+  header length plus the 13 bytes of the eventual DONE token. Both
+  header calls use the same immutable layout. The direct header proof
+  bounds its length below 2⁴⁸, so this initial sum fits in 64 bits.
+  The caller also checks the three stores that reconstruct the token.
+* Every callback follows a checkpoint with the original deadline.
+  The [runtime check](../../tools/llvm/continuation_bulk_rows_runtime.blood)
+  requires exactly one indirect call site. It checks the closure entry,
+  environment, arguments, calling convention and return shape. At this
+  specialization, an all-ones capacity minus one indicates producer
+  failure. This returns tag 2 without issuing DONE. The
+  [option projection](../../verification/continuation/mssql.write_bulk_rows.option.saw)
+  and [destructor test](../../verification/continuation/mssql.write_bulk_rows.exhausted.saw)
+  recognize only the all-ones word as exhaustion. The projection preserves
+  the three words, including a separate pointer-identity check. The
+  second test receives that same capacity word with no intervening write.
+* A present row stays live through the row writer. The two
+  [slice projections](../../verification/llvm/bulk_writes.saw) check
+  every 48-bit count with separately allocated data, plus a null-backed
+  empty vector. Nonempty slices preserve the original pointer and empty
+  slices select the runtime sentinel. No element data are readable in
+  either proof. Both outcomes drop the same original row. Only success
+  returns to the checkpoint. The [charge proof](../../verification/llvm/mssql.charge_row.saw)
+  requires one additional submitted row on every such backedge. Starting
+  at zero, at most ten million backedges can occur if calls return.
+* The [cleanup checks](../../tools/llvm/continuation_bulk_rows_cleanup.blood)
+  distinguish all six exits after packet creation. Header rejection
+  discards the packet. After encoder creation each failure releases
+  the encoder and then discards the packet. Each operation has its own
+  cancellation shield and exact owner transfer. An error is saved before
+  release and restored from the same slot afterward. The checks cover
+  all 208 bytes and separately the three server text pointers and four
+  direct or nested primary and cleanup pointer combinations. Only
+  successful exhaustion transfers the finished packet together with
+  the submitted count, releasing the encoder before publication.
+
+The [proof plan](../../tools/llvm/region_plan.blood) requires the packet
+reservation, packet discard, encoder release and plan reservation with
+their exact storage boundaries. It also requires both token and row
+writer continuations. The checks inherit those proofs' allocation,
+memory and service assumptions. They assume an ABI-valid returning
+producer with a valid environment, a well-formed owned row on success,
+and correct external handling of any producer error. The word projections
+use defined descriptor bits or the typed pointer variant. They do not
+prove the callback body, recursive vector destruction, host cancellation
+delivery, physical erasure or termination of an external call. The
+[negative tests](../../tools/llvm/continuation_bulk_rows_tests.blood)
+also reject swapped sentinels, a skipped checkpoint, repeated or
+misbound callbacks and incorrect transfer or release sites.
+
 ### Sending the final packet
 
 The [finish path](../../verification/continuation/mssql.finish_bulk.cfg)

@@ -1,0 +1,103 @@
+// Track ownership on each exit. An error is saved before the deferred
+// releases and published from the same slot after both shields restore.
+namespace checks
+
+@derive(Copy)
+priv enum BulkExit { Header, Deadline, Producer, Row, Done, Success }
+
+priv struct BulkCleanup {
+    priv marker: str,
+    priv encoder: Option<str> = .None,
+    priv packets: Option<str> = .None,
+    priv publish: str,
+}
+
+priv fn bulk_cleanup(exit: BulkExit) -> BulkCleanup {
+    match exit {
+        .Header => .{
+            marker: "header", packets: .Some("%i40"),
+            publish: "call void @\"<initial.call>\"(ptr %arg, ptr %i28)",
+        },
+        .Deadline => .{
+            marker: "deadline", encoder: .Some("%i35"), packets: .Some("%i41"),
+            publish: "call void @\"<expired.call>\"(ptr %arg, ptr %i29)",
+        },
+        .Producer => .{
+            marker: "producer", encoder: .Some("%i36"), packets: .Some("%i42"),
+            publish: "call void @\"<producer.call>\"(ptr %arg)",
+        },
+        .Row => .{
+            marker: "row", encoder: .Some("%i37"), packets: .Some("%i43"),
+            publish: "call void @\"<failed.call>\"(ptr %arg, ptr %i30)",
+        },
+        .Done => .{
+            marker: "done", encoder: .Some("%i38"), packets: .Some("%i44"),
+            publish: "call void @\"<terminal.call>\"(ptr %arg, ptr %i32)",
+        },
+        .Success => .{
+            marker: "success", encoder: .Some("%i39"),
+            publish: "call void @\"<tail.call>\"(ptr %arg, ptr %i34)",
+        },
+    }
+}
+
+priv fn captured_bulk_exit(exit: BulkExit) -> Vec<str> from {} {
+    match exit {
+        .Header => ["  call void @\"<header.call>\"(ptr %i46, ptr %i20, ptr %i28)"],
+        .Deadline => ["  call void @\"<deadline.call>\"(ptr %i47, ptr %i22, ptr %i29)"],
+        .Producer => [],
+        .Row => [
+            "  %i194 = getelementptr inbounds nuw i8, ptr %i48, i64 8",
+            pool_copy("memcpy", "%i24", "%i194", 48),
+            "  call void @llvm.lifetime.end.p0(i64 56, ptr nonnull %i48)",
+            "  call void @$ROW_DROP(ptr nonnull %i23)",
+            "  call void @\"<captured.call>\"(ptr %i30, ptr %i24)",
+        ],
+        .Done => ["  call void @\"<finish.call>\"(ptr %i49, ptr %i25, ptr %i32)"],
+        .Success => [
+            "  call void @llvm.lifetime.end.p0(i64 56, ptr nonnull %i49)",
+            "  call void @llvm.lifetime.start.p0(i64 40, ptr nonnull %i33)",
+            pool_copy("memcpy", "%i33", "%i17", 40),
+            "  call fastcc void @\"<tds.BulkPackets.finish.effect>\"(ptr sret(%12) align 8 %i34, ptr %i33)",
+            "  call void @llvm.lifetime.end.p0(i64 40, ptr nonnull %i33)",
+            "  %i263 = getelementptr inbounds nuw i8, ptr %i19, i64 8",
+            "  %i264 = load i64, ptr %i263, align 8",
+            "  %i265 = getelementptr inbounds nuw i8, ptr %i34, i64 32",
+            "  store i64 %i264, ptr %i265, align 8",
+        ],
+    }
+}
+
+priv const SHIELDED_BULK_CALL: u64 = 21
+
+priv fn require_bulk_release(
+    operations: [str], source: str, outgoing: str, bytes: u64, site: str,
+) fails { Failure } {
+    if operations.len() < SHIELDED_BULK_CALL { fail .Evidence("truncated bulk release") }
+    let saved = enter_shield(operations[..10])?
+    require_slot_transfer(operations[10..14], outgoing, source, bytes)?
+    let _ = release_value(operations[12], "call fastcc i8 @\"<$site.effect>\"(ptr $outgoing)")?
+    leave_shield(operations[14..SHIELDED_BULK_CALL], saved)?
+}
+
+priv fn require_bulk_exit(block: str, label: str, exit: BulkExit) fails { Failure } {
+    let owner = bulk_cleanup(exit)
+    let ops = continuation_arm(block, label)?.split("\n")
+    let capture = captured_bulk_exit(exit)
+    if ops.len() < capture.len() { fail .Evidence("truncated bulk capture") }
+    for i in 0..capture.len() {
+        if ops[i] != capture[i] { fail .Evidence("changed bulk capture") }
+    }
+    let cursor = capture.len()
+    if owner.encoder is .Some(slot) {
+        require_bulk_release(ops[cursor..], "%i21", slot, 72, "tds.BulkEncoder.release.${owner.marker}")?
+        cursor += SHIELDED_BULK_CALL
+    }
+    if owner.packets is .Some(slot) {
+        require_bulk_release(ops[cursor..], "%i17", slot, 40, "tds.BulkPackets.discard.${owner.marker}")?
+        cursor += SHIELDED_BULK_CALL
+    }
+    if ops.len() != cursor + 2 || ops[cursor] != "  ${owner.publish}" || ops[cursor + 1] != "  br label %common.ret" {
+        fail .Evidence("changed publication after bulk cleanup")
+    }
+}

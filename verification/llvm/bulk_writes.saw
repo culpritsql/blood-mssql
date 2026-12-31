@@ -1,0 +1,106 @@
+// The generated owner retains a complete Error while releasing the
+// encoder or packet. Pass the address of that payload to the constructor.
+// A canary rules out a write to the adjacent envelope.
+let build_bulk_error from_status state = verify_send_cause (\bind -> do {
+    cause <- llvm_alloc (llvm_array 6 (llvm_int 64));
+    out <- llvm_alloc (llvm_array 27 (llvm_int 64));
+    guard <- llvm_fresh_var "before error" (llvm_int 64);
+    llvm_points_to (llvm_elem out 0) (llvm_term guard);
+    let payload = llvm_elem out 1;
+    if from_status then do {
+        status <- llvm_alloc_readonly (llvm_array 7 (llvm_int 64));
+        bind (cause_slot (llvm_elem status 1));
+        llvm_execute_func [status, cause, payload];
+    } else do {
+        bind cause;
+        llvm_execute_func [payload, cause];
+    };
+    llvm_points_to (llvm_elem out 0) (llvm_term guard);
+    send_failure_fields out bind state;
+});
+
+// The 208-byte diagnostic has no tag byte at the source. It becomes a
+// tagged failure at the return. Check raw bytes and actual addresses.
+let publish_bulk_error bind flag = do {
+    let status = llvm_array 27 (llvm_int 64);
+    saved <- llvm_alloc_readonly status;
+    bind saved;
+    out <- llvm_alloc status;
+    llvm_execute_func [out, llvm_elem saved 1];
+    llvm_points_to_at_type (llvm_elem out 0) (llvm_int 8) (llvm_term flag);
+    bind out;
+};
+let check_bulk_error flag = do {
+    words <- verify_contract (do {
+        let payload = llvm_array 26 (llvm_int 64);
+        error <- llvm_fresh_var "saved error" payload;
+        let bind status = llvm_points_to_at_type (llvm_elem status 1) payload (llvm_term error);
+        publish_bulk_error bind flag;
+    });
+    let addresses main related = verify_contract (do {
+        (bind, _, _) <- owned_response_error main related;
+        publish_bulk_error bind flag;
+    });
+    direct <- addresses 1 1;
+    nested <- addresses 2 2;
+    primary <- addresses 2 1;
+    cleanup <- addresses 1 2;
+    return ();
+};
+
+// A nonempty slice retains the original data address. A zero-length
+// slice yields the runtime sentinel regardless of a retained allocation.
+// Element bytes and the vector capacity remain unreadable.
+let producer_view base allocated empty offset = verify_contract (do {
+    let count = llvm_int 64;
+    let pointer = llvm_pointer (llvm_int 8);
+    memory <- llvm_alloc_readonly (llvm_array base count);
+    extent <- llvm_fresh_var "elements" count;
+    llvm_precond {{ extent < 2^^48 }};
+    if empty then llvm_precond {{ extent == 0 }} else llvm_precond {{ extent > 0 }};
+    let start = eval_int {{ (`base - 3) : [64] }};
+    let vector = llvm_cast_pointer (llvm_elem memory start) (llvm_array 3 count);
+    data <- if allocated then llvm_alloc_readonly (llvm_int 8) else return llvm_null;
+    llvm_points_to_at_type (llvm_elem vector 0) pointer data;
+    llvm_points_to (llvm_elem vector 1) (llvm_term extent);
+    llvm_alloc_global "__blood_buf_empty";
+    address <- llvm_alloc pointer;
+    size <- llvm_alloc count;
+    llvm_execute_func [memory, size, address];
+    llvm_points_to size (llvm_term {{ extent + offset }});
+    llvm_points_to address (if empty then llvm_global "__blood_buf_empty" else data);
+});
+let check_producer_view base delta = do {
+    full <- producer_view base true false delta;
+    retained <- producer_view base true true delta;
+    vacant <- producer_view base false true delta;
+    return ();
+};
+
+// Check raw bits and a separately allocated backing pointer. The remaining
+// words contain sizes and protocol counters, with a distinguished last word.
+let check_bulk_move words action = do {
+    let count = eval_int {{ (`words - 2) : [64] }};
+    let middle = llvm_array count (llvm_int 64);
+    let bind address = do {
+        fields <- llvm_fresh_var "descriptor fields" middle;
+        final <- llvm_fresh_var "last field" (llvm_int 64);
+        let place slot delta = do {
+            llvm_points_to (llvm_elem slot 0) address;
+            llvm_points_to (llvm_elem slot 1) (llvm_term fields);
+            llvm_points_to (llvm_elem slot 2) (llvm_term {{ final + delta }});
+        };
+        return place;
+    };
+    raw <- verify_contract (do {
+        pointer <- llvm_fresh_var "address bits" (llvm_int 64);
+        place <- bind (llvm_term pointer);
+        action (llvm_struct_type [llvm_int 64, middle, llvm_int 64]) place;
+    });
+    typed <- verify_contract (do {
+        pointer <- llvm_alloc_readonly (llvm_int 8);
+        place <- bind pointer;
+        action (llvm_struct_type [llvm_pointer (llvm_int 8), middle, llvm_int 64]) place;
+    });
+    return ();
+};
