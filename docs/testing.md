@@ -13,6 +13,7 @@
 | Offline verification | Ubuntu ARM64 | `blood run --frozen -- verify --jobs 3` |
 | Function coverage | Ubuntu ARM64 | `blood run --frozen -- coverage` |
 | SQL Server | Ubuntu x86-64 | `ACCEPT_EULA=Y blood run --frozen -- live --with-dialect` |
+| [Client replay](../benchmarks/clients/README.md) | Ubuntu x86-64 | `blood run --frozen -- compare` |
 | Compiled contracts | Ubuntu x86-64 | `blood run --frozen -- symbolic --target aarch64-apple-darwin --jobs 4` |
 
 The [workflow](../.github/workflows/ci.yml) uses a read-only checkout and a fresh package cache. Each job supplies `--reports` and checks that one complete report matches the event's Git tree. A filtered run, a changed lock file or a result from another tree fails the job. Raw reports stay on the disposable runner.
