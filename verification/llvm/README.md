@@ -13,6 +13,14 @@ blood run --frozen -- symbolic --reports ../.blood/evidence
 
 The runner records tool versions. The current development host uses LLVM 21.1.8 on little-endian Apple silicon. The paths in this directory assume the pinned compiler's ABI and 64-bit layout. A release or platform change requires fresh evidence and layout review. Running `verify` does not run `symbolic` or `coverage`.
 
+By default the build uses the host target. To reproduce CI on a host with the required tools, run this from `tools`.
+
+```console
+blood run --frozen -- symbolic --target aarch64-apple-darwin --jobs 4 --reports ../.blood/evidence
+```
+
+The [target checks](../../tools/llvm/platform.blood) require one matching compiler manifest entry, one matching triple and one Apple ARM64 data layout in every emitted module. [SQL Browser error checks](../../docs/proofs/endpoint-choice.md) use the target OS constants. The Linux runner executes the verifier. These contracts cover the emitted Apple ARM64 IR only.
+
 For a development edit, `blood run --frozen -- symbolic --subject tds.decode_double_byte --jobs 2` selects the named function, its registered observers, required callees and their earlier proofs. Each subject is checked once per invocation. Both focused and full checks accept one to ten workers, capped by the task pool width. A focused result has only the `focused-complete` marker and omits the whole-workspace proof status. See [selection and scheduling](../../docs/proofs/proof-scheduling.md).
 
 ## From source to a proof

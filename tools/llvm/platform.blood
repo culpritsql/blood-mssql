@@ -1,28 +1,80 @@
-/// The native runner's errno values must describe the OS of the emitted IR.
+/// Host tools execute the verifier. The selected compiler target owns
+/// the LLVM layout and the operating system constants in its contracts.
 namespace checks
 
-priv fn require_native_platform(manifest: str, host: std.os.Os) fails { Failure } {
-    let found = false
-    for line in manifest.split("\n") {
-        let .Ok(target) = try line.strip_prefix("target: ") else { continue }
-        if found { fail .Evidence("ambiguous LLVM target") }
-        let fields = target.split("-")
-        if fields.len() < 3 { fail .Evidence("malformed LLVM target") }
-        let same = match host {
-            .Linux => fields[2] == "linux" || fields[1] == "linux",
-            .MacOs => fields[2] == "darwin",
-            .Windows => fields[2] == "windows",
-            .Wasm => false,
-        }
-        if !same { fail .Evidence("LLVM and runner operating systems disagree") }
-        found = true
+@derive(Copy, Eq)
+priv enum ProofTarget { Native, DarwinArm64 }
+
+priv const DARWIN_ARM64: str = "aarch64-apple-darwin"
+priv const DARWIN_ARM64_LAYOUT: str = "e-m:o-i64:64-i128:128-n32:64-S128"
+
+priv fn proof_build(stage: str, ir: str, target: ProofTarget) -> Vec<str> from {} {
+    let args: Vec<str> = [
+        "blood", "build", "mssql.sql.main", "--frozen", "--dev", "--emit", "ir", "--db", "$stage.store", "-o", ir.clone(),
+    ]
+    if target == .DarwinArm64 {
+        args.push("--target")
+        args.push(DARWIN_ARM64.clone())
     }
-    if !found { fail .Evidence("missing LLVM target") }
+    move args
 }
 
-// Bind constants for the native target independently of the driver IR.
-// Each saved SAW script includes this host's exact values.
-priv fn browser_error_codes() -> str {
+priv fn matches_native_os(triple: str, host: std.os.Os) -> bool {
+    let fields = triple.split("-")
+    if fields.len() < 3 || fields[0].is_empty() { return false }
+    match host {
+        .Linux => fields[2] == "linux" || fields[1] == "linux",
+        .MacOs => fields[2] == "darwin",
+        .Windows => fields[2] == "windows",
+        .Wasm => false,
+    }
+}
+
+priv fn proof_triple(manifest: str, target: ProofTarget, host: std.os.Os) -> str from {} fails { Failure } {
+    let found: Option<str> = .None
+    for line in manifest.split("\n") {
+        if !line.starts_with("target:") { continue }
+        if found.is_some() { fail .Evidence("ambiguous LLVM target") }
+        let .Ok(value) = try line.strip_prefix("target: ") else { fail .Evidence("malformed LLVM target") }
+        let matches = match target {
+            .Native => matches_native_os(value, host),
+            .DarwinArm64 => value == DARWIN_ARM64,
+        }
+        if !matches { fail .Evidence("compiler output differs from requested proof target") }
+        found = .Some(move value)
+    }
+    let .Some(triple) = move found else { fail .Evidence("missing LLVM target") }
+    move triple
+}
+
+// Validate every module before indexing its definitions. A second target
+// declaration cannot supersede the compiler manifest or an earlier shard.
+priv fn require_shard_target(lines: [str], triple: str) fails { Failure } {
+    let target = "target triple = \"$triple\""
+    let layout = "target datalayout = \"$DARWIN_ARM64_LAYOUT\""
+    let seen_target = false
+    let seen_layout = false
+    for line in lines {
+        if !line.starts_with("target ") { continue }
+        if line == target && !seen_target {
+            seen_target = true
+        } else if line.starts_with("target datalayout = \"") && line.ends_with("\"") && !seen_layout {
+            if triple == DARWIN_ARM64 && line != layout { fail .Evidence("unexpected Darwin memory layout") }
+            seen_layout = true
+        } else {
+            fail .Evidence("unexpected LLVM target declaration")
+        }
+    }
+    if !seen_target || !seen_layout { fail .Evidence("incomplete LLVM target header") }
+}
+
+// Keep the oracle independent of the function under proof. The Darwin
+// values come from the macos column in std/os/errno_gen.blood, in order
+// ENETUNREACH, EHOSTUNREACH, ECONNREFUSED and EAFNOSUPPORT.
+priv fn browser_error_codes(target: ProofTarget) -> str {
+    if target == .DarwinArm64 {
+        return "let unreachable_codes = {{ [51, 65, 61, 47] : [4][32] }};"
+    }
     let network = std.os.ENETUNREACH
     let host = std.os.EHOSTUNREACH
     let refused = std.os.ECONNREFUSED
