@@ -1,0 +1,90 @@
+// Allocation branches in identifier formatting carry separate_storage
+// bundles unsupported by SAW. Only the complete reviewed writes can be
+// isolated, and each remains a call with no executable definition.
+namespace checks
+
+priv const TABLE_REFERENCE: str = "blood$$mssql_mssql.table_reference$$8293b4952f07fdcde87a154ef8d81be6"
+priv const TABLE_ADDRESS: str = "blood$$mssql_mssql.table_address$$97cd52f3464016c363c396855a6212df"
+priv const BULK_PROJECTION: str = "blood$$mssql_mssql.bulk_projection$$06a9c0beb5b44f7876f400861ca8b091"
+
+@derive(Copy)
+priv enum TableAppend { Component, Separator, Catalog, Projection }
+
+priv struct TableWrite {
+    priv owner: str,
+    priv block: str,
+    priv index: u64,
+    priv operation: TableAppend,
+}
+
+priv fn table_writes(subject: str) -> Vec<TableWrite> from {} {
+    if subject == "mssql.bulk_projection" {
+        return [.{ owner: BULK_PROJECTION.clone(), block: "bp_write_54", index: 54, operation: .Projection }]
+    }
+    if !(subject is "mssql.table_reference" | "mssql.table_address" | "mssql.prepare_bulk" | "mssql.Conn.column_metadata") {
+        return []
+    }
+    let writes: Vec<TableWrite> = []
+    for index in [24u64, 32, 39, 47, 55] {
+        let operation: TableAppend = if index == 32 || index == 47 { .Separator } else { .Component }
+        writes.push(.{ owner: TABLE_REFERENCE.clone(), block: "sp_fast_$index", index, operation })
+    }
+    if subject != "mssql.table_reference" {
+        writes.push(.{ owner: TABLE_ADDRESS.clone(), block: "sp_fast_25", index: 25, operation: .Catalog })
+    }
+    move writes
+}
+
+priv fn table_write_helper(w: TableWrite) -> str from {} {
+    if w.operation is .Projection { "${w.owner}.${w.block}.split" } else { "${w.owner}.${w.block}" }
+}
+
+priv fn table_arguments(subject: str) -> (u64, str) from {} fails { Failure } {
+    let view = "ptr noalias nonnull readonly align 8"
+    let text = "$view dereferenceable(24)"
+    let connection = "ptr noalias nonnull align 8 dereferenceable(1016) %arg_0, $view %arg_1"
+    let services = "$view dereferenceable(8)"
+    let options = "$view dereferenceable(32)"
+    match subject {
+        "mssql.table_reference" => (6, "$text %arg_0, $text %arg_1, $text %arg_2"),
+        "mssql.table_address" => (9, "$view %arg_0"),
+        "mssql.bulk_projection" => (6, "$view %arg_0, $options %arg_1"),
+        "mssql.Conn.column_metadata" => (26, "$connection, $services %arg_2"),
+        "mssql.prepare_bulk" => (26, "$connection, $options %arg_2, i64 noundef %arg_3, $services %arg_4"),
+        _ => fail .Evidence("unreviewed table binding entry"),
+    }
+}
+
+priv fn require_table_entry(ir: str, subject: str, owner: str) fails { Failure } {
+    if source_symbol(owner) != .Some(subject.clone()) { fail .Evidence("wrong table binding owner") }
+    let (words, args) = table_arguments(subject)?
+    let head = "define hidden fastcc void @\"$owner\"(ptr noalias nonnull sret("
+    let .Ok(found) = try std.text.split_once(ir, head) else { fail .Evidence("missing table entry") }
+    let .Ok(output) = try std.text.split_once(found.after, ")") else { fail .Evidence("missing table result") }
+    let alias = output.before
+    if !alias.starts_with("%E_") || literal_definition(ir, alias)? != " = type { i8, [$words x i64] }" {
+        fail .Evidence("wrong table result layout")
+    }
+    let prefix = "$head$alias) align 8 dereferenceable(${(words + 1) * 8}) %__sret, $args) #"
+    require_declaration(ir, prefix, if subject == "mssql.prepare_bulk" { " {" } else { " align 64 {" })?
+}
+
+priv fn bind_table_writes(ir: str, writes: [TableWrite]) -> BindingEdges from {} fails { Failure } {
+    if writes.is_empty() || ir.split("\"separate_storage\"").len() != writes.len() + 1 {
+        fail .Evidence("unexpected table storage assumptions")
+    }
+    let edges = BindingEdges {}
+    for write in writes {
+        let source = observed_loop(ir, write.owner, [])?
+        if write.operation is .Projection {
+            check_projection_write(source)?
+        } else {
+            check_name_write(ir, source, write)?
+        }
+        let helper = table_write_helper(write)
+        if ir.contains("@\"$helper\"") { fail .Evidence("preexisting table writer") }
+        edges.blocks.push("${write.owner} ${write.block}\n")
+        edges.helpers.push(move helper)
+    }
+    move edges
+}

@@ -38,6 +38,52 @@ The packetizer reserves one allocation per transfer. A full nonfinal packet is a
 
 Test three distinct server decisions. A failed CHECK in autocommit must leave no earlier row of the message visible. A duplicate key in an explicit transaction must preclude commit of both earlier writes and the partially accepted load. On success with an AFTER INSERT trigger, compare the number submitted with each count actually reported, then check durable data and the trigger side effect independently. Keep the error number and outcome in the public result. A connection is eligible for reuse only after a synchronized nonfatal response and confirmed transaction cleanup.
 
+## Compiled target checks
+
+The same [input cases](../../verification/llvm/bulk_targets.saw) run through
+[table name validation](../../verification/llvm/mssql.table_reference.saw),
+[address construction](../../verification/llvm/mssql.table_address.saw),
+[the metadata API](../../verification/llvm/mssql.Conn.column_metadata.saw)
+and [bulk preparation](../../verification/llvm/mssql.prepare_bulk.saw).
+All four must reject with the correct configuration diagnostic. The client
+callers must also report `Bind` and `NotSent`, with neither server nor cleanup
+error. No connection state, clock, service or projection options are readable.
+
+* External names expose two arbitrary prefix bytes and a byte length up to
+  the signed address limit. The rejection region starts above 348 bytes for
+  a single leading `#` and above 384 bytes otherwise. The remaining bytes
+  are unreadable.
+* Inline cases cover the empty name, each of the five single ASCII whitespace
+  bytes recognized by the text library, and a one-byte NUL.
+* Both `#t` and `##t` are checked with a schema, a database or both. A regular
+  `t` with a database but no schema is rejected as well.
+
+[Projection](../../verification/llvm/mssql.bulk_projection.saw) admits zero
+column and order counts as the one-byte wildcard. For lengths below 2⁴⁸, a
+column count above 1,024 preempts any access to the order count. With at most
+1,024 columns, an order count above 1,024 must also reject. Neither element
+array is readable. Per-owner controls change the error kind, rejection stage
+or diagnostic.
+
+### Boundaries of the table proofs
+
+SAW cannot load the compiler's `separate_storage` operand bundles. Before
+optimization the [binding reader](../../tools/llvm/binding_reader.blood)
+checks the entry signature and [entire affected write blocks](../../tools/llvm/binding_writes.blood),
+including their guard, operands and outgoing edge. Stock LLVM outlines five
+identifier writes, a sixth when the catalog is included, or one projection
+write. LLVM can discard assumptions in the outlined bodies. The checks
+therefore retain the original input and expose each outlined body only as an
+[unresolved call](../../tools/llvm/binding_calls.blood). Entering one fails
+verification. The independently extracted original-symbol and global closure
+must match the isolated module. Header identity follows attribute definitions
+through renumbering. The controls reject changes to the branch, object identity,
+transfer width, call multiplicity, operand roles and ABI.
+
+The evidence stops at these early exits. Formatting valid qualified names,
+building nonempty projections and receiving catalog metadata remain outside
+the compiled checks here.
+
 ## Admission and release in the compiled client
 
 The [projection contract](../../verification/llvm/tds.BulkLayout.new.saw) supplies no readable column data. It checks the empty projection and every count above 4,096 that fits a 64-bit signed allocation of 56-byte columns. The [row contract](../../verification/llvm/tds.BulkLayout.row.saw) exposes only the layout's field count and no readable values. Every mismatched width fails with a value error. The layout has between one and 4,096 fields. The driver applies its own 1,024-column limit. The driver also uses a [reusable row encoder](bulk-format.md#row-storage-and-lifetime).

@@ -1,0 +1,68 @@
+// Expose exactly one opaque call at every cut. No helper has a body or
+// alternative call site. Only LLVM's numeric reload suffixes and metadata
+// numbers may vary on the module sent to SAW.
+namespace checks
+
+priv fn table_write_signature(w: TableWrite) -> str {
+    match w.operation {
+        .Component => "ptr, i64, ptr, i64, ptr",
+        .Separator | .Catalog => "ptr, i64, i64, ptr",
+        .Projection => "i64, ptr, ptr, ptr",
+    }
+}
+
+priv fn table_write_inputs(write: TableWrite, normalized: bool, nested: bool) -> str from {} {
+    let n = write.index
+    let field = n + 1
+    let owner = if write.operation is .Catalog { "%slot_4" } else { "%slot_5" }
+    if !normalized {
+        return match write.operation {
+            .Component => "ptr %sp_d_$n, i64 %sp_n_$n, ptr %strp_$field, i64 %strl_$field, ptr %sp_ng_$n",
+            .Separator | .Catalog => "ptr $owner, i64 %sp_n_$n, i64 %sp_sum_$n, ptr %sp_ng_$n",
+            .Projection => "i64 %bp54_l, ptr %bpwh_54, ptr %areg_62, ptr %slot_9",
+        }
+    }
+    let scope = if nested { ".i" } else { "" }
+    let load = "$scope.reload"
+    let size = "i64 %sp_n_$n$load"
+    let length = "ptr nonnull %sp_ng_$n$load"
+    match write.operation {
+        .Component => "ptr nonnull %sp_d_$n$load, $size, ptr %strp_$field$load, i64 %strl_$field$load, $length",
+        .Separator => "ptr nonnull %slot_5$scope, $size, i64 %sp_sum_$n$scope, $length",
+        .Catalog => "ptr nonnull %slot_4, $size, i64 %sp_sum_$n$load, $length",
+        .Projection => "i64 %bp54_l.reload, ptr %bpwh_54.reload, ptr nonnull %areg_62, ptr nonnull %slot_9",
+    }
+}
+
+priv fn canonical_reloads(call: str) -> str from {} {
+    let parts = call.split(".reload")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let part = parts[i]
+        let n = 0u64
+        while n < part.len() && std.text.is_ascii_digit(part.byte(n)) { n += 1 }
+        out.push(".reload")
+        out.push(part[n..])
+    }
+    move out
+}
+
+priv fn check_table_call(ir: str, write: TableWrite, subject: str, phase: BindingPhase) fails { Failure } {
+    let normalized = phase is .Normalized
+    let nested = normalized && write.owner == TABLE_REFERENCE && subject != "mssql.table_reference"
+    let caller = if nested { TABLE_ADDRESS.clone() }
+        else if normalized && write.operation is .Projection { "$BULK_PROJECTION.bb_23" }
+        else { write.owner.clone() }
+    let source = observed_loop(ir, caller, [])?
+    let token = "@\"${table_write_helper(write)}\"("
+    require_declaration(ir, "declare hidden void $token${table_write_signature(write)}) #", "")?
+    if ir.split(token).len() != 3 { fail .Evidence("expected one isolated append call") }
+    let expected = "  call void $token${table_write_inputs(write, normalized, nested)})"
+    let .Ok(site) = try std.text.split_once(source, "\n  call void $token") else { fail .Evidence("missing isolated append") }
+    let .Ok(line) = try std.text.split_once(site.after, "\n") else { fail .Evidence("unterminated isolated append") }
+    let actual = "  call void $token${line.before}"
+    let checked = if normalized { canonical_reloads(actual) } else { move actual }
+    if nested {
+        release_call(checked, expected)?
+    } else if checked != expected { fail .Evidence("unrecognized table append operands") }
+}

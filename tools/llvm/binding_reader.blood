@@ -1,6 +1,6 @@
-// SAW 1.6 cannot load LLVM operand bundles in a nonempty result slice.
-// Prove only early exits. Keep every original function, and leave the
-// reviewed nonempty edges as declarations. A path reaching one aborts.
+// SAW 1.6 cannot load LLVM operand bundles on certain storage paths.
+// Prove only early exits. Keep every original function and isolate the
+// reviewed blocks as declarations. A path reaching one aborts.
 namespace checks
 
 priv struct BindingEdges {
@@ -43,6 +43,15 @@ priv fn binding_headers(ir: str) -> Vec<str> from {} {
     move headers
 }
 
+// Removing the last use of llvm.assume may renumber attribute groups.
+// Bind every header to its actual attributes on both sides, so even a
+// changed group with an unchanged number is rejected.
+priv fn binding_identity(ir: str) -> str from {} fails { Failure } {
+    let headers = binding_headers(ir)
+    if headers.is_empty() { fail .Evidence("empty binding module") }
+    bound_control(std.text.join(headers, "\n"), ir, false)?
+}
+
 // Compare removal by exact helper name with extraction of every original
 // symbol and global. Only LLVM's path on the first line may differ.
 priv fn retained_bindings(dir: str, full: str, original: [str]) -> str from {} needs { std.sys.Process } fails { Failure } {
@@ -65,8 +74,8 @@ priv struct BindingFiles {
     priv isolated: str,
 }
 
-priv fn check_retained_bindings(before: [str], expected: str, actual: str, files: BindingFiles) fails { Failure } {
-    if before.is_empty() || binding_headers(actual) != before { fail .Evidence("changed binding definitions") }
+priv fn check_retained_bindings(before: str, expected: str, actual: str, files: BindingFiles) fails { Failure } {
+    if binding_identity(before)? != binding_identity(actual)? { fail .Evidence("changed binding definitions") }
     let corrected = replace_once(expected, "; ModuleID = '${files.outlined}'\n", "; ModuleID = '${files.isolated}'\n")?
     if corrected != actual { fail .Evidence("binding closure changed while isolating slices") }
 }
@@ -76,8 +85,14 @@ priv fn prepare_binding_reader(
 ) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
     let dir = modules.directory
     let original = run(dir, ["opt", "-passes=verify", "-S", linked.clone(), "-o", "-"])?
-    require_binding_entry(original, spec.name, body.symbol)?
-    let edges = binding_edges(original, modules, spec.name)?
+    let writes = table_writes(spec.name)
+    let edges = if writes.is_empty() {
+        require_binding_entry(original, spec.name, body.symbol)?
+        binding_edges(original, modules, spec.name)?
+    } else {
+        require_table_entry(original, spec.name, body.symbol)?
+        bind_table_writes(original, writes)?
+    }
     let files = BindingFiles { outlined: "$linked.outlined.bc", isolated: "$linked.early.bc" }
     write_text("$linked.blocks", edges.blocks)?
     let _ = run(dir, ["opt", "-passes=extract-blocks", "-extract-blocks-file=$linked.blocks", linked.clone(), "-o", files.outlined.clone()])?
@@ -87,9 +102,17 @@ priv fn prepare_binding_reader(
     let headers = binding_headers(original)
     let expected = retained_bindings(dir, files.outlined, headers)?
     let actual = run(dir, ["opt", "-passes=verify", "-S", files.isolated.clone(), "-o", "-"])?
-    check_retained_bindings(headers, expected, actual, files)?
+    check_retained_bindings(original, expected, actual, files)?
     let _ = run(dir, optimizer(.LoopReader, body.symbol, files.isolated, out, spec.inlining, .Standalone)?)?
     let final_ir = run(dir, ["opt", "-passes=verify", "-S", out.clone(), "-o", "-"])?
+    if !writes.is_empty() {
+        require_table_entry(final_ir, spec.name, body.symbol)?
+        for write in writes {
+            check_table_call(actual, write, spec.name, .Isolated)?
+            check_table_call(final_ir, write, spec.name, .Normalized)?
+        }
+        return
+    }
     require_binding_entry(final_ir, spec.name, body.symbol)?
     for helper in edges.helpers {
         check_opaque_slice(actual, helper, .Isolated)?

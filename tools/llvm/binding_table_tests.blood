@@ -1,0 +1,127 @@
+namespace checks
+
+test "binding entry preserves table ABI, result capacity and named caller" {
+    let output = "%E_case = type { i8, [6 x i64] }\n"
+    let text = "ptr noalias nonnull readonly align 8 dereferenceable(24)"
+    let ir = "${output}define hidden fastcc void @\"$TABLE_REFERENCE\"(ptr noalias nonnull sret(%E_case) align 8 dereferenceable(56) %__sret, "
+    ir.push("$text %arg_0, $text %arg_1, $text %arg_2) #11 align 64 {\n")
+    require_table_entry(ir, "mssql.table_reference", TABLE_REFERENCE)?
+    for changed in [
+        replace_once(ir, "[6 x i64]", "[7 x i64]")?,
+        replace_once(ir, "(56)", "(64)")?,
+        replace_once(ir, "(24) %arg_1", "(23) %arg_1")?,
+        replace_once(ir, "%arg_2", "%other")?,
+        replace_once(ir, "align 64", "align 32")?,
+    ] { assert (try require_table_entry(changed, "mssql.table_reference", TABLE_REFERENCE)).is_err() }
+    assert (try require_table_entry(ir, "mssql.table_address", TABLE_REFERENCE)).is_err()
+    assert table_writes("mssql.Conn.column_metadata").len() == 6
+    assert table_writes("mssql.prepare_bulk").len() == 6
+    assert table_writes("mssql.table_address").len() == 6
+    assert table_writes("mssql.table_reference").len() == 5
+    assert table_writes("mssql.bulk_projection").len() == 1
+    assert table_writes("mssql.sql.query").is_empty()
+}
+
+test "table binding requires the exact component guard, storage assumption and entire append" {
+    let writes = table_writes("mssql.table_reference")
+    let body = "  %sp_go_24 = and i1 %sp_ok0_24, %sp_ok1_24\n"
+    body.push("  br i1 %sp_go_24, label %sp_fast_24, label %sp_slow_24, !prof !5\n")
+    body.push("\n")
+    body.push("sp_fast_24:                                       ; preds = %sp_chk_24\n")
+    body.push("  call void @llvm.assume(i1 true) [ \"separate_storage\"(ptr %sp_d_24, ptr %slot_5) ]\n")
+    body.push("  %sp_tail_24 = getelementptr inbounds i8, ptr %sp_d_24, i64 %sp_n_24\n")
+    body.push("  call void @llvm.memmove.p0.p0.i64(ptr align 1 %sp_tail_24, ptr align 1 %strp_25, i64 %strl_25, i1 false)\n")
+    body.push("  %sp_sum_24 = add nuw nsw i64 %sp_n_24, %strl_25\n")
+    body.push("  store i64 %sp_sum_24, ptr %sp_ng_24, align 8\n")
+    body.push("  br label %sp_done_24\n\n")
+    check_name_write("", body, writes[0])?
+    for changed in [
+        replace_once(body, "br i1 %sp_go_24", "br i1 true")?,
+        replace_once(body, "label %sp_fast_24", "label %sp_done_24")?,
+        replace_once(body, "ptr %sp_d_24, ptr %slot_5", "ptr %sp_d_24, ptr %slot_7")?,
+        replace_once(body, "separate_storage", "nonnull")?,
+        replace_once(body, "%strp_25", "%unrelated")?,
+        replace_once(body, "  store i64", "  call void @other()\n  store i64")?,
+        replace_once(body, "br label %sp_done_24", "br label %sp_slow_24")?,
+    ] { assert (try check_name_write("", changed, writes[0])).is_err() }
+}
+
+test "table binding follows the literal reference and exact byte charge" {
+    let writes = table_writes("mssql.table_reference")
+    let ir = "@.qstr_85bb1275220433ce00bd0fdee10e6de08ddd35e658c8670ca842a1170d9d9486.3821 = hidden unnamed_addr constant [2 x i8] c\".\\00\", align 1\n"
+    let body = "  %sp_go_32 = icmp ule i64 %sp_sum_32, %sp_c_32\n"
+    body.push("  br i1 %sp_go_32, label %sp_fast_32, label %sp_slow_32, !prof !5\n")
+    body.push("\n")
+    body.push("sp_fast_32:                                       ; preds = %sp_chk_32\n")
+    body.push("  %sp_dg_32 = getelementptr inbounds { ptr, i64, i64 }, ptr %slot_5, i64 0, i32 0\n")
+    body.push("  %sp_d_32 = load ptr, ptr %sp_dg_32, align 8\n")
+    body.push("  call void @llvm.assume(i1 true) [ \"separate_storage\"(ptr %sp_d_32, ptr %slot_5) ]\n")
+    body.push("  %sp_tail_32 = getelementptr inbounds i8, ptr %sp_d_32, i64 %sp_n_32\n")
+    body.push("  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %sp_tail_32, ptr align 1 @.qstr_85bb1275220433ce00bd0fdee10e6de08ddd35e658c8670ca842a1170d9d9486.3821, i64 1, i1 false)\n")
+    body.push("  store i64 %sp_sum_32, ptr %sp_ng_32, align 8\n")
+    body.push("  br label %sp_done_32\n\n")
+    check_name_write(ir, body, writes[1])?
+    let altered = replace_once(ir, "c\".", "c\"x")?
+    assert (try check_name_write(altered, body, writes[1])).is_err()
+    let wider = replace_once(body, "i64 1, i1 false", "i64 2, i1 false")?
+    assert (try check_name_write(ir, wider, writes[1])).is_err()
+    assert (try check_name_write(ir, body, writes[3])).is_err()
+}
+
+test "table binding requires both vector predecessors and one descriptor transfer" {
+    let body = "  %bpfull_54 = icmp uge i64 %bp54_l, %bp54_c\n"
+    body.push("  br i1 %bpfull_54, label %bp_grow_54, label %bp_write_54, !prof !4\n")
+    body.push("  br label %bp_write_54\n")
+    body.push("\n")
+    body.push("bp_write_54:                                      ; preds = %bp_alloc_54, %bp_pre_54\n")
+    body.push("  %bpwh_54 = phi ptr [ %bp54_h, %bp_pre_54 ], [ %bpgrh_54, %bp_alloc_54 ]\n")
+    body.push("  call void @llvm.assume(i1 true) [ \"separate_storage\"(ptr %bpwh_54, ptr %slot_9) ]\n")
+    body.push("  %bpwant_54 = add nuw i64 %bp54_l, 1\n")
+    body.push("  %bpwep_54 = getelementptr inbounds { ptr, i64, i64 }, ptr %bpwh_54, i64 %bp54_l\n")
+    body.push("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 %bpwep_54, ptr nonnull align 8 %areg_62, i64 24, i1 false)\n")
+    body.push("  %bpwh_54_lp = getelementptr inbounds { ptr, i64, i64 }, ptr %slot_9, i64 0, i32 1\n")
+    body.push("  store i64 %bpwant_54, ptr %bpwh_54_lp, align 8\n")
+    body.push("  br label %bb_26\n\n")
+    check_projection_write(body)?
+    for changed in [
+        replace_once(body, "icmp uge", "icmp ugt")?,
+        replace_once(body, "label %bp_grow_54", "label %bp_write_54")?,
+        replace_once(body, "%bpgrh_54", "%bp54_h")?,
+        replace_once(body, "ptr %bpwh_54, ptr %slot_9", "ptr %bpwh_54, ptr %other")?,
+        replace_once(body, "i64 24", "i64 23")?,
+        replace_once(body, "br label %bb_26", "br label %bb_27")?,
+    ] { assert (try check_projection_write(changed)).is_err() }
+}
+
+test "table binding keeps a single opaque append with exact types and operand roles" {
+    let writes = table_writes("mssql.table_reference")
+    let entry = "define void @\"$TABLE_REFERENCE\"() {\nbb:\n"
+    let helper = "@\"${TABLE_REFERENCE}.sp_fast_24\""
+    let call = "  call void $helper(ptr %sp_d_24, i64 %sp_n_24, ptr %strp_25, i64 %strl_25, ptr %sp_ng_24)\n"
+    let declaration = "declare hidden void $helper(ptr, i64, ptr, i64, ptr) #7\n"
+    let ir = "$entry$call}\n$declaration"
+    check_table_call(ir, writes[0], "mssql.table_reference", .Isolated)?
+    for changed in [
+        replace_once(ir, "(ptr, i64, ptr", "(ptr, i32, ptr")?,
+        replace_once(ir, "%sp_n_24", "%sp_n_32")?,
+        replace_once(ir, call, "$call$call")?,
+        replace_once(ir, "declare hidden", "define hidden")?,
+        replace_once(ir, "ptr %strp_25", "ptr null")?,
+    ] { assert (try check_table_call(changed, writes[0], "mssql.table_reference", .Isolated)).is_err() }
+    let reload = "  call void $helper(ptr nonnull %sp_d_24.reload, i64 %sp_n_24.reload, ptr %strp_25.reload, i64 %strl_25.reload, ptr nonnull %sp_ng_24.reload647)\n"
+    let final = "$entry$reload}\n$declaration"
+    check_table_call(final, writes[0], "mssql.table_reference", .Normalized)?
+    let misplaced = replace_once(final, "reload647", "reload647other")?
+    assert (try check_table_call(misplaced, writes[0], "mssql.table_reference", .Normalized)).is_err()
+    assert (try check_table_call(final, writes[0], "mssql.table_reference", .Isolated)).is_err()
+}
+
+test "binding header identity compares actual attribute sets across LLVM renumbering" {
+    let ir = "define void @a() #7 {\n  ret void\n}\nattributes #7 = { nounwind }\n"
+    let renumbered = ir.replace("#7", "#2")
+    let changed = ir.replace("nounwind", "noreturn")
+    assert binding_identity(ir)? == binding_identity(renumbered)?
+    assert binding_identity(ir)? != binding_identity(changed)?
+    assert (try binding_identity("${ir}attributes #7 = { alwaysinline }\n")).is_err()
+    assert (try binding_identity(ir.replace("attributes #7", "attributes #1"))).is_err()
+}
