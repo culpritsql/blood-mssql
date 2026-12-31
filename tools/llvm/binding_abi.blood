@@ -1,0 +1,92 @@
+// Only the public binding envelopes below have this profile. Pin the
+// source identity, entry registers, aligned referents and result layout
+// both before outlining and on the module sent to the simulator.
+namespace checks
+
+priv const BINDING_RESULT: str = "%E_R_t_cd201caadd8233bac3562458bd3eefd20d4aaef95a6068cabdc8fe02a2f15c1e"
+priv const BOUND_PARAMETER: str = "%E_3c1cb4696c57532feddc653febb896e0"
+
+priv fn require_binding_entry(ir: str, subject: str, owner: str) fails { Failure } {
+    if source_symbol(owner) != .Some(subject.clone()) || literal_definition(ir, BINDING_RESULT)? != " = type { i8, [29 x i64] }" {
+        fail .Evidence("wrong adapter entry or result")
+    }
+    let head = "define hidden fastcc void @\"$owner\"(ptr noalias nonnull sret($BINDING_RESULT) align 8 dereferenceable(240) %__sret, "
+    head.push("ptr noalias nonnull align 8 dereferenceable(1016) %arg_0, ")
+    let input = "ptr noalias nonnull readonly align 8 dereferenceable(24)"
+    let index: u64 = match subject {
+        "mssql.sql.exec" | "mssql.sql.query" | "mssql.sql.query_as" => {
+            head.push("$input %arg_1, ")
+            2
+        },
+        "mssql.sql.run" => {
+            head.push("i8 noundef %arg_1, $input %arg_2, ")
+            3
+        },
+        "mssql.sql.run_batch" => 1,
+        _ => fail .Evidence("no binding ABI for $subject"),
+    }
+    head.push("ptr noalias readonly align 8 %arg_${index}_ptr, i64 noundef %arg_${index}_len, ")
+    head.push("ptr noalias nonnull readonly align 8 dereferenceable(8) %arg_${index + 1}) #")
+    require_declaration(ir, head, if index == 2 { " {" } else { " align 64 {" })?
+}
+
+@derive(Copy, Eq)
+priv enum BindingSlice { Parameters, Counts }
+
+priv fn slice_suffix(slice: BindingSlice) -> str from {} {
+    if slice == .Counts { "20" } else { "10" }
+}
+
+// Verify the item count, non-null check, assumptions and branch targets
+// as one sequence. The only isolated block computes a zero-offset view.
+priv fn slice_guard(slice: BindingSlice) -> str from {} {
+    let n = slice_suffix(slice)
+    let (field, origin, element) = match slice {
+        .Parameters => ("%gep_f_8", "%bb_1", BOUND_PARAMETER),
+        .Counts => ("%slot_8", "%bb_8", "i64"),
+    }
+    let guard = ""
+    if slice == .Parameters { guard.push("  %gep_f_8 = getelementptr inbounds i8, ptr %slot_4, i64 24\n") }
+    guard.push("  %bsl${n}_h = load ptr, ptr $field, align 8\n")
+    guard.push("  %bsl${n}_lp = getelementptr inbounds { ptr, i64, i64 }, ptr $field, i64 0, i32 1\n")
+    guard.push("  %bsl${n}_l = load i64, ptr %bsl${n}_lp, align 8, !range !6, !noundef !2\n")
+    guard.push("  %bsl_z_$n = icmp eq i64 %bsl${n}_l, 0\n")
+    guard.push("  %bsl_nz_$n = icmp ne ptr %bsl${n}_h, null\n")
+    guard.push("  %bsl_inv_$n = or i1 %bsl_z_$n, %bsl_nz_$n\n")
+    guard.push("  call void @llvm.assume(i1 %bsl_inv_$n)\n")
+    guard.push("  br i1 %bsl_z_$n, label %bsl_null_$n, label %bsl_nn_$n\n\n")
+    guard.push("bsl_null_$n:                                      ; preds = $origin\n  br label %bsl_done_$n\n\n")
+    guard.push("bsl_nn_$n:                                        ; preds = $origin\n")
+    guard.push("  call void @llvm.assume(i1 true) [ \"separate_storage\"(ptr %bsl${n}_h, ptr $field) ]\n")
+    guard.push("  %bslep_$n = getelementptr inbounds $element, ptr %bsl${n}_h, i64 0\n  br label %bsl_done_$n\n\n")
+    guard.push("bsl_done_$n:                                      ; preds = %bsl_nn_$n, %bsl_null_$n\n")
+    guard.push("  %bslres_p_$n = phi ptr [ @__blood_buf_empty, %bsl_null_$n ], [ %bslep_$n, %bsl_nn_$n ]\n")
+    move guard
+}
+
+priv fn check_slice_layout(ir: str) fails { Failure } {
+    if literal_definition(ir, "!6")? != " = !{i64 0, i64 281474976710656}" ||
+        literal_definition(ir, "!2")? != " = !{}" ||
+        literal_definition(ir, BOUND_PARAMETER)? != " = type { i8, [3 x i64] }" ||
+        literal_definition(ir, "@__blood_buf_empty")? != " = external hidden global [8 x i8], align 64" {
+        fail .Evidence("unreviewed binding slice layout")
+    }
+}
+
+@derive(Copy, Eq)
+priv enum BindingPhase { Isolated, Normalized }
+
+priv fn check_opaque_slice(ir: str, helper: str, phase: BindingPhase) fails { Failure } {
+    let .Ok(site) = try std.text.rsplit_once(helper, ".bsl_nn_") else { fail .Evidence("unrecognized slice") }
+    let n = site.after
+    let token = "@\"$helper\"("
+    let args = match phase {
+        .Isolated => "ptr %bsl${n}_h, ptr %bslep_$n.loc",
+        .Normalized => "ptr %bsl${n}_h.reload, ptr nonnull %bslep_$n.loc",
+    }
+    let entry = observed_loop(ir, site.before, [])?
+    if ir.split(token).len() != 3 || !entry.contains("\n  call void $token$args)\n") {
+        fail .Evidence("expected one direct call and declaration for $helper")
+    }
+    require_declaration(ir, "declare hidden void ${token}ptr, ptr) #", "")?
+}

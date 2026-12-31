@@ -17,6 +17,7 @@ Each [reader](../../verification/llvm/readers.saw) has arbitrary bytes, a length
 | [read_nullable_type](../../verification/llvm/tds.read_nullable_type.saw) | 1 | Every tag, every supplied width and missing width. Twelve tag and width combinations are valid. | Leave a rejected width unread. |
 | [read_data_type](../../verification/llvm/tds.read_data_type.saw) | 1 | Every tag, width and collation. Check MAX eligibility, the 8,000-byte limit, Unicode parity, character encoding, Unsupported and Protocol. | Leave a consumed collation unread. |
 | [read_type](../../verification/llvm/tds.read_type.saw) | 2 | All ordinary type switches, including widened decimal capacity, clock scale and unsupported tags. | Omit the decimal scale from the committed length. |
+| [read_table_parts](../../verification/llvm/tds.read_table_parts.saw) | 1 | At count zero the reader needs no initialized input bytes. Check an empty vector and unchanged cursor for every position through the signed 64-bit length limit. | Advance to the end of the backing slice. |
 | [read_long_name](../../verification/llvm/tds.read_long_name.saw) | 1 | Every absent, partial or zero unit count and every incomplete body. Check zero length and capacity on empty success. | Commit a lone first length byte. |
 | [read_xml_type](../../verification/llvm/tds.read_xml_type.saw) | 1 | Every flag, untyped XML success and incomplete schema names. | Skip the untyped flag. |
 | [read_udt_type](../../verification/llvm/tds.read_udt_type.saw) | 1 | Every fixed-CLR bit, invalid width and incomplete qualifier. | Roll back a consumed width on fixed CLR. |
@@ -27,6 +28,14 @@ Each [reader](../../verification/llvm/readers.saw) has arbitrary bytes, a length
 | [ColumnDescriptor equality](../../verification/llvm/tds.observe_descriptor_equality.saw) | 1 | Compare a projection against arbitrary metadata using derived equality. [Row comparisons](row-equality.md) cover the enclosing structures separately. | Ignore the fifth byte of a present collation. |
 
 The extended readers start with an empty optional metadata slot. It remains empty in every checked branch. For XML and UDT, the name partition reaches the first missing length or truncated body after any prefix of zero-length names. The long final length uses two bytes. For legacy types the checked domain ends at a missing or invalid parts count. The compiled reader can call `read_table_parts` only after a count from zero to four. That callee remains external during this check. Reaching it would abort the verification. Successful owned metadata construction, replacing prior owned metadata and nonempty UTF-16 conversion require separate evidence. [LOB checks](lob.md) exercise complete owned names and other cases.
+
+### Collecting legacy table names
+
+The [compiled loop](../../verification/loops/tds.read_table_parts.cfg) is checked after the direct contracts for both the collector and the long-name reader. Given a successful reservation, [entry](../../verification/loops/tds.read_table_parts.begin.saw) starts with zero names, transfers the pointer and capacity, and enters the loop exactly for a positive count.
+
+For every 8-bit part count, each successful [append](../../verification/loops/tds.read_table_parts.step.saw) copies the next 24-byte string descriptor into the first free slot and preserves every other byte of the requested slice. The vector keeps its address and capacity. The measured length increases by one and the number of unread parts strictly decreases. For the four positions accepted by the wire reader, typed checks also preserve the actual string pointer and both remaining words without initializing any other slot. [Completion](../../verification/loops/tds.read_table_parts.publish.saw) transfers the vector to the successful result.
+
+The reviewed wrapper fixes the failure branch, including the 32-byte diagnostic copy and a single drop of the partial vector. The proof assumes a successful grant and takes successful string reads as inputs to the append. It does not establish nonempty string decoding, allocation or destruction. Controls reject skipping a single name, another iteration after the final append, a nondecreasing rank and a failure tag on publication.
 
 ### Predicting the end of metadata
 

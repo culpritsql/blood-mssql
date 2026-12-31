@@ -1,0 +1,141 @@
+/// The field view stays borrowed. A nonempty layout reserves one
+/// uninitialized CellPlan per field, without publishing any used slots.
+namespace checks
+
+priv const PLAN_RESERVATION: str = "tds.BulkLayout.encoder"
+priv const PLAN_BYTES_NEW: str = "--rfunc=^blood[$$]std[.]bytes[.]Bytes[.]new[$$]"
+priv const PLAN_SITE: str = "@.site_.fn_422c379c240d7b12ece179a6b1441f69_1"
+
+priv fn encoder_plans() -> CompositionProof from {} {
+    .{
+        subject: PLAN_RESERVATION.clone(),
+        boundary: .ReservePlans,
+        inline_selection: [PLAN_BYTES_NEW.clone()],
+        helpers: [EMPTY_BUFFER.clone()],
+        regions: [
+            .{
+                name: "projection", blocks: "bb6;bb13;bb14;bb15", goals: 3,
+                transition: .{ expected: "{{ count }}", incorrect: "{{ count + 1 }}" },
+            },
+            .{
+                name: "install", blocks: "bb28", split_header: true, goals: 2,
+                transition: .{ expected: "{{ capacity }}", incorrect: "{{ capacity + 1 }}" },
+            },
+        ],
+    }
+}
+
+priv struct ProjectionSlots {
+    priv width: str,
+    priv fields: str,
+    priv requested: str,
+    priv branch: str,
+}
+
+priv fn check_projection_lifetime(lines: [str], phase: str, slots: [str]) fails { Failure } {
+    for i in 0..slots.len() {
+        if lines[i] != "  call void @llvm.lifetime.$phase.p0(i64 -1, ptr ${slots[i]})" {
+            fail .Evidence("wrong projection lifetime")
+        }
+    }
+}
+
+priv fn read_projection(lines: [str]) -> ProjectionSlots from {} fails { Failure } {
+    if lines.len() != 14 { fail .Evidence("incomplete projection") }
+    let count = release_value(lines[0], "alloca i64, align 8")?
+    let data = release_value(lines[1], "alloca ptr, align 8")?
+    let width = release_value(lines[2], "alloca i64, align 8")?
+    let slots = [width.clone(), data.clone(), count.clone()]
+    check_projection_lifetime(lines[3..6], "start", slots)?
+    let arguments = region_inputs(strip_terminator(lines[6], ")")?, "  %targetBlock = call i1 @\"<projection.call>\"(ptr ", 4)?
+    if arguments[0] != "%arg5" || arguments[1] != width || arguments[2] != data ||
+        arguments[3] != count || arguments.contains("%arg") {
+        fail .Evidence("detached projection slots")
+    }
+    check_projection_lifetime(lines[10..13], "end", slots)?
+    .{
+        width: release_value(lines[7], "load i64, ptr $width, align 8")?,
+        fields: release_value(lines[8], "load ptr, ptr $data, align 8")?,
+        requested: release_value(lines[9], "load i64, ptr $count, align 8")?,
+        branch: lines[13].clone(),
+    }
+}
+
+priv fn plan_reservation(line: str, requested: str) -> str from {} fails { Failure } {
+    let operation = composition_operation(line)?
+    let call = "call fastcc { i64, i64, i64 } @\"<runtime.call>\""
+    let operands = "(i64 0, i64 0, i64 0, i64 56, i64 $requested, i1 false, i64 ptrtoint (ptr $PLAN_SITE to i64)) #"
+    let prefix = "$call$operands"
+    if !operation.starts_with(prefix) || !decimal_id(operation[prefix.len()..]) {
+        fail .Evidence("invalid CellPlan reservation")
+    }
+    release_value(line, operation)?
+}
+
+priv fn plan_grant(lines: [str], requested: str, finish: str) -> BufferAllocation from {} fails { Failure } {
+    let result = plan_reservation(lines[1], requested)?
+    let extract = "extractvalue { i64, i64, i64 } $result"
+    let address = release_value(lines[2], "$extract, 0")?
+    let capacity = release_value(lines[3], "$extract, 2")?
+    let data = release_value(lines[4], "inttoptr i64 $address to ptr")?
+    require_grant_bound(lines[5..7], capacity, .Computed(requested.clone()))?
+    if lines[7] != "  call void @llvm.assume(i1 true) [ \"nonnull\"(ptr $data) ]" || lines[8] != "  br label %$finish" {
+        fail .Evidence("missing CellPlan allocation handoff")
+    }
+    .{ address: move data, room: move capacity }
+}
+
+priv fn check_plan_join(lines: [str], projection: ProjectionSlots, grant: BufferAllocation, allocated: str) fails { Failure } {
+    let cap = release_value(lines[1], "phi i64 [ ${grant.room}, %$allocated ], [ 0, %bb ]")?
+    let ptr = release_value(lines[2], "phi ptr [ ${grant.address}, %$allocated ], [ null, %bb ]")?
+    let arguments = "ptr %arg, ptr $ptr, i64 $cap, ptr ${projection.fields}, i64 ${projection.width}"
+    if lines[3] != "  call void @\"<install.call>\"($arguments)" || lines[4] != "  ret void" {
+        fail .Evidence("detached plan grant or borrowed field view")
+    }
+}
+
+priv fn check_plan_profile(spec: CompositionProof, reviewed: str) fails { Failure } {
+    if spec.subject != PLAN_RESERVATION || spec.success_code.is_some() || spec.fixed_capacity.is_some() ||
+        spec.propagate_admission || !spec.calls.is_empty() || spec.final_profile != .AggregateReader ||
+        spec.helpers.len() != 1 || spec.helpers[0] != EMPTY_BUFFER ||
+        spec.inline_selection.len() != 1 || spec.inline_selection[0] != PLAN_BYTES_NEW || spec.regions.len() != 2 ||
+        spec.regions[0].name != "projection" || spec.regions[0].split_header ||
+        spec.regions[1].name != "install" || !spec.regions[1].split_header {
+        fail .Evidence("invalid plan profile")
+    }
+    let output = "ptr noalias nonnull sret(%0) align 8 dereferenceable(72) %arg"
+    let input = "ptr noalias nonnull readonly align 8 dereferenceable(56) %arg5"
+    let layout = "%0 = type { %1, %2, { ptr, i64 } }\n%1 = type { { ptr, i64, i64 }, i64 }\n%2 = type { { ptr, i64, i64 } }\n"
+    if !reviewed.starts_with("${layout}define hidden fastcc void @\"<SUBJECT>\"($output, $input) #") {
+        fail .Evidence("unexpected plan ABI")
+    }
+}
+
+priv fn plan_branches(branch: str) -> (str, str) from {} fails { Failure } {
+    let prefix = "  br i1 %targetBlock, label %"
+    if !branch.starts_with(prefix) { fail .Evidence("missing empty projection branch") }
+    let .Ok(paths) = try std.text.split_once(branch[prefix.len()..], ", label %") else {
+        fail .Evidence("invalid plan branch")
+    }
+    let finish = paths.before
+    let allocate = paths.after
+    if !finish.starts_with("codeRepl") || !allocate.starts_with("bb") || !local_value("%$finish") || !local_value("%$allocate") {
+        fail .Evidence("invalid plan labels")
+    }
+    (move allocate, move finish)
+}
+
+priv fn require_plan_edges(spec: CompositionProof, reviewed: str) fails { Failure } {
+    check_plan_profile(spec, reviewed)?
+    let blocks = composition_body(reviewed)?.split("\n\n")
+    if blocks.len() != 3 { fail .Evidence("expected a conditional plan reservation") }
+    let projection = read_projection(blocks[0].split("\n"))?
+    let allocation = blocks[1].split("\n")
+    let merge = blocks[2].split("\n")
+    let (allocate, finish) = plan_branches(projection.branch)?
+    if allocation.len() != 9 || !has_block_label(allocation[0], allocate) || merge.len() != 5 || !has_block_label(merge[0], finish) {
+        fail .Evidence("wrong plan reservation branch")
+    }
+    let grant = plan_grant(allocation, projection.requested, finish)?
+    check_plan_join(merge, projection, grant, allocate)?
+}

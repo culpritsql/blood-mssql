@@ -31,9 +31,13 @@ marker cannot qualify the entire checkout.
 
 ## Execution
 
-1. Validate the complete registries, typecheck shared declarations and
-   emit and link the selected workspace once. Each solver gets only the
-   transitive dependencies of its script, in declaration order.
+1. Validate the registries. Before LLVM emission, have SAW typecheck the
+   shared declarations and [each selected proof](../../tools/llvm/script_scopes.blood)
+   in its own scope. Include every group, region and altered expectation.
+   A name collision or diagnostic stops the run before solver work begins.
+   No action in that check executes a proof. Emit and link the workspace
+   once. Each actual proof receives only the transitive dependencies of its
+   script, in declaration order.
 2. Build the [proof plan](../../tools/llvm/proof_plan.blood). Reject
    missing, duplicate, self-referential or forward prerequisites. Several
    groups may share one extracted LLVM module. Their positive goal counts

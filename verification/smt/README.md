@@ -16,7 +16,7 @@ The runner requires an exact ordered transcript, including labels. It rejects mi
 
 ## Coverage
 
-The [manifest](../../tools/proofs/solver.blood) names **38 suites**. It requires 281 universal obligations, 281 satisfiable domains and 261 incorrect variants with counterexamples, for 823 solver queries. Read the per-suite `z3-*.txt` transcripts alongside the executable evidence and assumptions.
+The [manifest](../../tools/proofs/solver.blood) names **39 suites**. It requires 284 universal obligations, 284 satisfiable domains and 264 incorrect variants with counterexamples, for 832 solver queries. Read the per-suite `z3-*.txt` transcripts alongside the executable evidence and assumptions.
 
 | Suite | Proofs | Guards | Mutants | Subject | Supporting checks |
 | --- | ---: | ---: | ---: | --- | --- |

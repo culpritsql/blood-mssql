@@ -42,6 +42,26 @@ Test three distinct server decisions. A failed CHECK in autocommit must leave no
 
 The [projection contract](../../verification/llvm/tds.BulkLayout.new.saw) supplies no readable column data. It checks the empty projection and every count above 4,096 that fits a 64-bit signed allocation of 56-byte columns. The [row contract](../../verification/llvm/tds.BulkLayout.row.saw) exposes only the layout's field count and no readable values. Every mismatched width fails with a value error. The layout has between one and 4,096 fields. The driver applies its own 1,024-column limit. The driver also uses a [reusable row encoder](bulk-format.md#row-storage-and-lifetime).
 
+The [encoder constructor](../../verification/composition/tds.BulkLayout.encoder.cfg)
+keeps the fields borrowed. The [projection](../../verification/composition/tds.BulkLayout.encoder.projection.saw)
+reads only the field pointer and length. Every width from 1 through 4,096
+requests exactly that many plan slots. The empty branch selects the empty
+sentinel and requests nothing, both for a null pointer and for a retained
+one-slot buffer. These last two cases exercise representation boundaries
+outside valid bulk layouts.
+
+The [reservation checker](../../tools/llvm/composition_plans.blood)
+pins the layout, temporary lifetimes, empty bypass, allocation site and
+56-byte plan stride. The active branch passes the granted capacity
+and pointer to [installation](../../verification/composition/tds.BulkLayout.encoder.install.saw).
+The proof assumes a fresh, aligned grant with capacity between the requested
+count and the signed address limit divided by 56. The result keeps the
+exact field view, has zero initialized plans and holds no output bytes.
+No field or plan contents are available. Each region rejects an altered
+count and [separate tests](../../tools/llvm/composition_plans_tests.blood)
+change the handoff itself. Allocation, runtime failure and the continued
+lifetime of the borrowed layout remain assumptions.
+
 The [wrong-width contract](../../verification/llvm/tds.BulkEncoder.row.saw)
 and [clear contract](../../verification/llvm/tds.BulkEncoder.clear.saw)
 start with zero initialized bytes. They allow every plan count through
@@ -64,7 +84,9 @@ checks every 64-bit request against an empty or retained allocation.
 The [growth path](../../verification/composition/tds.reserve_bulk_row.cfg)
 must release old storage before requesting the new size. The
 [release contract](../../verification/composition/tds.BulkEncoder.release.transfer.saw)
-checks the exact buffer transfer into cleanup. The checker inspects the
+checks the exact buffer transfer into cleanup. It checks retained
+storage twice, once for preservation of arbitrary contents and once
+with no payload reads or writes available. The checker inspects the
 [compiled caller](../../verification/composition/tds.BulkEncoder.release.cfg)
 for the conditional plan deallocation, byte wipe and destructor calls.
 SAW 1.6 cannot execute the inline assembly barrier in the volatile wipe.

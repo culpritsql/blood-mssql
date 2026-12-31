@@ -142,6 +142,21 @@ let adapter_error out code = do {
     llvm_points_to (adapter_field out 1) (llvm_term {{ 0 : [64] }});
 };
 
+// A decimal run is determined by every included byte and the first
+// excluded one. Five digits include every valid ordinal and a longer
+// run. Transition proofs treat arbitrary positions in both loops.
+let adapter_digit_run text n start active = do {
+    let decimal = {{ \b -> (48 <= b) && (b <= 57) }};
+    let indices = {{ ([0..5] : [6][64]) }};
+    // start < n bounds the only live additions by 2^63 + 4. A
+    // larger start must stop before looking at even the first byte.
+    let digits = {{ [ (start < n) && (start + i < n) && decimal (arrayLookup text (start + i))
+                     | i <- indices ] }};
+    llvm_precond {{ ~active || ~(and digits) }};
+    let count = {{ foldl (\k i -> if (i == k) && (digits @ i) then k + 1 else k) 0 indices }};
+    return count;
+};
+
 let adapter_text small = do {
     n <- llvm_fresh_var "bytes" (llvm_int 64);
     text <- llvm_fresh_cryptol_var "text" {| Array [64] [8] |};
@@ -153,6 +168,48 @@ let adapter_text small = do {
         return header;
     } else symbolic_string false text n;
     return (value,text,n);
+};
+
+// After the maximal decimal run, an ASCII letter or one of four
+// punctuation characters continues a distinct SQL variable name.
+let adapter_name_suffix = {{ \(b : [8]) ->
+    ((65 <= b) && (b <= 90)) || ((97 <= b) && (b <= 122)) ||
+    (b == 35) || (b == 36) || (b == 64) || (b == 95) }};
+
+// LLVM outlines the read and the backedge as separate regions. Both
+// the standalone scanner and the copy in the shadow check use the same
+// three decisions, but the latter keeps the header field addresses.
+let adapter_digit_check small fields upper = verify_reader (do {
+    (value,text,n) <- adapter_text small;
+    index <- llvm_fresh_var "offset" (llvm_int 64);
+    let b = {{ arrayLookup text index }};
+    let digit = {{ (48 <= b) && (b <= upper) }};
+    let decision = {{ (if index >= n then 2 else if digit then 0 else 1) : [16] }};
+    if fields then llvm_execute_func [value,llvm_term index,llvm_elem value 1,llvm_elem value 2]
+              else llvm_execute_func [value,llvm_term index];
+    llvm_return (llvm_term decision);
+});
+
+// Read back the live cursor produced by the actual addition. The check
+// region only enters this edge at an in-bounds byte.
+let adapter_digit_step transition distance = verify_reader (do {
+    n <- llvm_fresh_var "bytes" (llvm_int 64);
+    index <- llvm_fresh_var "offset" (llvm_int 64);
+    llvm_precond {{ (index < n) && (n <= 0x7fffffffffffffff) }};
+    out <- llvm_alloc (llvm_int 64);
+    llvm_execute_func [llvm_term index,out];
+    next <- llvm_fresh_cryptol_var "next" {| [64] |};
+    llvm_points_to out (llvm_term next);
+    llvm_postcond {{ (next == index + transition) && (next <= n) &&
+                     (n - next < n - index) && (n - next + distance == n - index) }};
+});
+
+let statement_usage out expected = do {
+    result_tag out {{ 1 : [8] }};
+    let field i = llvm_elem (llvm_elem out 1) i;
+    llvm_points_to_at_type (field 0) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    llvm_points_to (field 27) (llvm_term expected);
+    llvm_points_to (field 28) (llvm_term {{ 0 : [64] }});
 };
 
 // Observe the guard before creating statement storage or reading parameters.
@@ -171,9 +228,18 @@ let rejected_statement launch empty expected = verify_reader (do {
     } else llvm_symbolic_alloc true 8 {{ count * 48 }};
     out <- result_buffer 29;
     launch out text values (llvm_term count);
-    result_tag out {{ 1 : [8] }};
-    let field i = llvm_elem (llvm_elem out 1) i;
-    llvm_points_to_at_type (field 0) (llvm_int 8) (llvm_term {{ 0 : [8] }});
-    llvm_points_to (field 27) (llvm_term expected);
-    llvm_points_to (field 28) (llvm_term {{ 0 : [64] }});
+    statement_usage out expected;
 });
+
+// The active effect provider and the connection must remain untouched.
+// Give the callee aligned storage of the declared size without a usable
+// connection, service pointer, socket, clock or database.
+let statement_handles = do {
+    conn <- llvm_alloc_readonly (llvm_array 127 (llvm_int 64));
+    services <- llvm_alloc_readonly (llvm_int 64);
+    return (conn,services);
+};
+let adapter_call out text values count = do {
+    (conn,services) <- statement_handles;
+    llvm_execute_func [out,conn,text,values,count,services];
+};

@@ -1,0 +1,91 @@
+set_path_sat_solver "yices";
+enable_what4_eval;
+
+// The two positional NVARCHARs are in statement, declaration order.
+// A named argument then carries the type and the planned value.
+let rpc_position = {{ [0,0,0xe7,0x40,0x1f,0,0,0,0,0] : [10][8] }};
+let int_argument = {{ [3,64,0,80,0,49,0,0,0x26,4] : [10][8] }};
+let one_binding = (1, 7, {{ "@P1 int" }});
+let two_bindings = (2, 15, {{ "@P1 int,@P2 int" }});
+let declared_rpc width names = do {
+    plan <- llvm_alloc_readonly (llvm_array 27 (llvm_int 64));
+    let bytes = {{ 2 * `width : [64] }};
+    rpc_text_layout plan 0 {{ 0 : [64] }};
+    rpc_text_layout plan 10 bytes;
+    let literal = {{ names # (zero : [23 - width][8]) # [128 + `width] }};
+    llvm_points_to_at_type (llvm_elem plan 20) (llvm_array 24 (llvm_int 8)) (llvm_term literal);
+    let label = {{ join [ [x,0] | x <- names ] }};
+    let encoded = {{ rpc_position # [0,0] # rpc_position # [drop `{56} bytes,0] # label # int_argument }};
+    return (plan, encoded);
+};
+
+// Leave the next parameter and its plan unreadable. A failing first
+// argument must propagate its error before consulting either slot.
+let rpc_integer plan count present cell_size = do {
+    (wire, _, missing) <- null_int_layout;
+    raw <- llvm_fresh_var "int32" (llvm_int 32);
+    let bytes = {{ reverse (split raw : [4][8]) }};
+    let integer = {{ [4] # (zero : [7][8]) # bytes # (zero : [20][8]) }};
+    let payload = if present then {{ 4 : [64] }} else {{ 0 : [64] }};
+    let value = if present then integer else missing;
+    params <- llvm_alloc_readonly (llvm_array count (llvm_array 4 (llvm_int 64)));
+    llvm_points_to_at_type params (llvm_array 32 (llvm_int 8)) (llvm_term value);
+    let cell = {{ (zero : [40][8]) # reverse (split payload : [8][8]) #
+        reverse (split cell_size : [8][8]) # reverse (split (payload + 3) : [8][8]) # wire }};
+    let bounds = {{ (zero : [8][8]) # [3] # (zero : [7][8]) }};
+    layouts <- llvm_alloc_readonly (llvm_array count (llvm_array 12 (llvm_int 64)));
+    llvm_points_to_at_type layouts (llvm_array 96 (llvm_int 8)) (llvm_term {{ cell # bounds }});
+    llvm_points_to_at_type (llvm_elem plan 23) (llvm_pointer (llvm_int 8)) layouts;
+    llvm_points_to (llvm_elem plan 24) (llvm_term {{ `count : [64] }});
+    let encoded = {{ [drop `{56} payload] # bytes }};
+    return (params, encoded);
+};
+
+// A corrupt planned size either fails the running budget guard before
+// the length byte, or disagrees with the final cursor after the append.
+let accepted_size actual = do {
+    return (actual, \size -> \room -> llvm_precond {{ size == actual }},
+        \out -> result_tag out {{ 0 : [8] }});
+};
+let invalid_size actual = do {
+    return (actual, \size -> \room -> llvm_precond {{ (size != actual) && (size <= room) }},
+        \out -> request_error out {{ 0 : [8] }} 29 {{"incorrect encoded cell length"}});
+};
+let excessive_size actual = do {
+    return ({{ 0 : [64] }}, \size -> \room -> llvm_precond {{ size > room }},
+        \out -> request_error out {{ 2 : [8] }} 10 {{"row length"}});
+};
+
+// A free displacement ranges over every byte of the grant. For a fixed
+// used length, adding that length is a permutation of all u64 offsets.
+let named_rpc signature present outcome = verify_reader (do {
+    let (count, width, names) = signature;
+    (text, _, _, _) <- column_empty;
+    (plan, prelude) <- declared_rpc width names;
+    let actual = if present then {{ 5 : [64] }} else {{ 1 : [64] }};
+    (written, constrain, check) <- outcome actual;
+    let before = {{ 34 + 2 * `width : [64] }};
+    let extent = {{ before + written }};
+    (buf, data, memory, room, used) <- scalar_destination extent;
+    declared <- llvm_fresh_var "cell_size" (llvm_int 64);
+    constrain declared {{ 16777216 - used - before }};
+    (params, value) <- rpc_integer plan count present declared;
+    delta <- llvm_fresh_var "displacement" (llvm_int 64);
+    let probe = {{ used + delta }};
+    llvm_precond {{ probe < room }};
+    out <- result_buffer 4;
+    llvm_execute_func [out, buf, text, params, llvm_term {{ `count : [64] }}, plan];
+    check out;
+    let encoded = {{ prelude # value }};
+    let expected = {{ if delta < extent then encoded @ delta else arrayLookup memory probe }};
+    llvm_points_to buf (scalar_allocation data room {{ used + extent }});
+    observed <- llvm_fresh_cryptol_var "observed" {| Array [64] [8] |};
+    llvm_points_to_array_prefix data observed room;
+    llvm_postcond {{ arrayLookup observed probe == expected }};
+});
+integer <- named_rpc one_binding true accepted_size;
+typed_null <- named_rpc one_binding false accepted_size;
+mismatch <- named_rpc one_binding false invalid_size;
+over_budget <- named_rpc one_binding false excessive_size;
+stop_after_write <- named_rpc two_bindings false invalid_size;
+stop_before_length <- named_rpc two_bindings false excessive_size;

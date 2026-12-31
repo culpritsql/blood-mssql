@@ -1,0 +1,98 @@
+// SAW 1.6 cannot load LLVM operand bundles in a nonempty result slice.
+// Prove only early exits. Keep every original function, and leave the
+// reviewed nonempty edges as declarations. A path reaching one aborts.
+namespace checks
+
+priv struct BindingEdges {
+    priv blocks: str = "",
+    priv helpers: Vec<str> = [],
+}
+
+priv fn select_slice(mut edges: BindingEdges, ir: str, owner: str, slice: BindingSlice) fails { Failure } {
+    let block = "bsl_nn_${slice_suffix(slice)}"
+    let helper = "$owner.$block"
+    let source = observed_loop(ir, owner, [])?
+    let _ = replace_once(source, slice_guard(slice), "<reviewed slice>")?
+    if ir.contains("@\"$helper\"") { fail .Evidence("preexisting binding helper") }
+    edges.blocks.push("$owner $block\n")
+    edges.helpers.push(move helper)
+}
+
+priv fn binding_edges(ir: str, modules: Modules, subject: str) -> BindingEdges from {} fails { Failure } {
+    check_slice_layout(ir)?
+    let edges = BindingEdges {}
+    if subject != "mssql.sql.exec" {
+        let .Ok(query) = try modules.primary.get("mssql.sql.query") else { fail .Evidence("missing query") }
+        require_binding_entry(ir, "mssql.sql.query", query.symbol)?
+        select_slice(mut edges, ir, query.symbol, .Parameters)?
+    }
+    if subject is "mssql.sql.exec" | "mssql.sql.run" | "mssql.sql.run_batch" {
+        let .Ok(exec) = try modules.primary.get("mssql.sql.exec") else { fail .Evidence("missing execution") }
+        require_binding_entry(ir, "mssql.sql.exec", exec.symbol)?
+        select_slice(mut edges, ir, exec.symbol, .Parameters)?
+        select_slice(mut edges, ir, exec.symbol, .Counts)?
+    }
+    move edges
+}
+
+priv fn binding_headers(ir: str) -> Vec<str> from {} {
+    let headers: Vec<str> = []
+    for line in ir.split("\n") {
+        if line.starts_with("define ") { headers.push(line.clone()) }
+    }
+    move headers
+}
+
+// Compare removal by exact helper name with extraction of every original
+// symbol and global. Only LLVM's path on the first line may differ.
+priv fn retained_bindings(dir: str, full: str, original: [str]) -> str from {} needs { std.sys.Process } fails { Failure } {
+    let args: Vec<str> = ["llvm-extract", "--rglob=^.*", "-S", full.clone(), "-o", "-"]
+    for line in original {
+        let .Ok(head) = try std.text.split_once(line, "@") else { fail .Evidence("missing binding name") }
+        let .Ok(parts) = try std.text.split_once(head.after, "(") else { fail .Evidence("missing binding ABI") }
+        let name = parts.before
+        if name.starts_with("\"") && name.ends_with("\"") && name.len() > 2 {
+            args.push("--func=${name[1..name.len() - 1]}")
+        } else {
+            args.push("--func=$name")
+        }
+    }
+    run(dir, args)?
+}
+
+priv struct BindingFiles {
+    priv outlined: str,
+    priv isolated: str,
+}
+
+priv fn check_retained_bindings(before: [str], expected: str, actual: str, files: BindingFiles) fails { Failure } {
+    if before.is_empty() || binding_headers(actual) != before { fail .Evidence("changed binding definitions") }
+    let corrected = replace_once(expected, "; ModuleID = '${files.outlined}'\n", "; ModuleID = '${files.isolated}'\n")?
+    if corrected != actual { fail .Evidence("binding closure changed while isolating slices") }
+}
+
+priv fn prepare_binding_reader(
+    spec: Contract, body: Definition, modules: Modules, linked: str, out: str,
+) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let dir = modules.directory
+    let original = run(dir, ["opt", "-passes=verify", "-S", linked.clone(), "-o", "-"])?
+    require_binding_entry(original, spec.name, body.symbol)?
+    let edges = binding_edges(original, modules, spec.name)?
+    let files = BindingFiles { outlined: "$linked.outlined.bc", isolated: "$linked.early.bc" }
+    write_text("$linked.blocks", edges.blocks)?
+    let _ = run(dir, ["opt", "-passes=extract-blocks", "-extract-blocks-file=$linked.blocks", linked.clone(), "-o", files.outlined.clone()])?
+    let removals: Vec<str> = []
+    for helper in edges.helpers { removals.push("--func=$helper") }
+    extract_fragments(dir, files.outlined, files.isolated, move removals)?
+    let headers = binding_headers(original)
+    let expected = retained_bindings(dir, files.outlined, headers)?
+    let actual = run(dir, ["opt", "-passes=verify", "-S", files.isolated.clone(), "-o", "-"])?
+    check_retained_bindings(headers, expected, actual, files)?
+    let _ = run(dir, optimizer(.LoopReader, body.symbol, files.isolated, out, spec.inlining, .Standalone)?)?
+    let final_ir = run(dir, ["opt", "-passes=verify", "-S", out.clone(), "-o", "-"])?
+    require_binding_entry(final_ir, spec.name, body.symbol)?
+    for helper in edges.helpers {
+        check_opaque_slice(actual, helper, .Isolated)?
+        check_opaque_slice(final_ir, helper, .Normalized)?
+    }
+}

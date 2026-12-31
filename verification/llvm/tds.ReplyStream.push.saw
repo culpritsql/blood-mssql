@@ -1,17 +1,33 @@
-// Initial invariant for every push, including the 1 GiB aggregate cap.
-// A private queue has twice the 16 MiB plus one packet unread limit.
-// This covers compaction without assuming the queue always starts at zero.
+// Path 0 checks the admission invariant with uninitialized storage of 2Q
+// bytes. Paths 1–5 observe every byte of any initialized exclusive span
+// large enough to hold both states. Q is 16 MiB plus one packet.
 // The option holding procedure state is an opaque 64-bit word at offset
 // 448. Check that push preserves it without assuming a reachable pointee.
-rule <- verify_contract (do {
-    used <- llvm_fresh_var "used" (llvm_int 64);
-    headPos <- llvm_fresh_var "headPos" (llvm_int 64);
-    seen <- llvm_fresh_var "seen" (llvm_int 64);
-    count <- llvm_fresh_var "count" (llvm_int 64);
+set_path_sat_solver "z3";
+enable_what4_eval;
+enable_what4_hash_consing;
+let check_push path = verify_reader (do {
+    let observe = eval_bool {{ (`path : [8]) != 0 }};
+    let may_fail = eval_bool {{ (`path : [8]) <= 1 }};
+    // Q < 2^25 and 2Q < 2^26. An admitted count never exceeds Q.
+    unreadBits <- llvm_fresh_cryptol_var "unread" {| [25] |};
+    headBits <- llvm_fresh_cryptol_var "headPos" {| [26] |};
+    seenBits <- llvm_fresh_cryptol_var "seen" {| [31] |};
+    let unread = {{ (zero : [39]) # unreadBits }};
+    let headPos = {{ (zero : [38]) # headBits }};
+    let seen = {{ (zero : [33]) # seenBits }};
+    let used = {{ headPos + unread }};
+    count <- if may_fail then
+        llvm_fresh_var "count" (llvm_int 64)
+    else do {
+        countBits <- llvm_fresh_cryptol_var "count" {| [25] |};
+        return {{ (zero : [39]) # countBits }};
+    };
     sets <- llvm_fresh_var "sets" (llvm_int 64);
     procedure <- llvm_fresh_var "procedure" (llvm_int 64);
     stable <- llvm_fresh_var "stable" (llvm_array 35 (llvm_int 64));
-    let unread = {{ used - headPos }};
+    diagnostic <- llvm_fresh_var "first message" (llvm_array 12 (llvm_int 64));
+    llvm_precond {{ local_stream_message diagnostic }};
     llvm_precond {{ (headPos <= used) && (used <= 33619966) && (unread <= 16809983) }};
     llvm_precond {{ (seen <= 1073741824) && (count < 2^^63) }};
     let accepted = {{ (seen + count <= 1073741824) && (unread + count <= 16809983) }};
@@ -19,20 +35,46 @@ rule <- verify_contract (do {
     let kept = {{ if compact then 0 else headPos }};
     let finalSize = {{ if accepted then kept + unread + count else used }};
     let received = {{ if accepted then seen + count else seen }};
-    let limit = llvm_term {{ 33619966 : [64] }};
-    queue <- llvm_alloc (llvm_array 33619966 (llvm_int 8));
-    chunk <- llvm_alloc_readonly (llvm_array 9223372036854775807 (llvm_int 8));
+    room <- if observe then llvm_fresh_var "accessible" (llvm_int 64)
+            else return {{ 33619966 : [64] }};
+    backing <- if observe then llvm_fresh_var "allocation" (llvm_int 64)
+               else return room;
+    llvm_precond {{ (used <= room) && (room <= backing) && (backing < 2^^63) }};
+    if observe then llvm_precond {{ finalSize <= room }} else return ();
+    queue <- if observe then llvm_symbolic_alloc false 1 room else do {
+        block <- llvm_alloc (llvm_array 33619966 (llvm_int 8));
+        return (llvm_elem block 0);
+    };
+    chunk <- if observe then llvm_symbolic_alloc true 1 count
+        else llvm_alloc_readonly (llvm_array 9223372036854775807 (llvm_int 8));
+    prior <- llvm_fresh_cryptol_var "prior queue" {| Array [64] [8] |};
+    payload <- llvm_fresh_cryptol_var "chunk" {| Array [64] [8] |};
+    // Express compacted append probes relative to the copied prefix. Each possible
+    // inserted byte has a unique offset under Q, so this loses no index.
+    index <- if eval_bool {{ (`path : [8]) == 3 }} then do {
+        relative <- llvm_fresh_cryptol_var "inserted index" {| [25] |};
+        return {{ unread + ((zero : [39]) # relative) }};
+    } else llvm_fresh_var "index" (llvm_int 64);
+    if observe then do {
+        llvm_precond {{ index < room }};
+        // A single, exhaustive partition of every physical observation.
+        let zone = {{ (if ~accepted then 1 else if ~compact then 5
+                       else if index < unread then 2 else if index < finalSize then 3 else 4) : [8] }};
+        llvm_precond {{ zone == `path }};
+        llvm_points_to_array_prefix queue prior room;
+        llvm_points_to_array_prefix chunk payload count;
+    } else return ();
     stream <- llvm_alloc (llvm_struct_type [
         llvm_array 12 (llvm_int 64), llvm_array 35 (llvm_int 64),
         llvm_array 5 (llvm_int 64), llvm_pointer (llvm_int 8),
         llvm_int 64, llvm_int 64, llvm_int 64, llvm_int 64, llvm_int 64, llvm_int 64, llvm_int 64
     ]);
-    llvm_points_to (llvm_elem stream 0) (llvm_term {{ zero : [12][64] }});
+    llvm_points_to (llvm_elem stream 0) (llvm_term diagnostic);
     llvm_points_to (llvm_elem stream 1) (llvm_term stable);
     llvm_points_to (llvm_elem stream 2) (llvm_term {{ zero : [5][64] }});
-    llvm_points_to (llvm_elem stream 3) (llvm_elem queue 0);
-    llvm_points_to (llvm_elem stream 4) limit;
-    llvm_points_to (llvm_elem stream 5) limit;
+    llvm_points_to (llvm_elem stream 3) queue;
+    llvm_points_to (llvm_elem stream 4) (llvm_term room);
+    llvm_points_to (llvm_elem stream 5) (llvm_term backing);
     llvm_points_to (llvm_elem stream 6) (llvm_term used);
     llvm_points_to (llvm_elem stream 7) (llvm_term procedure);
     llvm_points_to (llvm_elem stream 8) (llvm_term headPos);
@@ -41,18 +83,52 @@ rule <- verify_contract (do {
     out <- result_buffer 16;
     llvm_execute_func [out, stream, chunk, llvm_term count];
     result_tag out {{ (if accepted then 0 else 1) : [8] }};
-    let failure = llvm_cast_pointer (llvm_elem (llvm_elem out 1) 12) (llvm_int 8);
-    llvm_conditional_points_to {{ ~accepted }} failure (llvm_term {{ 2 : [8] }});
-    let sticky = llvm_cast_pointer (llvm_elem (llvm_elem stream 2) 1) (llvm_int 8);
-    llvm_conditional_points_to {{ ~accepted }} sticky (llvm_term {{ 2 : [8] }});
+    llvm_points_to (llvm_elem stream 0) (llvm_term diagnostic);
+    // Only the result's active error arm has readable failure storage.
+    if may_fail then do {
+        llvm_conditional_points_to_at_type {{ ~accepted }} (llvm_elem out 1) (llvm_array 12 (llvm_int 64)) (llvm_term diagnostic);
+        let failure = llvm_cast_pointer (llvm_elem (llvm_elem out 1) 12) (llvm_int 8);
+        llvm_conditional_points_to {{ ~accepted }} failure (llvm_term {{ 2 : [8] }});
+        let sticky = llvm_cast_pointer (llvm_elem (llvm_elem stream 2) 1) (llvm_int 8);
+        llvm_conditional_points_to {{ ~accepted }} sticky (llvm_term {{ 2 : [8] }});
+    } else return ();
     llvm_points_to (llvm_elem stream 1) (llvm_term stable);
     llvm_points_to_at_type (llvm_elem stream 2) (llvm_int 8) (llvm_term {{ (if accepted then 0 else 1) : [8] }});
-    llvm_points_to (llvm_elem stream 3) (llvm_elem queue 0);
-    llvm_points_to (llvm_elem stream 4) limit;
-    llvm_points_to (llvm_elem stream 5) limit;
+    llvm_points_to (llvm_elem stream 3) queue;
+    llvm_points_to (llvm_elem stream 4) (llvm_term room);
+    llvm_points_to (llvm_elem stream 5) (llvm_term backing);
     llvm_points_to (llvm_elem stream 6) (llvm_term finalSize);
     llvm_points_to (llvm_elem stream 7) (llvm_term procedure);
     llvm_points_to (llvm_elem stream 8) (llvm_term kept);
     llvm_points_to (llvm_elem stream 9) (llvm_term received);
     llvm_points_to (llvm_elem stream 10) (llvm_term sets);
+
+    // Observe any physical byte. An admitted append extends only the
+    // retained logical range. A move touches just the new prefix.
+    if observe then do {
+        current <- llvm_fresh_cryptol_var "result" {| Array [64] [8] |};
+        llvm_points_to_array_prefix queue current room;
+        // The submitted storage is read-only.
+        let begin = {{ kept + unread }};
+        let append = {{ accepted && (index >= begin) && (index < finalSize) }};
+        let oldIndex = {{ if compact && (index < unread) then headPos + index else index }};
+        let expected = {{ if append then arrayLookup payload (index - begin) else arrayLookup prior oldIndex }};
+        llvm_postcond {{ arrayLookup current index == expected }};
+    } else return ();
+});
+shape <- check_push 0;
+refused <- check_push 1;
+moved <- check_push 2;
+compacted_append <- check_push 3;
+compacted_tail <- check_push 4;
+ordinary_append <- check_push 5;
+// Even an admission failure must not supersede a prior error.
+// Supply no readable incoming bytes for any signed-size length.
+stopped <- verify_reader (do {
+    (out,stream,observe) <- stopped_stream;
+    count <- llvm_fresh_var "count" (llvm_int 64);
+    llvm_precond {{ count < 2^^63 }};
+    chunk <- llvm_symbolic_alloc true 1 count;
+    llvm_execute_func [out,stream,chunk,llvm_term count];
+    observe;
 });

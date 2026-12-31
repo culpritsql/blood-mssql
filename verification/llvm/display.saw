@@ -114,3 +114,95 @@ let show_tag words count names = verify_reader (do {
     llvm_points_to_at_type (llvm_elem arg 0) (llvm_int 8) (llvm_term tag);
     append_display arg {{ (names@tag).0 }} {{ (names@tag).1 }};
 });
+
+// A reserved external string after a three-byte prefix. The append
+// must preserve every byte before and after the displayed text.
+let rendered_text value count bits = do {
+    let room = {{ 1 << (`bits : [8]) : [64] }};
+    let size = eval_int room;
+    let used = {{3 : [64]}};
+    llvm_precond {{ count <= room - used }};
+    let block = llvm_array size (llvm_int 8);
+    before <- llvm_fresh_var "before" block;
+    data <- llvm_symbolic_alloc false 1 room;
+    llvm_points_to_at_type data block (llvm_term before);
+    out <- llvm_alloc (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64]);
+    llvm_points_to out (signature_memory data room used);
+    llvm_execute_func [value, out];
+    llvm_points_to out (signature_memory data room {{ used + count }});
+    after <- llvm_fresh_var "rendered" block;
+    llvm_points_to_at_type data block (llvm_term after);
+    llvm_postcond {{ take `{3} after == take `{3} before }};
+    llvm_postcond {{ (after << (used + count)) == (before << (used + count)) }};
+    llvm_return (llvm_term {{ 0 : [8] }});
+    return (after, used);
+};
+
+// Pack two base-10^4 limbs. The word operations are checked against
+// independent four-digit parsing and concatenation by verify_decimal_text.
+let packed_pairs = {{ \(limbs : [64]) ->
+    (limbs << 16) - (((limbs * 5243 >> 19) && 0x0000007f0000007f) * 6553599) }};
+let packed_digits = {{ \(pairs : [64]) ->
+    (pairs << 8) - (((pairs * 103 >> 10) && 0x000f000f000f000f) * 2559)
+       + 0x3030303030303030 }};
+let present_limbs = {{ \(a : [32]) (b : [32]) ->
+    reverse (split (packed_digits (packed_pairs (b # a))) : [8][8]) }};
+let present_four = {{ \(v : [32]) -> take `{4} (present_limbs v 0) }};
+let parse_four = {{ \(x:[4][8]) ->
+    foldl (\n byte -> n * 10 + ((zero : [24]) # (byte - 48))) (0 : [32]) x }};
+let valid_limb_digits = {{ \(a:[32]) ->
+    (and [(b >= 48) && (b <= 57) | b <- present_four a])
+        && (parse_four (present_four a) == a) }};
+let one_limb = {{ \(x:[32]) -> (x >= 10000) || valid_limb_digits x }};
+let two_limbs = {{ \(x:[32]) (y:[32]) ->
+    (x >= 10000) || (y >= 10000) ||
+     (present_limbs x y == (present_four x # present_four y)) }};
+let low_limb = {{ \(n:[32]) -> n - (n / 10000) * 10000 }};
+let last_eight_digits = {{ \(n:[32]) -> n - (n / 100000000) * 100000000 }};
+let unsigned_bounds = {{ \(n:[32]) ->
+    ((n / 100000000) < 43) && (last_eight_digits n < 100000000)
+    && ((n >= 100000000) || (((n / 10000) < 10000) && (low_limb n < 10000))) }};
+let display_boundaries = {{ [0, 10, 100, 1000, 10000, 100000, 1000000, 10000000,
+                            100000000, 1000000000, 10000000000] : [11][64] }};
+let display_widths_u32 = {{ [1 .. 10] : [10][8] }};
+let display_membership = {{ \(n:[64]) (i:[8]) ->
+    (n >= display_boundaries @ (i - 1)) && (n < display_boundaries @ i) }};
+let display_partition = {{ \(n:[32]) ->
+    sum [if display_membership ((zero : [32]) # n) i then (1:Integer) else 0
+         | i <- display_widths_u32] == 1 }};
+// Keep independent universal statements separate. A counterexample to
+// any one of them must suppress the decimal-width partition receipt.
+let decimal_lemma lemma = do {
+    outcome <- prove z3 lemma;
+    caseProofResult outcome (\valid -> return true) (\witness -> return false);
+};
+let decimal_gate digits = do {
+    parses <- decimal_lemma digits;
+    if parses then do {
+        lanes <- decimal_lemma two_limbs;
+        bounded <- decimal_lemma unsigned_bounds;
+        if lanes then return bounded else return false;
+    } else return false;
+};
+let verify_decimal_text label = do {
+    // Change the first conjunct to require the next integer. This uses
+    // the same receipt decision and does not count as a compiled goal.
+    shifted <- decimal_gate {{ \(x:[32]) ->
+        (x >= 10000) || (parse_four (present_four x) == x + 1) }};
+    if shifted then fail "accepted an incorrect decimal lemma" else return ();
+    valid <- decimal_gate one_limb;
+    if valid then prove_partition label display_partition
+    else fail (str_concat "invalid decimal lemma for " label);
+};
+let displayed_width number width = llvm_precond {{ display_membership number (`width : [8]) }};
+
+// A u32 needs at most two base-10^8 groups. Split each into two
+// four-digit limbs and retain the width selected independently above.
+let eight_bytes = {{ \(n:[32]) -> present_limbs (n / 10000) (low_limb n) }};
+let displayed_number after start width number = do {
+    let n = {{ drop `{32} number }};
+    let upper = {{ eight_bytes (n / 100000000) }};
+    let lower = {{ eight_bytes (if n < 100000000 then n else last_eight_digits n) }};
+    let expected = {{ drop (upper # lower) : [width][8] }};
+    llvm_postcond {{ take (after << start) == expected }};
+};

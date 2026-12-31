@@ -84,6 +84,7 @@ RPC and bulk requests share a [formatter](../../tds/codec/sql_declaration.blood)
 | Subject | Checks | Scope | Rejected expectation |
 | --- | ---: | --- | --- |
 | [push_parameter_declaration](../../verification/llvm/tds.push_parameter_declaration.saw) | 34 | VARCHAR, NVARCHAR and VARBINARY short and MAX spellings, JSON, VECTOR dimensions 1–1,998, legal temporal and DECIMAL dimensions and the remaining SQL types. Check bytes after a four-byte prefix and lengths after arbitrary prefixes. | Replace `varchar(max)` with `varchar(min)`. |
+| [append_parameter_name](../../verification/llvm/tds.append_parameter_name.saw) | 10 | For each of the 2,098 permitted indices and every prefix length and sufficient capacity through 16 MiB, check the exact returned start, backing address, capacity and new length. Check every digit, comma and prefix byte separately at origin zero for the first name and after seven arbitrary bytes for later names. The partition law uses the five completed selectors and requires the right separator and digit width exactly once per index. | Advance the one-based ordinal by an extra unit. |
 | [push_sized_type](../../verification/llvm/tds.push_sized_type.saw) | 7 | All single dimensions from 0 through 8,000 and all 779 DECIMAL precision and scale pairs. | Close the declaration with a comma. |
 
 The contracts use private, initialized external storage of at most 16 MiB with enough space for each successful append. They check pointer, length and capacity. They exclude inline storage and allocation during growth.

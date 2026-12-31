@@ -1,0 +1,92 @@
+set_path_sat_solver "yices";
+enable_what4_hash_consing;
+enable_what4_eval;
+
+let decimal_field memory position label digits value = do {
+    let n = length (eval_list label);
+    llvm_postcond {{ take (memory << position) == label }};
+    let start = {{ position + `n }};
+    displayed_number memory start digits value;
+    return {{ start + `digits }};
+};
+
+// A zero prefix selects 0 or 1. Each other prefix is a single set
+// bit and all lower bits vary. These bands include zero and both
+// endpoints of the upper half of each unsigned representation.
+let field_choices name choice = do {
+    let (prefix, digits) = choice;
+    raw <- llvm_fresh_cryptol_var name {| [32] |};
+    let p = {{ `prefix : [32] }};
+    let chosen = {{ p || (raw && (if p == 0 then 1 else p - 1)) }};
+    return (chosen, digits);
+};
+
+// When the optional bytes are available, vary their tag independently.
+// Also exercise absent collation with no readable payload at all.
+let descriptor_input tag width flags user bytes available = do {
+    input <- llvm_alloc_readonly (llvm_array 5 (llvm_int 32));
+    let payload = {{ reverse (split width : [4][8]) # reverse (split user : [4][8])
+                    # reverse (split flags : [2][8]) }};
+    llvm_points_to_at_type (llvm_elem input 4) (llvm_int 8) (llvm_term tag);
+    if available then do {
+        present <- llvm_fresh_var "present" (llvm_int 8);
+        llvm_precond {{ present < 2 }};
+        llvm_points_to_at_type (llvm_elem input 0) (llvm_array 16 (llvm_int 8)) (llvm_term {{ payload # [present] # bytes }});
+        return (input, present);
+    } else do {
+        llvm_points_to_at_type (llvm_elem input 0) (llvm_array 11 (llvm_int 8)) (llvm_term {{ payload # [0] }});
+        return (input, {{ 0 : [8] }});
+    };
+};
+
+// The decimal widths are claims. Do not precondition on formatted lengths.
+let render_descriptor available profile = verify_yices (do {
+    let (tagRange, byteRange, flagRange, typeRange) = profile;
+    (tagBits, tagDigits) <- field_choices "tag" tagRange;
+    (width, byteDigits) <- field_choices "max_bytes" byteRange;
+    (flagBits, flagDigits) <- field_choices "flags" flagRange;
+    (user, typeDigits) <- field_choices "user_type" typeRange;
+    let tag = {{ drop tagBits : [8] }};
+    let flags = {{ drop flagBits : [16] }};
+    bytes <- llvm_fresh_var "collation" (llvm_array 5 (llvm_int 8));
+    (input, present) <- descriptor_input tag width flags user bytes available;
+    let code = {{ (zero : [56]) # tag }};
+    let size = {{ (zero : [32]) # width }};
+    let bits = {{ (zero : [48]) # flags }};
+    let owner = {{ (zero : [32]) # user }};
+
+    let count = {{ 54 + `tagDigits + `byteDigits + `flagDigits + `typeDigits + (if present == 0 then 0 else 22) : [64] }};
+    (after, start) <- rendered_text input count 7;
+    llvm_postcond {{ display_membership owner (`typeDigits : [8]) }};
+    llvm_postcond {{ display_membership bits (`flagDigits : [8]) }};
+    llvm_postcond {{ display_membership size (`byteDigits : [8]) }};
+    llvm_postcond {{ display_membership code (`tagDigits : [8]) }};
+    next <- decimal_field after start {{"ColumnDescriptor(tag="}} tagDigits code;
+    mask <- decimal_field after next {{", max_bytes="}} byteDigits size;
+    kind <- decimal_field after mask {{", flags="}} flagDigits bits;
+    ending <- decimal_field after kind {{", user_type="}} typeDigits owner;
+    let hex = {{ [ "0123456789abcdef" @ d | d <- split (join bytes) : [10][4] ] }};
+    llvm_postcond {{ (present == 0) || (take (after << ending) == (", collation=" # hex)) }};
+    llvm_postcond {{ after@(start + count - 1) == 41 }};
+});
+
+// Each pair gives a lower bound and a decimal width. Each row orders
+// the four pairs by tag, maximum width, flags and user type.
+let smallest_fields = ((0,1), (0,1), (0,1), (0,1));
+let largest_fields = ((128,3), (2147483648,10), (32768,5), (2147483648,10));
+let field_domains = [
+    smallest_fields,
+    ((32,2), (16,2), (0,1), (0,1)),
+    ((128,3), (32,2), (16,2), (256,3)),
+    ((128,3), (128,3), (256,3), (32,2)),
+    ((128,3), (1024,4), (4096,4), (2048,4)),
+    ((128,3), (32768,5), (16384,5), (32768,5)),
+    ((128,3), (131072,6), (0,1), (262144,6)),
+    ((128,3), (1048576,7), (0,1), (2097152,7)),
+    ((128,3), (16777216,8), (0,1), (33554432,8)),
+    ((128,3), (134217728,9), (0,1), (268435456,9)),
+    largest_fields
+];
+appends <- for field_domains (render_descriptor true);
+sparse <- for [smallest_fields, largest_fields] (render_descriptor false);
+verify_decimal_text "tds.descriptor_number.part-1";

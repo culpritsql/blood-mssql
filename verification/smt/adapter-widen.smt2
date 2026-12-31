@@ -1,0 +1,68 @@
+; A finite binary32 number is exactly representable in binary64.
+; Compare IEEE conversion with a field-level construction at every
+; rounding mode. NaNs and infinities do not enter these obligations.
+(set-logic QF_FPBV)
+(declare-const bits (_ BitVec 32))
+(declare-const mode RoundingMode)
+(define-fun sign () (_ BitVec 1) ((_ extract 31 31) bits))
+(define-fun exponent () (_ BitVec 8) ((_ extract 30 23) bits))
+(define-fun fraction () (_ BitVec 23) ((_ extract 22 0) bits))
+(define-fun ieee () (_ BitVec 64)
+    (fp.to_ieee_bv ((_ to_fp 11 53) mode ((_ to_fp 8 24) bits))))
+(assert (distinct exponent #xff))
+
+(echo "adapter-widen.zero")
+(push)
+(assert (and (= exponent #x00) (= fraction (_ bv0 23))))
+(check-sat)
+(push)
+(assert (distinct ieee (concat sign (_ bv0 63))))
+(check-sat)
+(pop)
+; Discard the sign of a negative zero.
+(assert (distinct ieee (_ bv0 64)))
+(check-sat)
+(pop)
+
+; Normal exponents are rebased by 1023 - 127. The stored significand
+; moves left by 52 - 23 positions.
+(define-fun normal ((bias (_ BitVec 11))) (_ BitVec 64)
+    (concat sign (bvadd ((_ zero_extend 3) exponent) bias) fraction (_ bv0 29)))
+(echo "adapter-widen.normal")
+(push)
+(assert (distinct exponent #x00))
+(check-sat)
+(push)
+(assert (distinct ieee (normal (_ bv896 11))))
+(check-sat)
+(pop)
+(assert (distinct ieee (normal (_ bv895 11))))
+(check-sat)
+(pop)
+
+; A nonzero subnormal represents fraction times 2^-149 in magnitude.
+; Binary search finds its leading one at position k. That bit becomes
+; implicit, exponent k - 149 receives the binary64 bias of 1023.
+(define-fun magnitude () (_ BitVec 64) ((_ zero_extend 41) fraction))
+(define-fun search ((base (_ BitVec 64)) (stride (_ BitVec 64))) (_ BitVec 64)
+    (let ((probe (bvadd base stride)))
+        (ite (bvuge magnitude (bvshl (_ bv1 64) probe)) probe base)))
+(define-fun k () (_ BitVec 64)
+    (search (search (search (search (search (_ bv0 64) (_ bv16 64))
+        (_ bv8 64)) (_ bv4 64)) (_ bv2 64)) (_ bv1 64)))
+(define-fun subnormal ((bias (_ BitVec 11))) (_ BitVec 64)
+    (concat sign (bvadd ((_ extract 10 0) k) bias)
+        ((_ extract 51 0) (bvshl magnitude (bvsub (_ bv52 64) k)))))
+(echo "adapter-widen.subnormal")
+(push)
+(assert (and (= exponent #x00) (distinct fraction (_ bv0 23))))
+(check-sat)
+(push)
+(assert (not (and (bvule k (_ bv22 64))
+                  (= (bvlshr magnitude k) (_ bv1 64))
+                  (= ieee (subnormal (_ bv874 11))))))
+(check-sat)
+(pop)
+(assert (distinct ieee (subnormal (_ bv875 11))))
+(check-sat)
+(pop)

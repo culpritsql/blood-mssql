@@ -1,0 +1,107 @@
+// A suppressed fixed INT followed by an INTN(4). The ROW and NBCROW
+// paths choose both nullability flags independently. The suppression
+// path validates both columns without allocating the result vector.
+set_path_sat_solver "z3";
+enable_what4_hash_consing;
+enable_what4_eval;
+
+let two_column_metadata first second = do {
+    let column = {{ \(nullable : [8]) (tag : [8]) ->
+        [0,0,0,0,4,(zero : [56]) # nullable,nullable # (3 : [24]) # (zero : [24]) # tag] }};
+    cols <- llvm_alloc_readonly (llvm_array 2 (llvm_array 7 (llvm_int 64)));
+    wires <- llvm_alloc_readonly (llvm_array 2 (llvm_array 2 (llvm_int 64)));
+    llvm_points_to cols (llvm_term {{ [column first 0x38, column second 0x26] }});
+    llvm_points_to wires (llvm_term {{ [[4,0x3800140000030000],[4,0x2600150000030000]] : [2][2][64] }});
+    return (cols, wires);
+};
+
+// Caller words outside the projection and counters are opaque. Preserve
+// them exactly, including padding in the row phase and decoder flags.
+let row_owner cols wires = do {
+    initial <- llvm_fresh_var "reply words" (llvm_array 26 (llvm_int 64));
+    pending <- llvm_fresh_var "pending row words" (llvm_array 5 (llvm_int 64));
+    prior <- llvm_fresh_var "phase word" (llvm_int 64);
+    rows <- llvm_fresh_var "rows" (llvm_int 64);
+    cells <- llvm_fresh_var "cells" (llvm_int 64);
+    flags <- llvm_fresh_var "remaining words" (llvm_array 2 (llvm_int 64));
+    let phase = {{ prior && 255 }};
+    llvm_precond {{ (phase >= 1) && (phase <= 3) && ((flags@1 && 0x000000000000fefe) == 0) }};
+    llvm_precond {{ (rows < ~zero) && (cells <= ~zero - 2) }};
+    let word = llvm_int 64;
+    let vec = llvm_struct_type [llvm_pointer (llvm_int 8),word,word];
+    let span data = llvm_struct_value [llvm_elem data 0,llvm_term {{2 : [64]}},llvm_term {{2 : [64]}}];
+    let layout = llvm_struct_type [vec,llvm_array 5 word,vec,word];
+    let current p = llvm_struct_value [span cols, llvm_term pending, span wires, llvm_term p];
+    let state p r c = llvm_struct_value [llvm_term initial,current p,llvm_term {{ [r,c] # flags }}];
+    decoder <- llvm_alloc (llvm_struct_type [llvm_array 26 word,layout,llvm_array 4 word]);
+    let original = state prior rows cells;
+    let updated = state {{ (prior && 0xffffffffffffff00) || 3 }} {{ rows + 1 }} {{ cells + 2 }};
+    llvm_points_to decoder original;
+    return (decoder, original, updated);
+};
+
+// A partial fixed value consumes no data. An INTN with a length byte
+// consumes that byte even when the size or body is invalid.
+let expected_cursor memory pos len compressed first second = do {
+    let nbc = {{ compressed == 1 }};
+    let mapReady = {{ nbc && (pos < len) }};
+    let omitted = {{ \(bit:[8]) -> mapReady && ((arrayLookup memory pos && bit) != 0) }};
+    let start = {{ if mapReady then pos + 1 else pos }};
+    let word = {{ ~(omitted 1) && (len - start >= 4) }};
+    let accepted = {{ word || (omitted 1 && (first == 1)) }};
+    let next = {{ if word then start + 4 else start }};
+    let size = {{ arrayLookup memory next }};
+    let prefix = {{ accepted && ~(omitted 2) && (next < len) }};
+    let payload = {{ if prefix then next + 1 else next }};
+    let complete = {{ prefix && (size == 4) && (len - payload >= 4) }};
+    let nullOK = {{ (second == 1) && (omitted 2 || (~nbc && prefix && (size == 0))) }};
+    let valid = {{ accepted && (complete || nullOK) }};
+    let end = {{ if complete then payload + 4 else payload }};
+    let stage = {{ (if valid then 0 else if accepted then 1 else 2) : [8] }};
+    return (stage,end);
+};
+
+let suppressed outcome = verify_reader (do {
+    (reader, source, len, pos, memory) <- new_reader;
+    compressed <- llvm_fresh_var "compressed" (llvm_int 1);
+    first <- llvm_fresh_var "first nullable" (llvm_int 8);
+    second <- llvm_fresh_var "second nullable" (llvm_int 8);
+    llvm_precond {{ (first <= 1) && (second <= 1) }};
+    (stage,end) <- expected_cursor memory pos len compressed first second;
+    llvm_precond {{ stage == (`outcome : [8]) }};
+    (cols,wires) <- two_column_metadata first second;
+    (decoder, original, updated) <- row_owner cols wires;
+    out <- result_buffer 4;
+    llvm_execute_func [out,decoder,reader,llvm_term compressed,llvm_term {{ 0 : [1] }}];
+    reader_outcome reader source len end out {{ stage == 0 }};
+    let success = eval_bool {{ (`outcome : [8]) == 0 }};
+    if success then llvm_points_to_at_type (llvm_elem out 1) (llvm_array 3 (llvm_int 64))
+        (llvm_term {{ zero : [3][64] }}) else return ();
+    llvm_points_to decoder (if success then updated else original);
+    llvm_points_to_array_prefix source memory len;
+});
+committed <- suppressed 0;
+late <- suppressed 1;
+early <- suppressed 2;
+
+// A truncated bitmap must leave the entire caller state untouched.
+// No row metadata or bitmap contents need to be readable here.
+partial <- verify_reader (do {
+    len <- llvm_fresh_var "length" (llvm_int 64);
+    pos <- llvm_fresh_var "cursor" (llvm_int 64);
+    retain <- llvm_fresh_var "retain" (llvm_int 1);
+    state <- llvm_fresh_var "decoder" (llvm_array 42 (llvm_int 64));
+    let width = {{ state@35 }};
+    llvm_precond {{ (pos <= len) && (len <= 16777216) }};
+    llvm_precond {{ (width > 0) && (width <= 4096) && (8 * (len - pos) < width) }};
+    llvm_precond {{ (state@41 && 0x000000000000fefe) == 0 }};
+    source <- llvm_symbolic_alloc true 1 len;
+    reader <- llvm_alloc (llvm_struct_type [llvm_pointer (llvm_int 8),llvm_int 64,llvm_int 64]);
+    llvm_points_to reader (llvm_struct_value [source,llvm_term len,llvm_term pos]);
+    decoder <- llvm_alloc (llvm_array 42 (llvm_int 64));
+    llvm_points_to decoder (llvm_term state);
+    out <- result_buffer 4;
+    llvm_execute_func [out,decoder,reader,llvm_term {{1 : [1]}},llvm_term retain];
+    reader_outcome reader source len pos out {{ False }};
+    llvm_points_to decoder (llvm_term state);
+});

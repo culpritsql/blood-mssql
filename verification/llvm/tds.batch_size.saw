@@ -1,0 +1,62 @@
+set_path_sat_solver "z3";
+enable_what4_eval;
+
+// Every u32 prefix, including prefixes above the budget. The total is
+// widened before comparison. Size rejection precedes the NUL check.
+let batch_header = do {
+    headers <- llvm_fresh_var "headers" (llvm_int 32);
+    return (llvm_term headers, {{ (zero : [32]) # headers }});
+};
+let measure_batch text header = do {
+    out <- result_buffer 4;
+    llvm_execute_func [out, text, header];
+    return out;
+};
+let batch_budget setup fits = verify_reader (do {
+    (text, bytes, invalid) <- setup;
+    (header, prefix) <- batch_header;
+    let total = {{ prefix + bytes }};
+    if fits then llvm_precond {{ (total <= 16777216) && ~invalid }}
+        else llvm_precond {{ total > 16777216 }};
+    out <- measure_batch text header;
+    if fits then do {
+        result_tag out {{ 0 : [8] }};
+        llvm_points_to (llvm_elem (llvm_elem out 1) 0) (llvm_term total);
+    } else do {
+        request_error out {{ 2 : [8] }} 9 {{"SQL batch"}};
+    };
+});
+let ascii_batch small = do {
+    (text, n, invalid, _) <- short_request small;
+    return (text, {{ 2 * n }}, invalid);
+};
+let unicode_batch small = do {
+    width <- llvm_fresh_var "width" (llvm_int 8);
+    llvm_precond {{ (width >= 2) && (width <= 4) }};
+    (text, scalar, _) <- one_code_point small width;
+    return (text, {{ (if scalar < 65536 then 2 else 4) : [64] }}, {{ False }});
+};
+let batch_cases small = do {
+    admitted <- batch_budget (ascii_batch small) true;
+    rejected <- batch_budget (ascii_batch small) false;
+    invalid <- verify_reader (do {
+        (text, bytes, nul) <- ascii_batch small;
+        (header, prefix) <- batch_header;
+        llvm_precond {{ nul && (prefix + bytes <= 16777216) }};
+        out <- measure_batch text header;
+        request_error out {{ 3 : [8] }} 20 {{"NUL in SQL statement"}};
+    });
+    scalar <- batch_budget (unicode_batch small) true;
+    scalar_limit <- batch_budget (unicode_batch small) false;
+    return ();
+};
+inline_batches <- batch_cases true;
+external_batches <- batch_cases false;
+
+// No header, even an oversized one, changes the text budget failure.
+unreadable <- verify_reader (do {
+    text <- oversized_text {{ 25165824 : [64] }};
+    (header, _) <- batch_header;
+    out <- measure_batch text header;
+    request_error out {{ 2 : [8] }} 14 {{"text parameter"}};
+});

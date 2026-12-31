@@ -1,0 +1,100 @@
+// LLVM's block extractor accepts only whole blocks. The straight-line
+// slot writer has no entry after allocation. Split at the final grant
+// assumption and require an exact inverse plus canonical IR equality.
+namespace checks
+
+priv const SLOT_BLOCK: str = "verified.slots"
+priv const SLOT_PREFIX_LINES: u64 = 7
+priv const SLOT_LOCATION: str = "@.site_.fn_4a25f2d28ab31bb090987634a60990f6_10"
+
+priv struct SlotGrant {
+    priv data: str,
+    priv capacity: str,
+}
+
+priv fn slot_grant(lines: [str], runtime: str) -> SlotGrant from {} fails { Failure } {
+    if lines.len() < SLOT_PREFIX_LINES { fail .Evidence("truncated slot allocation") }
+    // A grow on empty storage at index 2 reserves at least three 64-byte
+    // elements. Both the data pointer and capacity must reach the writer.
+    let prefix = "call fastcc { i64, i64 } @\"$runtime\"(i64 0, i64 2, i64 0, i64 64, i64 8, i64 ptrtoint (ptr $SLOT_LOCATION to i64)) #"
+    let call = composition_operation(lines[0])?
+    if !call.starts_with(prefix) || !decimal_id(call[prefix.len()..]) {
+        fail .Evidence("unexpected slot allocation")
+    }
+    let grant = release_value(lines[0], call)?
+    let extract = "extractvalue { i64, i64 } $grant"
+    let address = release_value(lines[1], "$extract, 0")?
+    let capacity = release_value(lines[2], "$extract, 1")?
+    let data = release_value(lines[3], "inttoptr i64 $address to ptr")?
+    require_grant_bound(lines[4..6], capacity, .Fixed(3))?
+    if lines[6] != "  call void @llvm.assume(i1 true) [ \"nonnull\"(ptr $data) ]" {
+        fail .Evidence("wrong slot grant pointer")
+    }
+    .{ data: move data, capacity: move capacity }
+}
+
+priv fn straight_slot_writer(ir: str, symbol: str) -> str from {} fails { Failure } {
+    if ir.contains(SLOT_BLOCK) || ir.contains("<SUBJECT>") || ir.contains("blockaddress(") {
+        fail .Evidence("ambiguous slot writer entry")
+    }
+    let owner = replace_once(ir, "\ndefine hidden fastcc void @\"$symbol\"(", "\ndefine hidden fastcc void @\"<SUBJECT>\"(")?
+    let .Ok(definition) = try std.text.split_once(owner, "\ndefine ") else { fail .Evidence("missing slot owner") }
+    if definition.after.contains("\ndefine ") { fail .Evidence("multiple slot owners") }
+    let body = composition_body(owner)?
+    let lines = body.split("\n")
+    let _ = slot_grant(lines, ALIGNED_VECTOR_SYMBOL)?
+    if lines.len() <= SLOT_PREFIX_LINES + 1 || lines[lines.len() - 1] != "  ret void" {
+        fail .Evidence("incomplete slot publication")
+    }
+    for i in SLOT_PREFIX_LINES..(lines.len() - 1) {
+        let op = composition_operation(lines[i])?
+        if !op.starts_with("store ") && !op.starts_with("getelementptr ") && !op.starts_with("call void @llvm.memset.p0.i64(") {
+            fail .Evidence("unexpected slot writer operation")
+        }
+    }
+    lines[SLOT_PREFIX_LINES - 1].clone()
+}
+
+priv fn slot_label() -> str {
+    "  br label %$SLOT_BLOCK\n\n$SLOT_BLOCK:\n"
+}
+
+priv fn check_slot_split(original: str, marked: str, last: str) fails { Failure } {
+    let edge = slot_label()
+    let restored = replace_once(marked, "$last\n$edge", "$last\n")?
+    if restored != original { fail .Evidence("slot split changed the LLVM owner") }
+}
+
+priv fn mark_slot_entry(ir: str, symbol: str) -> str from {} fails { Failure } {
+    let last = straight_slot_writer(ir, symbol)?
+    let label = slot_label()
+    let marked = replace_once(ir, "$last\n", "$last\n$label")?
+    check_slot_split(ir, marked, last)?
+    move marked
+}
+
+priv fn canonical_slot_owner(dir: str, file: str) -> str from {}
+    needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    let output = "$file.canonical.ll"
+    let _ = run(dir, ["opt", "-S", "-passes=verify,function(simplifycfg),verify", file.clone(), "-o", output.clone()])?
+    let contents = read_text(output)?
+    let prefix = "; ModuleID = '$file'\n"
+    if !contents.starts_with(prefix) { fail .Evidence("unexpected canonical slot module") }
+    contents[prefix.len()..].clone()
+}
+
+priv fn split_slot_owner(dir: str, path: str, symbol: str) -> str from {}
+    needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    let original = "$path.straight.ll"
+    let marked = "$path.split.ll"
+    let scalar = "sroa,instcombine<max-iterations=16>"
+    let passes = "-passes=verify,function($scalar),hotcoldsplit,function($scalar,memcpyopt,$scalar,dse,simplifycfg,adce),strip,function(instnamer),verify"
+    let _ = run(dir, ["opt", "-S", move passes, "-hotcoldsplit-threshold=0", "$path.owner.bc", "-o", original.clone()])?
+    write_text(marked, mark_slot_entry(read_text(original)?, symbol)?)?
+    let before = canonical_slot_owner(dir, original)?
+    let after = canonical_slot_owner(dir, marked)?
+    if before != after { fail .Evidence("slot split changed the canonical module") }
+    move marked
+}

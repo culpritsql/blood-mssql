@@ -1,0 +1,88 @@
+namespace checks
+
+priv fn slot_prefix(owner: str, runtime: str) -> str from {} {
+    let source = "\ndefine hidden fastcc void @\"$owner\"(ptr %arg) {\nbb:\n"
+    source.push("  %pair = call fastcc { i64, i64 } @\"$runtime\"(i64 0, i64 2, i64 0, i64 64, i64 8, i64 ptrtoint (ptr @.site_.fn_4a25f2d28ab31bb090987634a60990f6_10 to i64)) #5\n")
+    source.push("  %addr = extractvalue { i64, i64 } %pair, 0\n")
+    source.push("  %cap = extractvalue { i64, i64 } %pair, 1\n")
+    source.push("  %buffer = inttoptr i64 %addr to ptr\n")
+    source.push("  %valid = icmp ugt i64 %cap, 2\n")
+    source.push("  call void @llvm.assume(i1 %valid)\n")
+    source.push("  call void @llvm.assume(i1 true) [ \"nonnull\"(ptr %buffer) ]\n")
+    move source
+}
+
+priv fn straight_slot_fixture() -> str from {} {
+    let prefix = slot_prefix("writer", ALIGNED_VECTOR_SYMBOL)
+    "$prefix  store i8 1, ptr %buffer, align 8\n  store ptr %buffer, ptr %arg\n  ret void\n}\n"
+}
+
+test "the slot cut inserts only a new single-entry branch after the complete grant" {
+    let original = straight_slot_fixture()
+    let marked = mark_slot_entry(original, "writer")?
+    let expected = replace_once(original, "  store i8", "  br label %verified.slots\n\nverified.slots:\n  store i8")?
+    assert marked == expected
+    let last = straight_slot_writer(original, "writer")?
+    check_slot_split(original, marked, last)?
+    for changed in [
+        original.clone(),
+        replace_once(original, "  store ptr", "  br label %verified.slots\n\nverified.slots:\n  store ptr")?,
+        replace_once(marked, "store i8 1", "store i8 0")?,
+        replace_once(marked, "br label", "br i1 false, label %bb, label")?,
+        replace_once(marked, "  ret void", "  br label %verified.slots\n\nverified.slots:\n  ret void")?,
+    ] {
+        assert (try check_slot_split(original, changed, last)).is_err()
+    }
+    assert (try mark_slot_entry(marked, "writer")).is_err()
+    assert (try mark_slot_entry(original, "other")).is_err()
+}
+
+test "slot allocation identity, stride, capacity and provenance must match before outlining" {
+    let source = straight_slot_fixture()
+    for changed in [
+        replace_once(source, ALIGNED_VECTOR_SYMBOL, "grow")?,
+        replace_once(source, "i64 2, i64 0", "i64 1, i64 0")?,
+        replace_once(source, "i64 64, i64 8", "i64 32, i64 8")?,
+        replace_once(source, "i64 64, i64 8", "i64 64, i64 4")?,
+        replace_once(source, "90f6_10", "90f6_11")?,
+        replace_once(source, "%pair, 1", "%pair, 0")?,
+        replace_once(source, "i64 %addr to ptr", "i64 %cap to ptr")?,
+        replace_once(source, "ugt i64 %cap, 2", "ugt i64 %cap, 1")?,
+        replace_once(source, "i1 %valid", "i1 true")?,
+        replace_once(source, "\"nonnull\"(ptr %buffer)", "\"nonnull\"(ptr %arg)")?,
+    ] {
+        assert (try mark_slot_entry(changed, "writer")).is_err()
+    }
+}
+
+test "a slot writer refuses extra calls, predecessor labels and nonlocal control" {
+    let source = straight_slot_fixture()
+    for extra in [
+        "other:\n", "  br label %bb\n", "  %v = phi i64 [0, %bb]\n",
+        "  call void @grow()\n", "  invoke void @f() to label %ok unwind label %err\n",
+        "  %p = load ptr, ptr %arg\n", "  ret void\n",
+    ] {
+        let changed = replace_once(source, "  store i8", "$extra  store i8")?
+        assert (try mark_slot_entry(changed, "writer")).is_err()
+    }
+    assert (try mark_slot_entry("@label = constant ptr blockaddress(@writer, %bb)\n$source", "writer")).is_err()
+    assert (try mark_slot_entry("$source\ndefine void @other() { ret void }\n", "writer")).is_err()
+}
+
+test "the handle slot wrapper forwards the actual storage and bound exactly once" {
+    let spec = prepared_handle_slots()
+    let prefix = slot_prefix("<SUBJECT>", "<runtime.call>")
+    let wrapper = "$prefix  call void @\"<initialize.call>\"(ptr %buffer, ptr %arg, i64 %cap)\n  ret void\n}\n"
+    require_composition_edges(spec, wrapper)?
+    for changed in [
+        replace_once(wrapper, "ptr %buffer, ptr %arg", "ptr %arg, ptr %buffer")?,
+        replace_once(wrapper, "i64 %cap)", "i64 3)")?,
+        replace_once(wrapper, "<initialize.call>", "<unknown.call>")?,
+        replace_once(wrapper, "  ret void", "  call void @grow()\n  ret void")?,
+        replace_once(wrapper, "  ret void", "  br label %bb")?,
+    ] {
+        assert (try require_composition_edges(spec, changed)).is_err()
+    }
+    spec.regions[0].blocks = "bb"
+    assert (try require_composition_edges(spec, wrapper)).is_err()
+}

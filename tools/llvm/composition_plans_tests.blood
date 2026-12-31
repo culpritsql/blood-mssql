@@ -1,0 +1,84 @@
+namespace checks
+
+// Use a different SSA name for every temporary. A valid grant must
+// depend on the requested slot count, even when the width has the same value.
+priv fn projection_fixture() -> str {
+    let output = "ptr noalias nonnull sret(%0) align 8 dereferenceable(72) %arg"
+    let input = "ptr noalias nonnull readonly align 8 dereferenceable(56) %arg5"
+    let body = "%0 = type { %1, %2, { ptr, i64 } }\n%1 = type { { ptr, i64, i64 }, i64 }\n%2 = type { { ptr, i64, i64 } }\n"
+    body.push("define hidden fastcc void @\"<SUBJECT>\"($output, $input) #0 {\nbb:\n")
+    body.push("  %a = alloca i64, align 8\n  %b = alloca ptr, align 8\n  %c = alloca i64, align 8\n")
+    for slot in ["%c", "%b", "%a"] { body.push("  call void @llvm.lifetime.start.p0(i64 -1, ptr $slot)\n") }
+    body.push("  %targetBlock = call i1 @\"<projection.call>\"(ptr %arg5, ptr %c, ptr %b, ptr %a)\n")
+    body.push("  %n = load i64, ptr %c, align 8\n  %fields = load ptr, ptr %b, align 8\n  %requested = load i64, ptr %a, align 8\n")
+    for slot in ["%c", "%b", "%a"] { body.push("  call void @llvm.lifetime.end.p0(i64 -1, ptr $slot)\n") }
+    body.push("  br i1 %targetBlock, label %codeRepl4, label %bb3\n\nbb3:\n")
+    let call = "  %grant = call fastcc { i64, i64, i64 } @\"<runtime.call>\"(i64 0, i64 0, i64 0, i64 56, i64 %requested"
+    body.push("$call, i1 false, i64 ptrtoint (ptr $PLAN_SITE to i64)) #13\n")
+    let extract = "extractvalue { i64, i64, i64 } %grant"
+    body.push("  %p = $extract, 0\n  %capacity = $extract, 2\n  %buffer = inttoptr i64 %p to ptr\n")
+    body.push("  %ok = icmp uge i64 %capacity, %requested\n  call void @llvm.assume(i1 %ok)\n")
+    body.push("  call void @llvm.assume(i1 true) [ \"nonnull\"(ptr %buffer) ]\n  br label %codeRepl4\n\ncodeRepl4:\n")
+    body.push("  %total = phi i64 [ %capacity, %bb3 ], [ 0, %bb ]\n  %plans = phi ptr [ %buffer, %bb3 ], [ null, %bb ]\n")
+    body.push("  call void @\"<install.call>\"(ptr %arg, ptr %plans, i64 %total, ptr %fields, i64 %n)\n  ret void\n}")
+    move body
+}
+
+test "plan reservation binds field width, lifetime and empty bypass to the same projection" {
+    let spec = encoder_plans()
+    let owner = projection_fixture()
+    require_composition_edges(spec, owner)?
+    for bad in [
+        replace_once(owner, "%1, %2", "%2, %1")?,
+        replace_once(owner, "dereferenceable(56)", "dereferenceable(32)")?,
+        replace_once(owner, "ptr %c, ptr %b, ptr %a", "ptr %a, ptr %b, ptr %a")?,
+        replace_once(owner, "load i64, ptr %c", "load i64, ptr %a")?,
+        replace_once(owner, "end.p0(i64 -1, ptr %c)", "end.p0(i64 -1, ptr %a)")?,
+        replace_once(owner, "br i1 %targetBlock", "br i1 false")?,
+        replace_once(owner, "%codeRepl4, label %bb3", "%bb3, label %codeRepl4")?,
+    ] { assert (try require_composition_edges(spec, bad)).is_err() }
+}
+
+test "plan reservation binds the exact stride, fresh grant and installation" {
+    let spec = encoder_plans()
+    let owner = projection_fixture()
+    let bound = bind_composition(spec, owner, Modules { directory: "" }, Map.new(), [])?
+    assert bound.contains(FRESH_BYTES_SYMBOL)
+    for bad in [
+        replace_once(owner, "i64 56", "i64 1")?,
+        replace_once(owner, "i64 %requested, i1 false", "i64 %n, i1 false")?,
+        replace_once(owner, PLAN_SITE, "@foreign")?,
+        replace_once(owner, "i1 false", "i1 true")?,
+        replace_once(owner, "%grant, 2", "%grant, 1")?,
+        replace_once(owner, "uge i64 %capacity, %requested", "uge i64 %requested, %capacity")?,
+        replace_once(owner, "\"nonnull\"(ptr %buffer)", "\"nonnull\"(ptr %fields)")?,
+        replace_once(owner, "[ null, %bb ]", "[ %fields, %bb ]")?,
+        replace_once(owner, "i64 %total, ptr %fields", "i64 %requested, ptr %plans")?,
+        replace_once(owner, "  ret void", "  call void @other()\n  ret void")?,
+    ] { assert (try require_composition_edges(spec, bad)).is_err() }
+
+    let declaration = "${runtime_declaration(.ReservePlans)?} #5 align 64"
+    require_runtime_declaration(declaration, .ReservePlans)?
+    assert (try require_runtime_declaration("$declaration\n$declaration", .ReservePlans)).is_err()
+    assert (try require_runtime_declaration("${runtime_declaration(.ReservePlans)?} #5", .ReservePlans)).is_err()
+}
+
+test "plan reservation rejects changed owners, region boundaries and helper selection" {
+    let owner = projection_fixture()
+    let spec = encoder_plans()
+    spec.regions[1].split_header = false
+    assert (try require_composition_edges(spec, owner)).is_err()
+    spec.regions[1].split_header = true
+    spec.success_code = .Some(0)
+    assert (try require_composition_edges(spec, owner)).is_err()
+    spec.success_code = .None
+    spec.subject = "tds.BulkEncoder.release"
+    assert (try require_composition_edges(spec, owner)).is_err()
+
+    let missing_sentinel = encoder_plans()
+    missing_sentinel.helpers.clear()
+    assert (try require_composition_edges(missing_sentinel, owner)).is_err()
+    let extra_selector = encoder_plans()
+    extra_selector.inline_selection.push(EMPTY_BUFFER.clone())
+    assert (try require_composition_edges(extra_selector, owner)).is_err()
+}

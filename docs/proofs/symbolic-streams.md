@@ -1,19 +1,48 @@
 # Compiled reply and procedure decisions
 
-The [symbolic runner](../../verification/llvm/README.md) applies 19 postcondition checks to 18 emitted functions. Each specification also changes one expected result and requires a concrete counterexample on its first partition. The contracts use the existing LLVM 21 optimizer pipelines, SAW 1.6 and Z3, with What4 for symbolic byte arrays. No callee receives an assumed behavioral contract. The checks concern the extracted, optimized Blood 0.0.28 definitions with the measured 64-bit little-endian layout. Enum tags, field offsets, alignment, vector-length bounds and read-only or writable memory are part of these specifications.
+The [symbolic runner](../../verification/llvm/README.md) applies 26 postcondition checks to 18 emitted functions. Each specification also changes one expected result and requires a concrete counterexample on its first partition. The contracts use the existing LLVM 21 optimizer pipelines, SAW 1.6 and Z3, with What4 for symbolic byte arrays. No callee receives an assumed behavioral contract. The checks concern the extracted, optimized Blood 0.0.28 definitions with the measured 64-bit little-endian layout. Enum tags, field offsets, alignment, vector-length bounds and read-only or writable memory are part of these specifications.
 
 ## Incremental state
 
 | Emitted function | Universal domain and checked observations |
 | --- | --- |
-| [ReplyStream.push](../../verification/llvm/tds.ReplyStream.push.saw) | A healthy stream without an earlier server diagnostic, backed by an exclusive preallocated queue of 33,619,966 bytes. Every valid cursor with at most 16,809,983 unread bytes, every received count through 1 GiB and every disjoint incoming length below 2⁶³. Checks admission at both ceilings, compaction, cursor and size accounting, pointer and capacity preservation, saved parser state, set count, the opaque procedure handle and the returned and sticky Limit tags on refusal. |
-| [ReplyStream.interrupt](../../verification/llvm/tds.ReplyStream.interrupt.saw) | Every non-login stream kind without a sticky failure, with arbitrary other bytes. Checks the corresponding cancellation kind and preservation of every other byte of the stream object. |
+| [ReplyStream.push](../../verification/llvm/tds.ReplyStream.push.saw) | The full cursor and admission domain below, with or without a previous server diagnostic. Check compaction, queue length and cursor, received bytes, queue identity and capacity, saved parser state, set count, the opaque procedure handle, the retained diagnostic and both Limit tags on refusal. Also check the queued data and repeat failures separately. |
+| [ReplyStream.interrupt](../../verification/llvm/tds.ReplyStream.interrupt.saw) | For a healthy non-login stream, only the cancellation kind may change. For an already stopped stream, all 480 bytes are preserved and the call returns the complete prior failure and optional diagnostic. |
 | [token_end](../../verification/llvm/tds.token_end.saw) | Every pair of 64-bit unsigned integers. An independent 65-bit sum determines the exact endpoint or Limit, including overflowing machine sums. |
 | [token_window](../../verification/llvm/tds.token_window.saw) | After dispatch to RETURNSTATUS, a DONE-family token or a length-prefixed token, every visible length from zero through 16,809,983 and arbitrary bytes. Checks exact 5-byte, 13-byte and little-endian length-prefixed boundaries, incomplete input, the LOGINACK refusal and unchanged scanner state. |
 | [scan_plp_total](../../verification/llvm/tds.scan_plp_total.saw) | An inactive scanner at any offset through 16 MiB, the same arbitrary input domain and any column index. Checks pending prefixes, NULL, unknown and known totals, required overhead, the next offset, initial reservation and preservation on failure. |
 | [scan_plp_chunk](../../verification/llvm/tds.scan_plp_chunk.saw) | An active scanner with any total and reserved byte count no greater than the offset. Checks all four-byte lengths and partial headers, exact or unknown termination, capacity before count checks, Pending, More, Complete, Protocol and Limit, unchanged column index and the updated or preserved cursor and reservation. |
 
-Let Q be 16 MiB plus 32,767. The queue proof uses a capacity of 2Q. The stream occupies 480 bytes on this target. The push and interruption checks preserve the procedure option at offset 448 as uninterpreted bytes. They make no claim about the object reachable through that handle. When the old head is at least the unread count, compaction leaves at most Q bytes after an admitted push. Otherwise the old head is below Q, so adding it to the new unread count leaves fewer than 2Q bytes. This establishes the induction step for the size bound on that path. The specification does not track the contents of moved bytes, heap growth, copy-on-write, an existing failure or a previously received server diagnostic. The [fragment tests and scanner induction](stream-decoder.md) cover complementary observations.
+The [shared diagnostic rules](../../verification/llvm/response.saw)
+let the message, server name, procedure name and wire cause independently
+use static descriptors or 0–23 inline bytes. All active and inactive
+inline bytes vary. Static string words remain opaque. These checks do
+not traverse or authenticate static data, clone heap allocations or
+release borrowed strings.
+
+The stream occupies 480 bytes. The pointer-sized procedure handle at
+offset 448 stays opaque. No contract infers a valid pointee from its bits.
+
+Let Q be 16 MiB plus 32,767. The admission check uses an exclusive 2Q
+queue with any valid head, at most Q unread bytes, any received count
+through 1 GiB and any disjoint incoming length below 2⁶³. It requires no
+known byte values. An admitted push compacts when the nonzero head is at
+least the unread count. The new physical length is then at most Q.
+Otherwise the head is below Q and adding it to the new unread count
+requires fewer than 2Q bytes.
+
+The content check observes an arbitrary byte of an initialized queue
+with any positive usable span up to its allocated size, below 2⁶³.
+The old and new lengths must fit this span. The incoming bytes are
+arbitrary and read-only. Compaction copies the old unread suffix to the
+front. An admitted append writes exactly the new bytes after the retained
+range. Every other physical byte keeps its previous value, including
+the entire span on rejection. No case assumes an alignment beyond one
+byte for either buffer.
+
+For a failed stream, any signed-size input may be unreadable. The prior
+error wins even if a fresh push would exceed a limit. The proofs exclude
+growth, shared backing, runtime allocation and heap-backed diagnostics. The [fragment tests and scanner induction](stream-decoder.md) cover complementary observations.
 
 ## Row and metadata guards
 

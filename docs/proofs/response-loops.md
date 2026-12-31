@@ -73,6 +73,25 @@ The [append check](../../verification/loops/tds.read_row.append.saw) proves the 
 
 Both [typed](../../tds/response/rows.blood) and [ordered](../../tds/response/stream/batch.blood) consumers call `consume_row` after checking their [budget](../../verification/llvm/tds.check_row_budget.saw). This acyclic handoff has two regions, four positive partitions and two counterexamples, counted separately from the loops. The [binding](../../tools/llvm/composition_result_control.blood) requires the exact [wrapper](../../verification/composition/tds.consume_row.cfg), the real `read_row` declaration, its direct proof and the completed loop proof. It checks which pending set and decoding options are read, which flags and cursor are forwarded, and which result tag selects each arm.
 
+A separate [direct contract](../../verification/llvm/tds.consume_row.saw)
+executes the reader inside the caller. Three goals cover every prefix
+and start position in a message of at most 16 MiB for a fixed INT and
+an INTN of width four. Both nullability flags, the two row encodings,
+all bitmap bits, the INTN prefix and the payload bytes vary independently.
+These calls validate rows with retention disabled. Success returns an
+empty vector, advances the row phase and adds exactly one row and two
+cells. Failure in the first or the second column leaves the entire
+decoder unchanged, even after consuming the first value. Each case
+checks the precise reader position. The control charges one cell on
+success.
+
+A fourth goal covers every incomplete NBC bitmap for all widths from
+one to 4,096 and both retention settings. It supplies no readable
+bitmap bytes and no backing columns. The error must be a protocol
+failure, with the original reader and decoder unchanged. These direct
+checks cover caller storage as LLVM words. They do not authenticate
+unrelated pointers or execute successful heap allocation.
+
 The [success arm](../../verification/composition/tds.consume_row.commit.saw) starts from any width 1 through 4,096 and any live set phase. The row and cell counters must have room for one more row and its width. The reader supplies either the null, zero-capacity descriptor for a suppressed row or a full-width descriptor with sufficient capacity. The result preserves pointer, length and capacity. The only decoder changes are one additional row, the full width in additional cells and the phase `Rows`. The control charges one cell regardless of width.
 
 The [failure arm](../../verification/composition/tds.consume_row.failed.saw) receives neither decoder nor cursor. It forwards the error tag and all 32 payload bytes, with a second partition checking external string pointer identity. The control alters the first error word. These local claims assume the reader handed back a valid result. They leave allocation, reclamation and the cursor's progress inside the reader to separate arguments.

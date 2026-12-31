@@ -95,6 +95,51 @@ Each [registered target](../../tools/llvm/targets/display.blood) also has
 a same-length wrong postcondition. The seven targets cover 33 successful
 obligations and seven witnessed counterexamples.
 
+## Numbered diagnostics, dimensions and column metadata
+
+The [reply failure](../../verification/llvm/tds.Show_for_ReplyFailure.saw)
+and [vector dimension](../../verification/llvm/tds.Show_for_VectorDimensions.saw)
+contracts check appending to external strings after three arbitrary bytes.
+The destinations have 64 and 32 bytes respectively. In each case SAW
+checks the entire text, the original prefix, all unused bytes, the final
+length and the original pointer and capacity.
+
+The eleven failure checks cover all four wire categories with either
+no server diagnostic or any 32-bit server number. Only the category,
+presence tag and active number are readable. The number checks split
+at each power of ten. The altered suffix must produce a counterexample.
+
+The five dimension checks cover all 65,536 bit patterns, including those
+outside the constructor's range. Each byte must be an ASCII digit. Only
+single-digit values may start with zero. Parsing the result must recover
+the exact count. The control requires the next higher count instead.
+
+The [column descriptor](../../verification/llvm/tds.Show_for_ColumnDescriptor.saw)
+checks appends after three arbitrary bytes in 128 bytes of external
+storage. Eleven profiles choose independent numeric fields and any
+optional five-byte collation, including inactive bytes. The two
+additional checks at the smallest and largest profiles leave absent
+collation payloads unreadable. Each profile lists a lower bound and
+the claimed decimal width for the tag, maximum byte count, flags and
+user type. Zero admits zero and one. A positive bound `p` admits every
+value from `p` through `2p − 1`. The widths are assertions. The profiles
+span every decimal width for each type, including every combination of
+lower bits when all four top bits are set. Other combinations across
+profiles remain open. The proof checks the full text, length, owner
+and surrounding storage. The control substitutes uppercase hex digits.
+
+Each failure or descriptor contract checks the [unsigned rendering
+rules](../../verification/llvm/display.saw) before reporting its width
+partition. Three separate arithmetic goals require every four-digit
+limb to parse correctly, two packed limbs to concatenate in order and
+the base-100,000,000 decomposition to stay in range. A shifted parsing
+claim must be rejected by that same decision. Only then can the
+partition proof report that each 32-bit value has exactly one width.
+The failure and descriptor contracts each emit one partition receipt.
+The arithmetic goals and their regression are separate from the 29
+compiled formatter checks and three altered postconditions in this
+section. None of these proofs cover growth or reallocation.
+
 ## Limits
 
 The selected categories intentionally disclose the NULL marker, value tag
