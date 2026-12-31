@@ -809,14 +809,30 @@ let restore_scope cleared = do {
     return ();
 };
 
-// The callback-specific failure tag has no payload in this return ABI.
-let publish_scope kind fields words = do {
+// Preserve every other byte of the caller's result when propagating
+// the application error. Its diagnostic lives outside this union.
+let callback_error emit tag = verify_reader (do {
+    let layout = llvm_array 27 (llvm_int 64);
+    prior <- llvm_fresh_var "prior" layout;
+    out <- llvm_alloc layout;
+    llvm_points_to out (llvm_term prior);
+    emit out;
+    llvm_points_to out (llvm_term {{ [take `{56} (prior@0) # tag] # drop `{1} prior }});
+});
+
+// A pooled success or driver failure takes an extra transfer slot on
+// the way to publication. Check both images against the same source.
+let publish_scope staged kind fields words = do {
     let publish typed = verify_reader (do {
         value <- llvm_alloc_readonly (llvm_array words (llvm_int 64));
         payload <- fields typed;
         payload value;
         out <- result_buffer 26;
-        llvm_execute_func [out,value];
+        if staged then do {
+            scratch <- llvm_alloc (llvm_array words (llvm_int 64));
+            llvm_execute_func [scratch,value,out];
+            payload scratch;
+        } else llvm_execute_func [out,value];
         result_tag out kind;
         payload (llvm_elem out 1);
     });
@@ -875,5 +891,36 @@ let publish_query cleared typed = verify_reader (do {
 let check_publish_query cleared = do {
     complete <- publish_query cleared false;
     owners <- publish_query cleared true;
+    return ();
+};
+
+// A moved connection is a 127-word image. The typed probe keeps the
+// optional rollback diagnostic live without initializing its message.
+let pooled_connection typed = do {
+    if typed then do {
+        error <- command_diagnostic true;
+        return (\slot -> do {
+            llvm_points_to_at_type (llvm_elem slot 73) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+            error (llvm_elem slot 74);
+        });
+    } else do {
+        owner <- llvm_fresh_var "connection" connection_layout;
+        return (\slot -> llvm_points_to slot (llvm_term owner));
+    };
+};
+
+// The connection after delivery may differ from the one lent by the
+// pin. Each exit forwards the entire current image to return_pinned.
+let return_stream_owner observe = do {
+    let transfer typed = verify_reader (do {
+        outgoing <- llvm_alloc connection_layout;
+        current <- llvm_alloc_readonly connection_layout;
+        owner <- pooled_connection typed;
+        owner current;
+        llvm_execute_func [outgoing,current];
+        observe owner outgoing;
+    });
+    raw <- transfer false;
+    message <- transfer true;
     return ();
 };

@@ -45,6 +45,19 @@ cd tools
 blood run --frozen -- symbolic --jobs 1 --subject mssql.Conn.stream
 ```
 
+## Streaming on a borrowed session
+
+The [pooled caller](../../verification/continuation/mssql.PooledSession.stream.cfg) has ten returning regions, 22 checks and ten altered postconditions. These obligations depend on both direct instances of `PooledSession.stream` and the typed stream caller. The two direct instances still count as one source subject. The entry covers a busy pin. The visitor is the concrete `exercise_borrow` closure from the [verification entry point](../../verification/llvm/reachable.blood), which receives a `ReplyEvent` and returns `Drain`.
+
+* The command carries tag 2 and the original pin pointer. Refusal transfers the diagnostic without a restore. Admission takes the returned pin pointer and connection, clears the scratch owner and passes the query, captured visitor and services to `Conn.stream`.
+* Each returning outcome transfers the current 1,016-byte connection to `return_pinned` once. The wrapper checks cover the cancellation shield around that call. Only then can it publish a result, a driver diagnostic or the visitor failure tag. For tag-only failure the other 215 bytes must remain unchanged.
+* The transfer checks use arbitrary initialized images and separate pointer-bearing fixtures. These include the three result vectors and a diagnostic message in the optional connection rollback error. The checks bind the [claim and return calls](../../mssql/connection/tx_scope.blood) to the emitted instances. They assume their return conventions, valid ownership and the documented thread-control layout. They do not execute arbitrary visitor code, prove a mutex schedule or imply that a retired connection is reusable.
+
+```sh
+cd tools
+blood run --frozen -- symbolic --jobs 1 --subject mssql.PooledSession.stream
+```
+
 ## Evidence required
 
 - Compare packet and buffered output under all splits, coalescing, partial headers and alternating modes at boundaries. Check rejected mode changes leave the original reader usable.
