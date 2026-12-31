@@ -1,0 +1,110 @@
+// LLVM assigns attribute groups and metadata nodes module-local numbers.
+// Bind references in order of first use. Traverse the resulting queue
+// exactly once, including self-references and mutually recursive nodes.
+namespace checks
+
+priv const BINDING_HEADER: str = "; Reviewed attribute groups and metadata\n"
+priv const ATTRIBUTE_GROUP: str = "attributes "
+
+priv struct ModuleBindings {
+    priv declarations: Map<str, str> = Map.new<str, str>(),
+    priv names: Map<str, str> = Map.new<str, str>(),
+    priv order: Vec<str> = [],
+}
+
+priv fn binding_end(text: str, offset: u64) -> u64 fails { Failure } {
+    let i = offset + 1
+    while i < text.len() && std.text.is_ascii_digit(text.byte(i)) { i += 1 }
+    if i == offset + 1 || (i > offset + 2 && text.byte(offset + 1) == '0') ||
+        (i < text.len() && identifier_byte(text.byte(i))) {
+        fail .Evidence("malformed numeric LLVM reference")
+    }
+    i
+}
+
+priv fn indexed_bindings(text: str, reviewed: bool) -> ModuleBindings from {} fails { Failure } {
+    let bindings = ModuleBindings {}
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        let offset = if line.starts_with("attributes #") { ATTRIBUTE_GROUP.len() }
+            else if line.starts_with("!") && line.len() > 1 && std.text.is_ascii_digit(line.byte(1)) { 0u64 }
+            else {
+                if reviewed { fail .Evidence("unexpected line in reviewed LLVM bindings") }
+                continue
+            }
+        let end = binding_end(line, offset)?
+        let name = line[offset..end]
+        if !line[end..].starts_with(" = ") || end + 3 >= line.len() || bindings.declarations.contains(name) {
+            fail .Evidence("invalid or duplicate LLVM binding $name")
+        }
+        bindings.declarations.insert(name.clone(), line[end..].clone())
+    }
+    move bindings
+}
+
+priv fn ModuleBindings.reference(mut bindings: ModuleBindings, key: str) -> str from {} fails { Failure } {
+    if (try bindings.names.get(key)) is .Ok(prior) { return move prior }
+    if !bindings.declarations.contains(key) { fail .Evidence("undefined LLVM binding $key") }
+    let alias = "${key[..1]}${bindings.order.len()}"
+    bindings.names.insert(key.clone(), alias.clone())
+    bindings.order.push(key.clone())
+    move alias
+}
+
+// LLVM emits embedded quotation marks as hexadecimal escapes.
+priv fn after_opaque_text(text: str, start: u64) -> u64 fails { Failure } {
+    if text.byte(start) == ';' { return std.bytes.find_byte(text, start, text.len(), '\n') }
+    let end = std.bytes.find_byte(text, start + 1, text.len(), '"')
+    if end == text.len() { fail .Evidence("unterminated quoted LLVM text") }
+    end + 1
+}
+
+priv fn ModuleBindings.rewrite(mut bindings: ModuleBindings, text: str) -> str from {} fails { Failure } {
+    let result = ""
+    let copied = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == '"' || c == ';' {
+            at = after_opaque_text(text, at)?
+            continue
+        }
+        if (c == '#' || c == '!') && at + 1 < text.len() && std.text.is_ascii_digit(text.byte(at + 1)) {
+            let end = binding_end(text, at)?
+            result.push(text[copied..at])
+            result.push(bindings.reference(text[at..end].clone())?)
+            copied = end
+            at = end
+        } else {
+            at += 1
+        }
+    }
+    result.push(text[copied..])
+    move result
+}
+
+priv fn bound_control(wrapper: str, declarations: str, reviewed: bool) -> str from {} fails { Failure } {
+    let bindings = indexed_bindings(declarations, reviewed)?
+    let result = bindings.rewrite(wrapper)?
+    if !bindings.order.is_empty() { result.push(BINDING_HEADER) }
+    let index = 0u64
+    while index < bindings.order.len() {
+        let key = bindings.order[index].clone()
+        let .Ok(body) = try bindings.declarations.get(key) else { fail .Evidence("unresolved LLVM reference") }
+        if key.starts_with("#") { result.push(ATTRIBUTE_GROUP) }
+        result.push(bindings.reference(key)?)
+        result.push(bindings.rewrite(body)?)
+        result.push("\n")
+        index += 1
+    }
+    if reviewed && index != bindings.declarations.len() { fail .Evidence("unused LLVM review binding") }
+    move result
+}
+
+priv fn reviewed_control(text: str) -> str from {} fails { Failure } {
+    let .Ok(parts) = try std.text.split_once(text, BINDING_HEADER) else {
+        return bound_control(text, "", true)?
+    }
+    if !parts.before.ends_with("\n") || parts.after.is_empty() { fail .Evidence("empty or misplaced binding review") }
+    bound_control(parts.before, parts.after, true)?
+}

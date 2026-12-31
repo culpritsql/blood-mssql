@@ -1,0 +1,95 @@
+// The generated %<struct.N> and %<enum.N> names are local to one
+// wrapper. A layout can move only when its kind and field shape identify
+// exactly one declaration on both sides. Check all edges after matching.
+namespace checks
+
+priv struct NamedLayouts {
+    priv names: Map<str, str> = Map.new<str, str>(),
+    priv declarations: Map<str, str> = Map.new<str, str>(),
+    priv shapes: Vec<str> = [],
+}
+
+priv fn named_layout_kind(label: str) -> str from {} fails { Failure } {
+    if label.starts_with("%<struct.") { return "struct" }
+    if label.starts_with("%<enum.") { return "enum" }
+    fail .Evidence("unrecognized layout reference")
+}
+
+// The empty map is used only to discover candidate layouts. The second
+// pass uses the complete bijection and checks every referenced name.
+priv fn rewrite_named_layout(text: str, names: Map<str, str>) -> str from {} fails { Failure } {
+    let output = ""
+    let copied = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == '"' || c == ';' {
+            at = after_opaque_text(text, at)?
+            continue
+        }
+        if c != '%' || at + 1 == text.len() || text.byte(at + 1) != '<' {
+            at += 1
+            continue
+        }
+        let end = std.bytes.find_byte(text, at, text.len(), '>')
+        if end == text.len() { fail .Evidence("truncated layout reference") }
+        let label = text[at..end + 1]
+        output.push(text[copied..at])
+        if names.is_empty() {
+            output.push("%<${named_layout_kind(label)?}>")
+        } else {
+            let .Some(alias) = names.get_view(label) else { fail .Evidence("unbound layout $label") }
+            output.push(alias)
+        }
+        at = end + 1
+        copied = at
+    }
+    output.push(text[copied..])
+    move output
+}
+
+priv fn named_layouts(table: str) -> NamedLayouts from {} fails { Failure } {
+    let entries = NamedLayouts {}
+    let empty = Map.new<str, str>()
+    for line in table.split("\n") {
+        let .Ok(pair) = try std.text.split_once(line, " = type ") else { fail .Evidence("expected a layout") }
+        let kind = named_layout_kind(pair.before)?
+        if pair.before != "%<$kind.${entries.shapes.len()}>" || pair.after.is_empty() ||
+            pair.after.contains("\"") || pair.after.contains(";") {
+            fail .Evidence("invalid named layout declaration")
+        }
+        let shape = "$kind ${rewrite_named_layout(pair.after, empty)?}"
+        if entries.names.contains(shape) { fail .Evidence("ambiguous named layout permutation") }
+        entries.names.insert(shape.clone(), pair.before.clone())
+        entries.declarations.insert(shape.clone(), pair.after.clone())
+        entries.shapes.push(move shape)
+    }
+    move entries
+}
+
+priv fn same_named_layouts(actual: str, expected: str) -> bool fails { Failure } {
+    let .Ok(left) = try std.text.split_once(actual, "\ndefine ") else { return false }
+    let .Ok(right) = try std.text.split_once(expected, "\ndefine ") else { return false }
+    // LLVM may emit an ordinary numeric table before the generated
+    // names. This rule never renames any slot in that prefix.
+    let first = std.bytes.find(left.before, 0, left.before.len(), "%<")
+    if first >= left.before.len() || first >= right.before.len() || left.before == right.before ||
+        (first > 0 && left.before.byte(first - 1) != '\n') || left.before[..first] != right.before[..first] {
+        return false
+    }
+    let before = named_layouts(left.before[first..])?
+    let after = named_layouts(right.before[first..])?
+    if before.shapes.len() != after.shapes.len() { return false }
+    let aliases = Map.new<str, str>()
+    for shape in before.shapes {
+        let .Ok(name) = try before.names.get(shape) else { return false }
+        let .Ok(other) = try after.names.get(shape) else { return false }
+        aliases.insert(move name, move other)
+    }
+    for shape in before.shapes {
+        let .Ok(body) = try before.declarations.get(shape) else { return false }
+        let .Ok(other) = try after.declarations.get(shape) else { return false }
+        if rewrite_named_layout(body, aliases)? != other { return false }
+    }
+    rewrite_named_layout(left.after, aliases)? == right.after
+}
