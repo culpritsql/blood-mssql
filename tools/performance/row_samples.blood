@@ -1,0 +1,92 @@
+/// Check completed rows with a closed-form oracle that does not use any
+/// values decoded by the driver. Timings are usable only for whole results.
+namespace checks
+
+@derive(std.Json)
+priv struct RowSeries {
+    priv name: str,
+    priv peak_rss_bytes: u64,
+    priv samples: Vec<RowTrial>,
+}
+
+@derive(Copy, std.Json)
+priv struct RowTrial {
+    priv duration_ns: u64,
+    priv rows: u64,
+    priv digest: u64,
+    priv allocs: u64,
+    priv heap_bytes: u64,
+    priv copies: u64,
+}
+
+priv struct RowCase {
+    priv name: str,
+    priv rows: u64,
+    priv digest: u64,
+}
+
+priv fn row_cases() -> Vec<RowCase> {
+    let cases: Vec<RowCase> = []
+    let numeric = 65_536u64
+    let unicode = 8_192u64
+    let squares = numeric * (numeric + 1) * (2 * numeric + 1) / 6
+    let text_bytes = 128u64 * 3
+    for api in ["Buffered", "Callback", "Pull"] {
+        cases.push(.{
+            name: "Numeric.$api", rows: numeric, digest: numeric * (numeric + 1) / 2 + squares,
+        })
+        cases.push(.{
+            name: "Unicode.$api", rows: unicode, digest: unicode * (unicode + 1) / 2 + unicode * text_bytes,
+        })
+    }
+    move cases
+}
+
+// Each sample has six unsigned decimal fields. Even full-width values
+// fit comfortably within this limit. Reject unrelated output before parsing.
+priv const MAX_ROW_REPORT_BYTES: u64 = 16_384
+
+priv fn read_row_series(raw: str, expected: RowCase) -> RowSeries from {} fails { Failure } {
+    if raw.len() > MAX_ROW_REPORT_BYTES { fail .Evidence("oversized row timings") }
+    let .Ok(series) = try std.json.decode<RowSeries>(raw) else { fail .Evidence("invalid row timings") }
+    if series.name != expected.name || series.peak_rss_bytes == 0 || series.samples.len() != BENCHMARK_SAMPLES
+        || std.json.encode(series) != raw {
+        fail .Evidence("incomplete or noncanonical row timings for ${expected.name}")
+    }
+    for trial in series.samples {
+        if trial.rows != expected.rows || trial.digest != expected.digest {
+            fail .Evidence("incorrect result for ${expected.name}")
+        }
+        if trial.allocs == 0 || trial.heap_bytes < trial.allocs {
+            fail .Evidence("missing row allocation counts for ${expected.name}")
+        }
+    }
+    move series
+}
+
+priv fn add_row_counter(total: u64, measurement: u64) -> u64 fails { Failure } {
+    if measurement > std.u64.MAX - total { fail .Evidence("row counter overflow") }
+    total + measurement
+}
+
+priv fn append_row_summary(mut table: str, pass: str, series: RowSeries, expected: RowCase) fails { Failure } {
+    let elapsed: Vec<u64> = []
+    let allocs = 0u64
+    let bytes = 0u64
+    let copies = 0u64
+    for trial in series.samples {
+        elapsed.push(trial.duration_ns)
+        allocs = add_row_counter(allocs, trial.allocs)?
+        bytes = add_row_counter(bytes, trial.heap_bytes)?
+        copies = add_row_counter(copies, trial.copies)?
+    }
+    let stats = checked_batches(elapsed, 1)?
+    let samples = stats.samples.to_f64()
+    let rate = expected.rows.to_f64() * 1_000_000_000.0 / stats.mean_ns_per_iter
+    require_counter(rate)?
+    append_cells(mut table, [
+        pass.clone(), series.name.clone(), "${stats.samples}", "${expected.rows}", "${stats.median_ns_per_iter}",
+        "${stats.p95_ns_per_iter}", "$rate", "${allocs.to_f64() / samples}", "${bytes.to_f64() / samples}",
+        "${copies.to_f64() / samples}", "${series.peak_rss_bytes}", "${expected.digest}",
+    ])?
+}

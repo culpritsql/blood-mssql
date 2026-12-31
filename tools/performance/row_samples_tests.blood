@@ -1,0 +1,86 @@
+namespace checks
+
+priv fn row_fixture(job: RowCase) -> RowSeries from {} {
+    let series = RowSeries { name: job.name.clone(), peak_rss_bytes: 4096, samples: [] }
+    for i in 1u64..=25 {
+        series.samples.push(.{
+            duration_ns: i * 1000, rows: job.rows, digest: job.digest,
+            allocs: i, heap_bytes: 128 * i, copies: i - 1,
+        })
+    }
+    move series
+}
+
+priv fn row_report(raw: str, expected: RowCase) -> str from {} fails { Failure } {
+    let series = read_row_series(raw, expected)?
+    let table = row_table_header()
+    append_row_summary(mut table, "Forward", series, expected)?
+    move table
+}
+
+test "all three delivery APIs use the same cardinality and digest for a projection" {
+    let cases = row_cases()
+    let names = ["Numeric.Buffered", "Unicode.Buffered", "Numeric.Callback", "Unicode.Callback", "Numeric.Pull", "Unicode.Pull"]
+    assert cases.len() == names.len()
+    for i in 0..names.len() {
+        let job = cases[i]
+        assert job.name == names[i]
+        if i % 2 == 0 {
+            assert job.rows == 65_536 && job.digest == 93_829_287_247_872
+        } else {
+            assert job.rows == 8_192 && job.digest == 36_704_256
+        }
+        let table = row_report(std.json.encode(row_fixture(job)), job)?
+        let lines = table.trim().split("\n")
+        assert lines.len() == 2 && lines[0].split("\t").len() == 12
+        let cells = lines[1].split("\t")
+        assert cells.len() == 12 && cells[0] == "Forward" && cells[1] == job.name
+        assert cells[2] == "25" && cells[3] == "${job.rows}"
+        assert cells[4] == "${13000.0f64}" && cells[5] == "${24000.0f64}"
+        assert cells[6] == "${job.rows.to_f64() * 1_000_000_000.0 / 13000.0}"
+        assert cells[7] == "${13.0f64}" && cells[8] == "${1664.0f64}" && cells[9] == "${12.0f64}"
+        assert cells[10] == "4096" && cells[11] == "${job.digest}"
+    }
+}
+
+test "incomplete, mismatched and overflowing row measurements are rejected" {
+    let jobs = row_cases()
+    for fault in 0u64..14 {
+        let result = row_fixture(jobs[0])
+        match fault {
+            0 => result.name = jobs[2].name.clone(),
+            1 => result.peak_rss_bytes = 0,
+            2 => result.samples[0].duration_ns = 0,
+            3 => result.samples[24].duration_ns = std.u64.MAX,
+            4 => result.samples[24].rows -= 1,
+            5 => result.samples[12].digest += 1,
+            6 => result.samples[3].allocs = 0,
+            7 => result.samples[4].heap_bytes = 1,
+            8 => result.samples[19].heap_bytes = std.u64.MAX,
+            9 => result.samples[24].copies = std.u64.MAX,
+            10 => { let _ = result.samples.try_pop() },
+            11 => { let extra = result.samples[0]; result.samples.push(extra) },
+            12 => result.samples[10].rows = std.u64.MAX,
+            _ => {
+                result.samples[20].allocs = std.u64.MAX
+                result.samples[20].heap_bytes = std.u64.MAX
+            },
+        }
+        assert (try row_report(std.json.encode(result), jobs[0])) is .Err(.Evidence(_))
+    }
+    let raw = std.json.encode(row_fixture(jobs[1]))
+    for bad in ["", "[]", "$raw\n", "$raw$raw", "$raw$raw$raw$raw$raw$raw$raw$raw"] {
+        assert (try row_report(bad, jobs[1])) is .Err(.Evidence(_))
+    }
+}
+
+test "pool and result delivery measurements cannot share an execution receipt" {
+    let report = release_sample()
+    let spec = row_measurement()
+    assert (try check_measured_execution(spec, sample_output(report))) is .Err(.Evidence(_))
+    report.choices[0].name = spec.name.clone()
+    assert (try check_measured_execution(spec, sample_output(report))) is .Err(.Evidence(_))
+    report.choices[0].path = spec.path.clone()
+    check_measured_execution(spec, sample_output(report))?
+    assert (try check_measured_execution(pool_measurement(), sample_output(report))) is .Err(.Evidence(_))
+}
