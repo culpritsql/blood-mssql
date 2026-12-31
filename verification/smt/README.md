@@ -16,7 +16,7 @@ The runner requires an exact ordered transcript, including labels. It rejects mi
 
 ## Coverage
 
-The [manifest](../../tools/proofs/solver.blood) names **41 suites**. It requires 297 universal obligations, 297 satisfiable domains and 277 incorrect variants with counterexamples, for 871 solver queries. Read the per-suite `z3-*.txt` transcripts alongside the executable evidence and assumptions.
+The [manifest](../../tools/proofs/solver.blood) names **42 suites**. It requires 304 universal obligations, 304 satisfiable domains and 284 incorrect variants with counterexamples, for 892 solver queries. Read the per-suite `z3-*.txt` transcripts alongside the executable evidence and assumptions.
 
 | Suite | Proofs | Guards | Mutants | Subject | Supporting checks |
 | --- | ---: | ---: | ---: | --- | --- |
@@ -36,6 +36,7 @@ The [manifest](../../tools/proofs/solver.blood) names **41 suites**. It requires
 | [Procedure returns](returns.smt2) | 9 | 9 | 9 | Lazy slot activation, receipt, storage, output position, publication and total | [Evidence and limitations](../../docs/proofs/procedures.md) |
 | [Large values](lob.smt2) | 7 | 7 | 7 | Length markers, name chains, bounded cursors and CLR widths | [Evidence and limitations](../../docs/proofs/lob.md) |
 | [Replacement decoding](replacement.smt2) | 5 | 5 | 5 | Forward progress, malformed trails, prior contents and expansion bounds | [Evidence and limitations](../../docs/proofs/codepage-replacement.md) |
+| [Named-instance replies](browser.smt2) | 7 | 7 | 7 | Control masks, overlapping loads, first matching lane, cursor progress, protocol uniqueness and port publication | [Scope](../../docs/proofs/browser.md#vector-scans-and-parser-progress) |
 | [Endpoint selection](endpoint.smt2) | 13 | 13 | 13 | Deduplication, browser response timing, descriptor handoff and completion | [Evidence and limitations](../../docs/proofs/endpoint-choice.md) |
 | [Procedure bindings](bindings.smt2) | 4 | 4 | 3 | Slot selection, prefix advance and output reservations | [Request proofs](../../docs/proofs/client-wire.md) |
 | [Request budgets](request.smt2) | 9 | 9 | 8 | Declaration, RPC, procedure and table charges | [Request proofs](../../docs/proofs/client-wire.md) |

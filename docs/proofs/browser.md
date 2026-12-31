@@ -41,9 +41,22 @@ The [single-instance grammar](https://learn.microsoft.com/en-us/openspecs/window
 
 ## Compiled parser contracts
 
+* The [request constructor](../../verification/llvm/mssql.browser_request.saw) rejects every nonportable instance name in each of the two supported string layouts. The contract observes the configuration tag and complete 37-byte diagnostic. The [classifier](../../verification/llvm/mssql.portable_instance.saw) checks valid names separately. Successful request allocation and construction still need their own argument.
+* The [keyed reader](../../verification/llvm/mssql.browser_value.saw) checks all four identity keys with an inline expected key. For each, the input ranges over a 15-byte array with a logical length of 0 through 15 and the cursor starts at zero. The check covers ASCII case, malformed keys, the value pointer and extent, and exactly how far a failed second field advances the cursor.
+* The [transport parser](../../verification/llvm/mssql.browser_transports.saw) accepts a single TCP block in all eight case combinations for each five-digit spelling of 1 through 65,535. It rejects 00000 and 65536 through 99999. An end cursor with no block returns the missing-address error. The [VIA check](../../verification/llvm/mssql.check_via.saw) uses an independent byte automaton for lengths 0 through 8 and checks refusal above 123. The [Banyan VINES check](../../verification/llvm/mssql.skip_banyan_vines.saw) counts the four fields after the first item, tracking the committed offset even for malformed inputs of 0 through 10 bytes from offset zero.
 * The [protocol classifier](../../verification/llvm/mssql.browser_protocol.saw) identifies the seven spellings. For each valid discriminant the [tag contract](../../verification/llvm/mssql.EnumTag_for_BrowserProtocol.saw) checks its numeric identity. [Mask insertion](../../verification/llvm/mssql.BrowserProtocols.insert.saw) checks every 64-bit initial word against an independent table of seven distinct bits. Insertion succeeds exactly when the selected bit was clear. All other bits are preserved.
 * [Text validation](../../verification/llvm/mssql.browser_text.saw) checks arbitrary inputs of length 0 through 15 against the byte rule `b >= 32 && b != 127`. [Field extraction](../../verification/llvm/mssql.browser_field.saw) checks the first delimiter, returned pointer and length, cursor update and failure tags over the same lengths with initial offset zero. For every representable slice length, a cursor at or beyond the end must fail without reading the data or changing the cursor.
 * Longer inputs may use NEON table lookups and byte reductions. The pinned symbolic executor cannot evaluate all those instructions. The scalar proofs do not cover the vector path. [Field tests](../../mssql/browser/field_tests.blood) substitute every byte at 12 offsets, including vector boundaries. They also check 1,025 field lengths with and without a terminator, the largest unsigned cursor and each of the 896 transport insertions into the 128 possible subsets.
+
+## Vector scans and parser progress
+
+[Seven arithmetic checks](../../verification/smt/browser.smt2) supplement the compiled contracts. The model was checked against the [pinned byte kernels](https://github.com/anomalyco/blood/blob/v0.0.28/std/bytes/ops.blood). Its inputs range over a prefix and an unread suffix totaling at most 1,024 bytes.
+
+* For every byte, the two nibble tables intersect exactly for C0 or DEL. In a pair of 32-lane blocks, a hit in either half survives the combined test.
+* Each complete step stays inside the record and decreases the unread suffix. A right-aligned load covers the final 1 through 31 bytes. After shifting past previously read lanes, every remaining bit still refers to the same byte. For a nonzero lane mask, a binary search for the first set bit agrees with isolating the lowest bit.
+* Given the first separator or the end sentinel, a successful field consumes 1 through 255 bytes and its separator. Failure preserves the cursor. Every admitted protocol consumes one distinct bit. There can be no eighth successful insertion. A malformed final block cannot publish an earlier TCP port.
+
+The model assumes the vector operations map bytes to mask bits in order. It also assumes the parser hands it the right delimiter, protocol and block validity. It checks the resulting decisions and arithmetic. It does not execute vector instructions or establish the correspondence of the entire parser.
 
 ## Evidence
 
@@ -59,7 +72,7 @@ The shared [mutation suite](../../tools/proofs/browser_mutants.blood) caught all
 
 Nine earlier manual changes also failed their targeted tests. Six failed assertions after changing the discovery default, request terminator, instance comparison, duplicate check, response deadline or socket release handling. Removing either part of the source comparison caused unexpected connection errors. Passing the unresolved port to the integrated provider caused the scripted peer to report an incomplete exchange. These manual controls are separate from the shared mutation inventory.
 
-The network evidence uses simulated host services and a local scripted peer. It does not claim interoperability with a live SQL Browser, availability group, platform credential provider or real SQL Server.
+[Live case L34](../../tests/live/browser_tests.blood) takes the validated port from a controlled loopback UDP responder through TLS and named PRELOGIN to a real SQL Server. It checks the unicast request, database, login, session identity and clean session state. The responder runs on an ephemeral port. The test maps that port to 1434 at the network interface. A Microsoft SQL Browser service, an availability group and a platform credential provider each require separate qualification.
 
 Use Blood 0.0.28 with a private compiler store in `BROWSER_DB`.
 
