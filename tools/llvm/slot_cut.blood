@@ -69,27 +69,6 @@ priv fn straight_slot_writer(ir: str, symbol: str) -> str from {} fails { Failur
     lines[SLOT_PREFIX_LINES - 1].clone()
 }
 
-@derive(Copy)
-priv enum SlotEntry { AfterGrant, BeforeInsertion }
-
-priv fn slot_name(entry: SlotEntry) -> str {
-    match entry {
-        .AfterGrant => SLOT_BLOCK.clone(),
-        .BeforeInsertion => INSERT_BLOCK.clone(),
-    }
-}
-
-priv fn slot_label(entry: SlotEntry = .AfterGrant) -> str {
-    let block = slot_name(entry)
-    "  br label %$block\n\n$block:\n"
-}
-
-priv fn check_slot_split(original: str, marked: str, last: str, entry: SlotEntry = .AfterGrant) fails { Failure } {
-    let edge = slot_label(entry)
-    let restored = replace_once(marked, "$last\n$edge", "$last\n")?
-    if restored != original { fail .Evidence("slot split changed the LLVM owner") }
-}
-
 priv fn mark_slot_entry(ir: str, symbol: str, boundary: RuntimeBoundary = .AlignedVector) -> str from {} fails { Failure } {
     let last = match boundary {
         .AlignedVector => straight_slot_writer(ir, symbol)?,
@@ -99,34 +78,8 @@ priv fn mark_slot_entry(ir: str, symbol: str, boundary: RuntimeBoundary = .Align
     split_after(ir, last, .AfterGrant)?
 }
 
-priv fn split_after(ir: str, last: str, entry: SlotEntry) -> str from {} fails { Failure } {
-    if ir.contains(slot_name(entry)) { fail .Evidence("duplicate slot edge") }
-    let label = slot_label(entry)
-    let marked = replace_once(ir, "$last\n", "$last\n$label")?
-    check_slot_split(ir, marked, last, entry)?
-    move marked
-}
-
-priv fn canonical_slot_owner(dir: str, file: str) -> str from {}
-    needs { std.sys.Process, std.sys.Fs } fails { Failure }
-{
-    let output = "$file.canonical.ll"
-    let _ = run(dir, ["opt", "-S", "-passes=verify,function(simplifycfg),verify", file.clone(), "-o", output.clone()])?
-    let contents = read_text(output)?
-    let prefix = "; ModuleID = '$file'\n"
-    if !contents.starts_with(prefix) { fail .Evidence("unexpected canonical slot module") }
-    contents[prefix.len()..].clone()
-}
-
 priv fn slot_normalization(boundary: RuntimeBoundary) -> Vec<str> from {} fails { Failure } {
-    if boundary == .FreshVector {
-        let .Ok(before) = try std.text.split_once(COMPOSITION_PASSES, ",extract-blocks,") else {
-            fail .Evidence("missing composition passes")
-        }
-        let options: Vec<str> = ["${before.before},verify"]
-        add_inline_threshold(mut options, READER_INLINE_THRESHOLD)
-        return move options
-    }
+    if boundary == .FreshVector { return before_extraction()? }
     if boundary != .AlignedVector { fail .Evidence("unexpected slot profile") }
     let scalar = "sroa,instcombine<max-iterations=16>"
     let passes = "-passes=verify,function($scalar),hotcoldsplit,function($scalar,memcpyopt,$scalar,dse,simplifycfg,adce),strip,function(instnamer),verify"
@@ -136,17 +89,7 @@ priv fn slot_normalization(boundary: RuntimeBoundary) -> Vec<str> from {} fails 
 priv fn split_slot_owner(dir: str, path: str, symbol: str, boundary: RuntimeBoundary) -> str from {}
     needs { std.sys.Process, std.sys.Fs } fails { Failure }
 {
-    let original = "$path.straight.ll"
-    let marked = "$path.split.ll"
-    let args: Vec<str> = ["opt", "-S"]
-    args.append_move(slot_normalization(boundary)?)
-    args.append_move(["$path.owner.bc", "-o", original.clone()])
-    let _ = run(dir, args)?
-    let source = read_text(original)?
+    let source = straight_owner(dir, path, slot_normalization(boundary)?)?
     if boundary == .FreshVector { source = mark_record_insertion(source, symbol)? }
-    write_text(marked, mark_slot_entry(source, symbol, boundary)?)?
-    let before = canonical_slot_owner(dir, original)?
-    let after = canonical_slot_owner(dir, marked)?
-    if before != after { fail .Evidence("slot split changed the canonical module") }
-    move marked
+    verified_outline(dir, path, mark_slot_entry(source, symbol, boundary)?)?
 }
