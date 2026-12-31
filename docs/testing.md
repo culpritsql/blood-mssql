@@ -9,6 +9,7 @@
 | Check | Runner | Command from `tools` after setup |
 | --- | --- | --- |
 | Native tests and SMT | Ubuntu ARM64 | `blood run --frozen -- quick --jobs 3` |
+| Package installation | Ubuntu ARM64 | `blood run --frozen -- published` on `main`, `blood run --frozen -- consumers` before merge |
 | Offline verification | macOS ARM64 | `blood run --frozen -- verify --jobs 3` |
 | Function coverage | macOS ARM64 | `blood run --frozen -- coverage` |
 | SQL Server | Ubuntu x86-64 | `ACCEPT_EULA=Y blood run --frozen -- live --with-dialect` |
@@ -34,6 +35,10 @@ blood run --frozen -- verify --reports ../.blood/evidence
 To check dependency cycles, layer direction and public ownership by themselves, run `blood run --frozen -- architecture` from `tools`. This [compiler-map check](verification-tool.md#dependency-and-ownership-checks) runs before the offline suites. Plain `blood lint` and `blood test` do not invoke it.
 
 The [local verifier](verification-tool.md) is a separate Blood project. `quick` runs the core offline checks. The [offline guide](offline-performance.md) covers focused commands, worker limits and timing reports. `verify` adds VM and optimized builds, heap guards, sanitizers, generated inputs, independent consumers, the proposed dialect, source mutations and the missing-fixture check. `audit` reruns native tests and emits the function inventory when `--reports` is set. No application package imports the verifier or invokes a solver.
+
+## Verify a public revision
+
+Check out a published commit without local edits and run `blood run --frozen -- published --reports ../.blood/evidence` from `tools`. This installs each package separately and all three together from the exact commit on GitHub. Each application has an empty package cache. The [installation check](verification-tool.md#public-installation-checks) verifies its lock, dependencies and capabilities, then compiles and runs it offline. Use `consumers` for the same applications from a local Git fixture.
 
 ## Coverage and symbolic execution
 

@@ -40,6 +40,17 @@ For a smaller development check, select registered sources with `mutations --sou
 | `symbolic` | [SAW and LLVM requirements](../verification/llvm/README.md). Invokes the tools directly. A malformed transcript, missed partition, compiler error, unknown result, timeout or unrelated failure cannot satisfy the check. |
 | `live` | Docker, OpenSSL and prior acceptance of the SQL Server Developer terms. Use the [live commands](testing.md#live-sql-server). Add [`--measure-pool`](pool-performance.md) to record raw timings and validated summaries. No credentials or existing database are required. |
 
+## Public installation checks
+
+A package can work in the source workspace and fail after a user installs it. The offline consumers install from a temporary tagged repository. A separate `published` command installs the exact public commit. Both paths use the same external programs, package graph, capability checks and compilation rules.
+
+1. The command reads the checked out commit and tree together. It accepts a full commit ID only when the tree equals the verifier's initial workspace snapshot. The only package source accepted for the driver is [the public repository](https://github.com/culpritsql/blood-mssql). There is no branch lookup, tag guessing or configurable download source.
+2. Each external application owns a fresh directory, package cache and compiler database. The TDS, native, SQL adapter and combined applications have different direct dependencies. Only initial resolution of a published application can fetch packages over HTTPS. Offline consumers still require a local tagged source and file-only Git.
+3. Keep the resolved lock and inspect package metadata in each cache. Reject a different commit, path, source, content hash, dependency edge, capability, native binding, callback grant or test package. The adapter-only project must resolve the native driver through its declared grant.
+4. Reopen the lock without network access, check and run each program offline. Require all four results and the final unchanged source snapshot. Run this check after a push to `main` when the public commit exists. A PR can use the offline fixtures before its commit is published.
+
+This command only reads public sources. It never writes to the remote, creates a tag or publishes a package.
+
 ## Missing fixture checks
 
 The offline `preflight` command runs the staged live cases without supplying the database settings. Each named case must fail with its own namespace's `MissingFixtureSetting` type. Only the setting reader raises that type. Invalid ports, malformed trust stores and unexpected result shapes have distinct errors. Both the stock and dialect inventories must pass.
