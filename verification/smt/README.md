@@ -57,12 +57,13 @@ The [manifest](../../tools/proofs/solver.blood) lists every property and negativ
 | [Identity](identity.smt2) | 6 | 6 | 6 | [Transaction rules](../../mssql/session/transactions.blood), [scope IDs](../../upstream/provider/provider_state.blood) | [Session decisions](../../mssql/session/decisions_tests.blood), [provider refinement](../../upstream/provider/provider_refinement_tests.blood) |
 | [Retries](retry.smt2) | 4 | 4 | 4 | Deadline consumption and bounded transfer opportunities under stated assumptions | [Evidence and limitations](../../docs/proofs/transport-schedule.md) |
 | [Ownership](ownership.smt2) | 14 | 14 | 13 | Descriptor, poller, registration, shutdown and failure transitions | [Evidence and limitations](../../docs/proofs/opening-ownership.md) |
+| [Release reports](release.smt2) | 3 | 3 | 3 | Preserve the ordered cause sequence, primary failure and identity of the affected TLS socket | [Scope](../../docs/proofs/release-failures.md) |
 | [Concurrent dials](parallel.smt2) | 5 | 5 | 5 | Attempt registration, selection, release and transfer to the winner | [Evidence and limitations](../../docs/proofs/parallel-dial.md) |
 | [Bulk framing](bulk.smt2) | 10 | 10 | 9 | Charge conservation, packet numbering, finalization and total payload | [Evidence and limitations](../../docs/proofs/bulk-client.md) |
 | [Adapter iteration](adapter-iteration.smt2) | 5 | 5 | 5 | Cursor, capacity and byte preservation across row decoding | [Iteration proof](../../docs/proofs/symbolic-adapter.md) |
 | [REAL conversion](adapter-widen.smt2) | 3 | 3 | 3 | Exact widening of finite binary32 values to binary64 | [Value conversion](../../docs/proofs/symbolic-adapter.md) |
 | [Adapter](adapter.smt2) | 4 | 4 | 3 | [Affected count](../../mssql.sql/rows.blood), [statement and slots](../../mssql.sql/binding.blood), [parameter budget](../../mssql.sql/parameters.blood), [comment depth](../../mssql.sql/lexer.blood) | [Rows](../../mssql.sql/rows_tests.blood), [binding](../../mssql.sql/binding_tests.blood), [slot model](../../mssql.sql/slot_model_tests.blood) |
-| **Total** | 307 | 307 | 287 | 42 suites | 901 solver queries |
+| **Total** | 310 | 310 | 290 | 43 suites | 910 solver queries |
 
 ## Assumptions and composition
 

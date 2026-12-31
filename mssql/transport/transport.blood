@@ -6,19 +6,33 @@ priv struct Transport {
     priv watch: Watch,
 }
 
+// Stream.close_notify hands the wire back after wiping TLS. An empty
+// queue here means the provider could not produce the alert. Match the
+// pinned TLS shutdown policy without giving up the final socket close.
+priv fn notify_peer(mut wire: tls.io.Wire) needs { std.sys.Net } fails { ErrorKind } {
+    if !wire.wants_write() { fail .Tls(.Protocol { rule: .SeqOverflow, at: .Connected }) }
+    match wire.flush() {
+        .Pending => return,
+        .Failed { error } => fail tls_failure(move error),
+        .Done => {
+            try { wire.half_close()? } catch { e => fail io_failure(move e) }
+        },
+    }
+}
+
 priv fn release_transport(
     move transport: Transport, graceful: bool,
 ) -> Option<ErrorKind> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let Transport { stream, watch } = move transport
-    let poll_error = release_watch(move watch)
-    if graceful {
-        // Dispose the closing handle even if the notification would block.
-        let result = stream.shutdown_write().close()
-        if move result is .Failed { error } { return .Some(tls_failure(move error)) }
-    } else {
-        stream.close()
-    }
-    poll_error
+    let reports = release_watch(move watch)
+    let fd = if graceful {
+        let wire = stream.close_notify()
+        if (try notify_peer(mut wire)) is .Err(kind) { record_release(mut reports, move kind) }
+        wire.into_fd()
+    } else { stream.into_fd() }
+    let closed = try std.sys.Net.close(move fd)
+    if move closed is .Err(e) { record_release(mut reports, .Io(move e)) }
+    move reports
 }
 
 priv const RECORD_BYTES: u64 = 16_384

@@ -3,11 +3,18 @@
 namespace mssql
 
 @derive(Copy)
-priv enum ScopeClose { Clean, PollFailure, BrokenPipe }
+priv enum ScopeClose { Clean, PollFailure, BrokenPipe, HalfClose, Socket, Combined }
+
+priv fn fin_error() -> std.sys.IoError { std.sys.io(.Denied, "write half remained open") }
+
+priv layer RejectHalfClose: std.sys.Net needs { std.sys.Net } {
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { fail fin_error() }
+    ..
+}
 
 @tag("fault")
 test "direct close in a cancelled scope preserves poller and socket failure distinctions" {
-    for fault in [ScopeClose.Clean, .PollFailure, .BrokenPipe] {
+    for fault in [ScopeClose.Clean, .PollFailure, .BrokenPipe, .HalfClose, .Socket, .Combined] {
         provide { SimulatedNetwork, tls.Unaudited, std.tasks.Tasks.Deterministic } {
             let (transport, peer) = connected_pair()?
             let c = ready_connection(move transport)
@@ -18,6 +25,11 @@ test "direct close in a cancelled scope preserves poller and socket failure dist
                     .Clean => c.close_checked(),
                     .PollFailure => provide { RejectPoll(.Close) } { c.close_checked() },
                     .BrokenPipe => provide { NoWriteProgress } { c.close_checked() },
+                    .HalfClose => provide { RejectHalfClose } { c.close_checked() },
+                    .Socket => provide { ReportClosedSocket } { c.close_checked() },
+                    .Combined => provide { RejectPoll(.Close), NoWriteProgress, ReportClosedSocket } {
+                        c.close_checked()
+                    },
                 }
                 assert std.tasks.scope_cancelled()
                 closed
@@ -28,6 +40,16 @@ test "direct close in a cancelled scope preserves poller and socket failure dist
                 .Clean => assert shutdown.is_none(),
                 .PollFailure => assert shutdown == .Some(.Io(poll_fault(.Close))),
                 .BrokenPipe => assert shutdown is .Some(.Io(error)) && error.kind == .BrokenPipe,
+                .HalfClose => assert shutdown == .Some(.Io(fin_error())),
+                .Socket => assert shutdown == .Some(.Io(reported_socket_error())),
+                .Combined => {
+                    let assert .Some(.CleanupFailures(group)) = shutdown
+                    let causes = group.causes()
+                    assert causes.len() == 3
+                    assert causes[0] == .Io(poll_fault(.Close))
+                    assert causes[1] is .Io(error) && error.kind == .BrokenPipe
+                    assert causes[2] == .Io(reported_socket_error())
+                },
             }
         }
     }

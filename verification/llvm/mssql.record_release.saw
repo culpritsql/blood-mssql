@@ -1,0 +1,128 @@
+set_path_sat_solver "z3";
+enable_what4_eval;
+
+let next_count = {{ \(used : [64]) -> used + 1 }};
+
+// Two distinct failures require the first four-slot allocation.
+promote <- verify_reader (do {
+    uncached_thread;
+    state <- llvm_alloc (llvm_array 7 (llvm_int 64));
+    let tag = llvm_cast_pointer state (llvm_int 8);
+    llvm_points_to tag (llvm_term {{ 1 : [8] }});
+    previous <- llvm_fresh_var "first" (llvm_array 6 (llvm_int 64));
+    llvm_precond {{ (drop `{56} (previous@0)) < 19 }};
+    llvm_points_to (llvm_cast_pointer (llvm_elem state 1) (llvm_array 6 (llvm_int 64))) (llvm_term previous);
+    input <- llvm_alloc (llvm_array 6 (llvm_int 64));
+    cause <- llvm_fresh_var "second" (llvm_array 6 (llvm_int 64));
+    llvm_precond {{ (drop `{56} (cause@0)) < 19 }};
+    llvm_points_to input (llvm_term cause);
+    llvm_execute_func [state, input];
+    uncached_counters {{ 1 : [64] }} {{ 200 : [64] }};
+    entries <- llvm_alloc (llvm_array 25 (llvm_int 64));
+    llvm_points_to (llvm_elem entries 24) (llvm_term {{ 0 : [64] }});
+    let ordered = {{ previous # cause }};
+    llvm_points_to (llvm_cast_pointer entries (llvm_array 12 (llvm_int 64))) (llvm_term ordered);
+    llvm_points_to tag (llvm_term {{ 1 : [8] }});
+    llvm_points_to_at_type (llvm_elem state 1) (llvm_int 8) (llvm_term {{ 19 : [8] }});
+    llvm_points_to_at_type (llvm_elem state 2) (llvm_pointer (llvm_int 8)) entries;
+    llvm_points_to (llvm_elem state 3) (llvm_term {{ next_count 1 }});
+    llvm_points_to (llvm_elem state 4) (llvm_term {{ 4 : [64] }});
+    llvm_return (llvm_term {{ 0 : [8] }});
+});
+
+// For any group with available space append exactly one 48-byte entry.
+// The old prefix and unused suffix retain every byte of their storage.
+let append_cause known = verify_reader (do {
+    state <- llvm_alloc (llvm_array 7 (llvm_int 64));
+    count <- llvm_fresh_var "count" (llvm_int 64);
+    capacity <- llvm_fresh_var "capacity" (llvm_int 64);
+    llvm_precond {{ (2 <= count) && (count < capacity) && (capacity < 0x0001000000000000) }};
+    let size = {{ capacity * 48 }};
+    payload <- llvm_fresh_cryptol_var "payload" {| Array [64] [8] |};
+    previous <- llvm_fresh_cryptol_var "previous" {| Array [64] [8] |};
+    storage <- llvm_symbolic_alloc false 8 size;
+    if known then llvm_points_to_array_prefix storage previous size else return ();
+    input <- llvm_symbolic_alloc true 8 {{ 48 : [64] }};
+    if known then llvm_precond {{ (arrayLookup payload 0) < 19 }} else return ();
+    if known then llvm_points_to_array_prefix input payload {{ 48 : [64] }} else return ();
+    let bind used = do {
+        llvm_points_to_at_type (llvm_elem state 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+        llvm_points_to_at_type (llvm_elem state 1) (llvm_int 8) (llvm_term {{ 19 : [8] }});
+        llvm_points_to_at_type (llvm_elem state 2) (llvm_pointer (llvm_int 8)) storage;
+        llvm_points_to (llvm_elem state 3) (llvm_term used);
+        llvm_points_to (llvm_elem state 4) (llvm_term capacity);
+    };
+    bind count;
+    llvm_execute_func [state, input];
+    let expected = {{ arrayCopy previous (48 * count) payload 0 48 }};
+    bind {{ next_count count }};
+    if known then llvm_points_to_array_prefix storage expected size else return ();
+    llvm_return (llvm_term {{ 0 : [8] }});
+});
+
+spare <- append_cause true;
+// The descriptor and bounds also hold with unknown padding and spare storage.
+opaque <- append_cause false;
+
+// The first failure carries its whole payload in the pre-existing slot.
+single <- verify_reader (do {
+    state <- llvm_alloc (llvm_array 7 (llvm_int 64));
+    let tag = llvm_cast_pointer state (llvm_int 8);
+    llvm_points_to tag (llvm_term {{ 0 : [8] }});
+    input <- llvm_alloc (llvm_array 6 (llvm_int 64));
+    cause <- llvm_fresh_var "first" (llvm_array 6 (llvm_int 64));
+    llvm_precond {{ (drop `{56} (cause@0)) < 19 }};
+    llvm_points_to input (llvm_term cause);
+    llvm_execute_func [state, input];
+    llvm_points_to tag (llvm_term {{ 1 : [8] }});
+    llvm_points_to (llvm_cast_pointer (llvm_elem state 1) (llvm_array 6 (llvm_int 64))) (llvm_term cause);
+    llvm_return (llvm_term {{ 0 : [8] }});
+});
+
+// A full block grows through the linked allocator, byte copy and release.
+// For each reachable power of two compare every initialized word, the
+// next entry and the guard. Repeat on opaque memory for the entire size
+// class, including uninitialized padding. The root has no active slab.
+let grow_group inspect (classIndex : Int) = verify_reader (do {
+    uncached_thread;
+    llvm_alloc_global "__blood_rt_root";
+    let root = llvm_cast_pointer (llvm_global "__blood_rt_root") (llvm_array 128 (llvm_int 64));
+    llvm_points_to root (llvm_term {{ zero : [128][64] }});
+    state <- llvm_alloc (llvm_array 7 (llvm_int 64));
+    let tag = llvm_cast_pointer state (llvm_int 8);
+    let bind base used capacity = do {
+        llvm_points_to tag (llvm_term {{ 1 : [8] }});
+        llvm_points_to_at_type (llvm_elem state 1) (llvm_int 8) (llvm_term {{ 19 : [8] }});
+        llvm_points_to_at_type (llvm_elem state 2) (llvm_pointer (llvm_int 8)) base;
+        llvm_points_to (llvm_elem state 3) (llvm_term used);
+        llvm_points_to (llvm_elem state 4) (llvm_term capacity);
+    };
+    let cap = {{ growth_limits @ (`classIndex : [8]) }};
+    count <- if inspect then return {{ cap / 2 }} else llvm_fresh_var "count" (llvm_int 64);
+    if inspect then return () else llvm_precond {{ (cap / 2 <= count) && (count < cap) }};
+    let prior = eval_int {{ cap * 3 }};
+    let total = eval_int {{ cap * 6 }};
+    let allocated = eval_int {{ cap * 6 + 1 }};
+    let filled = eval_int {{ cap * 3 + 6 }};
+    let old_size = eval_int {{ cap * 3 + 1 }};
+    first <- if inspect then llvm_alloc (llvm_array old_size (llvm_int 64)) else llvm_symbolic_alloc false 8 {{ count * 48 + 8 }};
+    previous <- llvm_fresh_var "prefix" (llvm_array prior (llvm_int 64));
+    if inspect then llvm_points_to (llvm_cast_pointer first (llvm_array prior (llvm_int 64))) (llvm_term previous) else return ();
+    bind first count count;
+    input <- llvm_alloc (llvm_array 6 (llvm_int 64));
+    cause <- llvm_fresh_var "last" (llvm_array 6 (llvm_int 64));
+    if inspect then llvm_points_to input (llvm_term cause) else return ();
+    llvm_execute_func [state, input];
+    llvm_points_to root (llvm_term {{ zero : [128][64] }});
+    uncached_counters {{ 1 : [64] }} {{ cap * 48 + 8 }};
+    entries <- llvm_alloc (llvm_array allocated (llvm_int 64));
+    llvm_points_to (llvm_elem entries total) (llvm_term {{ 0 : [64] }});
+    if inspect then llvm_points_to (llvm_cast_pointer entries (llvm_array filled (llvm_int 64))) (llvm_term {{ previous # cause }}) else return ();
+    bind entries {{ next_count count }} cap;
+    llvm_return (llvm_term {{ 0 : [8] }});
+});
+
+let classes = [0,1,2,3,4,5];
+moved <- for classes (grow_group true);
+bounded <- for classes (grow_group false);
+growth_arithmetic;

@@ -448,8 +448,8 @@
 (pop 1)
 (pop 1)
 
-; close_browser. An exchange refusal remains the primary error even
-; after two release failures. Only the earliest cleanup error survives.
+; close_browser. A failed operation stays primary. The cleanup slot
+; contains one failure or an ordered pair when both releases fail.
 ; An error-free exchange with any cleanup failure cannot yield a port.
 (push 1)
 (declare-const exchange Int)
@@ -461,23 +461,29 @@
 (define-fun primary () Int (first exchange release))
 (define-fun secondary () Int
     (ite (failed exchange) release (ite (failed poll) socket 0)))
+(define-fun third () Int
+    (ite (and (failed exchange) (failed poll)) socket 0))
 (define-fun error-count () Int (+ (tick (failed exchange)) (tick (failed poll)) (tick (failed socket))))
-(define-fun ordered ((a Int) (b Int)) Bool
-    (and (= (+ (tick (failed a)) (tick (failed b))) (ite (> error-count 2) 2 error-count))
+(define-fun ordered ((a Int) (b Int) (c Int)) Bool
+    (and (= (+ (tick (failed a)) (tick (failed b)) (tick (failed c))) error-count)
          (= (failed a) (> error-count 0))
+         (= (failed b) (> error-count 1))
+         (= (failed c) (= error-count 3))
          (=> (failed exchange) (= a exchange))
          (=> (failed poll) (= (ite (failed exchange) b a) poll))
-         (=> (and (failed socket) (<= error-count 2)) (= (ite (= error-count 1) a b) socket))))
+         (=> (failed socket) (= (ite (= error-count 1) a (ite (= error-count 2) b c)) socket))))
 (echo "endpoint.diagnostics")
-(check-sat)
 (push 1)
-(assert (not (ordered primary secondary)))
+(assert (and (= error-count 3) (distinct exchange poll socket)))
 (check-sat)
 (pop 1)
 (push 1)
-; Giving socket close priority discards the preceding poll failure.
-(assert (and (failed exchange) (failed poll) (failed socket)
-             (not (ordered primary (first socket poll)))))
+(assert (not (ordered primary secondary third)))
+(check-sat)
+(pop 1)
+(push 1)
+; Stopping at two diagnostics silently loses the final socket failure.
+(assert (and (= error-count 3) (not (ordered primary secondary 0))))
 (check-sat)
 (pop 1)
 (pop 1)

@@ -102,12 +102,13 @@
 (assert (=> won (bvult n capacity)))
 (assert (ite won (bvule prior one) (and (bvule one prior) (bvule prior two))))
 (define-fun jobs () Word (bvadd n one))
-(define-fun cap ((errors Word)) Word (ite (bvult errors two) errors two))
+; The diagnostic sequence holds at most 67 entries including the primary.
+(define-fun maximum () Word (bvadd (bvadd capacity one) two))
 (define-fun record ((slots Word) (failure Bool)) Word
-    (ite (or (not failure) (= slots two)) slots (bvadd slots one)))
+    (ite failure (bvadd slots one) slots))
 (define-fun balanced ((done Word) (ok Word) (unknown Word) (slots Word)) Bool
     (and (bvule done jobs) (bvule ok done) (bvule unknown done)
-         (= done (bvadd ok unknown)) (= slots (cap (bvadd prior unknown)))))
+         (= done (bvadd ok unknown)) (= slots (bvadd prior unknown)) (bvule slots maximum)))
 (declare-const done Word)
 (declare-const ok Word)
 (declare-const unknown Word)
@@ -117,7 +118,7 @@
 (push 1)
 (assert (bvult done jobs))
 ; Position zero is the queue. Continue through all n sockets even after an
-; error. No ambiguous close is repeated. Diagnostics saturate at two.
+; error. No ambiguous close is repeated. Every reported failure adds one entry.
 (define-fun consumed () Word (bvadd done one))
 (define-fun step ((next Word)) Bool
     (balanced next (bvadd ok (tick (not failed))) (bvadd unknown (tick failed)) (record slots failed)))
@@ -154,7 +155,8 @@
 (assert (not (and (bvule acquired capacity)
                   (= acquired (bvadd spent-sockets (tick transfer)))
                   (= transfer (and won (= prior zero) (= unknown zero) (not late)))
-                  (= final (cap (bvadd errors (bvadd (tick expires) (tick (and revoke failed))))))
+                  (= final (bvadd errors (bvadd (tick expires) (tick (and revoke failed)))))
+                  (bvule final maximum)
                   (= (= final zero) transfer))))
 (check-sat)
 (pop 1)

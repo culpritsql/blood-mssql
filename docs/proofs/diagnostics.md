@@ -73,7 +73,7 @@ checking rejects any partition with no matching tag.
 | --- | ---: | ---: |
 | [Value](../../verification/llvm/tds.value_label.saw) | 28 | 10 |
 | [Wire category](../../verification/llvm/tds.wire_error_label.saw) | 4 | 3 |
-| [Driver category](../../verification/llvm/mssql.error_kind_label.saw) | 19 | 13 |
+| [Driver category](../../verification/llvm/mssql.error_kind_label.saw) | 20 | 13 |
 
 Four additional contracts execute the compiled formatters themselves.
 The destination is a writable external string buffer of exactly 32 bytes.
@@ -90,7 +90,7 @@ the exact final length and the specified byte at every index.
   checks all 28 initial tags separately for each scalar direction. The
   table case supplies only the table discriminator.
 * [ErrorKind](../../verification/llvm/mssql.Show_for_ErrorKind.saw)
-  checks all 18 non-wire categories with only their outer tag. The wire
+  checks all 19 non-wire categories with only their outer tag. The wire
   case supplies the outer tag and each of the four wire categories.
 
 Each [registered target](../../tools/llvm/targets/display.blood) also has
@@ -108,9 +108,10 @@ payload, endpoint, free-form prose, shutdown element or broker message
 to read.
 
 * [Driver error](../../verification/llvm/mssql.Show_for_Error.saw)
-  checks 24 selected situations in 128 bytes. A separate law over the
-  completed checks requires all 13 stages, all 3 outcomes and all 19
-  categories, including the 4 nested wire labels. The server cases
+  checks 25 selected situations in 128 bytes. A separate law over the
+  completed checks requires all 13 stages, all 3 outcomes and all 20
+  categories, including [grouped release failures](release-failures.md)
+  and the 4 nested wire labels. The server cases
   require the decimal spellings of 0, 18456 and 4294967295. The other
   cases have no server diagnostic. These selections give coverage of
   individual labels. The full Cartesian product remains open.

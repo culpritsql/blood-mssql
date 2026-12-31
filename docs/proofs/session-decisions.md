@@ -6,7 +6,7 @@ The finite model reaches 37 states and 346 edges through depth 10. Its output re
 
 ## Domains
 
-The independent tables enumerate seven phases, seven events, five commands and eighteen outer error kinds, including Authentication and Routed. A permission table indexed by command specifies the required initial transaction status. A separate table indexed by final status specifies which commands could have completed. An event table gives each event's permitted sources and unique destination. Expected outcomes never call the production transition functions.
+The independent tables enumerate seven phases, seven events, five commands and twenty outer error kinds, including StatementBusy and CleanupFailures. A permission table indexed by command specifies the required initial transaction status. A separate table indexed by final status specifies which commands could have completed. An event table gives each event's permitted sources and unique destination. Expected outcomes never call the production transition functions.
 
 The six wire descriptors are `0`, `1`, `2^32 + 1`, `2^63`, `2^63 + 1` and `2^64 − 1`. Flipping only bit 32 or only bit 63 of `1` leaves its low 32 bits unchanged. The high bit alone also has a zero low word. Each nonzero descriptor appears in both active and rollback-only states. Together with idle this gives eleven valid transaction states. Two synthetic zero-valued pins bring the local descriptor test to thirteen. They check the nonzero guard independently of equality.
 
@@ -14,7 +14,7 @@ A descriptor event is one of BEGIN, COMMIT or ROLLBACK with any of the six wire 
 
 ## Exact comparison counts
 
-The eleven tests perform **478,712** direct comparisons across the domains below. One comparison denotes a probe of a stated input and its expected outcome, including any associated state fields. Subcalls, assertions on totals and setup are excluded. Rows overlap in the behavior they observe.
+The eleven tests perform **479,482** direct comparisons across the domains below. One comparison denotes a probe of a stated input and its expected outcome, including any associated state fields. Subcalls, assertions on totals and setup are excluded. Rows overlap in the behavior they observe.
 
 | Rule | Probes | Domain and expectation |
 | --- | ---: | --- |
@@ -27,7 +27,7 @@ The eleven tests perform **478,712** direct comparisons across the domains below
 | Consecutive descriptor changes | 8,748 | 27 authorized pairs × 18 first events × 18 second events. No pair can satisfy one managed command. A following database change must remain unapplied. |
 | Packet negotiation | 458,752 | All 65,536 unsigned sizes in every phase. Only opening accepts 512 through 32,767 inclusive. Every rejection preserves the preceding size. |
 | Other environment changes | 63 | 7 phases × 3 first fields × 3 last fields. Distinct witnesses for database, language and collation check last-write order and preservation of the remaining fields. |
-| Interrupt permission | 6,930 | 7 phases × 11 pins × 5 commands × 18 cause representatives. The 22 approvals are limited to a statement in the reading phase and either a request timeout or cancellation. A nested I/O timeout does not qualify. |
+| Interrupt permission | 7,700 | 7 phases × 11 pins × 5 commands × 20 cause representatives. The 22 approvals are limited to a statement in the reading phase and either a request timeout or cancellation. A nested I/O timeout does not qualify. |
 | Login flags | 112 | 7 phases × all 16 combinations of login acknowledgment, attention acknowledgment, failure and fatality. Only a clean login acknowledgment during opening authenticates. |
 | Statement flags | 112 | The same flag grid with an active pin. Acknowledgments fail before any server classification. Only reading accepts ordinary completion or a recoverable failure. |
 | Recovery handoff | 64 | 7 phases × 8 flag combinations without LOGINACK, plus 2 recovery phases × 4 control commands with an acknowledgment. A racing ordinary response never clears an outstanding ATTENTION. |
@@ -46,7 +46,7 @@ The [obligations](../../verification/obligations.json) associate the session rul
 | [allow_command](../../verification/llvm/mssql.allow_command.saw), [require_ready](../../verification/llvm/mssql.require_ready.saw), [check_completion](../../verification/llvm/mssql.check_completion.saw) | All five commands, including Savepoint, and all transaction tags. The two transaction checks verify success versus refusal. Admission also checks phase precedence and the particular refusal class. |
 | [transaction_change](../../verification/llvm/mssql.transaction_change.saw), [apply_changes](../../verification/llvm/mssql.apply_changes.saw) | All seven change tags. The single transaction reducer checks acceptance and the resulting pin on success. The list contract checks every session field after the successful prefix, including on failure. |
 | [authenticate](../../verification/llvm/mssql.authenticate.saw), [complete_response](../../verification/llvm/mssql.complete_response.saw), [discard_response](../../verification/llvm/mssql.discard_response.saw) | All 16 reply flag combinations, every phase, all pin values and each applicable command. Two goals per function distinguish a reserved vector and a null empty vector. Check the exact error class and resulting state, including partial changes before refusal. |
-| [can_interrupt](../../verification/llvm/mssql.can_interrupt.saw), [withhold_result](../../verification/llvm/mssql.withhold_result.saw) | Every phase and command. Only top-level Timeout and Cancelled can qualify among the 18 error tags. A withheld BEGIN retires. A withheld statement or savepoint can restrict an active pin without replacing its ID. |
+| [can_interrupt](../../verification/llvm/mssql.can_interrupt.saw), [withhold_result](../../verification/llvm/mssql.withhold_result.saw) | Every phase and command. Only top-level Timeout and Cancelled can qualify among the 20 error tags. A withheld BEGIN retires. A withheld statement or savepoint can restrict an active pin without replacing its ID. |
 
 The [shared session specifications](../../verification/llvm/sessions.saw) use separate allocations for each input object and the result. The 80-byte session includes two string representations, the transaction, packet size, collation, phase and UTF-8 setting. The phase and transaction tags are valid. Other words can vary, including an unused idle descriptor or a synthetic zero-valued active pin. A replaced old string must need no free, and its incoming replacement must need no deep clone. Untouched string fields are opaque. The contracts check the outer failure tag and the nested Protocol tag for wire errors. They leave error text and heap operations outside the proof.
 

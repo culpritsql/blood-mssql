@@ -22,7 +22,7 @@ Z3 checks 13 satisfiable domains, 13 unsatisfiable counterexample queries and 13
 | `binding` | Each TCP offer retains its queried address and configured identity | Trust the advertised server name |
 | `retry` | Moving to another address discards the old offer. Malformed replies and release failures stop discovery. | Carry the old TCP port through a refusal |
 | `progress` | Every completed, nonterminal discovery operation reduces the remaining number of lookup and dial opportunities | Repeat the same unavailable endpoint |
-| `diagnostics` | Preserve the first two failures in exchange, poller, socket order | Discard an earlier poll failure in favor of a later socket failure |
+| `diagnostics` | Preserve every reported failure in exchange, poller, socket order | Lose the socket failure when the other two operations fail |
 
 The initial map is empty. The model adds the first occurrence of each already parsed address in resolver order. The inverse map records what membership means for the vector or set used by the implementation. Launch and cleanup use mathematical counts between zero and 64 for sockets, plus one cleanup job for the poller. A successful registration is required to make an appended socket eligible for readiness. Selection never removes a slot and then consumes another event. These invariants apply to every finite prefix, including arbitrarily many duplicate or stale events. The [retry model](transport-schedule.md) treats clock progress separately.
 
@@ -40,7 +40,7 @@ These seven [SAW targets](../../verification/llvm/README.md) add nine positive c
 | [browser_matches](../../verification/llvm/mssql.browser_matches.saw) | Every reported field and every expected name of length 0–16 in either storage form. Compare equal-length inputs modulo ASCII letter case, including the 16-byte vector path. | Also fold a punctuation pair |
 | [browser_protocol](../../verification/llvm/mssql.browser_protocol.saw) | Every byte field maps to the correct protocol tag for `np`, `tcp`, `via`, `rpc`, `spx`, `adsp` or `bv`, ignoring ASCII case. Every other name gives `Io.Invalid`. | Exchange the final letters of `tcp` |
 | [browser_reply](../../verification/llvm/mssql.browser_reply.saw) | A wrong reply code, inconsistent or empty payload, payload over 1,024 bytes or absent final delimiter yields `Io.Invalid`. No requested-instance storage is initialized. | Classify a malformed reply as retryable `NoAddress` |
-| [browser_unavailable](../../verification/llvm/mssql.browser_unavailable.saw) | All 18 error kinds, all 13 I/O tags and all 32-bit codes. Only `Timeout`, `NoAddress` or an `Io.Other` with one of four native codes permit fallback. | Retry every `Io.Other` |
+| [browser_unavailable](../../verification/llvm/mssql.browser_unavailable.saw) | All 20 error kinds, all 13 I/O tags and all 32-bit codes. Only `Timeout`, `NoAddress` or an `Io.Other` with one of four native codes permit fallback. | Retry every `Io.Other` |
 | [routing_token](../../verification/llvm/tds.routing_token.saw) | Recognize a four-byte prefix beginning with `E3` and ending in `14` hex. Preserve the cursor and input. The two length bytes may contain anything. | Match a different ENVCHANGE subtype |
 | [read_route](../../verification/llvm/tds.read_route.saw) | Before decoding the host, reject every invalid prefix described below with `Protocol` and the precise outer cursor. | Consume one byte of a complete length when the body is truncated |
 

@@ -32,7 +32,7 @@ The 24 scoped runs include 18 cancellations with unknown execution outcome, eigh
 
 The cancellation worker and the socket use a barrier at the RPC write. The worker must signal cancellation before the write returns. The test uses virtual time for driver deadlines and a bounded host wait to detect a stalled worker. The peer validates complete requests, descriptor, RPC argument, ATTENTION placement and the exact size of any remaining ciphertext prefix. Each of the six short-write cases ends with TLS truncation. No partial record may yield another command.
 
-Three [direct close cases](../../mssql/fault/scope_close_tests.blood) bring the total to 28 runs. They call `close_checked()` on a live handle inside an already cancelled scope. A clean shutdown succeeds. A denied poller close or a broken pipe while writing the TLS notification must retain the actual I/O cause. Each case checks that cancellation remains set on return and every handle is gone. Before the direct release ran under a cancellation shield, both failures surfaced as `Cancelled`.
+Six [direct close cases](../../mssql/fault/scope_close_tests.blood) bring the total to 31 runs. They call `close_checked()` on a live handle inside an already cancelled scope. A clean shutdown succeeds. Four single faults retain the cause from a poller close, TLS notification write, TCP half-close or socket close. The combined case checks all three failures in [release order](release-failures.md). Each case requires cancellation to remain set on return and every handle to be gone.
 
 ## Sensitivity and limits
 

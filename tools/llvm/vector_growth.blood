@@ -1,0 +1,98 @@
+/// Preserve the allocator's integer decisions when SAW tracks a storage
+/// address as a pointer. The independent arithmetic law is mandatory
+/// on every contract that uses these two transformations.
+namespace checks
+
+priv const BLOCK_RELEASE: str = "blood$$std.rt.block_release$$272b73143a65bcea7dc77b48e2f66788"
+priv const GROWTH_LAW: str = "mssql.growth_arithmetic"
+priv const GROWTH_LOCALS: str = "%blood.growth."
+
+priv fn growth_thread() -> ThreadBindings {
+    .{ runtime: 17, allocations: 3, bytes: 3, deadline: 3 }
+}
+
+priv fn require_growth_scope(spec: Contract) fails { Failure } {
+    if spec.extraction != .GrowingVector || spec.thread != .Some(growth_thread()) ||
+        spec.partition_law != .Some(GROWTH_LAW) || !spec.groups.is_empty() || spec.return_shape.is_some()
+    {
+        fail .Evidence("wrong vector growth scope")
+    }
+}
+
+// Read only the pinned runtime definition. LLVM already validated
+// operand types and dominance, and checks the resulting module again.
+priv fn growth_body(ir: str, symbol: str, result: str) -> str from {} fails { Failure } {
+    let signature = "\ndefine internal fastcc $result @\"$symbol\"("
+    let .Ok(entry) = try std.text.split_once(ir, signature) else { fail .Evidence("missing growth helper") }
+    if entry.after.contains(signature) || entry.after.starts_with("...") {
+        fail .Evidence("ambiguous growth definition")
+    }
+    let .Ok(body) = try std.text.split_once(entry.after, "\n}") else { fail .Evidence("missing growth exit") }
+    if body.before.contains(GROWTH_LOCALS) || body.before.contains("%\"blood.growth.") {
+        fail .Evidence("preexisting growth local")
+    }
+    move body.before
+}
+
+priv fn growth_sequence(body: str, start: str, count: u64) -> Vec<str> from {} fails { Failure } {
+    let instructions = body.split("\n")
+    let at = instructions.len()
+    for i in 0..instructions.len() {
+        if !instructions[i].ends_with(" = $start") { continue }
+        if at != instructions.len() { fail .Evidence("ambiguous vector growth test") }
+        at = i
+    }
+    if instructions.len() - at < count { fail .Evidence("missing vector growth test") }
+    let result: Vec<str> = []
+    for line in instructions[at..at + count] { result.push(line.clone()) }
+    move result
+}
+
+// (address | size) != 0 iff either input is nonzero. The intermediate
+// word must have exactly one user. Both operands remain evaluated.
+priv fn separate_growth_words(body: str) -> str from {} fails { Failure } {
+    let shift = "lshr i64 %arg_1, 2"
+    let lines = growth_sequence(body, shift, 3)?
+    let size = release_value(lines[0], shift)?
+    let combined = release_value(lines[1], "or i64 %arg_0, $size")?
+    require_private_value(body, combined)?
+    let result = release_value(lines[2], "icmp ne i64 $combined, 0")?
+    let address = "  ${GROWTH_LOCALS}nonnull = icmp ne i64 %arg_0, 0"
+    let large = "  ${GROWTH_LOCALS}large = icmp ne i64 $size, 0"
+    let either = "  $result = or i1 ${GROWTH_LOCALS}nonnull, ${GROWTH_LOCALS}large"
+    replace_once(body, "\n${lines[1]}\n${lines[2]}\n", "\n$address\n$large\n$either\n")?
+}
+
+priv fn slab_bound(offset: u64) -> str from {} {
+    let address = "inttoptr (i64 add (i64 ptrtoint (ptr @__blood_rt_root to i64), i64 $offset) to ptr)"
+    "load atomic i64, ptr $address acquire, align 8"
+}
+
+// Keep both atomic loads and both wrapping subtractions. An empty
+// interval cannot contain any address. Its offset can therefore be zero.
+priv fn guard_empty_slab(body: str) -> str from {} fails { Failure } {
+    let lines = growth_sequence(body, slab_bound(320), 5)?
+    let lower = release_value(lines[0], slab_bound(320))?
+    let offset = release_value(lines[1], "sub i64 %arg_1, $lower")?
+    let upper = release_value(lines[2], slab_bound(328))?
+    let span = release_value(lines[3], "sub i64 $upper, $lower")?
+    let result = release_value(lines[4], "icmp ult i64 $offset, $span")?
+    let empty = "  ${GROWTH_LOCALS}empty = icmp eq i64 $span, 0"
+    let safe = "  ${GROWTH_LOCALS}offset = select i1 ${GROWTH_LOCALS}empty, i64 0, i64 $offset"
+    let inside = "  $result = icmp ult i64 ${GROWTH_LOCALS}offset, $span"
+    replace_once(body, "\n${lines[4]}\n", "\n$empty\n$safe\n$inside\n")?
+}
+
+priv fn checked_growth_ir(ir: str) -> str from {} fails { Failure } {
+    let allocated = normalize_return(ir, ALIGNED_GROW_SLOW, .Pair, true)?
+    let growth = growth_body(allocated, FRESH_VECTOR_SYMBOL, aggregate_type(.Pair))?
+    let distinct = replace_once(allocated, growth, separate_growth_words(growth)?)?
+    let release = growth_body(distinct, BLOCK_RELEASE, "i8")?
+    replace_once(distinct, release, guard_empty_slab(release)?)?
+}
+
+priv fn prepare_vector_growth(dir: str, spec: Contract) needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    require_growth_scope(spec)?
+    let ir = verified_ir(dir, spec.name, .Aggregate)?
+    write_verified_ir(dir, spec.name, .Aggregate, checked_growth_ir(ir)?)?
+}

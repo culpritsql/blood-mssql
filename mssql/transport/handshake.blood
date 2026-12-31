@@ -33,7 +33,7 @@ priv fn configure_socket(
 }
 
 // Ownership passes to the handshake only after both configuration and
-// registration succeed. Retain the first failed release in unwind order.
+// registration succeed. Retain failed releases in unwind order.
 priv fn prepare_socket(
     move fd: std.os.Fd, mut seed: [u8; 32], deadline: Deadline,
 ) -> (std.os.Fd, Watch) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
@@ -49,7 +49,7 @@ priv fn prepare_socket(
 priv fn close_failed_socket(move fd: std.os.Fd, mut primary: Error) needs { std.sys.Net } {
     defer {
         let released = try std.sys.Net.close(move fd)
-        if move released is .Err(e) && primary.cleanup is .None { primary.cleanup = .Some(.Io(move e)) }
+        if move released is .Err(e) { record_release(mut primary.cleanup, .Io(move e)) }
     }
 }
 
@@ -73,6 +73,20 @@ priv fn advance_handshake(
     }
 }
 
+priv fn authenticate_peer(
+    move fd: std.os.Fd, move client: tls.ClientConfig, mut seed: [u8; 32], mut watch: Watch, deadline: Deadline,
+) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls } fails { ErrorKind } {
+    let initial = try {
+        tls.io.Handshake.client_manual(move client, move fd, seed, std.sys.Clock.wall())?
+    } catch { e => fail tls_failure(move e) }
+    std.mem.volatile_zero(mut seed)
+    let ready = advance_handshake(move initial, mut watch, deadline)?
+    errdefer ready.close()
+    check_selection(ready.alpn())?
+    checkpoint(deadline)?
+    move ready
+}
+
 priv fn secure_socket(
     move socket: std.os.Fd,
     move server_name: tls.ServerName,
@@ -83,16 +97,12 @@ priv fn secure_socket(
     defer std.mem.volatile_zero(mut seed)
     let (fd, watch) = prepare_socket(move socket, mut seed, deadline)?
     let client = tls.ClientConfig { server_name, roots, alpn: [TDS_ALPN] }
+    let report = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(.None)
+    defer std.sync.Shared.release_mutex<Option<std.sys.IoError>>(move report)
     let stream = try {
-        let initial = try {
-            tls.io.Handshake.client_manual(move client, move fd, seed, std.sys.Clock.wall())?
-        } catch { e => fail tls_failure(move e) }
-        std.mem.volatile_zero(mut seed)
-        let ready = advance_handshake(move initial, mut watch, deadline)?
-        errdefer ready.close()
-        check_selection(ready.alpn())?
-        checkpoint(deadline)?
-        move ready
-    } catch { kind => fail handshake_failure(move kind, move watch) }
+        provide { ReportHandshakeClose(fd.borrow().raw_fd(), report) } {
+            authenticate_peer(move fd, move client, mut seed, mut watch, deadline)?
+        }
+    } catch { kind => fail handshake_failure(move kind, move watch, handshake_release(report)) }
     Transport { stream, watch }
 }

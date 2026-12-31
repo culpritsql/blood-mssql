@@ -8,7 +8,7 @@
 * Start nonblocking connects without waiting between addresses. An immediate success ends launch. Each pending socket moves into a linear vector before registration on a shared poller. Its zero-based index stays fixed while the poller can produce events.
 * Writable, hangup or error readiness allows one completion attempt for a pending index. Claiming the index first prevents a duplicate notification from reading a socket error twice. A failed completion deregisters the socket and leaves it owned by the vector. A successful completion takes one descriptor from the vector and ends event processing. If several succeed, the first observed success is selected.
 * Each wait asks for at most 50 ms and at most the remaining budget. Interruptions consume the same deadline. The caller checks cancellation and expiry between launches, after waits, before completion and on both sides of releasing resources for a selected socket. The clock check treats equality with the deadline as expiry.
-* Close the poller, then every remaining descriptor. If selection failed, retain the primary cause and first cleanup failure. If cleanup failed after selection, report that failure and close the selected descriptor too. All dial failures report `.NotSent`. Only a successful handoff can enter TLS. Losing addresses receive no credentials or commands.
+* Close the poller, then every remaining descriptor. If selection failed, retain the primary cause and [each cleanup failure](release-failures.md) in order. If cleanup failed after selection, report that failure and close the selected descriptor too. All dial failures report `.NotSent`. Only a successful handoff can enter TLS. Losing addresses receive no credentials or commands.
 
 ## Symbolic result
 

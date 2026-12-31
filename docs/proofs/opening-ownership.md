@@ -61,7 +61,7 @@ These object-image checks model initialized, disjoint storage. They establish by
 
 ### Error ownership
 
-[Rejection](../../verification/llvm/mssql.rejected.saw) and [uncertain completion](../../verification/llvm/mssql.uncertain.saw) cover all 13 stage tags and 18 error-kind tags with arbitrary payloads. Both preserve the cause and start with empty server and cleanup slots. Their outcomes are `NotSent` and `Unknown` respectively. [Wire conversion](../../verification/llvm/mssql.wire_error.saw) and [TLS conversion](../../verification/llvm/mssql.tls_failure.saw) retain the complete original payload for four TDS variants and five non-I/O TLS variants.
+[Rejection](../../verification/llvm/mssql.rejected.saw) and [uncertain completion](../../verification/llvm/mssql.uncertain.saw) cover all 13 stage tags and 20 error-kind tags with arbitrary payloads. Both preserve the cause and start with empty server and cleanup slots. Their outcomes are `NotSent` and `Unknown` respectively. [Wire conversion](../../verification/llvm/mssql.wire_error.saw) and [TLS conversion](../../verification/llvm/mssql.tls_failure.saw) retain the complete original payload for four TDS variants and five non-I/O TLS variants.
 
 For every reply kind, [reply_error](../../verification/llvm/mssql.reply_error.saw) distinguishes login refusal from an unknown receive or Attention outcome. [decoding_error](../../verification/llvm/mssql.decoding_error.saw) also preserves the preceding optional server diagnostic. A negative control that clears its presence tag fails. The I/O error branch consults task-local cancellation. Its LLVM thread-local address intrinsic is outside this SAW run.
 

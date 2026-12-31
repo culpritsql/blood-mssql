@@ -103,7 +103,13 @@ priv fn verify_lease_failure(exit: LeaseExit, error: Error, close_fault: bool) n
         .Expired => assert error.kind == .Timeout,
         .Cancelled => assert error.kind == .Cancelled,
     }
-    if close_fault { assert error.cleanup == .Some(.Io(poll_fault(.Close))) }
+    if close_fault && exit == .Register { assert error.cleanup == .Some(reported_closes()) }
+    else if close_fault {
+        let assert .Some(.CleanupFailures(group)) = error.cleanup
+        assert group.causes().len() == 2
+        assert group.causes()[0] == .Io(reported_socket_error())
+        assert group.causes()[1] == .Io(poll_fault(.Close))
+    }
     else { assert error.cleanup.is_none() }
 }
 
@@ -199,9 +205,30 @@ test "both release paths on an authenticated stream retire registration before d
                     release_transport(move transport, graceful)
                 }
             }
-            assert error == .Some(.Io(poll_fault(.Close)))
+            assert error == .Some(reported_closes())
             check_releases(history, fd, 0, true)
             assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
         }
+    }
+}
+
+@tag("fault")
+test "the TLS release observer ignores a different socket and forwards its close failure" {
+    provide { SimulatedNetwork, ReportClosedSocket } {
+        let (client, other) = std.sim.SimNet.pair()?
+        let report = std.sync.Shared.new_mutex<Option<std.sys.IoError>>(.None)
+        defer std.sync.Shared.release_mutex<Option<std.sys.IoError>>(move report)
+        provide { ReportHandshakeClose(client.borrow().raw_fd(), report) } {
+            let failed = try std.sys.Net.close(move other)
+            let unrelated = handshake_release(report)
+            let closed = try std.sys.Net.close(move client)
+            let observed = handshake_release(report)
+            assert failed == .Err(reported_socket_error())
+            assert unrelated.is_none()
+            assert closed == .Err(reported_socket_error())
+            assert observed == .Some(.Io(reported_socket_error()))
+            assert handshake_release(report).is_none()
+        }
+        assert_no_handles()
     }
 }

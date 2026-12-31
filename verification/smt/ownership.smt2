@@ -585,9 +585,9 @@
 (pop 1)
 
 ; On a rejected opening close_opening uses abortive release_transport.
-; It stores only the poller error. stream.close() consumes its descriptor
-; without exposing a result, so even an ambiguous outcome cannot rewrite
-; the primary failure or trigger a second close.
+; It stores only the poller error. The socket is consumed even if close fails.
+; An ambiguous outcome cannot rewrite the primary failure or trigger a
+; second close. release.smt2 covers preservation of all returned errors.
 (push 1)
 (assert (and (= published 0) (or (= stage unwind) (= stage finishing))))
 (define-fun lost-watch () Int (+ poll-unknown (tick (and consumes-watch fault))))
