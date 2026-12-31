@@ -33,6 +33,18 @@ A [response](https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-sq
 
 [Transport blocks](../../mssql/browser/transports.blood) may appear in any order and at most once per protocol. TCP needs a positive decimal port through 65,535. The parser bounds [protocol parameters](https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-sqlr/e1cd15ea-429e-4004-8d6d-61a0aaea6de7) to 255 bytes and VIA information to 128 bytes. It consumes the compound Banyan VINES fields by position. Unknown protocols are refused. No non-TCP transport is used and no pipe name, device or service is looked up.
 
+## Parser ownership and cost
+
+The [single-instance grammar](https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-sqlr/2e1560c9-5097-4023-9f5e-72b9ff1ec3b1) admits seven transport types in any order. The [parser](../../mssql/browser/protocol.blood) borrows the entire reply. It checks control bytes once before it reads any field. A field borrows through its first semicolon and advances the supplied offset only for a length of 1 through 255. An earlier field may succeed before a later one fails. A failed record never authorizes TCP.
+
+[Transport dispatch](../../mssql/browser/transports.blood) owns one local bit mask. It rejects a repeated tag even if the spelling changes case or another block intervenes. The server name and field storage stay inside the parser. Only the TCP port crosses into connection setup. [Release measurements](../performance.md#sql-browser-reply-parsing) cover four packet shapes including rejection.
+
+## Compiled parser contracts
+
+* The [protocol classifier](../../verification/llvm/mssql.browser_protocol.saw) identifies the seven spellings. For each valid discriminant the [tag contract](../../verification/llvm/mssql.EnumTag_for_BrowserProtocol.saw) checks its numeric identity. [Mask insertion](../../verification/llvm/mssql.BrowserProtocols.insert.saw) checks every 64-bit initial word against an independent table of seven distinct bits. Insertion succeeds exactly when the selected bit was clear. All other bits are preserved.
+* [Text validation](../../verification/llvm/mssql.browser_text.saw) checks arbitrary inputs of length 0 through 15 against the byte rule `b >= 32 && b != 127`. [Field extraction](../../verification/llvm/mssql.browser_field.saw) checks the first delimiter, returned pointer and length, cursor update and failure tags over the same lengths with initial offset zero. For every representable slice length, a cursor at or beyond the end must fail without reading the data or changing the cursor.
+* Longer inputs may use NEON table lookups and byte reductions. The pinned symbolic executor cannot evaluate all those instructions. The scalar proofs do not cover the vector path. [Field tests](../../mssql/browser/field_tests.blood) substitute every byte at 12 offsets, including vector boundaries. They also check 1,025 field lengths with and without a terminator, the largest unsigned cursor and each of the 896 transport insertions into the 128 possible subsets.
+
 ## Evidence
 
 * The [envelope contract](../../verification/llvm/mssql.browser_envelope.saw) covers every representable slice length from zero through 2⁶³ − 1 and every three-byte header. It checks the response tag, length equality and size limit. Empty data can have a valid envelope and still fail record parsing.
@@ -43,7 +55,9 @@ A [response](https://learn.microsoft.com/en-us/openspecs/windows_protocols/mc-sq
 * [Port tests](../../mssql/browser/port_tests.blood) exercise all 65,535 valid ports and all 1,280 single-byte substitutions in `65535`. [Protocol tests](../../mssql/browser/protocol_tests.blood) exercise every truncation of one valid record, rotated protocol orders, duplicate blocks, field bounds and mixed case.
 * [Simulated datagrams](../../mssql/fault/browser_tests.blood), [deadlines](../../mssql/fault/browser_budget_tests.blood) and [ownership faults](../../mssql/fault/browser_cleanup_tests.blood) exercise both address families, false sources, unavailable endpoints, interrupted and blocked I/O, cancellation and simultaneous release failures. The [encrypted peer](../../mssql/fault/browser_open_tests.blood) checks discovery and an explicit port through integrated login and the first query. Its DNS alias, advertised server name and verified identity differ. The provider checks the selected port and original deadline.
 
-Nine temporary source changes failed their targeted tests. Six failed assertions after changing the discovery default, request terminator, instance comparison, duplicate check, response deadline or socket release handling. Removing either part of the source comparison caused unexpected connection errors. Passing the unresolved port to the integrated provider caused the scripted peer to report an incomplete exchange. These manual controls are separate from the shared mutation inventory.
+The shared [mutation suite](../../tools/proofs/browser_mutants.blood) caught all eleven changes to the request terminator, instance check, control-byte classes, field limit and cursor, tag retention and collisions, duplicate acceptance, timeout and primary error preservation.
+
+Nine earlier manual changes also failed their targeted tests. Six failed assertions after changing the discovery default, request terminator, instance comparison, duplicate check, response deadline or socket release handling. Removing either part of the source comparison caused unexpected connection errors. Passing the unresolved port to the integrated provider caused the scripted peer to report an incomplete exchange. These manual controls are separate from the shared mutation inventory.
 
 The network evidence uses simulated host services and a local scripted peer. It does not claim interoperability with a live SQL Browser, availability group, platform credential provider or real SQL Server.
 

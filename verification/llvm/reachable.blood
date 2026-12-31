@@ -39,6 +39,33 @@ priv struct AdapterRecord {
     priv label: Option<str>,
 }
 
+// Exercise each scoped operation on its public owner. These calls only
+// root compiled code. They are never used as the oracle for a proof.
+priv fn exercise_transaction(tx: mssql.Tx, patch: mssql.Update)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { mssql.Error }
+{
+    tx.save("s")?
+    tx.rollback_to("s")?
+    let _ = tx.query("SELECT @P1", [.Int(1)])?
+    let _ = tx.exec("SELECT 1", [])?
+    let _ = tx.update(patch)?
+    let _ = tx.check_idle()?
+    tx.ping()?
+    let _ = tx.call("p", [])?
+    let _ = tx.stream_call("p", [], |move _event: tds.ReplyEvent| -> mssql.StreamAction { .Drain })?
+    let _ = tx.stream(.Batch("SELECT 1"), |move _event: tds.ReplyEvent| -> mssql.StreamAction { .Drain })?
+    let _ = tx.simple_batch("SELECT 1", |move _event: tds.BatchEvent| -> mssql.StreamAction { .Drain })?
+    let _ = tx.stream_raw(.Batch("SELECT 1"), |move _part: Vec<u8>| -> mssql.StreamAction { .Drain })?
+    let target = mssql.BulkTarget { table: "t" }
+    let _ = tx.column_metadata(target)?
+    let _ = tx.bulk_insert(target, [[.Int(1)]])?
+    let _ = tx.bulk_copy(target, |_columns: [tds.Column]| -> Option<Vec<tds.Value>> { .None })?
+    tx.prepare<()>("SELECT @P1", [.Int], |stmt: mssql.Prepared| {
+        let _ = stmt.exec([.Int(1)])?
+        let _ = stmt.stream([.Int(2)], |move _event: tds.ReplyEvent| -> mssql.StreamAction { .Drain })?
+    })?
+}
+
 priv fn exercise_connection(mut c: mssql.Conn)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
     fails { mssql.Error, Error }
@@ -62,11 +89,13 @@ priv fn exercise_connection(mut c: mssql.Conn)
     for set in completed.result.sets { let _ = set.cell(0, "name") }
     let _ = completed.result.into_row()
     let _ = c.stream_call("p", [], |move _event: tds.ReplyEvent| -> mssql.StreamAction { .Continue })?
+    let _ = c.column_metadata(.{ table: "t" })?
     let _ = c.bulk_insert(.{ table: "t" }, [[.Int(1)]])?
     let .Ok(patch) = try mssql.Update.new("t") else { return }
     let .Ok(_) = try patch.set("v", .Int(1)) else { return }
     let .Ok(_) = try patch.where_equal("id", .Int(2)) else { return }
     let _ = c.update(patch)?
+    c.tx<()>(|tx: mssql.Tx| { exercise_transaction(tx, patch)? })?
     let _ = c.stream(.Batch("SELECT 1"), |move _event: tds.ReplyEvent| -> mssql.StreamAction { .Continue })?
     let _ = c.simple_batch("SELECT 1", |move event: tds.BatchEvent| -> mssql.StreamAction {
         if event is .Done(done) && done.failed() && done.more() { .Drain } else { .Continue }
@@ -77,7 +106,9 @@ priv fn exercise_connection(mut c: mssql.Conn)
     c.reset()?
     let notification = tds.QueryNotification { user_data: "sample", options: "service=Q" }
     let _ = c.query_with_notification("SELECT id FROM dbo.t", notification)?
-    let _ = try c.receive_notification(.{ schema: "dbo", name: "q" }, 0)
+    if (try c.receive_notification(.{ schema: "dbo", name: "q" }, 0)) is .Err(problem) {
+        let _ = std.text.show(problem)
+    }
     let _ = c.packet_size()
     let _ = c.utf8_enabled()
     let _ = c.native_types()
@@ -108,6 +139,25 @@ priv fn exercise_borrow(s: mssql.PooledSession)
     let _ = s.prepare<tds.QueryResult>("SELECT @P1", [.Int], |stmt: mssql.Prepared| { stmt.query([.Int(1)])? })?
 }
 
+// Each supplied-stream constructor receives a fresh unconnected handle.
+// It owns that handle on both admission and refusal.
+priv fn exercise_supplied(config: mssql.Config, integrated: mssql.Config)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, mssql.IntegratedSecurity,
+    } fails { std.sys.IoError, mssql.Error }
+{
+    let first = mssql.connect_with_stream(config, std.sys.Net.socket(.V4, .Stream)?)?
+    first.close()
+    let second = mssql.connect_with_stream_roots(config, std.sys.Net.socket(.V4, .Stream)?, tls.TrustStore.new())?
+    second.close()
+    let third = mssql.connect_integrated_with_stream(integrated, std.sys.Net.socket(.V4, .Stream)?)?
+    third.close()
+    let last = mssql.connect_integrated_with_stream_roots(
+        integrated, std.sys.Net.socket(.V4, .Stream)?, tls.TrustStore.new(),
+    )?
+    last.close()
+}
+
 priv fn exercise_reuse()
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { mssql.PoolError }
@@ -121,6 +171,10 @@ priv fn exercise_reuse()
     let _ = p.query("SELECT @P1", [.Int(1)])?
     let _ = p.exec("SELECT 1", [])?
     let _ = p.with_session<Result<(), mssql.Error>>(|s: mssql.PooledSession| { try exercise_borrow(s) })?
+    let local = mssql.Pool.open_with_roots(
+        mssql.Config { host: "proof.invalid", auth: .Sql { user: "fixture", password: std.Redacted.new<str>("fake") } }, .{ max_size: 1 }, tls.TrustStore.new(),
+    )?
+    let _ = local.close()
 }
 
 pub fn main() -> u8 {
@@ -182,6 +236,7 @@ pub fn main() -> u8 {
             defer c.close()
             exercise_connection(mut c)?
             let integrated = mssql.Config { host: "proof.invalid", auth: .Integrated }
+            exercise_supplied(config, integrated)?
             let other = mssql.connect_integrated_with_roots(integrated, tls.TrustStore.new())?
             exercise_pull(move other)
             let _ = tds.decode_reply([], .Query)?
@@ -199,6 +254,7 @@ pub fn main() -> u8 {
             mssql.Error { .. } => 5u8,
             Error { .. } => 6u8,
             tds.ReplyFailure { .. } => 7u8,
+            std.sys.IoError { .. } => 8u8,
         }
     }
 }

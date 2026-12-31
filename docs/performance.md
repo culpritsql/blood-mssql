@@ -82,6 +82,26 @@ resource cleanup and unrecognized selections. Run the entire
 executable against the staged checkout, then verify the reports and
 source-tree identity. Avoid a wall-clock pass threshold on a shared host.
 
+## SQL Browser reply parsing
+
+The [named-instance parser](proofs/browser.md) checks control bytes once per record and tracks the seven protocol tags in a local bit mask. Across the four [fixtures](../verification/performance/mssql/browser.blood), it removed all five measured allocations (200 bytes per call). Neither version copied a buffer. Both returned the same ports or the same invalid-reply error.
+
+| Reply | Packet bytes | Instructions before | Instructions now | Reduction | Median before (ns) | Median now (ns) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| TCP only | 85 | 3,980 | 2,172–2,173 | 45% | 189–203 | 108–109 |
+| All seven transports | 174 | 7,703 | 4,816–4,817 | 37% | 368–396 | 281–574 |
+| Maximum payload | 1,027 | 12,438–12,448 | 4,259 | 66% | 780–845 | 206–231 |
+| Repeated TCP tag | 110 | 5,257–5,260 | 2,993–2,996 | 43% | 263–2,046 | 161–285 |
+
+Each range spans two release runs on an M4 Pro with Blood 0.0.28. We ran the original, the new parser twice, then the original again. [All 16 measurements](measurements/browser.tsv) include iteration counts, checksums, p95 time and hardware counters. The checksum 65,536 denotes invalid input. An unexpected error yields zero and fails the benchmark. The shared host introduced large delays, including one slower mixed-transport median. Instruction counts give the clearest comparison here. These numbers exclude DNS, sockets, authentication and query execution.
+
+Run the four cases together from `tools`.
+
+```sh
+blood run --frozen -- bench --case Browser.Tcp --case Browser.Mixed \
+  --case Browser.Full --case Browser.Repeated --reports ../.blood/evidence
+```
+
 ## Row decoding comparison
 
 A release build on arm64 macOS with Blood 0.0.27 compared two changes
