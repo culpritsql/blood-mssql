@@ -151,6 +151,58 @@ failure, caching, or a later release by the caller. They do not cover a
 second growth. For example, a three-byte projection first reaches 24 bytes
 with ` FROM ` and needs a second allocation for a nonempty table.
 
+### Adding the metadata query
+
+The [compiled metadata owner](../../verification/continuation/mssql.metadata_query.cfg)
+calls the named projection writer with the original table and projection.
+The seven length pairs above are a prerequisite. Longer or differently
+sized projected text is an input to the remaining checks. The contracts
+cover twelve regions and seventeen positive LLVM goals.
+
+* In-place additions of 57, 75 and 31 bytes compare the end offset at
+  65 bits for every length and capacity word. On a positive signed
+  capacity the original `nuw` addition requires a nonwrapping unsigned
+  sum. This follows for valid lengths bounded by that capacity. For
+  nonpositive tags no sum is required and the end slot stays untouched.
+* Each literal region receives its exact writable slice. It proves all
+  bytes, including `WHERE object_id=OBJECT_ID(@P1)`. The predicate uses
+  a parameter marker. The formatter receives the catalog at offset 48
+  from the table address and a temporary initialized with `FROM `.
+  The fallback calls must reference the same three complete constants
+  at the same byte lengths.
+* The suffix reader selects the inline address and five length bits or
+  the external address and full count. This checks even the reserved
+  inline lengths without reading any payload. A usable destination
+  requires a non-null pointer, a positive signed capacity and room for
+  the exact widened sum. For every nonempty fitting suffix the
+  [append](../../verification/continuation/mssql.metadata_query.append.saw)
+  checks the updated length and the full symbolic allocation, including
+  unchanged bytes. Cases cover a distinct readable source and a source
+  starting at the same base as the destination.
+* The final merge selects the original, in-place or returned descriptor.
+  Only a positive signed suffix tag leads to a drop. The publication
+  check preserves the data word, length and capacity, including the
+  pointer case and raw inline bits.
+
+[Split checks](../../tools/llvm/continuation_metadata_cut.blood) rename
+exactly three incoming edges at each of two descriptor joins. The
+original operands, every other predecessor and the reverse mapping
+must agree. LLVM verifies both modules and simplifying the new edges
+must regenerate the original body. The original owner retains the
+inbounds addresses and separate-storage assumption.
+[Independent linkage checks](../../tools/llvm/continuation_metadata_control.blood)
+tie each base, offset, updated length, destination and returned word to
+its producer. Each region has an altered postcondition that must fail
+with a counterexample.
+
+The memory checks assume valid readable and writable extents,
+nonoverlapping temporary descriptors and data, and the declared
+alignment and ownership of each runtime result. The formatter, string
+growth and drop implementations stay external. A same-base append
+models memory movement only and grants no right to drop an aliased
+allocation. Arbitrary interior overlap, allocation failure, and a
+complete end-to-end rendering for arbitrary inputs remain open.
+
 ### Catalog rejection paths
 
 The [catalog reader](../../verification/llvm/mssql.read_catalog.saw)

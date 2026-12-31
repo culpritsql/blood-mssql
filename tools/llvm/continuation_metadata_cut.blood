@@ -1,0 +1,93 @@
+// Leave all three destination computations, the storage assumption
+// and every allocating call in the reviewed owner. The new literal
+// blocks become predecessors of the original descriptor merges.
+namespace checks
+
+@derive(Copy)
+priv enum CatalogCut { Projection, Columns, Types, Show, Suffix, Filter }
+
+priv fn metadata_label(cut: CatalogCut) -> str {
+    match cut {
+        .Projection => "verified.projection",
+        .Columns => "verified.columns",
+        .Types => "verified.types",
+        .Show => "verified.show",
+        .Suffix => "verified.suffix",
+        .Filter => "verified.filter",
+    }
+}
+
+priv fn metadata_destination(cut: CatalogCut, reloaded: bool) -> str fails { Failure } {
+    let source = if reloaded { ".reload" } else { "" }
+    match cut {
+        .Columns => "%i30 = getelementptr inbounds i8, ptr %i20$source, i64 %i21$source",
+        .Types => "%i53 = getelementptr inbounds i8, ptr %i43, i64 %i44",
+        .Filter => "%i82 = getelementptr inbounds i8, ptr %i81, i64 %i71$source",
+        _ => fail .Evidence("metadata boundary does not write a literal"),
+    }
+}
+
+// Require every component, including the slow predecessor. The only
+// text that may change is the name of the in-place predecessor.
+priv fn metadata_phis(cut: CatalogCut, predecessor: str, reloaded: bool) -> str fails { Failure } {
+    let source = if reloaded { ".reload" } else { "" }
+    let entries: Vec<str> = match cut {
+        .Columns => [
+            "%i43 = phi ptr [ %i20$source, %$predecessor ], [ %i39, %bb31 ]",
+            "%i44 = phi i64 [ %i26$source, %$predecessor ], [ %i40, %bb31 ]",
+            "%i45 = phi i64 [ %i22$source, %$predecessor ], [ %i41, %bb31 ]",
+        ],
+        .Types => [
+            "%i63 = phi ptr [ %i43, %$predecessor ], [ %i59, %bb54 ]",
+            "%i64 = phi i64 [ %i49$source, %$predecessor ], [ %i60, %bb54 ]",
+            "%i65 = phi i64 [ %i45, %$predecessor ], [ %i61, %bb54 ]",
+        ],
+        _ => fail .Evidence("unexpected metadata descriptor merge"),
+    }
+    let body = std.text.join(entries, "\n  ")
+    "  $body\n"
+}
+
+priv fn metadata_predecessor(ir: str, cut: CatalogCut, from_block: str) -> str from {} fails { Failure } {
+    let before = metadata_phis(cut, from_block, false)?
+    let after = metadata_phis(cut, metadata_label(cut), false)?
+    let marked = replace_once(ir, before, after)?
+    if replace_once(marked, after, before)? != ir { fail .Evidence("changed metadata phi inputs") }
+    move marked
+}
+
+priv fn metadata_projection(symbol: str) -> str {
+    "%i19 = call fastcc $TEXT_RETURN @\"$symbol\"(ptr %arg, ptr %arg13)"
+}
+
+priv fn catalog_format(address: str) -> str {
+    "%i69 = call fastcc i8 @\"$SHOW_TEXT\"(ptr $address, ptr %i17)"
+}
+
+priv fn mark_metadata_entries(ir: str, symbol: str, projection: str) -> str from {} fails { Failure } {
+    let owner = outline_body(ir, symbol)?
+    let markers: Vec<(CatalogCut, str, str)> = [
+        (.Projection, "bb18", metadata_projection(projection)),
+        (.Columns, "bb29", metadata_destination(.Columns, false)?),
+        (.Types, "bb52", metadata_destination(.Types, false)?),
+        (.Suffix, "bb62", catalog_format("%i68")),
+        (.Show, "bb62", "%i68 = getelementptr inbounds nuw i8, ptr %arg, i64 48"),
+        (.Filter, "bb80", metadata_destination(.Filter, false)?),
+    ]
+    let marked = ir.clone()
+    for (cut, label, last) in markers {
+        marked = split_after(marked, builder_entry(owner, label, last)?, .Catalog(cut))?
+    }
+    // bb62 starts with the Types merge, so identify every original
+    // anchor before changing the two predecessor labels.
+    marked = metadata_predecessor(marked, .Columns, "bb29")?
+    metadata_predecessor(marked, .Types, "bb52")?
+}
+
+priv fn split_metadata_owner(dir: str, path: str, symbol: str, modules: Modules)
+    -> str from {} needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    let original = straight_owner(dir, path, before_extraction()?)?
+    let projection = effect_symbol(original, symbol, "mssql.projected_query", modules)?
+    verified_outline(dir, path, mark_metadata_entries(original, symbol, projection)?)?
+}
