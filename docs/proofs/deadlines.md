@@ -17,3 +17,25 @@ blood run --frozen -- symbolic --jobs 1 --subject mssql.after_ms --subject mssql
 ~~~
 
 These are continuation checks. The host clock, cancellation implementation, task scheduling and wake-up latency stay outside the proof. Calls must return according to their ABI. No upper bound on real elapsed time follows from the arithmetic.
+
+## Transaction budgets and command storage
+
+The five [public transaction operations](../../mssql/connection/tx.blood) select a timeout, invoke after_ms, construct a request on the stack and dispatch control. Each compiled continuation checks the [budget and command construction](../../tools/llvm/continuation_transaction.blood) in separate LLVM regions. Only the two timeout words are initialized in the 1,016-byte connection for the load. Their 64-bit values vary independently.
+
+| Method | Timeout | Command bytes checked |
+| --- | --- | --- |
+| [begin](../../verification/continuation/mssql.Conn.begin.action.saw) | Request | All 24 bytes. Every 8-bit isolation input is preserved at byte eight and every other byte is zero. |
+| [commit](../../verification/continuation/mssql.Conn.commit.action.saw) | Request | First word equals one. |
+| [rollback](../../verification/continuation/mssql.Conn.rollback.action.saw) | Cleanup | First word equals two. |
+| [save](../../verification/continuation/mssql.Conn.save.action.saw) | Request | Tag three, pointer to the original name and its exact byte length. |
+| [rollback_to](../../verification/continuation/mssql.Conn.rollback_to.action.saw) | Request | Tag four, pointer to the original name and its exact byte length. |
+
+The marker checks cover inline lengths zero through 23, external storage with arbitrary unsigned 64-bit length and a 63-bit capacity field, and a null external pointer with zero length and capacity. For a nonempty name the leading byte cannot be a UTF-8 continuation. Only that first external byte needs readable storage under the [view contract](../../verification/llvm/sessions.saw). Full text validity, complete backing storage and access after dispatch are outside this check. Commit and rollback leave the inactive payload outside their claims.
+
+The [wrapper checks](../../tools/llvm/continuation_transaction_control.blood) require the original connection and services, the local command address and the sampled deadline, and pass the caller's result pointer straight through. Both calls have exact declaration and identity checks. The after_ms continuation and the [direct refusal check for control](../../verification/llvm/mssql.control.saw) are prerequisites. This evidence assumes that control respects the lifetime of its borrow. It leaves network execution, server acceptance, commit outcome and later cleanup to the surrounding protocol checks.
+
+Fourteen LLVM goals have ten altered postconditions. These swap the two timeout sources, change the isolation byte or exchange tags. The [negative tests](../../tools/llvm/continuation_transaction_tests.blood) also replace the command pointer, marker source, deadline, result pointer and services. Reproduce in the tools directory.
+
+~~~text
+blood run --frozen -- symbolic --jobs 1 --subject mssql.Conn.begin --subject mssql.Conn.commit --subject mssql.Conn.rollback --subject mssql.Conn.save --subject mssql.Conn.rollback_to
+~~~
