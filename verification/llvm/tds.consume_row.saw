@@ -58,31 +58,63 @@ let expected_cursor memory pos len compressed first second = do {
     let valid = {{ accepted && (complete || nullOK) }};
     let end = {{ if complete then payload + 4 else payload }};
     let stage = {{ (if valid then 0 else if accepted then 1 else 2) : [8] }};
-    return (stage,end);
+    return (stage,end,(word,start),(complete,payload));
 };
 
-let suppressed outcome = verify_reader (do {
+// Compare just the active value bytes. INT and INTN preserve wire order;
+// an omitted or zero-width field carries the SQL Int type instead.
+let checked_int_cell cells index present memory start expected = do {
+    let kind = {{ if present then expected else (0 : [8]) }};
+    llvm_points_to_at_type (llvm_elem cells index) (llvm_int 8) (llvm_term kind);
+    let at = llvm_elem cells (eval_int {{ `index + 1 : [64] }});
+    llvm_conditional_points_to_at_type present at (llvm_array 4 (llvm_int 8))
+        (llvm_term {{ arrayRangeLookup memory start : [4][8] }});
+    llvm_conditional_points_to_at_type {{ ~present }} at (llvm_array 3 (llvm_int 8))
+        (llvm_term {{ [3,0,0] : [3][8] }});
+};
+
+// A fresh two-element vector needs 64 bytes and a separate guard word.
+let retained_pair result memory a b expected = do {
+    uncached_counters {{ 1 : [64] }} {{ 72 : [64] }};
+    cells <- llvm_alloc (llvm_array 9 (llvm_int 64));
+    let n = {{ 2 : [64] }};
+    retain_vector result 0 1 2 cells n n;
+    llvm_points_to (llvm_elem cells 8) (llvm_term {{ 0 : [64] }});
+    let (active,start) = a;
+    let (other,after) = b;
+    checked_int_cell cells 0 active memory start expected;
+    checked_int_cell cells 4 other memory after expected;
+};
+
+let consumed retain outcome expected = verify_reader (do {
+    if retain then uncached_thread else return ();
+    let keep = if retain then {{ 1 : [1] }} else {{ 0 : [1] }};
     (reader, source, len, pos, memory) <- new_reader;
     compressed <- llvm_fresh_var "compressed" (llvm_int 1);
     first <- llvm_fresh_var "first nullable" (llvm_int 8);
     second <- llvm_fresh_var "second nullable" (llvm_int 8);
     llvm_precond {{ (first <= 1) && (second <= 1) }};
-    (stage,end) <- expected_cursor memory pos len compressed first second;
+    (stage,end,a,b) <- expected_cursor memory pos len compressed first second;
     llvm_precond {{ stage == (`outcome : [8]) }};
     (cols,wires) <- two_column_metadata first second;
     (decoder, original, updated) <- row_owner cols wires;
     out <- result_buffer 4;
-    llvm_execute_func [out,decoder,reader,llvm_term compressed,llvm_term {{ 0 : [1] }}];
-    reader_outcome reader source len end out {{ stage == 0 }};
+    llvm_execute_func [out,decoder,reader,llvm_term compressed,llvm_term keep];
     let success = eval_bool {{ (`outcome : [8]) == 0 }};
-    if success then llvm_points_to_at_type (llvm_elem out 1) (llvm_array 3 (llvm_int 64))
-        (llvm_term {{ zero : [3][64] }}) else return ();
+    if success then do {
+        reader_progress reader source len end;
+        result_tag out {{ 0 : [8] }};
+        if retain then retained_pair (llvm_elem out 1) memory a b expected
+        else llvm_points_to_at_type (llvm_elem out 1) (llvm_array 3 (llvm_int 64))
+            (llvm_term {{ zero : [3][64] }});
+    } else reader_outcome reader source len end out {{ False }};
     llvm_points_to decoder (if success then updated else original);
     llvm_points_to_array_prefix source memory len;
 });
-committed <- suppressed 0;
-late <- suppressed 1;
-early <- suppressed 2;
+committed <- consumed false 0 {{ 4 : [8] }};
+retained <- consumed true 0 {{ 4 : [8] }};
+late <- consumed false 1 {{ 4 : [8] }};
+early <- consumed false 2 {{ 4 : [8] }};
 
 // A truncated bitmap must leave the entire caller state untouched.
 // No row metadata or bitmap contents need to be readable here.

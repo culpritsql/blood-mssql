@@ -92,7 +92,26 @@ one to 4,096 and both retention settings. It supplies no readable
 bitmap bytes and no backing columns. The error must be a protocol
 failure, with the original reader and decoder unchanged. These direct
 checks cover caller storage as LLVM words. They do not authenticate
-unrelated pointers or execute successful heap allocation.
+unrelated pointers.
+
+A fifth goal retains every valid row from that two-column domain. It
+runs the allocator with an [uncached thread](../../verification/llvm/reservations.saw),
+no earlier heap charges and a budget of one allocation. It binds the
+returned pointer to a fresh two-slot vector, checks the length and
+capacity, both active INT or typed NULL payloads, the zero guard word
+and the 72-byte charge. Both successful paths check the same reader
+position and decoder state. A second control changes the retained INT
+tag while leaving the test for the row and cell counts intact.
+
+The [reader profile](../../tools/llvm/allocated_reader.blood) names
+both internal allocator functions and checks their full argument lists.
+The existing [return check](../../tools/llvm/return_shape.blood) allows
+a defined seed only when every lane is replaced before any observation.
+The same [thread check](../../tools/llvm/thread_storage.blood) pins
+the optimized address uses and the initialized globals. The argument
+assumes a non-migrating thread and successful host allocation under
+SAW's memory model. It excludes cache reuse, rejected rows after
+allocation, wider retained rows and external storage reclamation.
 
 The [success arm](../../verification/composition/tds.consume_row.commit.saw) starts from any width 1 through 4,096 and any live set phase. The row and cell counters must have room for one more row and its width. The reader supplies either the null, zero-capacity descriptor for a suppressed row or a full-width descriptor with sufficient capacity. The result preserves pointer, length and capacity. The only decoder changes are one additional row, the full width in additional cells and the phase `Rows`. The control charges one cell regardless of width.
 

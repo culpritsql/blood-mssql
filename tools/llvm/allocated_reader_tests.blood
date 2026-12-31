@@ -1,0 +1,77 @@
+namespace checks
+
+// Independent SSA names exercise interleaved loads between insertions.
+priv fn row_grant_fixture(symbol: str, suffix: str) -> str {
+    let triple = "{ i64, i64, i64 }"
+    let text = "\ndefine internal fastcc $triple @\"$symbol\"("
+    for i in 0..8 {
+        if i > 0 { text.push(", ") }
+        let ty = if i == 5 { "i1" } else { "i64" }
+        text.push("$ty noundef %arg_$i")
+    }
+    text.push(") #3$suffix {\n  %slot = alloca i64, align 8\n")
+    text.push("  store i64 %arg_7, ptr %slot, align 8\n")
+    text.push("  %a = insertvalue $triple poison, i64 %arg_2, 0\n")
+    text.push("  %n = load i64, ptr %slot, align 8\n")
+    text.push("  %b = insertvalue $triple %a, i64 %n, 1\n")
+    text.push("  %c = insertvalue $triple %b, i64 %arg_1, 2\n")
+    text.push("  ret $triple %c\n}\n")
+    move text
+}
+
+test "retained row allocation checks both complete triples and preserves every other byte" {
+    let aligned = row_grant_fixture(ALIGNED_REGROW, " align 64")
+    let fallback = row_grant_fixture(REGROW_SLOW, "")
+    let other = row_grant_fixture("unrelated", "")
+    let ir = "$other$aligned$fallback"
+    let a = replace_once(aligned, "poison", "zeroinitializer")?
+    let b = replace_once(fallback, "poison", "zeroinitializer")?
+    assert checked_reader_allocation(ir)? == "$other$a$b"
+    for broken in [
+        aligned.clone(), fallback.clone(), "$ir$aligned", "$ir$fallback",
+        "$a$fallback", "$aligned$b",
+        replace_once(ir, ALIGNED_REGROW, "unreviewed")?,
+        replace_once(ir, REGROW_SLOW, "other")?,
+        replace_once(ir, "#3 align 64", "#3 align 32")?,
+    ] { assert (try checked_reader_allocation(broken)).is_err() }
+}
+
+test "retained row allocation forbids changed lanes and partial uses in either helper" {
+    let aligned = row_grant_fixture(ALIGNED_REGROW, " align 64")
+    let fallback = row_grant_fixture(REGROW_SLOW, "")
+    for entry in [aligned.clone(), fallback.clone()] {
+        for changed in [
+            replace_once(entry, "i1 noundef", "i8 noundef")?,
+            replace_once(entry, "internal fastcc", "hidden fastcc")?,
+            replace_once(entry, "i64 %arg_1, 2", "i64 %arg_1, 1")?,
+            replace_once(entry, "%b, i64 %arg_1", "%a, i64 %arg_1")?,
+            replace_once(entry, "  %n = ", "  %x = extractvalue { i64, i64, i64 } %a, 0\n  %n = ")?,
+            replace_once(entry, "  %n = ", "  br label %next\nnext:\n  %n = ")?,
+        ] {
+            let ir = if entry == aligned { "$changed$fallback" } else { "$aligned$changed" }
+            assert (try checked_reader_allocation(ir)).is_err()
+        }
+    }
+}
+
+test "retained row allocation requires the bound profile and its independent control" {
+    let subject = consumed_row_contract()
+    require_reader_allocation(subject)?
+    subject.thread = .Some(growth_thread())
+    assert (try require_reader_allocation(subject)).is_err()
+    subject.thread = .Some(row_reader_thread())
+    subject.extraction = .LoopReader
+    assert (try require_reader_allocation(subject)).is_err()
+    subject.extraction = .AllocatedReader
+    subject.return_shape = .Some(.Triple)
+    assert (try require_reader_allocation(subject)).is_err()
+    subject.return_shape = .None
+    subject.groups = [1, 4]
+    assert (try require_reader_allocation(subject)).is_err()
+    subject.groups = []
+    subject.name = "tds.read_row"
+    assert (try require_reader_allocation(subject)).is_err()
+    subject.name = "tds.consume_row"
+    subject.secondary_control = .None
+    assert (try require_reader_allocation(subject)).is_err()
+}
