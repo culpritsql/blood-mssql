@@ -2,6 +2,22 @@
 
 [Local verifier](verification-tool.md) · [Verification plan](verification.md) · [Formal evidence](proofs/index.md) · [Offline performance](offline-performance.md)
 
+## Continuous integration
+
+[CI](https://github.com/culpritsql/blood-mssql/actions/workflows/ci.yml) runs on pull requests, merge queue checks and every push to `main`. Each merge gets its own run. Changes to documentation run the same checks. A failure in one job leaves the other jobs running.
+
+| Check | Runner | Command from `tools` after setup |
+| --- | --- | --- |
+| Native tests and SMT | Ubuntu ARM64 | `blood run --frozen -- quick --jobs 3` |
+| Offline verification | macOS ARM64 | `blood run --frozen -- verify --jobs 3` |
+| Function coverage | macOS ARM64 | `blood run --frozen -- coverage` |
+| SQL Server | Ubuntu x86-64 | `ACCEPT_EULA=Y blood run --frozen -- live --with-dialect` |
+| Compiled contracts | macOS ARM64 | `blood run --frozen -- symbolic --jobs 3` |
+
+The [workflow](../.github/workflows/ci.yml) uses a read-only checkout and a fresh package cache. Each job supplies `--reports` and checks that one complete report matches the event's Git tree. A filtered run, a changed lock file or a result from another tree fails the job. Raw reports stay on the disposable runner.
+
+The [toolchain installer](../.github/actions/toolchain/action.yml) reads the compiler version from [the workspace](../workspace.blood). Update the [archive checksums](../.github/actions/toolchain/SHA256SUMS) when changing a pinned release. The compiled contracts also require a review of the emitted layout. The [live job](#live-sql-server) accepts the Developer terms for the disposable test container only.
+
 ## Offline checks
 
 The workspace, verifier and collation generator use [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). Keep that compiler, Git and Z3 on `PATH`. The symbolic proofs depend on the exact compiler output. Start in the repository root.
