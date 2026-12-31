@@ -7,23 +7,27 @@ priv const PREPARE_STATEMENT: str = "mssql.prepare_statement"
 priv const EXECUTE_REQUEST: str = "mssql.execute_request"
 priv const DROP_OUTPUTS: str = "__blood_drop_t_a7a7dc49fae088117c9cc8e2bce4219d"
 
-priv fn execution_handoff() -> ContinuationProof {
+priv fn execution_handoff(streaming: bool = false) -> ContinuationProof {
     .{
-        subject: RUN_STATEMENT.clone(), boundary: .CommandReply(.Run), helpers: [],
+        subject: if streaming { STREAM_OWNER.clone() } else { RUN_STATEMENT.clone() },
+        boundary: if streaming { .CommandReply(.Stream) } else { .CommandReply(.Run) },
+        helpers: [],
         regions: [
             LoopRegion {
-                name: "prepare", blocks: "verified.prepare;bb11;bb15", goals: 4,
+                name: "prepare", goals: 4,
+                blocks: if streaming { "verified.prepare;bb11;bb14" } else { "verified.prepare;bb11;bb15" },
                 transition: .{
                     expected: "payload consumed;",
                     incorrect: "llvm_points_to consumed (llvm_term {{ zero : [12][64] }});",
                 },
             },
             LoopRegion {
-                name: "response", blocks: "verified.response;bb22", goals: 3,
+                name: "response", goals: if streaming { 4 } else { 3 },
+                blocks: if streaming { "verified.response;bb21;bb24" } else { "verified.response;bb22" },
                 transition: .{ expected: "result_tag out {{ 1", incorrect: "result_tag out {{ 0" },
             },
             LoopRegion {
-                name: "project", blocks: "bb18", goals: 2,
+                name: "project", blocks: if streaming { "bb17" } else { "bb18" }, goals: 2,
                 transition: .{
                     expected: "payload owned;",
                     incorrect: "llvm_points_to owned (llvm_term {{ zero : [13][64] }});",
@@ -42,61 +46,66 @@ priv fn initialize_response() -> str {
     "call void @llvm.memset.p0.i64($slot, i8 0, i64 104, i1 false)"
 }
 
-priv fn dispose_outputs() -> str {
-    "call void @$DROP_OUTPUTS(ptr nonnull %i21.reload)"
+priv fn dispose_outputs(outputs: str) -> str from {} {
+    "call void @$DROP_OUTPUTS(ptr nonnull ${outputs}.reload)"
 }
 
-priv fn require_response_projection(block: str, label: str, done: str) fails { Failure } {
-    let move_to = "ptr %arg, ptr %i7, ptr %i5, ptr %i19.loc, ptr %i21.loc"
-    let publish = "ptr %i21.reload, ptr %i19.reload, ptr %i5, ptr %arg"
+priv fn require_response_projection(block: str, label: str, done: str, frame: ExecutionFrame) fails { Failure } {
+    let output = frame.outputs
+    let result = frame.result
+    let move_to = "ptr %arg, ptr %i7, ptr %i5, ptr ${result}.loc, ptr ${output}.loc"
+    let publish = "ptr ${output}.reload, ptr ${result}.reload, ptr %i5, ptr %arg"
     require_stream_arm(block, label, [
-        "call void @llvm.lifetime.start.p0(i64 -1, ptr %i19.loc)",
-        "call void @llvm.lifetime.start.p0(i64 -1, ptr %i21.loc)",
+        "call void @llvm.lifetime.start.p0(i64 -1, ptr ${result}.loc)",
+        "call void @llvm.lifetime.start.p0(i64 -1, ptr ${output}.loc)",
         "call void @\"<project.call>\"($move_to)",
-        "%i19.reload = load ptr, ptr %i19.loc, align 8",
-        "%i21.reload = load ptr, ptr %i21.loc, align 8",
-        "call void @llvm.lifetime.end.p0(i64 -1, ptr %i19.loc)",
-        "call void @llvm.lifetime.end.p0(i64 -1, ptr %i21.loc)",
-        dispose_outputs(),
+        "${result}.reload = load ptr, ptr ${result}.loc, align 8",
+        "${output}.reload = load ptr, ptr ${output}.loc, align 8",
+        "call void @llvm.lifetime.end.p0(i64 -1, ptr ${result}.loc)",
+        "call void @llvm.lifetime.end.p0(i64 -1, ptr ${output}.loc)",
+        dispose_outputs(output),
         "call void @\"<result.call>\"($publish)",
         "br label %$done",
     ])?
 }
 
-priv fn preparation_edges(block: str) -> (str, str) from {} fails { Failure } {
+priv fn preparation_edges(block: str, frame: ExecutionFrame) -> (str, str) from {} fails { Failure } {
     let arms = block.split("\n\n")
     if arms.len() != 4 { fail .Evidence("unexpected execution arms") }
     let entry = arms[0].split("\n")
     if entry.len() != 11 { fail .Evidence("unexpected request preparation") }
+    let output = frame.outputs
+    let result = frame.result
     let slots: Vec<str> = [
-        "%i21.loc = alloca ptr", "%i19.loc = alloca ptr",
+        "${output}.loc = alloca ptr", "${result}.loc = alloca ptr",
         "%i = alloca %1", "%i5 = alloca %7", "%i6 = alloca %0", "%i7 = alloca %0",
     ]
     for i in 0..slots.len() {
         if entry[i] != "  ${slots[i]}, align 8" { fail .Evidence("altered statement frame") }
     }
-    let prepare = "call fastcc void @\"<${PREPARE_STATEMENT}.effect>\""
+    let prepare = "call fastcc void @\"<${frame.prepare}.effect>\""
     if entry[6] != "  ${initialize_response()}" ||
         entry[7] != "  call void @llvm.lifetime.start.p0(i64 216, ptr nonnull %i6)" ||
-        entry[8] != "  $prepare(ptr sret(%0) align 8 %i6, ptr %arg2, ptr %arg3)" {
+        entry[8] != "  $prepare(${frame.inputs})" {
         fail .Evidence("altered statement preparation")
     }
     let ready = release_value(entry[9], "call i1 @\"<prepare.call>\"(ptr %i6, ptr %i, ptr %arg)")?
     status_edges(entry[10], ready, false)?
 }
 
-priv fn require_execution(block: str) fails { Failure } {
-    let (execute, done) = preparation_edges(block)?
+priv fn require_execution(block: str, streaming: bool) fails { Failure } {
+    let frame = execution_frame(streaming)
+    let (execute, done) = preparation_edges(block, frame)?
     let run = continuation_arm(block, execute)?.split("\n")
-    let submit = "call fastcc void @\"<${EXECUTE_REQUEST}.effect>\""
+    let submit = "call fastcc void @\"<${frame.submit}.effect>\""
     if run.len() != 5 || run[0] != "  call void @llvm.lifetime.end.p0(i64 216, ptr nonnull %i6)" ||
         run[1] != "  call void @llvm.lifetime.start.p0(i64 216, ptr nonnull %i7)" ||
-        run[2] != "  $submit(ptr sret(%0) align 8 %i7, ptr %arg2, ptr %i, ptr %arg4)" {
+        run[2] != "  $submit(${frame.forwarded})" {
         fail .Evidence("altered request handoff")
     }
     let accepted = release_value(run[3], "call i1 @\"<response.call>\"(ptr %i7, ptr %arg)")?
     let (project, failed) = status_edges(run[4], accepted, false)?
     if failed != done { fail .Evidence("failed request reached result projection") }
-    require_response_projection(block, project, done)?
+    require_response_projection(block, project, done, frame)?
     require_stream_arm(block, done, ["ret void"])?
 }

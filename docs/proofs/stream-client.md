@@ -30,6 +30,21 @@ The [stream preparation wrapper](../../verification/continuation/mssql.prepare_s
 
 The caller contract checks the statement planning call, the borrowed connection, the output slot and the forwarded operation. It depends on the [statement preparation](../../verification/continuation/mssql.prepare_statement.cfg) and [command selection](../../verification/llvm/mssql.operation_command.saw) checks within their own domains. No SQL validation, I/O or callback behavior is inferred from this transfer.
 
+## The typed stream caller
+
+The [Conn.stream handoff](../../verification/continuation/mssql.Conn.stream.cfg) adds four regions with twelve checks and four altered postconditions. The [request and response checks](../../verification/llvm/exchanges.saw) share their layout oracles with buffered execution. The wrapper checks use each caller's emitted operands independently.
+
+* Successful preparation forwards the 96-byte request to the exact typed stream receiver with mode zero, the original connection, visitor and service handle. A failed preparation publishes its 208-byte diagnostic and bypasses delivery.
+* Only success enters projection. A driver failure preserves its diagnostic. A visitor failure writes only the callback-error tag and preserves every other byte of the caller's result.
+* Projection moves the 104-byte response and returns two distinct addresses, the result destination and the output vector. The caller drops that vector exactly once. Publication reads only the 80-byte query, sets the success tag and clears the complete response slot. The discarded vector contents are uninitialized at publication.
+
+Arbitrary initialized images and separate pointer-bearing fixtures exercise transfer. The typed cases preserve backing identities with no array elements initialized. These conditional results depend on the stream preparation checks. They assume the return ABI and ownership contract of `stream_request` and the output destructor, and leave callback execution, transport and allocation behavior to separate evidence.
+
+```sh
+cd tools
+blood run --frozen -- symbolic --jobs 1 --subject mssql.Conn.stream
+```
+
 ## Evidence required
 
 - Compare packet and buffered output under all splits, coalescing, partial headers and alternating modes at boundaries. Check rejected mode changes leave the original reader usable.
