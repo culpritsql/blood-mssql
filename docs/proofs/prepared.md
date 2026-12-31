@@ -76,6 +76,17 @@ Both callback instances first require the [server preparation wrapper](../../ver
 
 These are conditional checks on emitted regions. The driver calls have separate prerequisites with their own domains. The wrapper assumes the specified return layouts, valid incoming owners and the runtime semantics of destruction, address conversion and by-value transfer. The typed vector cases use positive capacities below 2⁴⁸ and lengths up to capacity. The raw images cover descriptor bytes independently. No claim follows about actual deallocation, network delivery, server-side compilation or execution of the host clock.
 
+### Releasing a statement
+
+The [direct contract](../../verification/llvm/mssql.release_statement.saw) covers a retired connection without reserved signature storage. The [continuation](../../verification/continuation/mssql.release_statement.cfg) has 16 regions, 25 compiled checks and one altered postcondition per region. Its owner checks preserve the actual effect calls. The isolating LLVM pass must leave exactly the named owner before outlining.
+
+* [Transfer](../../verification/continuation/mssql.release_statement.take.saw) separates a 1,072-byte prepared value into the 1,040-byte lease and the statement. Both moved temporaries must be clear. After pin return the phase check covers all seven tags. A retired connection can return success without planning a request.
+* For an active connection the request borrows the same statement. Its deadline uses the cleanup timeout, with both policy bytes clear. Retirement, planning failure and successful planning each have a separate signature release site. The three capacity checks range over all 64-bit patterns. The owner checks require the matching pointer, nonzero capacity guard and 16-byte stride. An issued request reaches execution only after this step.
+* [Completion](../../verification/continuation/mssql.release_statement.received.saw) preserves the 104-byte reply and requires a present zero status. The missing-status case leaves the inactive integer uninitialized. The typed case uses separate result, count, message and output allocations with lengths up to their positive capacities below 2^48. The [owner check](../../tools/llvm/continuation_disposal_result.blood) verifies the exact zero-set test and the response destructor on both status branches. The zero-set test is a structural check on the compiled instructions.
+* Planning errors, execution errors and invalid completions each retire the connection under the deferred cleanup shield. The first two paths preserve their original diagnostic. The third checks the [protocol error](../../verification/continuation/mssql.release_statement.invalid.saw) down to the length, static storage and terminating byte of `invalid unprepare completion`.
+
+The regions assume the checked call interfaces, valid transferred owners, ordinary return from effects and the specified thread-control semantics. They do not prove the allocator, destruction of individual heap elements, cancellation scheduling, or server-side reclamation. [Negative tests](../../tools/llvm/continuation_disposal_tests.blood) change the operands, ownership edges, storage metadata and proof dependencies independently.
+
 ### Preparation and callback cleanup
 
 The two emitted `Conn.prepare` instances use different result conventions. The [unit owner](../../verification/continuation/mssql.Conn.prepare.unit.cfg) exposes a single status byte. Its eight returning regions have 20 checks. The [query owner](../../verification/continuation/mssql.Conn.prepare.query.cfg) receives a tag and a provisional 80-byte `QueryResult`. Its nine regions have 25 checks. Each region has an independent altered postcondition. The report lists each emitted instance and keeps all 17 regions separate from direct contracts.
@@ -86,7 +97,7 @@ The two emitted `Conn.prepare` instances use different result conventions. The [
 
 The inputs include arbitrary initialized owner images and separate cases with live descriptor pointers. The typed signature uses a symbolic count up to its positive capacity below 2^48 and a distinct allocation of 16 bytes per slot. The fields remain uninitialized to detect reads of the backing elements. The typed connection cases use a quiescent pin with two live string pointers or an empty pin on return. A unit callback may return any byte. Tagged preparation, release and query callback results use the defined success and failure tags.
 
-The checks depend on the direct `pin_connection` and `release_statement` proofs. The latter covers a retired connection with no allocated signature. The wrapper checks bind both real calls and their associated destructors but assume the return ABI, valid incoming owners, functioning cleanup and the thread-control layout. They do not prove an arbitrary callback, server execution or the allocator.
+Each callback requires the preparation and release continuations and the separate direct `pin_connection` and `release_statement` proofs. The wrapper checks bind both real calls and their associated destructors but assume the return ABI, valid incoming owners, functioning cleanup and the thread-control layout. They do not prove an arbitrary callback, server execution or the allocator.
 
 ```sh
 cd tools

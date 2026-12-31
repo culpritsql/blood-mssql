@@ -1,0 +1,134 @@
+namespace checks
+
+test "retired statement evidence and the unprepare continuation occupy distinct jobs" {
+    let source = statement_disposal()
+    let selected = select_proofs(llvm_contracts(), outlined_proofs(), [STATEMENT_SCOPE.clone()])?
+    let plan = proof_plan(selected)?
+    let release = single_owner_job(selected, plan, source.subject)?
+    let prior = completed_parents(selected, plan, release)?
+    require_continuation_sources(source, prior.checked)?
+    assert prior.continuations.contains("mssql.after_ms")
+    assert !prior.continuations.contains(RELEASE_STATEMENT)
+    for profile in [PreparedReturn.Unit, .Query] {
+        let callback = statement_scope(profile)
+        let index = single_owner_job(selected, plan, callback.subject)?
+        let parents = completed_parents(selected, plan, index)?
+        require_continuation_sources(callback, parents.checked)?
+        require_prior_continuations(callback, parents.continuations)?
+        let direct = index
+        for parent in plan[index].requires_jobs {
+            let .Verify(part) = plan[parent].job else { continue }
+            if contract_subject(selected.contracts[part.contract_index]) == RELEASE_STATEMENT {
+                assert direct == index
+                direct = parent
+            }
+        }
+        assert direct < release && release < index
+        let absent = plan.clone()
+        absent[release].job = plan[direct].job
+        let missing = completed_parents(selected, absent, index)?
+        assert (try require_prior_continuations(callback, missing.continuations)).is_err()
+        let replaced = plan.clone()
+        replaced[direct].job = plan[release].job
+        let substituted = completed_parents(selected, replaced, index)?
+        assert (try require_continuation_sources(callback, substituted.checked)).is_err()
+    }
+}
+
+test "release first consumes a full pin with its own lifetime and service" {
+    let client = "ptr noalias nonnull align 8 dereferenceable(1016)"
+    let pin = "ptr nonnull align 8 dereferenceable(1040)"
+    let service = "ptr noalias nonnull readonly align 8 dereferenceable(8)"
+    let original = "declare hidden fastcc i8 @\"release\"($client, $pin, $service) #1 align 64"
+    require_effect_abi(original, "mssql.release_pin", "release", .ReleaseServer)?
+    for changed in [
+        replace_once(original, "(1040)", "(1072)")?,
+        replace_once(original, pin, client)?,
+        replace_once(original, "readonly ", "")?,
+        replace_once(original, "fastcc i8", "fastcc void")?,
+    ] {
+        assert (try require_effect_abi(changed, "mssql.release_pin", "release", .ReleaseServer)).is_err()
+    }
+}
+
+test "result length and thread-local control metadata belong to the same compiled owner" {
+    let storage = "@__blood_rt_tls = external hidden thread_local(initialexec) global [512 x i8], align 16"
+    let intrinsic = "declare nonnull ptr @llvm.threadlocal.address.p0(ptr nonnull) #0"
+    let load = "  %i141 = load i64, ptr %i140, align 8, !range !0, !alias.scope !1, !noundef !4"
+    let body = "define hidden void @\"owner\"() {\nbb:\n$load\n  ret void\n}"
+    let ir = "; module\n$storage\n$intrinsic\n$body\n!0 = !{i64 0, i64 281474976710656}\n"
+    require_disposal_owner(ir, "owner")?
+    assert (try require_disposal_owner(ir, "other")).is_err()
+    assert (try require_disposal_owner("", "owner")).is_err()
+    assert (try require_disposal_owner("$ir\n$body", "owner")).is_err()
+    require_disposal_runtime(ir, "owner")?
+    for changed in [
+        replace_once(ir, "!range !0", "!range !5")?,
+        replace_once(ir, "281474976710656", "281474976710655")?,
+        replace_once(ir, "512 x i8", "256 x i8")?,
+        replace_once(ir, load, "$load\n$load")?,
+    ] {
+        assert (try require_disposal_runtime(changed, "owner")).is_err()
+    }
+}
+
+@tag("host")
+test "statement shutdown releases only the extracted pin before using the restored session" {
+    provide { std.sys.Host } {
+        reject_channel_edits(statement_disposal(), [
+            ("i8 0, i64 1072", "i8 0, i64 1040"),
+            ("ptr %i30, ptr %arg28", "ptr %arg28, ptr %i30"),
+            ("ptr %arg27, ptr %i, ptr %arg29", "ptr %arg27, ptr %i37, ptr %arg29"),
+            ("<phase.call>\"(ptr %arg27", "<phase.call>\"(ptr %arg28"),
+            ("label %codeRepl2, label %codeRepl5", "label %codeRepl5, label %codeRepl2"),
+            ("ptr %i35, ptr %i32, ptr %arg27", "ptr %i35, ptr %i31, ptr %arg27"),
+            ("i64 %i66, ptr %i36", "i64 %i65.reload, ptr %i36"),
+        ])?
+    }
+}
+
+@tag("host")
+test "every unprepare preflight exit disposes its own signature before publishing or executing" {
+    provide { std.sys.Host } {
+        reject_channel_edits(statement_disposal(), [
+            ("i64 %i53.reload, i64 16", "i64 %i53.reload, i64 8"),
+            ("i64 %i73.reload, i64 16", "i64 %i86.reload, i64 16"),
+            ("i64 %i86.reload, i64 16", "i64 %i86.reload, i64 32"),
+            ("label %bb56, label %codeRepl4", "label %codeRepl4, label %bb56"),
+            ("label %bb76, label %bb80", "label %bb80, label %bb76"),
+            ("label %bb89, label %bb94", "label %bb94, label %bb89"),
+            ("ptr %arg27, ptr %i33, ptr %arg29", "ptr %arg27, ptr %i38, ptr %arg29"),
+        ])?
+    }
+}
+
+@tag("host")
+test "unprepare checks set count before dropping its reply and retires only on malformed completion" {
+    provide { std.sys.Host } {
+        reject_channel_edits(statement_disposal(), [
+            ("label %bb138, label %bb139", "label %bb139, label %bb138"),
+            ("ptr %i34, i64 8", "ptr %i34, i64 16"),
+            ("load i64, ptr %i140", "load i64, ptr %i34"),
+            ("icmp eq i64 %i141, 0", "icmp eq i64 %i141, 1"),
+            ("${disposal_drop()}\n  br label %bb150", "br label %bb150"),
+            ("${disposal_drop()}\n  %. =", "call void @$DROP_COMMAND_RESPONSE(ptr nonnull %i33)\n  %. ="),
+            ("select i1 %i142, i1 false, i1 true", "select i1 %i142, i1 true, i1 false"),
+            ("label %bb150, label %codeRepl21", "label %codeRepl21, label %bb150"),
+        ])?
+    }
+}
+
+@tag("host")
+test "all three unprepare failures abandon under a shield and restore the saved control word" {
+    provide { std.sys.Host } {
+        reject_channel_edits(statement_disposal(), [
+            ("<mssql.abandon.plan.effect>", "<mssql.abandon.invalid.effect>"),
+            ("<mssql.abandon.execution.effect>", "<mssql.abandon.plan.effect>"),
+            ("<mssql.abandon.invalid.effect>", "<mssql.abandon.execution.effect>"),
+            ("and i64 %i97, 4294967295\n  %i179", "and i64 %i176, 4294967295\n  %i179"),
+            ("and i64 %i127, 4294967295\n  %i188", "and i64 %i185, 4294967295\n  %i188"),
+            ("and i64 %i153, 4294967295\n  %i197", "and i64 %i194, 4294967295\n  %i197"),
+            ("<drivererror.call>\"(ptr %arg, ptr %i39", "<drivererror.call>\"(ptr %arg, ptr %i38"),
+        ])?
+    }
+}
