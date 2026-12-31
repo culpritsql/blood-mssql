@@ -15,6 +15,7 @@ The [driver design](architecture.md) isolates the three shipping packages. `tool
 | Packaging | Create one temporary tagged Git source and a private writable cache for each consumer. Resolve, inspect, compile and run all four projects independently. |
 | Dialect | Copy the locked upstream SQL source and apply the reviewed patch in isolation. Use this same staging step for the optional provider and real-server tests. |
 | Solver | Run Z3 separately against the SMT-LIB suites. Require ordered, complete solver replies, nonempty guards and counterexamples for deliberate mutations. |
+| [Client replay](../benchmarks/clients/README.md) | Start a loopback peer and one client at a time. Require rejection of both faults, identical reply hashes and complete measurements in both directions. |
 | Server lab | Own only the container created for this invocation, its ephemeral certificates, private credentials and observer. Verify a pinned SQL Server image over strict TLS, run the client and independent readback, then confirm removal. License acceptance is required for a live run. |
 
 ## Dependency and ownership checks
