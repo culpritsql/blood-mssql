@@ -188,16 +188,19 @@ let retained_pair result memory a b expected = do {
     checked_int_cell cells 4 other memory after expected;
 };
 
-let live_row_stream ordered = do {
+let live_row_stream ordered suppressed = do {
     (columns,wires,bytes,memory,scan,end,a,b) <- ready_row;
     diagnostic <- llvm_fresh_var "prior error" (llvm_array 12 (llvm_int 64));
     let failed = {{ drop (diagnostic@0) : [8] }};
-    llvm_precond {{ local_stream_message diagnostic && (ordered || (failed == 0)) }};
+    discard <- llvm_fresh_var "discard" (llvm_int 8);
+    llvm_precond {{ local_stream_message diagnostic && (discard <= 1) }};
     kind <- llvm_fresh_var "reply kind" (llvm_int 8);
     phase <- llvm_fresh_var "reply phase" (llvm_int 8);
     pending <- llvm_fresh_var "row phase" (llvm_int 8);
     policy <- llvm_fresh_var "decoding" (llvm_array 4 (llvm_int 8));
-    llvm_precond {{ (kind == 1) || (~ordered && (kind == 2)) }};
+    let stopped = {{ (kind >= 3) || (discard == 1) || (~ordered && (failed == 1)) }};
+    llvm_precond {{ ((kind == 1) || (kind == 3) || (~ordered && ((kind == 2) || (kind == 4)))) }};
+    if suppressed then llvm_precond stopped else llvm_precond {{ ~stopped }};
     llvm_precond {{ (phase <= 1) && (pending >= 1) && (pending <= 3) }};
     llvm_precond {{ (policy@0 <= 1) && (policy@1 <= 1) && (policy@2 <= 2) && (policy@3 <= 1) }};
     rows <- llvm_fresh_var "rows" (llvm_int 64);
@@ -217,7 +220,8 @@ let live_row_stream ordered = do {
     source <- llvm_alloc_readonly (llvm_array 13 (llvm_int 8));
     llvm_points_to source (llvm_term bytes);
     let capacity = llvm_term {{13 : [64]}};
-    let queue = llvm_struct_value [llvm_elem source 0,capacity,capacity,capacity];
+    let extent = if suppressed then llvm_term end else capacity;
+    let queue = llvm_struct_value [llvm_elem source 0,capacity,capacity,extent];
     spare <- llvm_alloc (llvm_array 3 word);
     let row = llvm_struct_value [llvm_elem spare 0,llvm_term {{0 : [64]}},llvm_term {{1 : [64]}}];
     let prior = {{ diagnostic # (zero : [13][64]) # [(zero : [40]) # failed # (zero : [16])] }};
@@ -229,7 +233,7 @@ let live_row_stream ordered = do {
         llvm_points_to (field 3) (llvm_term {{ zero : [2][64] }});
         llvm_points_to (field 4) (span wires);
         llvm_points_to (field 5) (llvm_term {{ [(zero : [56]) # p,r,c,(zero:[56]) # failed] }});
-        llvm_points_to (field 6) (llvm_term {{ policy # [kind,phase,0,0] }});
+        llvm_points_to (field 6) (llvm_term {{ policy # [kind,phase,discard,0] }});
         llvm_points_to (field 8) (llvm_term {{ zero : [5][64] }});
         llvm_points_to (field 9) queue;
         llvm_points_to (field 10) (llvm_term {{ [0,position,received,closed] }});
@@ -239,10 +243,15 @@ let live_row_stream ordered = do {
     let observe out tag = do {
         result_tag out {{ 0 : [8] }};
         let event n = llvm_elem (llvm_elem out 1) n;
-        llvm_points_to_at_type (event 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
-        llvm_points_to_at_type (event 1) (llvm_int 8) (llvm_term tag);
-        let receipt = llvm_cast_pointer (event 2) (llvm_array 3 word);
-        retained_pair receipt memory a b {{ 4 : [8] }};
+        if suppressed then do {
+            llvm_points_to_at_type (event 0) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+            uncached_counters {{ 0 : [64] }} {{ 0 : [64] }};
+        } else do {
+            llvm_points_to_at_type (event 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+            llvm_points_to_at_type (event 1) (llvm_int 8) (llvm_term tag);
+            let receipt = llvm_cast_pointer (event 2) (llvm_array 3 word);
+            retained_pair receipt memory a b {{ 4 : [8] }};
+        };
         status {{ 3 : [8] }} {{ rows + 1 }} {{ cells + 2 }} end;
         llvm_points_to_at_type (field 7) (llvm_int 8) (llvm_term {{ 0 : [8] }});
         llvm_points_to (llvm_elem (field 7) 3) (llvm_term {{ 0 : [64] }});
@@ -252,9 +261,9 @@ let live_row_stream ordered = do {
     return (stream,observe);
 };
 
-let retained_event ordered tag = verify_reader (do {
+let row_event ordered suppressed tag = verify_reader (do {
     uncached_thread;
-    (stream,observe) <- live_row_stream ordered;
+    (stream,observe) <- live_row_stream ordered suppressed;
     out <- result_buffer 16;
     llvm_execute_func [out,stream];
     observe out tag;
