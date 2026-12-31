@@ -45,8 +45,10 @@ The two fixed requests use literal sizes 37 and 39. In the variable
 case, the checker follows the instance representation and offer bit
 through loads, signed tag comparison, shift, mask, selections and the
 non-wrapping addition. The `tds.prelogin_size` law independently
-quantifies the argument lengths, offer and both descriptor forms.
-It requires recovery of the original length and an overflow-free
+quantifies 64-bit lengths, the offer bit and both descriptor forms.
+For every admitted length it checks that widening the low 16 bits
+recovers the original argument passed to LLVM. It also checks
+the length reconstructed from the descriptor and an overflow-free
 addition of 39 or 45 giving a size in the allocator proof’s domain.
 The inline size marker is checked with arbitrary inactive word bits.
 The private entry assumes the validated upper length bound. It does
