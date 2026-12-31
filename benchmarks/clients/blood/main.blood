@@ -1,0 +1,96 @@
+/// This executable uses only the public client. The timed row validator
+/// is also exercised by the SQL Server lab, including its late-error cases.
+namespace rowbench
+
+@derive(Copy, Show)
+priv enum Stage { Configuration, Open, Probe, Measurement, Clock, Close }
+
+priv fn setting(key: str) -> str from {} needs { std.sys.Env } fails { Stage } {
+    let .Some(value) = std.sys.Env.var("BLOOD_TEST_$key") else { fail .Configuration }
+    if value.is_empty() { fail .Configuration }
+    move value
+}
+
+priv fn open_session() -> mssql.Conn
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Stage }
+{
+    let port = setting("PORT")?
+    let packet = setting("PACKET_SIZE")?
+    let endpoint = try { std.num.parse_u16(port)? } catch { _ => fail Stage.Configuration }
+    let size = try { std.num.parse_u16(packet)? } catch { _ => fail Stage.Configuration }
+    if endpoint == 0 || size < 512 || size > 16383 { fail .Configuration }
+    let config = mssql.Config {
+        host: "127.0.0.1", port: endpoint, packet_size: size,
+        auth: .Sql { user: "blood_app", password: std.Redacted.new<str>(setting("PASSWORD")?) },
+        database: "blood_lab", application_name: "blood-compare",
+        connect_timeout_ms: 10_000, request_timeout_ms: 120_000,
+    }
+    let path = setting("ROOT")?
+    let .Ok(pem) = try std.sys.Fs.read(path) else { fail .Configuration }
+    let .Ok(roots) = try tls.TrustStore.from_pem(pem.view_of()) else { fail .Configuration }
+    try { mssql.connect_with_roots(config, move roots)? } catch { _ => fail Stage.Open }
+}
+
+@derive(Copy, Eq)
+priv struct Session {
+    id: i32,
+    protocol: i32,
+    packet: i32,
+}
+
+priv fn probe(mut c: mssql.Conn, sql: str) -> Session
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Stage }
+{
+    let .Ok(result) = try c.simple_query(sql) else { fail .Probe }
+    if result.sets.len() != 1 || result.sets[0].rows.len() != 1 { fail .Probe }
+    let row = result.sets[0].rows[0]
+    if row.len() != 4 { fail .Probe }
+    let .Int(id) = row[0] else { fail .Probe }
+    let .Int(protocol) = row[1] else { fail .Probe }
+    let .Int(packet) = row[2] else { fail .Probe }
+    if id <= 0 || packet != c.packet_size().to_i32() || !(row[3] is .Int(1)) { fail .Probe }
+    Session { id, protocol, packet }
+}
+
+priv fn run() -> str from {}
+    needs { std.sys.HostTelemetry, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { Stage }
+{
+    let name = setting("ROW_CASE")?
+    let sql = setting("ROW_SQL")?
+    let .Ok(job) = try row_workload("${name}.Pull", sql) else { fail .Configuration }
+    let check = setting("ROW_PROBE")?
+    let conn = open_session()?
+    let .Ok(first) = try probe(mut conn, check) else {
+        if conn.close_checked().is_some() { fail .Close }
+        fail .Probe
+    }
+    let (returned, outcome) = measure(move conn, job, first)
+    let result = match move outcome {
+        .Ok(value) => move value,
+        .Err(stage) => {
+            if returned.close_checked().is_some() { fail .Close }
+            fail stage
+        },
+    }
+    let ready = !returned.is_closed() && returned.tx_status() == .Idle
+    let final_query = try probe(mut returned, check)
+    let shutdown = returned.close_checked()
+    if shutdown.is_some() { fail .Close }
+    let .Ok(last) = final_query else { fail .Probe }
+    if !ready || first != last { fail .Probe }
+    std.json.encode(result)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.sys.HostTelemetry.Live, tls.Unaudited } {
+        match move (try run()) {
+            .Ok(report) => if (try std.sys.Stdio.write_out(report)).is_ok() { 0u8 } else { 1u8 },
+            .Err(stage) => {
+                std.sys.Stdio.eprintln("${stage}")
+                1u8
+            },
+        }
+    }
+}
