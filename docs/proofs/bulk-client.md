@@ -105,6 +105,19 @@ The [release](../../verification/composition/tds.BulkPacket.release.cfg) and [di
 
 The [control checker](../../tools/llvm/composition_cleanup.blood) verifies the slot passed to the wipe, the subsequent destructor call and the final return. It also checks the exact 32-byte descriptor copy and lifetime for the inlined release on discard. [ABI checks](../../tools/llvm/composition_runtime.blood) pin both callees. The runtime still owns allocation, physical erasure and deallocation. These proofs establish the handoff under successful allocation and normal runtime returns. They do not prove resource availability, physical zeroization or that every higher-level error and cancellation reaches one of these callers.
 
+## Staging bulk tokens
+
+The [client token writer](../../verification/llvm/mssql.write_bulk_token.saw)
+uses the actual [packet append](../../verification/llvm/tds.BulkPackets.push.saw).
+For every size from 512 to 32,767, a nonempty token fitting the remaining
+space must stay in the packet, including exact fit. The input may start in
+a partially filled packet or after an emitted packet awaiting rotation.
+The proof checks every backing byte, the buffer identity and length, and
+the packet number including wraparound. Empty input leaves even the packet
+owner unread. Neither path has a readable channel or service table.
+A one-byte undercount gives a counterexample. These cases stop before a
+token would require a network send.
+
 ## Bulk release and byte clearing
 
 The [packet](../../verification/llvm/tds.BulkPacket.release.saw),

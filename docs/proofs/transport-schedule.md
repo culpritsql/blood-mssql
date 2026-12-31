@@ -6,6 +6,29 @@ The [SMT runner](../../tools/proofs/solver.blood) checks 23 obligations, 23 sati
 
 The compiled [read interest](../../verification/llvm/mssql.has_buffered_input.saw) follows the TLS stream down to the length of the received ciphertext. Every nonzero length counts, even before a complete record arrives. The [write interest](../../verification/llvm/mssql.has_pending_output.saw) compares the cursor with the queued length over all pairs of unsigned 64-bit values. The checks supply only those fields. They establish the driver’s decision to request progress. The production of those values by the TLS engine and the behavior of the poller remain host assumptions.
 
+## Compiled channel boundaries
+
+With an ordered reader cursor and length, a nonzero partial-packet size
+or unread bytes must stop [response inspection](../../verification/llvm/mssql.response_boundary.saw),
+[the required boundary](../../verification/llvm/mssql.require_boundary.saw),
+[the idle probe](../../verification/llvm/mssql.inspect_idle.saw) and
+[the pre-write wait](../../verification/llvm/mssql.wait_until_idle.saw).
+The proof allows every TLS buffer length in these states. Each call returns
+the wire protocol error with the exact message `unrequested bytes after response`.
+With an idle reader and zero buffered input, response inspection returns
+`Clean` and the required boundary succeeds. The altered claims change the
+clean tag or substitute a different error kind.
+
+[Transfer](../../verification/llvm/mssql.transfer.saw) rejects a zero packet
+size with `NoProgress` for every data length. Empty data and any nonzero
+packet size succeed when the TLS write cursor has reached or passed the
+queue length. The negative control substitutes end of stream.
+
+These checks use disjoint read-only inputs and expose only the specified
+fields to the compiled functions. The service table and application bytes
+are unreadable. The checks cover exits before I/O. Receiving a buffered
+record, making a write and executing a wait require separate evidence.
+
 ## Host contracts
 
 * A monotonic unsigned 64-bit clock can return equal samples and can jump past the deadline. The caller retains one absolute deadline for the operation. Successful, interrupted or empty waits can return late. A poll timeout bounds the requested wait only.
