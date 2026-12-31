@@ -92,7 +92,7 @@ are historical measurements on different source trees. Host load varied.
 The earlier timing uses the internal clock, which ends before publication.
 The external clock includes startup and publication.
 
-| Source tree | Workers | Direct contracts | All positive goals | Counterexamples | Internal | External |
+| Source tree | Workers | Direct contracts | Goals excluding partition laws | Counterexamples | Internal | External |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `89220f1` | 4 | 440 | 2,472 | 726 | 95m56.64s | Unmeasured |
 | `20f23b6` (revision `5263917`) | 10 | 507 | 2,767 | 818 | 20m53.56s | 20m54.80s |
@@ -100,6 +100,7 @@ The external clock includes startup and publication.
 | `bcf95e2` (revision `8eb3c2f`) | 10 | 595 | 3,147 | 949 | 36m49.49s | 36m54.21s |
 | `4323180` (revision `34e929a`) | 10 | 616 | 3,206 | 978 | 23m27.18s | 23m30.82s |
 | `8a46537` (revision `59b5ac3`) | 10 | 635 | 3,312 | 1,027 | 23m05.63s | 23m09.49s |
+| `42d1620` (revision `73f86c6`) | 10 | 677 | 3,562 | 1,161 | 45m09.89s | 45m21.77s |
 
 The first run started 1,403 SAW processes. The second started 834.
 Running a changed expectation in an isolated scope inside the same
@@ -149,12 +150,25 @@ The sixth run checked 2,723 direct, 376 loop, 117 composition, 91
 continuation and five allocation goals, plus 59 partition laws. The
 1,039 proof transcripts exclude the declaration preflight. Nineteen
 client subjects gained their first direct contracts. All 588 previously
-covered subjects retained theirs. The [file inventory](contract-backlog.md)
-lists the 192 remaining direct gaps.
+covered subjects retained theirs. That left 192 direct gaps.
 
 This run followed the offline suite on the shared machine. Reported CPU
 time grew to 5,941.74 seconds while elapsed time fell by 21.33 seconds.
 The external clock exceeded the ten-minute goal by 13m09s.
+
+The seventh run checked 2,803 direct, 376 loop, 117 composition, 261
+continuation and five allocation goals. It also checked 65 partition
+laws. The 1,170 proof transcripts exclude the declaration preflight.
+All 607 previously covered subjects retained their direct contracts.
+Thirty-three existing subjects and three of the eight new subjects gained
+one. The remaining [164 gaps](contract-backlog.md) are in the client.
+
+The external clock exceeded the target by 35m22s. Reported CPU time rose
+2.5% to 6,088.13 seconds. The ratio of reported CPU time to elapsed time
+fell from 4.28 to 2.24 on the shared machine. These figures do not include
+all solver descendants. The longest single job, `tds.scan_output`, took
+21m22s, compared with 1m32s in the preceding run. A change in the cost
+of the proof cannot be inferred from these elapsed times alone.
 
 ## Acceptance
 

@@ -64,7 +64,7 @@ As a cross-check, we swap the two length bytes in the expected result. The solve
 
 [Live tests](docs/verification.md#4-real-sql-server-end-to-end) use a second SQL client to check what actually committed and that the driver closed its sessions.
 
-Every [tracked TDS function and trait implementation](docs/proofs/contract-backlog.md) has a passing contract on the compiled code. Each contract covers [specific properties and inputs](docs/proofs/index.md). [Full end-to-end verification](docs/proofs/roadmap.md) is in progress.
+Every [tracked function and trait implementation](docs/proofs/contract-backlog.md) in `tds` and `mssql.sql` has a passing contract on the compiled code. Each contract covers [specific properties and inputs](docs/proofs/index.md). [Full end-to-end verification](docs/proofs/roadmap.md) is in progress.
 
 ## Compatibility
 
