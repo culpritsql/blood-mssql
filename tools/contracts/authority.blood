@@ -9,8 +9,72 @@ priv fn scoped_operations() -> Vec<str> {
         "mssql.Tx.bulk_insert", "mssql.Tx.stream_call", "mssql.Tx.stream_raw", "mssql.Tx.simple_batch",
         "mssql.Tx.prepare", "mssql.Tx.update", "mssql.Tx.rollback_to",
         "mssql.Tx.check_idle", "mssql.Tx.ping",
+        "mssql.PooledSession.simple_query", "mssql.PooledSession.query", "mssql.PooledSession.exec",
+        "mssql.PooledSession.stream", "mssql.PooledSession.tx", "mssql.PooledSession.prepare",
         "mssql.Prepared.query", "mssql.Prepared.exec", "mssql.Prepared.stream",
     ]
+}
+
+// Pool methods define whether callers can take ownership of configuration,
+// callbacks, pooled connections and the outcome of cleanup. Compare the
+// declaration up to the capability list.
+priv fn pool_operations() -> Vec<str> {
+    [
+        "mssql.Pool.open(move config: Config, limits: PoolLimits) -> Pool from {}",
+        "mssql.Pool.open_with_roots(move config: Config, limits: PoolLimits, move roots: tls.TrustStore) -> Pool from {}",
+        "mssql.Pool.stats(p: Pool) -> pool.Stats",
+        "mssql.Pool.with_session<T>(p: view Pool, body: |PooledSession| -> T from { body }) -> PoolReceipt<T> from { body }",
+        "mssql.Pool.query(p: view Pool, text: str, params: [tds.Value]) -> PoolReceipt<Result<tds.QueryResult, Error>> from {}",
+        "mssql.Pool.exec(p: view Pool, text: str, params: [tds.Value]) -> PoolReceipt<Result<Vec<u64>, Error>> from {}",
+        "mssql.Pool.close(move p: Pool) -> Vec<ErrorKind> from {}",
+    ]
+}
+
+priv fn pool_operation(symbol: PublicSymbol, allowed: Vec<str>) -> bool {
+    if symbol.module != "mssql/pool" { return false }
+    let .Ok(signature) = try symbol.sig.strip_prefix("pub fn ") else { return false }
+    let declaration = if (try std.text.split_once(signature, " needs ")) is .Ok(parts) { parts.before } else { signature }
+    let generic = if symbol.name == "mssql.Pool.with_session" { "<T>" } else { "" }
+    declaration.starts_with("${symbol.name}${generic}(") && allowed.contains(declaration)
+}
+
+// A scoped operation borrows its receiver. Adding a consuming or mutable
+// receiver would bypass the single owner that settles the surrounding scope.
+priv fn borrows_scope(arguments: str, scope: str) -> bool {
+    let .Ok(argument) = try std.text.split_once(arguments.trim(), ": ") else { return false }
+    if argument.before.is_empty() || argument.before.contains(" ") { return false }
+    argument.after.starts_with("$scope,") || argument.after == scope
+}
+
+priv fn scoped_result(operation: str, result: str) -> bool {
+    match operation {
+        "query" | "simple_query" | "stream" | "simple_batch" => result == " -> tds.QueryResult",
+        "exec" | "update" => result == " -> Vec<u64>",
+        "call" | "stream_call" => result == " -> tds.ProcedureResult",
+        "bulk_insert" | "bulk_copy" => result == " -> BulkResult",
+        "check_idle" => result == " -> IdleInput",
+        "column_metadata" => result == " -> Vec<tds.Column>",
+        "stream_raw" => result == " -> u64",
+        "prepare" | "tx" => result == " -> T",
+        "save" | "rollback_to" | "ping" => result.is_empty(),
+        _ => false,
+    }
+}
+
+priv fn scoped_operation(symbol: PublicSymbol, allowed: Vec<str>) -> bool {
+    if symbol.module != "mssql/connection" || !allowed.contains(symbol.name) { return false }
+    let .Ok(method) = try symbol.name.strip_prefix("mssql.") else { return false }
+    let .Ok(parts) = try std.text.split_once(method, ".") else { return false }
+    let generic = if parts.after is "prepare" | "tx" { "<T>" } else { "" }
+    let .Ok(decl) = try symbol.sig.strip_prefix("pub fn ${symbol.name}${generic}(") else { return false }
+    let .Ok(call) = try std.text.split_once(decl, ")") else { return false }
+    if !borrows_scope(call.before, parts.before) { return false }
+    if !generic.is_empty() {
+        let visitor = if parts.after == "tx" { "Tx" } else { "Prepared" }
+        if !call.before.contains("body: |$visitor| -> T from { body } fails E") { return false }
+    }
+    let result = if (try std.text.split_once(call.after, " needs ")) is .Ok(typed) { typed.before } else { call.after }
+    scoped_result(parts.after, result)
 }
 
 priv fn check_protocol_signature(symbol: PublicSymbol) -> bool fails { Failure } {
@@ -25,30 +89,35 @@ priv fn check_protocol_signature(symbol: PublicSymbol) -> bool fails { Failure }
 }
 
 priv fn verify_authority(symbols: [PublicSymbol]) fails { Failure } {
-    let expected_owners: Vec<str> = ["mssql.Conn", "mssql.Tx", "mssql.Prepared"]
+    let expected_owners: Vec<str> = ["mssql.Conn", "mssql.Tx", "mssql.Prepared", "mssql.Pool", "mssql.PooledSession"]
     let authorized = scoped_operations()
+    let pool = pool_operations()
     let owners: Vec<str> = []
     let methods: Vec<str> = []
     let protocol = false
     for symbol in symbols {
         if check_protocol_signature(symbol)? { protocol = true }
         if expected_owners.contains(symbol.name) {
-            if symbol.module != "mssql/connection" || symbol.sig != "pub linear struct ${symbol.name}" ||
+            let owner = if symbol.name == "mssql.Pool" { "mssql/pool" } else { "mssql/connection" }
+            if symbol.module != owner || symbol.sig != "pub linear struct ${symbol.name}" ||
                 owners.contains(symbol.name) {
                 fail .Evidence("${symbol.name} must be a unique linear owner")
             }
             owners.push(symbol.name.clone())
-        } else if symbol.name.starts_with("mssql.Tx.") || symbol.name.starts_with("mssql.Prepared.") {
-            let generic = if symbol.name == "mssql.Tx.prepare" { "<T>" } else { "" }
-            if !authorized.contains(symbol.name) ||
-                symbol.module != "mssql/connection" || !symbol.sig.starts_with("pub fn ${symbol.name}${generic}(") ||
-                methods.contains(symbol.name) {
+        } else if symbol.name.starts_with("mssql.Pool.") {
+            if !pool_operation(symbol, pool) || methods.contains(symbol.name) {
+                fail .Evidence("unexpected pool operation ${symbol.name}")
+            }
+            methods.push(symbol.name.clone())
+        } else if symbol.name.starts_with("mssql.Tx.") || symbol.name.starts_with("mssql.Prepared.") ||
+            symbol.name.starts_with("mssql.PooledSession.") {
+            if !scoped_operation(symbol, authorized) || methods.contains(symbol.name) {
                 fail .Evidence("unexpected scoped operation ${symbol.name}")
             }
             methods.push(symbol.name.clone())
         }
     }
-    if !protocol || owners.len() != expected_owners.len() || methods.len() != authorized.len() {
+    if !protocol || owners.len() != expected_owners.len() || methods.len() != authorized.len() + pool.len() {
         fail .Evidence("missing ownership or protocol signatures")
     }
 }

@@ -46,6 +46,7 @@ flowchart TB
 | `config.blood` | Borrowed configuration → validated endpoint and policies | Validates sizes and identities before dialing. Caller owns credentials. |
 | `connection/conn.blood`, `connection/exchange.blood` | Public operation → typed result or error | Owns the live transport, session and operation loop. Executes decisions and releases resources. |
 | `transport/` | Endpoint and trust roots → verified byte stream | Owns nonblocking socket, poller, partial writes and TLS shutdown. Reports progress, blocking, EOF and faults. Knows no TDS tags. |
+| [`pool/`](pool.md) | Limits, admission, scoped operations and settlement | Owns one validated configuration, its trust snapshot, a mutex-protected inventory and permits that cover retirement. |
 | `session/` | Current state and observed event → next state and required action | Sole writer of phase, negotiated settings, transaction descriptor and reuse decision. Events include cancellation and expiration. No host calls. |
 | `tds/framing/packet.blood` | Message and packet limit ↔ byte chunks | Splits outgoing messages. Reassembles incoming packets through end of message (EOM). Distinguishes incomplete from invalid input. |
 | `tds/opening/` | Validated login fields ↔ PRELOGIN and LOGIN7 payloads | Checks option offsets, UTF-16 lengths and login-specific fields. The common response decoder reads login tokens. |
@@ -69,6 +70,7 @@ These operations use [the public API](../mssql/connection/conn.blood) and return
 | --- | --- |
 | `mssql.connect(config)` | Borrows config, loads system roots and returns a linear `Conn` only after successful login. |
 | `mssql.connect_with_roots(config, move roots)` | Takes an explicit nonempty `tls.TrustStore`. Never supplements it with system roots. |
+| [`mssql.Pool.open(move config, limits)`](pool.md) | Takes the configuration, resolves trust once and dials on demand. A callback owns the use of one session until settlement. Close the pool when the last borrow ends. |
 | `conn.simple_query(text)` | Runs a trusted, parameterless SQL batch and returns a `QueryResult` in server order. |
 | `conn.query(text, params)` | Runs a parameterized `sp_executesql` RPC using `@P1`, `@P2`, … and returns a `QueryResult`. |
 | [`conn.query_with_notification(text, notification, params)`](proofs/notifications.md) | Adds one query notification header. The optional argument list selects RPC or batch. The application owns the correlation and service. |

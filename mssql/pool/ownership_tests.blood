@@ -1,0 +1,109 @@
+/// Two callers make one attempt each. Every operation can finish or fail.
+/// Physical identities are disjoint bits so a duplicate loan cannot hide
+/// behind a correct aggregate count. Ticket and permit counters are
+/// independent of the ownership map checked after each atomic transfer.
+namespace mssql
+
+priv const FIRST_OWNER: u8 = 1
+priv const SECOND_OWNER: u8 = 2
+priv const BORROWERS: u64 = 2
+
+@derive(Copy, Eq, Hash, Show)
+priv enum BorrowPhase {
+    Waiting, Reserved, Connecting, Probing, Borrowed, Resetting, Clean, Closing, Disposed, Done,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct Loan {
+    priv phase: BorrowPhase = .Waiting,
+    priv owner: u8 = 0,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ReuseState {
+    priv loans: [Loan; 2] = [Loan {}, Loan {}],
+    priv tickets: u64 = 0,
+    priv permits: u64,
+    priv idle: u8 = 0,
+    priv retiring: u8 = 0,
+    priv dirty: u8 = 0,
+    priv closed: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+priv enum LoanChange {
+    Refuse, Reserve, Reuse(u8), Dial, Admit, Reset, Ack, Release, Expire, Retire, Dispose, Discard,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ReuseEvent { Attempt(u64, LoanChange), Evict(u8), FinishClose(u8), Shutdown, Rest }
+
+@derive(Copy, Eq, Show)
+priv enum ReuseFault { None, SharedLoan, EarlyPermit, DirtyReturn, LostTicket }
+
+@derive(Copy)
+priv struct ReuseContract {
+    priv capacity: u64,
+    priv fault: ReuseFault = .None,
+}
+
+priv fn physical_mask(capacity: u64) -> u8 {
+    if capacity == 1 { FIRST_OWNER } else { FIRST_OWNER | SECOND_OWNER }
+}
+
+priv fn owner_count(owners: u8) -> u64 {
+    if owners == 0 { return 0 }
+    if owners == FIRST_OWNER || owners == SECOND_OWNER { 1 } else { 2 }
+}
+
+priv fn live_owners(state: ReuseState) -> u8 {
+    state.idle | state.retiring | state.loans[0].owner | state.loans[1].owner
+}
+
+priv fn free_owner(capacity: u64, state: ReuseState) -> u8 {
+    let free = physical_mask(capacity) & ~live_owners(state)
+    if (free & FIRST_OWNER) != 0 { FIRST_OWNER } else { free }
+}
+
+priv fn has_session(phase: BorrowPhase) -> bool {
+    match phase {
+        .Waiting | .Reserved | .Disposed | .Done => false,
+        .Connecting | .Probing | .Borrowed | .Resetting | .Clean | .Closing => true,
+    }
+}
+
+priv fn exclusive_sessions(state: ReuseState) -> bool {
+    if (state.idle & state.retiring) != 0 { return false }
+    let assigned = state.idle | state.retiring
+    let issued = 0u64
+    for loan in state.loans {
+        if !(loan.phase is .Waiting | .Done) { issued += 1 }
+        if has_session(loan.phase) {
+            if owner_count(loan.owner) != 1 || (assigned & loan.owner) != 0 { return false }
+            assigned |= loan.owner
+        } else if loan.owner != 0 { return false }
+    }
+    issued == state.tickets
+}
+
+priv fn clean_handoffs(state: ReuseState) -> bool {
+    if (state.dirty & state.idle) != 0 || (state.dirty & ~live_owners(state)) != 0 { return false }
+    for loan in state.loans {
+        if (state.dirty & loan.owner) != 0 && !(loan.phase is .Borrowed | .Resetting | .Closing) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn reuse_error(capacity: u64, state: ReuseState) -> Option<str> from {} {
+    if !exclusive_sessions(state) { return .Some("loan ownership") }
+    if !clean_handoffs(state) { return .Some("session residue") }
+    if state.tickets + owner_count(state.idle) > capacity { return .Some("logical capacity") }
+    let held = live_owners(state)
+    if (held & ~physical_mask(capacity)) != 0 || owner_count(held) + state.permits != capacity {
+        return .Some("physical capacity")
+    }
+    if state.closed && (held != 0 || state.tickets != 0) { return .Some("incomplete shutdown") }
+    .None
+}

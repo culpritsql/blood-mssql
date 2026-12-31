@@ -1,0 +1,44 @@
+namespace mssql
+
+priv fn close_session(p: Pool, move c: Conn, move reason: Retirement) -> PoolRelease from {}
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let rollback = c.scoped_rollback_error()
+    let shutdown = dispose_connection(p.capacity, move c)
+    .Closed { reason: move reason, rollback: move rollback, shutdown: move shutdown }
+}
+
+priv fn retire_session(move slot: Reservation, move c: Conn, move reason: Retirement)
+    -> PoolRelease from {} needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let report = close_session(slot.issuer, move c, move reason)
+    discard_reservation(move slot)
+    move report
+}
+
+// Policy expiry can race with the reset exchange. The permit of a
+// rejected owner remains unavailable until its shutdown finishes.
+priv fn publish_session(move slot: Reservation, move c: Conn) -> PoolRelease from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let Reservation { issuer, ticket } = move slot
+    let now = std.sys.Clock.now()
+    let expired = issuer.slots.with(|mut entries: pool.Pool<Conn>| { entries.release(move ticket, move c, now) })
+    match move expired {
+        .Some(owner) => close_session(issuer, move owner, .Expired),
+        .None => .Idle,
+    }
+}
+
+priv fn settle_session(move slot: Reservation, move c: Conn) -> PoolRelease from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    if move check_reuse(c, std.tasks.scope_cancelled()) is .Some(reason) {
+        return retire_session(move slot, move c, move reason)
+    }
+    if move (try c.reset()) is .Err(error) { return retire_session(move slot, move c, .Reset(move error)) }
+    if move check_reuse(c, std.tasks.scope_cancelled()) is .Some(reason) {
+        return retire_session(move slot, move c, move reason)
+    }
+    publish_session(move slot, move c)
+}

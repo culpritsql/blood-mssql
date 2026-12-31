@@ -1,0 +1,134 @@
+/// Check actual state on the same SQL Server session before and after a
+/// pool release. A fresh TCP connection cannot satisfy the SPID checks.
+namespace mssql.sql
+
+priv fn open_live_pool(max_size: u64 = 1) -> mssql.Pool needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { MissingFixtureSetting, FixtureFailure, mssql.PoolError }
+{
+    let config = fixture_config()?
+    mssql.Pool.open_with_roots(move config, .{ max_size }, fixture_roots()?)?
+}
+
+priv fn establish_residue(s: mssql.PooledSession) -> tds.QueryResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts } fails { mssql.Error }
+{
+    let identity = s.simple_query("SELECT CAST(@@SPID AS int), DB_NAME(), @@LANGUAGE, CONVERT(int, @@DATEFIRST)")?
+    let _ = s.simple_query("CREATE TABLE #borrower (n int); EXEC sys.sp_set_session_context @key=N'blood.borrower', @value=119, @read_only=1")?
+    let _ = s.simple_query("USE tempdb; SET LANGUAGE British; SET DATEFIRST 2; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")?
+    let residue = s.simple_query(RESET_RESIDUE_SQL)?
+    assert residue.sets.len() == 1 && residue.sets[0].rows == [[tds.Value.Int(1), .Int(119)]]
+    let isolation = s.simple_query(ACTIVE_ISOLATION)?
+    assert isolation.sets.len() == 1 && isolation.sets[0].rows == [[tds.Value.Int(4)]]
+    move identity
+}
+
+priv fn observe_reuse(s: mssql.PooledSession) -> tds.QueryResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts } fails { mssql.Error }
+{
+    let residue = s.simple_query(RESET_RESIDUE_SQL)?
+    assert residue.sets.len() == 1 && residue.sets[0].rows == [[tds.Value.Int(0), .Int(0)]]
+    let isolation = s.simple_query(ACTIVE_ISOLATION)?
+    assert isolation.sets.len() == 1 && isolation.sets[0].rows == [[tds.Value.Int(2)]]
+    s.simple_query("SELECT CAST(@@SPID AS int), DB_NAME(), @@LANGUAGE, CONVERT(int, @@DATEFIRST)")?
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L91 checkout refuses overflow and resets a temporary table, read-only context and session settings" {
+    provide { LiveHost } {
+        let p = open_live_pool()?
+        errdefer { let _ = p.close() }
+        let first = p.with_session<Result<tds.QueryResult, mssql.Error>>(|s: mssql.PooledSession| {
+            let assert .Err(full) = try p.query("SELECT 1", [])
+            assert full.reason == .Full && full.shutdown.is_empty()
+            try establish_residue(s)
+        })?
+        assert first.release == .Idle && p.stats().idle == 1
+        let identity = only_row(first.value?)?
+        let next = p.with_session<Result<tds.QueryResult, mssql.Error>>(|s: mssql.PooledSession| {
+            try observe_reuse(s)
+        })?
+        assert next.release == .Idle && only_row(next.value?)? == identity
+        let stats = p.stats()
+        assert stats.hits == 1 && stats.misses == 1 && stats.rejected_full == 1 && stats.invalidated == 0
+        assert p.close().is_empty()
+    }
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L92 a failed pooled transaction returns its error once and the same session is clean on the next RPC" {
+    provide { LiveHost } {
+        let p = open_live_pool()?
+        errdefer { let _ = p.close() }
+        let initial = p.query(SESSION_ID_SQL, [])?
+        let id = only_row(initial.value?)?
+        assert id.len() == 1 && initial.release == .Idle
+        let tx_result = p.with_session<Result<tds.QueryResult, mssql.Error>>(|s: mssql.PooledSession| {
+            try s.tx<tds.QueryResult>(|tx: mssql.Tx| -> tds.QueryResult {
+                tx.simple_query("THROW 51092, 'scoped failure', 1")?
+            })
+        })?
+        let assert .Err(failure) = tx_result.value
+        assert failure.server is .Some(message) && message.number == 51092
+        assert tx_result.release == .Idle
+        // Sample before SELECT can create its own statement transaction.
+        let clean = p.query(
+            "DECLARE @level int = @@TRANCOUNT, @state smallint = XACT_STATE(); SELECT CAST(@@SPID AS int), @level, @state, @P1",
+            [.Int(173)],
+        )?
+        assert clean.release == .Idle
+        let row = only_row(clean.value?)?
+        assert row.len() == 4 && row[0] == id[0]
+        assert row[1] == .Int(0)
+        assert row[2] == .SmallInt(0)
+        assert row[3] == .Int(173)
+        assert p.stats().hits == 2 && p.stats().misses == 1 && p.stats().invalidated == 0
+        assert p.close().is_empty()
+    }
+}
+
+priv const SESSION_ID_SQL: str = "SELECT CAST(@@SPID AS int)"
+
+priv fn pool_identity(s: mssql.PooledSession) -> i32
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts }
+{
+    let assert .Ok(result) = try s.simple_query(SESSION_ID_SQL)
+    let assert .Ok(values) = try only_row(move result)
+    assert values.len() == 1
+    let assert .Int(id) = values[0]
+    id
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L93 overlapping borrowers hold separate SQL sessions and only the idle one can be reused" {
+    provide { LiveHost } {
+        let p = open_live_pool(2)?
+        errdefer { let _ = p.close() }
+        let outer = p.with_session<i32>(|a: mssql.PooledSession| {
+            let first = pool_identity(a)
+            let other = 0i32
+            for visit in 0u64..2 {
+                let assert .Ok(inner) = try p.with_session<i32>(|b: mssql.PooledSession| {
+                    let second = pool_identity(b)
+                    assert second != first
+                    assert p.stats().in_use == 2 && p.stats().idle == 0
+                    let assert .Err(full) = try p.exec("SELECT 1", [])
+                    assert full.reason == .Full && full.shutdown.is_empty()
+                    second
+                })
+                assert inner.release == .Idle && p.stats().in_use == 1 && p.stats().idle == 1
+                if visit == 0 { other = inner.value } else { assert inner.value == other }
+            }
+            let same = pool_identity(a)
+            assert first == same
+            first
+        })?
+        assert outer.value > 0 && outer.release == .Idle
+        let stats = p.stats()
+        assert stats.idle == 2 && stats.in_use == 0 && stats.invalidated == 0
+        assert stats.misses == 2 && stats.hits == 1 && stats.rejected_full == 2
+        assert p.close().is_empty()
+    }
+}

@@ -1,0 +1,175 @@
+/// One borrower owns a command at a time, including callbacks in a
+/// nested command. Reentry fails locally and never becomes a TLS write.
+namespace mssql
+
+priv fn require_session_busy(s: PooledSession)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts }
+{
+    let assert .Err(blocked) = try s.simple_query("REENTRY")
+    assert blocked.kind == .StatementBusy && blocked.stage == .Bind && blocked.outcome == .NotSent
+}
+
+priv fn use_scoped_commands(s: PooledSession) -> tds.QueryResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts } fails { Error }
+{
+    let calls = 0u64
+    let _ = s.stream(.Batch(STREAM_BATCH), |move _event: tds.ReplyEvent| -> StreamAction {
+        require_session_busy(s)
+        calls += 1
+        .Drain
+    })?
+    assert calls == 1
+    let row = s.tx<tds.QueryResult>(|tx: Tx| -> tds.QueryResult {
+        require_session_busy(s)
+        tx.simple_query(STREAM_BATCH)?
+    })?
+    check_single_row(row)
+    s.prepare<tds.QueryResult>(SAMPLE_STATEMENT, [.Int], |statement: Prepared| -> tds.QueryResult {
+        require_session_busy(s)
+        statement.query([.Int(42)])?
+    })?
+}
+
+@tag("fault")
+test "pooled streams, transactions and statements borrow one owner until the final reset" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let p = simulated_pool()?
+        errdefer { let _ = p.close() }
+        let (peer, messages) = pool_replies(p, [
+            SINGLE_ROW, BEGAN, SINGLE_ROW, ENDED, PREPARED_SAMPLE, SAMPLE_ROWS, UNPREPARED, RESET_DONE,
+        ])?
+        errdefer close_peer(move peer)
+        let receipt = provide { ScriptedDelivery(move messages) } {
+            p.with_session<Result<tds.QueryResult, Error>>(|s: PooledSession| { try use_scoped_commands(s) })?
+        }
+        let assert .Ok(row) = receipt.value
+        assert row.sets[0].rows[0][0] == .Int(42) && receipt.release == .Idle
+        expect_batch(mut peer, STREAM_BATCH, 0)?
+        expect_transaction(mut peer, .Begin, 0)?
+        expect_batch(mut peer, STREAM_BATCH, PEER_DESCRIPTOR)?
+        expect_transaction(mut peer, .Commit, PEER_DESCRIPTOR)?
+        expect_prepare(mut peer, 0, false)?
+        expect_statement_rpc(mut peer, 0, "ffff0c00000000002604040100000000002604042a000000")?
+        expect_statement_rpc(mut peer, 0, "ffff0f000000000026040401000000")?
+        expect_reset(mut peer)?
+        assert queued_ciphertext(peer)? == 0
+        assert p.close().is_empty()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "a pooled execution retires after reaching its lifetime during checkout" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let p = simulated_pool(.{ max_size: 1, max_lifetime_ns: NS_PER_SECOND })?
+        errdefer { let _ = p.close() }
+        // The second client write is the TLS close alert after expiry.
+        let (peer, messages) = pool_replies(p, [RESET_DONE, ""])?
+        errdefer close_peer(move peer)
+        let receipt = provide { ScriptedDelivery(move messages) } {
+            p.with_session<u64>(|_: PooledSession| {
+                std.sim.ClockCtrl.advance(NS_PER_SECOND)
+                19u64
+            })?
+        }
+        assert receipt.value == 19
+        let assert .Closed { reason, rollback, shutdown } = receipt.release
+        assert reason == .Expired
+        assert rollback.is_none()
+        assert shutdown.is_none()
+        assert p.stats().evicted_lifetime == 1 && p.stats().invalidated == 0
+        assert_permit_returned(p)
+        expect_reset(mut peer)?
+        assert (try peer_fill(mut peer, 1)) == .Err(.End)
+        assert p.close().is_empty()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "idle expiry returns all shutdown errors without opening a new socket" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let p = simulated_pool(.{ max_size: 1, idle_ttl_ns: NS_PER_SECOND })?
+        errdefer { let _ = p.close() }
+        let (peer, _) = pool_replies(p, [])?
+        std.sim.ClockCtrl.advance(NS_PER_SECOND)
+        let attempt = provide { RejectPoll(.Close) } { try p.exec(STREAM_RPC, [.Int(1)]) }
+        let assert .Err(failed) = attempt
+        assert failed.reason == .RetiredOwner
+        assert failed.shutdown == [.Io(poll_fault(.Close))]
+        assert p.stats().evicted_idle == 1 && p.stats().invalidated == 1
+        assert_permit_returned(p)
+        close_peer(move peer)
+        assert p.close().is_empty()
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "stale or partially available idle TLS data prevents the next checkout" {
+    for partial in [true, false] {
+        provide { SimulatedNetwork, tls.Unaudited } {
+            let p = simulated_pool()?
+            errdefer { let _ = p.close() }
+            let (transport, peer) = connected_pair()?
+            errdefer close_peer(move peer)
+            let c = ready_connection(move transport)
+            let sizes = try {
+                queue_replies(c, mut peer, [SINGLE_ROW, DUPLICATE])?
+            } catch { failure => { c.close(); fail move failure } }
+            let cut = if partial { 1u64 } else { 0u64 }
+            try {
+                provide { ScriptedDelivery([sizes[0] + cut]) } { check_sentinel(mut c)? }
+                expect_batch(mut peer, STREAM_BATCH, 0)?
+            } catch {
+                Error { .. } => { c.close(); fail PeerError.Assertion("idle setup failed") },
+                e => { c.close(); fail move e },
+            }
+            seed_idle(p, move c)?
+            let denied = if partial {
+                provide { ScriptedDelivery([]) } { try p.exec(STREAM_RPC, [.Int(1)]) }
+            } else { try p.exec(STREAM_RPC, [.Int(1)]) }
+            let assert .Err(error) = denied
+            if partial { assert error.reason == .PartialRecord }
+            else {
+                let assert .Driver(e) = error.reason
+                assert e.outcome == .NotSent && e.kind is .Wire(.Protocol(_))
+            }
+            assert p.stats().invalidated == 1
+            assert_permit_returned(p)
+            assert p.close().is_empty()
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}
+
+@tag("fault")
+test "pooled execution returns counts and a completed shape failure without replaying either command" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let p = simulated_pool()?
+        errdefer { let _ = p.close() }
+        let change = "DELETE FROM t WHERE i=@P1"
+        let (peer, messages) = pool_replies(p, [RPC_CHANGED, RESET_DONE, RPC_ROW, RESET_DONE])?
+        errdefer close_peer(move peer)
+        provide { ScriptedDelivery(move messages) } {
+            let removed = p.exec(change, [.Int(42)])?
+            assert removed.value == .Ok([1u64]) && removed.release == .Idle
+            let rows = p.exec(STREAM_RPC, [.Int(42)])?
+            let assert .Err(error) = rows.value
+            assert error.stage == .Result && error.kind is .Shape(_) && error.outcome == .Completed
+            assert rows.release == .Idle
+        }
+        assert p.stats().hits == 2 && p.stats().idle == 1 && p.stats().invalidated == 0
+        expect_rpc_text(mut peer, change, 0)?
+        expect_reset(mut peer)?
+        expect_rpc_text(mut peer, STREAM_RPC, 0)?
+        expect_reset(mut peer)?
+        assert queued_ciphertext(peer)? == 0
+        assert p.close().is_empty()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}

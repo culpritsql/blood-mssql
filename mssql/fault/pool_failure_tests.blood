@@ -1,0 +1,93 @@
+/// Each observation must survive every later attempt to settle a lease.
+namespace mssql
+
+priv fn abort_pool_transaction(s: PooledSession, fault: ScopeFault) -> ScopeExit from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, tls.Tls }
+{
+    try {
+        s.tx<()>(|tx: Tx| { scoped_body(tx, fault)? })?
+        ScopeExit.Returned
+    } catch {
+        Abort.Application => .Application,
+        error => .Driver(move error),
+    }
+}
+
+@tag("fault")
+test "pool keeps the original transaction error, rollback failure and final close failure separate" {
+    for fault in [ScopeFault.ApplicationError, .ServerError] {
+        provide { SimulatedNetwork, tls.Unaudited } {
+            let p = simulated_pool()?
+            errdefer { let _ = p.close() }
+            let (peer, messages) = pool_replies(p, scoped_responses(fault).view_of())?
+            errdefer close_peer(move peer)
+            let receipt = provide { ScriptedDelivery(move messages), RejectPoll(.Close) } {
+                p.with_session<ScopeExit>(|s: PooledSession| { abort_pool_transaction(s, fault) })?
+            }
+            check_scope_primary(receipt.value, fault)
+            let assert .Closed { reason: .Unavailable, rollback, shutdown } = receipt.release
+            assert rollback == expected_scope_rollback(fault)
+            assert shutdown == .Some(.Io(poll_fault(.Close)))
+            check_scope_wire(mut peer, fault)?
+            assert_permit_returned(p)
+            assert p.stats().invalidated == 1
+            close_peer(move peer)
+            assert p.close().is_empty()
+            assert_no_handles()
+        }
+    }
+}
+
+priv fn interrupt_pool_reset(p: view Pool, sent: std.sync.WaitFlag, cancelled: std.sync.WaitFlag)
+    -> Result<PoolReceipt<u64>, PoolError> from {}
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+{
+    provide { WriteBarrier(sent, cancelled, 1) } {
+        try p.with_session<u64>(|_: PooledSession| { 119u64 })
+    }
+}
+
+@tag("fault")
+test "cancelling the pool reset after the write preserves the callback value and retires the owner" {
+    provide { SimulatedNetwork, tls.Unaudited, std.tasks.PoolTasks } {
+        let p = simulated_pool()?
+        errdefer { let _ = p.close() }
+        let (peer, _) = pool_replies(p, [])?
+        errdefer close_peer(move peer)
+        let attempt = cancel_operation_on_signal<Result<PoolReceipt<u64>, PoolError>>(|sent, cancelled| {
+            interrupt_pool_reset(p, sent, cancelled)
+        })
+        let assert .Ok(receipt) = attempt
+        assert receipt.value == 119
+        let assert .Closed { reason: .Reset(error), rollback, shutdown } = receipt.release
+        assert rollback.is_none() && shutdown.is_none()
+        assert error.kind == .Cancelled && error.outcome == .Unknown && error.cleanup.is_none()
+        expect_reset(mut peer)?
+        assert queued_ciphertext(peer)? == 0
+        assert p.stats().invalidated == 1
+        assert_permit_returned(p)
+        assert p.close().is_empty()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "pool close consumes every idle connection and reports every failed shutdown" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let p = simulated_pool(.{ max_size: 2 })?
+        errdefer { let _ = p.close() }
+        let (first, _) = pool_replies(p, [])?
+        errdefer close_peer(move first)
+        let (slot, c) = checkout(p)?
+        errdefer { let _ = retire_session(move slot, move c, .Unavailable) }
+        let (second, _) = pool_replies(p, [])?
+        assert publish_session(move slot, move c) == .Idle
+        assert p.stats().idle == 2 && p.capacity.available_permits() == 0
+        let errors = provide { RejectPoll(.Close) } { p.close() }
+        assert errors == [.Io(poll_fault(.Close)), .Io(poll_fault(.Close))]
+        close_peer(move second)
+        close_peer(move first)
+        assert_no_handles()
+    }
+}

@@ -357,6 +357,25 @@ the suite detected all 245 production mutations. Total time rose to
 634.24 seconds. Recorded CPU time increased to 2,134.12 seconds and
 average recorded utilization dropped to 3.36 cores.
 
+### Blood 0.0.28 baseline
+
+Three consecutive full runs used seven workers and three VM groups.
+All passed, including their 263 independent mutations.
+
+| Toolchain | Native tests per mode | VM tests | Recorded CPU seconds | CPU seconds per second | Elapsed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0.0.27 | 892 | 645 | 2,008.58 | 7.89 | 4m14.52s |
+| 0.0.27 | 892 | 645 | 2,143.44 | 4.18 | 8m32.82s |
+| 0.0.28 | 893 | 646 | 2,313.01 | 4.72 | 8m10.22s |
+
+The 0.0.28 run executed 5,581,981,014 VM instructions. Relative to the
+preceding run, the new case accounted for 3,302 extra instructions and
+two existing cases added 330 between them. The elapsed time changed by
+much more than the work inside the VM. Recorded CPU time includes the
+compiler, native modes, mutation work, setup and teardown. It rose 7.9%
+in the last comparison. The aggregate numbers cannot assign that
+difference to the compiler or to any single job.
+
 ### What the mutation baseline costs
 
 A separate experiment used the preceding revision with 868 native tests, seven workers,

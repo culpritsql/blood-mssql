@@ -1,0 +1,82 @@
+/// One immutable source owns the login policy for the lifetime of the pool.
+/// The mutex protects tickets and the idle list. The semaphore includes
+/// resources still being closed after eviction from that list.
+namespace mssql
+
+pub linear struct Pool {
+    priv config: Config,
+    priv roots: tls.TrustStore,
+    priv slots: std.sync.Mutex<pool.Pool<Conn>>,
+    priv capacity: std.sync.Semaphore,
+}
+
+priv fn checked_limits(config: Config, limits: PoolLimits) -> pool.Config
+    needs { std.sys.Clock } fails { PoolError }
+{
+    if limits.max_size == 0 { fail checkout_error(.InvalidLimits) }
+    let deadline = after_ms(config.connect_timeout_ms)
+    let _ = try { prepare_endpoint(config, deadline, false)? } catch {
+        error => fail checkout_error(.Driver(move error))
+    }
+    pool.Config {
+        max_size: limits.max_size,
+        idle_ttl_ns: limits.idle_ttl_ns,
+        max_lifetime_ns: limits.max_lifetime_ns,
+    }
+}
+
+priv fn create_pool(move config: Config, limits: pool.Config, move roots: tls.TrustStore) -> Pool from {} fails { PoolError } {
+    try { require_roots(roots)? } catch { error => fail checkout_error(.Driver(move error)) }
+    let slots = try { pool.Pool.new<Conn>(limits)? } catch { error => fail admission_error(error) }
+    Pool {
+        config: move config, roots: move roots,
+        slots: std.sync.Mutex.new<pool.Pool<Conn>>(move slots),
+        capacity: std.sync.Semaphore.new(limits.max_size),
+    }
+}
+
+/// Resolve trust once. Connections are opened on demand.
+pub fn Pool.open(move config: Config, limits: PoolLimits) -> Pool from {}
+    needs { std.sys.Clock, std.sys.TlsRoots } fails { PoolError }
+{
+    let policy = checked_limits(config, limits)?
+    let roots = try { system_roots()? } catch { error => fail checkout_error(.Driver(move error)) }
+    create_pool(move config, policy, move roots)?
+}
+
+pub fn Pool.open_with_roots(move config: Config, limits: PoolLimits, move roots: tls.TrustStore)
+    -> Pool from {} needs { std.sys.Clock } fails { PoolError }
+{
+    let policy = checked_limits(config, limits)?
+    create_pool(move config, policy, move roots)?
+}
+
+pub fn Pool.stats(p: Pool) -> pool.Stats {
+    p.slots.with(|mut entries: pool.Pool<Conn>| { entries.stats() })
+}
+
+// The permit stays with a connection across idle and active periods.
+priv fn dispose_connection(permits: std.sync.Semaphore, move c: Conn) -> Option<ErrorKind> from {}
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    defer permits.release(1)
+    c.close_checked()
+}
+
+priv fn close_connections(permits: std.sync.Semaphore, move entries: Vec<Conn>) -> Vec<ErrorKind> from {}
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let errors: Vec<ErrorKind> = []
+    for c in move entries {
+        if move dispose_connection(permits, move c) is .Some(error) { errors.push(move error) }
+    }
+    move errors
+}
+
+/// Consume every remaining idle connection even if one shutdown fails.
+/// All outstanding tickets belong to borrows of p and have ended here.
+pub fn Pool.close(move p: Pool) -> Vec<ErrorKind> from {} needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Pool { slots, capacity, .. } = move p
+    let entries = std.sync.Mutex.into_inner(move slots)
+    close_connections(capacity, entries.into_idle())
+}

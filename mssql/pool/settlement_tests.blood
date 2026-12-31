@@ -1,0 +1,166 @@
+/// A step is one indivisible transfer. The actor has at most one ticket.
+/// Stopping during a probe, login, reset or callback takes the close edge.
+namespace mssql
+
+priv fn borrower_actions(m: ReuseContract, s: ReuseState, i: u64, mut out: Vec<ReuseEvent>) {
+    match s.loans[i].phase {
+        .Waiting => {
+            out.push(.Attempt(i, .Refuse))
+            if s.idle == 0 && s.tickets < m.capacity { out.push(.Attempt(i, .Reserve)) }
+            for bit in [FIRST_OWNER, SECOND_OWNER] {
+                if (bit & s.idle) != 0 { out.push(.Attempt(i, .Reuse(bit))) }
+            }
+        },
+        .Reserved => {
+            out.push(.Attempt(i, .Discard))
+            if s.permits > 0 { out.push(.Attempt(i, .Dial)) }
+        },
+        .Connecting | .Probing => {
+            out.push(.Attempt(i, .Retire))
+            out.push(.Attempt(i, .Admit))
+        },
+        .Borrowed => {
+            out.push(.Attempt(i, .Retire))
+            out.push(.Attempt(i, .Reset))
+        },
+        .Resetting => {
+            out.push(.Attempt(i, .Retire))
+            out.push(.Attempt(i, .Ack))
+        },
+        .Clean => {
+            out.push(.Attempt(i, .Retire))
+            out.push(.Attempt(i, .Expire))
+            out.push(.Attempt(i, .Release))
+        },
+        .Closing => out.push(.Attempt(i, .Dispose)),
+        .Disposed => out.push(.Attempt(i, .Discard)),
+        .Done => {},
+    }
+}
+
+priv fn apply_loan(m: ReuseContract, mut s: ReuseState, i: u64, change: LoanChange) {
+    let owner = s.loans[i].owner
+    match change {
+        .Refuse => s.loans[i] = .{ phase: .Done },
+        .Reserve => {
+            s.tickets += 1
+            s.loans[i] = .{ phase: .Reserved }
+        },
+        .Reuse(id) => {
+            s.tickets += 1
+            if m.fault != .SharedLoan { s.idle &= ~id }
+            s.loans[i] = .{ phase: .Probing, owner: id }
+        },
+        .Dial => {
+            let id = free_owner(m.capacity, s)
+            s.permits -= 1
+            s.loans[i] = .{ phase: .Connecting, owner: id }
+        },
+        .Admit => {
+            s.dirty |= owner
+            s.loans[i].phase = .Borrowed
+        },
+        .Reset => s.loans[i].phase = .Resetting,
+        .Ack => {
+            if m.fault != .DirtyReturn { s.dirty &= ~owner }
+            s.loans[i].phase = .Clean
+        },
+        .Release | .Expire => {
+            if change == .Release { s.idle |= owner }
+            else {
+                s.retiring |= owner
+                if m.fault == .EarlyPermit { s.permits += 1 }
+            }
+            s.tickets -= 1
+            s.loans[i] = .{ phase: .Done }
+        },
+        .Retire => s.loans[i].phase = .Closing,
+        .Dispose => {
+            s.dirty &= ~owner
+            s.permits += 1
+            s.loans[i] = .{ phase: .Disposed }
+        },
+        .Discard => {
+            if m.fault != .LostTicket { s.tickets -= 1 }
+            s.loans[i] = .{ phase: .Done }
+        },
+    }
+}
+
+impl verify.Named<ReuseEvent> for ReuseContract {
+    fn action_name(_m: Self, event: ReuseEvent) -> str { std.text.show(event) }
+}
+
+impl verify.Model<ReuseState, ReuseEvent> for ReuseContract {
+    fn init(m: Self, mut out: Vec<ReuseState>) {
+        out.push(.{ permits: m.capacity })
+        out.push(.{ permits: m.capacity - 1, idle: FIRST_OWNER })
+        if m.capacity == 2 { out.push(.{ permits: 0, idle: FIRST_OWNER | SECOND_OWNER }) }
+    }
+
+    fn actions(m: Self, s: ReuseState, mut out: Vec<ReuseEvent>) {
+        if s.closed { out.push(.Rest); return }
+        for i in 0..BORROWERS { borrower_actions(m, s, i, mut out) }
+        let done = s.loans[0].phase == .Done && s.loans[1].phase == .Done
+        for bit in [FIRST_OWNER, SECOND_OWNER] {
+            if !done && (s.idle & bit) != 0 { out.push(.Evict(bit)) }
+            if (s.retiring & bit) != 0 { out.push(.FinishClose(bit)) }
+        }
+        if done && s.retiring == 0 { out.push(.Shutdown) }
+    }
+
+    fn step(m: Self, before: ReuseState, event: ReuseEvent) -> Option<ReuseState> {
+        let s = before
+        match event {
+            .Attempt(i, change) => apply_loan(m, mut s, i, change),
+            .Evict(id) => { s.idle &= ~id; s.retiring |= id },
+            .FinishClose(id) => { s.retiring &= ~id; s.permits += 1 },
+            .Shutdown => {
+                s.permits += owner_count(s.idle)
+                s.idle = 0
+                s.closed = true
+            },
+            .Rest => {},
+        }
+        .Some(s)
+    }
+
+    fn check(m: Self, state: ReuseState, mut errors: Vec<verify.FailureId>) {
+        if reuse_error(m.capacity, state) is .Some(reason) {
+            errors.push(verify.FailureId.invariant("pool settlement", .Custom(reason.clone())))
+        }
+    }
+}
+
+impl verify.Temporal<ReuseState, ReuseEvent, bool, bool> for ReuseContract {
+    fn holds(_m: Self, _p: bool, state: ReuseState) -> bool { state.closed }
+    fn law(_m: Self, _a: ReuseEvent) -> Option<bool> { .None }
+    fn properties(_m: Self, mut goals: Vec<verify.Property<bool>>, mut _laws: Vec<verify.Fairness<bool>>) {
+        goals.push(.EventuallyAlways { pred: true })
+    }
+}
+
+test "two borrowers keep tickets and physical ownership distinct until shutdown" {
+    for capacity in [1u64, 2u64] {
+        let spec = verify.spec<ReuseContract, ReuseState, ReuseEvent>(.{ capacity })
+        let graph = spec.try_explore(.{ name: "pool owners", deadlock: true })
+        graph.verdict.assert_proved()
+        assert graph.space.is_exhausted()
+        let counts = if capacity == 1 { (53u64, 126u64) } else { (470u64, 1653u64) }
+        assert (graph.space.states_len(), graph.space.generated_edges()) == counts
+        spec.try_liveness(graph.space, .{ name: "pool closes" }).assert_proved()
+    }
+}
+
+test "pool model rejects duplicated owners, early capacity, residue and ticket loss" {
+    for fault in [ReuseFault.SharedLoan, .EarlyPermit, .DirtyReturn, .LostTicket] {
+        let spec = verify.spec<ReuseContract, ReuseState, ReuseEvent>(.{ capacity: 2, fault })
+        let graph = spec.try_explore(.{ name: "incorrect pool", deadlock: true })
+        let reason = match fault {
+            .EarlyPermit => "physical capacity",
+            .DirtyReturn => "session residue",
+            _ => "loan ownership",
+        }
+        verify.breaks("bad settlement", graph.verdict, kind: .Some(.Custom(reason.clone()))).assert_caught()
+    }
+}

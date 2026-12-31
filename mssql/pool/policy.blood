@@ -1,0 +1,90 @@
+/// One pool represents one endpoint, principal and trust policy.
+namespace mssql
+
+/// A full pool refuses admission immediately. Zero disables either age
+/// limit. Expiration is checked on access without a maintenance task.
+@derive(Copy, Eq, Show)
+pub struct PoolLimits {
+    pub max_size: u64,
+    pub idle_ttl_ns: u64 = 0,
+    pub max_lifetime_ns: u64 = 0,
+}
+
+/// A checkout failure occurs before any application code runs.
+@derive(Eq)
+pub enum CheckoutFailure {
+    InvalidLimits,
+    Full,
+    Cancelled,
+    PartialRecord,
+    RetiredOwner,
+    Driver(Error),
+}
+
+@derive(Eq)
+pub struct PoolError {
+    pub reason: CheckoutFailure,
+    pub shutdown: Vec<ErrorKind> = [],
+}
+
+impl std.Show for PoolError {
+    fn show(error: Self, mut out: str) {
+        out.push("Pool ")
+        match error.reason {
+            .InvalidLimits => out.push("invalid limits"),
+            .Full => out.push("at capacity"),
+            .Cancelled => out.push("checkout cancelled"),
+            .PartialRecord => out.push("incomplete idle input"),
+            .RetiredOwner => out.push("retirement failed"),
+            .Driver(cause) => std.Show.show(cause, mut out),
+        }
+        if !error.shutdown.is_empty() { out.push(" with shutdown failure") }
+    }
+}
+
+@derive(Eq)
+pub enum Retirement {
+    Expired,
+    Cancelled,
+    Unavailable,
+    Transaction,
+    Reset(Error),
+}
+
+/// A successful command can be followed by an unsuccessful reset.
+/// The two results have separate owners and neither authorizes replay.
+@derive(Eq)
+pub enum PoolRelease {
+    Idle,
+    Closed { reason: Retirement, rollback: Option<Error>, shutdown: Option<ErrorKind> },
+}
+
+pub struct PoolReceipt<T> {
+    pub value: T,
+    pub release: PoolRelease,
+}
+
+// Keep the decision independent of the socket, policy mutex and callback.
+// Only a Ready, unpinned session may attempt reset or be republished.
+priv fn retirement_reason(ready: bool, idle: bool, cancelled: bool) -> Option<Retirement> {
+    if !ready { return .Some(.Unavailable) }
+    if !idle { return .Some(.Transaction) }
+    if cancelled { return .Some(.Cancelled) }
+    .None
+}
+
+priv fn check_reuse(c: Conn, cancelled: bool) -> Option<Retirement> from {} {
+    let ready = c.session.phase == .Ready && c.channel.is_some()
+    retirement_reason(ready, c.tx_status() == .Idle, cancelled)
+}
+
+priv fn checkout_error(move reason: CheckoutFailure) -> PoolError from {} {
+    .{ reason: move reason }
+}
+
+priv fn admission_error(reason: pool.Error) -> PoolError {
+    match reason {
+        .Full => checkout_error(.Full),
+        .InvalidConfig | .KeyLimitReached | .Closed => checkout_error(.InvalidLimits),
+    }
+}

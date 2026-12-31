@@ -1,0 +1,96 @@
+namespace mssql
+
+// A reservation carries its issuer. Neither release nor discard accepts
+// another pool argument, even inside the driver.
+priv linear struct Reservation {
+    priv issuer: view Pool,
+    priv ticket: pool.LeaseTicket,
+}
+
+priv fn discard_reservation(move slot: Reservation) {
+    let Reservation { issuer, ticket } = move slot
+    issuer.slots.with(|mut entries: pool.Pool<Conn>| { entries.discard(move ticket) })
+}
+
+priv fn reserve_slot(mut entries: pool.Pool<Conn>, now: u64) -> (Result<pool.AcquireOutcome<Conn>, pool.Error>, Vec<Conn>) from {} {
+    let selected: Result<pool.AcquireOutcome<Conn>, pool.Error> = try entries.acquire(now)
+    let retired = entries.drain_retired()
+    (move selected, move retired)
+}
+
+priv fn refuse_slot(move slot: Reservation, move owner: Option<Conn>, move error: PoolError)
+    -> PoolError from {} needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    if move owner is .Some(c) {
+        let closed = dispose_connection(slot.issuer.capacity, move c)
+        if move closed is .Some(problem) { error.shutdown.push(move problem) }
+    }
+    discard_reservation(move slot)
+    let PoolError { reason, shutdown } = move error
+    PoolError { reason: move reason, shutdown: move shutdown }
+}
+
+priv fn reserve_connection(p: view Pool) -> (Reservation, Option<Conn>) from { p }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { PoolError }
+{
+    if std.tasks.scope_cancelled() { fail checkout_error(.Cancelled) }
+    let now = std.sys.Clock.now()
+    let (outcome, retired) = p.slots.with(|mut entries: pool.Pool<Conn>| { reserve_slot(mut entries, now) })
+    let shutdown = close_connections(p.capacity, move retired)
+    let (ticket, owner): (pool.LeaseTicket, Option<Conn>) = match move outcome {
+        .Ok(.Reused { ticket, value }) => (move ticket, .Some(move value)),
+        .Ok(.Create { ticket }) => (move ticket, .None),
+        .Err(reason) => {
+            let error = admission_error(reason)
+            error.shutdown = move shutdown
+            fail move error
+        },
+    }
+    let slot = Reservation { issuer: p, ticket: move ticket }
+    if !shutdown.is_empty() || std.tasks.scope_cancelled() {
+        let reason: CheckoutFailure = if shutdown.is_empty() { .Cancelled } else { .RetiredOwner }
+        fail refuse_slot(move slot, move owner, .{ reason, shutdown: move shutdown })
+    }
+    (move slot, move owner)
+}
+
+// Hold physical capacity from before the first network call through the
+// last close, even if a policy eviction already freed a logical slot.
+priv fn open_reserved(p: Pool) -> Conn from {}
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { PoolError }
+{
+    if !p.capacity.try_acquire_one() { fail checkout_error(.Full) }
+    errdefer p.capacity.release(1)
+    try { connect_with_roots(p.config, p.roots.clone())? } catch {
+        error => fail checkout_error(.Driver(move error))
+    }
+}
+
+priv fn idle_failure(mut c: Conn) -> Option<CheckoutFailure> from {}
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let probe = try { c.check_idle()? } catch { error => return .Some(.Driver(move error)) }
+    if probe == .Quiet { .None } else { .Some(.PartialRecord) }
+}
+
+priv fn checkout(p: view Pool) -> (Reservation, Conn) from { p }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { PoolError }
+{
+    let (slot, owner) = reserve_connection(p)?
+    let c = match move owner {
+        .Some(reused) => {
+            if move idle_failure(mut reused) is .Some(problem) {
+                fail refuse_slot(move slot, .Some(move reused), checkout_error(move problem))
+            }
+            move reused
+        },
+        .None => try { open_reserved(p)? } catch { failure => {
+            discard_reservation(move slot)
+            fail move failure
+        } },
+    }
+    if std.tasks.scope_cancelled() {
+        fail refuse_slot(move slot, .Some(move c), checkout_error(.Cancelled))
+    }
+    (move slot, move c)
+}

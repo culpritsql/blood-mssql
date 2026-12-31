@@ -17,6 +17,8 @@ Design constraints for each feature follow. Preserve pure Blood and strict authe
 
 The client owns the lifetime of a [prepared statement](proofs/prepared.md) and the pairing of quoted identifiers with [bound updates](proofs/updates.md). Both borrow the existing connection or transaction. The codec owns [column matching](proofs/result-access.md), [native JSON and VECTOR](proofs/native-types.md), and the ordered tokens behind [batch](proofs/ordered-batches.md) and [raw column](proofs/raw-streaming.md) delivery. The driver owns callback execution, terminal status, cancellation and retirement. [Reset](proofs/reset.md) is a separate exchange on an idle connection. Only a successful acknowledgement, final status and clean response boundary allow a new borrower.
 
+The [scoped pool](pool.md) owns admission, connection lifetime and the decision to reset or retire. The callback has an immutable borrow of a private session pin. A caller owns both the operation result and any independent cleanup failures.
+
 [Query notifications](proofs/notifications.md) belong to one batch or parameterized query. The codec budgets both headers and preserves the first packet boundary. SQL Server owns a successful subscription. The application provisions the queue, matches deliveries to subscriptions and renews them. The driver settles a single received message in its own transaction and preserves an uncertain delivery for reconciliation.
 
 Each extension needs negative controls, live tests where observable on the server, and an entry in the proof inventory with its exact domain. The [formal verification roadmap](proofs/roadmap.md) defines the closure criteria.

@@ -1,0 +1,35 @@
+/// The pool owner itself is borrowed. The same ticket, connection and
+/// pin never travel to a competing borrower.
+namespace mssql
+
+priv fn reject_competitor(p: view Pool) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+{
+    let attempt = try p.with_session<bool>(|_: PooledSession| { false })
+    attempt is .Err(error) && error.reason == .Full && error.shutdown.is_empty()
+}
+
+@tag("fault")
+test "tasks sharing a borrowed pool see the same occupied ticket and never race its owner" {
+    provide { SimulatedNetwork, tls.Unaudited, std.tasks.PoolTasks } {
+        let p = simulated_pool()?
+        errdefer { let _ = p.close() }
+        let (peer, messages) = pool_replies(p, [RESET_DONE])?
+        errdefer close_peer(move peer)
+        let receipt = provide { ScriptedDelivery(move messages) } {
+            p.with_session<bool>(|_: PooledSession| {
+                let attempts = std.tasks.for_n_bounded<bool>(32, 4) { _ => reject_competitor(p) }
+                let refused = 0u64
+                for busy in attempts { if busy { refused += 1 } }
+                refused == 32
+            })?
+        }
+        assert receipt.value && receipt.release == .Idle && p.stats().rejected_full == 32
+        assert p.stats().idle == 1 && p.stats().in_use == 0
+        expect_reset(mut peer)?
+        assert queued_ciphertext(peer)? == 0
+        assert p.close().is_empty()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}

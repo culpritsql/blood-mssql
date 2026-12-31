@@ -88,6 +88,7 @@ The external clock includes startup and publication.
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `89220f1` | 4 | 440 | 2,472 | 726 | 95m56.64s | Unmeasured |
 | `20f23b6` (revision `5263917`) | 10 | 507 | 2,767 | 818 | 20m53.56s | 20m54.80s |
+| `6dfa727` (revision `e22b409`) | 10 | 583 | 3,023 | 925 | 26m25.06s | 26m37.25s |
 
 The first run started 1,403 SAW processes. The second started 834.
 Running a changed expectation in an isolated scope inside the same
@@ -96,11 +97,17 @@ large obligations, changing solver choices and scheduling independent
 work also affected the total. The timings cannot isolate the speedup
 from any one change.
 
-The newer run proved 2,310 direct goals, 351 loop goals, 29 continuation
+The second run proved 2,310 direct goals, 351 loop goals, 29 continuation
 goals and 77 composition goals. A direct contract can target an observer
 of an existing subject. Of 716 reviewed subjects, 480 had direct
 contracts, leaving 236 without one. A passing inventory and full
 protocol coverage are separate claims.
+
+The third run used Blood 0.0.28. It checked 555 of 760 inventoried
+subjects directly. It also checked 54 partition laws separately. The
+937 proof transcripts and one declaration preflight include the
+negative controls. The ten-minute goal is still open. On the external
+clock that run exceeded it by 16m37s.
 
 ## Acceptance
 

@@ -1,0 +1,112 @@
+/// Invalid configuration must fail before trust resolution or network I/O.
+namespace mssql
+
+priv fn refused_pool(move attempt: Result<Pool, PoolError>, stage: Stage)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.test.Asserts }
+{
+    match move attempt {
+        .Ok(p) => { let _ = p.close(); assert false },
+        .Err(failed) => {
+            let assert .Driver(e) = failed.reason
+            assert e.stage == stage && e.outcome == .NotSent
+            assert failed.shutdown.is_empty()
+        },
+    }
+}
+
+@tag("fault")
+test "pool validates capacity, login mode, endpoint and trust before opening a socket" {
+    provide { SimulatedNetwork, tls.Unaudited, std.sys.TlsRoots.Empty } {
+        let limits = PoolLimits { max_size: 1 }
+        let empty = try Pool.open(test_config(), .{ max_size: 0 })
+        match move empty {
+            .Ok(p) => { let _ = p.close(); assert false },
+            .Err(e) => assert e == PoolError { reason: .InvalidLimits },
+        }
+        let integrated = test_config()
+        integrated.auth = .Integrated
+        refused_pool(try Pool.open(move integrated, limits), .Configure)
+        let bad_port = test_config()
+        bad_port.port = 0
+        refused_pool(try Pool.open_with_roots(move bad_port, limits, tls.TrustStore.new()), .Configure)
+        refused_pool(try Pool.open(test_config(), limits), .Trust)
+        refused_pool(try Pool.open_with_roots(test_config(), limits, tls.TrustStore.new()), .Trust)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "the maximum pool size reserves no resources and the trust snapshot outlives the source" {
+    provide { SimulatedNetwork, tls.Unaudited, std.sys.TlsRoots.Test } {
+        let cert = simulated_certificate()?
+        defer std.mem.volatile_zero(mut cert.signing_key)
+        std.sys.TlsRoots.Test.set_der([cert.root.clone()])
+        let p = Pool.open(test_config(), .{ max_size: std.u64.MAX })?
+        errdefer { let _ = p.close() }
+        std.sys.TlsRoots.Test.set_error(.Denied, "unexpected trust lookup")
+        assert p.roots.len() == 1
+        assert p.capacity.available_permits() == std.u64.MAX
+        assert p.stats().idle == 0 && p.stats().in_use == 0
+        assert_no_handles()
+        let (peer, messages) = pool_replies(p, [RESET_DONE])?
+        errdefer close_peer(move peer)
+        assert p.capacity.available_permits() == std.u64.MAX - 1
+        let receipt = provide { ScriptedDelivery(move messages) } {
+            p.with_session<u64>(|_: PooledSession| { 7u64 })?
+        }
+        assert receipt.release == .Idle && receipt.value == 7
+        assert p.capacity.available_permits() == std.u64.MAX - 1
+        expect_reset(mut peer)?
+        assert p.close().is_empty()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+priv fn dial_then_cancel(p: view Pool, listener: std.os.Fd, script: OpeningScript, reached: view std.sync.WaitFlag)
+    -> Result<PoolReceipt<Result<tds.QueryResult, Error>>, PoolError> from {}
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll, std.sys.Clock,
+        std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls, std.tasks.Tasks,
+    }
+{
+    scope {
+        provide {
+            DelayedDns(5 * NS_PER_MS), OpeningInput(script.gate),
+            OpeningPoll(listener, script.state, script.path, script.gate, reached),
+        } {
+            try p.with_session<Result<tds.QueryResult, Error>>(|s: PooledSession| {
+                let result = try s.simple_query(open_statement())
+                std.tasks.scope_token().cancel()
+                move result
+            })
+        }
+    }
+}
+
+@tag("fault")
+@timeout(ms: 15000)
+test "the first pool dial uses its original trust snapshot and a cancelled scope returns its permit" {
+    provide { SimulatedNetwork, tls.Unaudited, std.sys.TlsRoots.Test, std.tasks.Tasks.Deterministic } {
+        defer assert_no_handles()
+        let cert = simulated_certificate()?
+        defer std.mem.volatile_zero(mut cert.signing_key)
+        let listener = open_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.TlsRoots.Test.set_der([cert.root.clone()])
+        let p = Pool.open(opening_config(listener)?, .{ max_size: 1 })?
+        errdefer { let _ = p.close() }
+        std.sys.TlsRoots.Test.set_error(.Denied, "unexpected trust lookup")
+        let reached = std.sync.WaitFlag.new()
+        defer reached.close()
+        let script = opening_script(.Ready, test_listener_identity(cert, ["tds/8.0"])?)
+        let attempt = dial_then_cancel(p, listener, script, reached)
+        inspect_opening_script(move script)?
+        let receipt = attempt?
+        check_single_row(receipt.value?)
+        assert receipt.release == .Closed { reason: .Cancelled, rollback: .None, shutdown: .None }
+        assert p.stats().misses == 1 && p.stats().invalidated == 1
+        assert_permit_returned(p)
+        assert p.close().is_empty()
+    }
+}

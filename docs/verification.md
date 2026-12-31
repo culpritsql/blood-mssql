@@ -132,6 +132,9 @@ A live test goes through the package’s public entry point, real TCP, verified 
 | L88 [Query invalidation](../tests/live/notification_tests.blood) | Register a batch, roll back, change the target from another session and register a bound query with a shorter lifetime. | Match both correlation strings, the update and timeout causes, empty waits and the independent subscription lifetimes. Verify the committed change and closed conversations. |
 | L89 Denied broker receive | Deny RECEIVE to the application on a separate queue. | Preserve the server error, retire the aborted transaction and release the connection without repeating rollback. |
 | L90 Interrupted broker receive | Cancel after the observer sees a suspended WAITFOR on the idle queue. | Require cancellation without cleanup failure, stopped request, no active transaction and reuse of the original session. |
+| L91 [Pool reuse](../tests/live/pool_tests.blood) | Exhaust a one-session pool. Leave a temporary table, read-only context and changed database, language, date settings and isolation. | Verify immediate refusal at capacity, the same SPID on reuse and no inherited changes. |
+| L92 Pooled transaction | Throw inside a scoped transaction and issue a new bound RPC on the same connection. | Preserve error 51092 and verify the original SPID, zero transaction count, idle state before the next SELECT and the expected parameter. |
+| L93 Overlapping checkouts | Hold two sessions and attempt another checkout. | Confirm distinct SPIDs, bounded admission and reuse of the idle session while its peer stays borrowed. |
 
 For L54–L58, first prove the session remains usable at the limit with a new command and the same session ID. Cross the limit in a separate request. Require the exact limit name, a receive-stage error, unknown outcome and a retired connection. L59 checks reuse at the supported width.
 

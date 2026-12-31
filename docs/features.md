@@ -13,6 +13,7 @@ Use `mssql` for application code. The underlying `tds` package has no host capab
 | [Authentication](proofs/authentication.md) | SQL login, an application-supplied Entra access token or an integrated login context. | SQL login has live server coverage. The other negotiations use encrypted test peers. The application acquires credentials and handles renewal. |
 | [Network selection](proofs/parallel-dial.md) | Parallel dialing, [instance discovery](proofs/browser.md) and an [already connected TCP socket](proofs/supplied-transport.md). | The driver reports a validated routing target. The caller authorizes the destination before reconnecting. |
 | [Connection health](proofs/liveness.md) | Check local state, inspect idle input or issue a round-trip ping. [Reset](proofs/reset.md) an idle session before reusing it. | A health check describes one instant. Close the connection if reset fails. |
+| [Scoped connection pool](pool.md) | Lazy opening, bounded capacity, idle and lifetime limits, exclusive checkout, mandatory reset and explicit shutdown results. | SQL login or supplied access token. A full pool refuses immediately. The caller handles credential rotation. |
 
 ## Commands and results
 

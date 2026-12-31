@@ -59,6 +59,7 @@ This is the design baseline for [MS-TDS revision 42.0, June 2026](https://learn.
 | S01 | Connection | Exclusive execution, ordered multi-set results, independent returned values and no reuse before a verified boundary. [Idle inspection](proofs/liveness.md) preserves partial input and a round trip preserves the transaction. [Reset](proofs/reset.md) requires an idle owner and a verified acknowledgement. | M P F L05 L07 L83 L84 L85–L90 |
 | S02 | Transactions | Commit only own transaction. Caller errors and cancellation roll back or retire. Preserve lost-commit uncertainty. | M F L08 L09 L10 L13 L66 L88–L90 |
 | S03 | Connection | Every constructor failure, close, timeout and provider exit releases each resource exactly once. No global secret-bearing state. | M F L02 L12 |
+| S04 | [Connection pool](pool.md) | Bound physical sessions including retiring owners. Preserve exclusive checkout, reject unsafe reuse, separate the caller’s result from settlement and close every owner. [Evidence and remaining obligations](proofs/pool.md). | M F C L91 L92 L93 |
 | A01 | Adapter | Genuine dialect, lexical handling of placeholders, typed bindings and identifier quoting. Reject unsupported generated SQL before execution. | V P L11 C |
 | A02 | Adapter | Validate shape and numeric range, preserve column order, apply explicit null policy, reject silent precision loss, map errors by number. | V P L04 L07 L11 |
 | A03 | Adapter | Pin transactions, preserve batch order, refuse wrong or stale IDs and close on scope exit. | M F L08 L09 L11 |
