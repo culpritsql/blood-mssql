@@ -13,11 +13,11 @@
 | Offline verification | Ubuntu ARM64 | `blood run --frozen -- verify --jobs 3` |
 | Function coverage | Ubuntu ARM64 | `blood run --frozen -- coverage` |
 | SQL Server | Ubuntu x86-64 | `ACCEPT_EULA=Y blood run --frozen -- live --with-dialect` |
-| Compiled contracts | macOS ARM64 | `blood run --frozen -- symbolic --jobs 3` |
+| Compiled contracts | Ubuntu x86-64 | `blood run --frozen -- symbolic --target aarch64-apple-darwin --jobs 4` |
 
 The [workflow](../.github/workflows/ci.yml) uses a read-only checkout and a fresh package cache. Each job supplies `--reports` and checks that one complete report matches the event's Git tree. A filtered run, a changed lock file or a result from another tree fails the job. Raw reports stay on the disposable runner.
 
-The [toolchain installer](../.github/actions/toolchain/action.yml) reads the compiler version from [the workspace](../workspace.blood). Update the [archive checksums](../.github/actions/toolchain/SHA256SUMS) when changing a pinned release. Linux coverage uses the corresponding Clang profile runtime and `llvm-profdata`. The compiled contracts use Apple silicon because their layouts and control flow were checked against that compiler target. The [live job](#live-sql-server) accepts the Developer terms for the disposable test container only.
+The [toolchain installer](../.github/actions/toolchain/action.yml) reads the compiler version from [the workspace](../workspace.blood). Update the [archive checksums](../.github/actions/toolchain/SHA256SUMS) when changing a pinned release. Linux coverage uses the corresponding Clang profile runtime and `llvm-profdata`. The compiled proofs run on Linux and verify [Apple ARM64 IR](../verification/llvm/README.md#running-the-suite). They check the target in the compiler manifest, each module’s layout and target, and the OS error constants. This evidence covers only the selected compiler target. The [live job](#live-sql-server) accepts the Developer terms for the disposable test container only.
 
 ## Offline checks
 
