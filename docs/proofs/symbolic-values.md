@@ -101,12 +101,17 @@ The writer contracts start with a private, initialized allocation of up to 16 Mi
 
 ## SQL_VARIANT
 
+The base reader treats DECIMAL and NUMERIC as a separate case once the
+two-byte header is available. The partition law assigns each tag and
+remaining length to one case, with a truncated DECIMAL pair and an INT
+header as witnesses. Both cases check cursor progress even on failure.
+
 The [independent base layouts](../../verification/llvm/variants.saw) assign the 24 admitted physical tags to 19 logical kinds. Invalid, nested and unsupported forms remain in the input domain. The [wire fixtures](../../tds/codec/variant_tests.blood) exercise complete instances.
 
 | Function | Goals | Additional domain and result | Wrong expectation |
 | --- | ---: | --- | --- |
 | [variant_storage](../../verification/llvm/tds.variant_storage.saw) | 1 | Every tag, 16-bit capacity, optional collation and all five collation bytes. Compare the exact descriptor or Protocol or Unsupported failure. The caller selects the six actual storage tags. | Lower the 8,000-byte limit by one. |
-| [read_variant_base](../../verification/llvm/tds.read_variant_base.saw) | 1 | All reader states, tag and count combinations and property bytes. Verify all 16 output bytes on success. A width or five-byte collation is atomic. Decimal property bytes advance separately. | Leave the cursor before a precision byte if the following scale is absent. |
+| [read_variant_base](../../verification/llvm/tds.read_variant_base.saw) | 2 | All reader states, tag and count combinations and property bytes. Verify all 16 output bytes on success. A width or five-byte collation is atomic. Decimal property bytes advance separately. | Leave the cursor before a precision byte if the following scale is absent. |
 | [read_variant](../../verification/llvm/tds.read_variant.saw) | 6 | All outer lengths, capacities and reader states for NULL, incomplete and oversized bodies, invalid base metadata and rejected payload widths. Preserve the exact outer cursor and distinguish Protocol from Unsupported. | Return UDT as the type of the NULL. |
 | [read_variant_data](../../verification/llvm/tds.read_variant_data.saw) | 81 | Every scalar base, all lengths and both text policies. Check cursor, every active payload field, exact bit patterns and Protocol failures. | Admit 2 as a BIT. |
 | [variant_parameter_type](../../verification/llvm/tds.variant_parameter_type.saw) | 76 | Two storage and extraneous-property cases plus the 74 scalar cases. Compare all descriptor bytes and distinguish Value from Unsupported. The storage branch classifies metadata before payload validation. | Treat collation integer one as the raw marker. |

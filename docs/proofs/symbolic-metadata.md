@@ -50,9 +50,12 @@ The [declaration reference](../../verification/llvm/declarations.saw) shares the
 | [declared_data_type](../../verification/llvm/tds.declared_data_type.saw) | 1 | Positive capacity, compatible physical family and collation, MAX and Unicode parity. The caller selects text or binary. The direct check also covers any other logical kind reaching the helper’s nonbinary branch. | Classify unsupported collation as Value. |
 | [explicit_wire](../../verification/llvm/tds.explicit_wire.saw) | 1 | Reject unsupported user types and inconsistent metadata. Accept compatible fixed tags and widened decimal declarations. Preserve the NUMERIC synonym while normalizing its capacity. | Replace NUMERIC with DECIMAL. |
 | [declared_wire](../../verification/llvm/tds.declared_wire.saw) | 1 | Infer a default only for an empty descriptor and no extra metadata. Reject arbitrary nonzero metadata handles before dereferencing them. | Infer when the nullable bit is set. |
+| [bulk_wire](../../verification/llvm/tds.bulk_wire.saw) | 2 | All 27 nominal kinds, name length layouts, descriptors and flags, with no auxiliary metadata box. Check validation, faults and all 16 output bytes on success. | Substitute VARCHAR for the XML mapping to NVARCHAR. |
 | [type_info_bytes](../../verification/llvm/tds.type_info_bytes.saw) | 1 | All 27 kinds, 22 formats, tag and width bits, including XML’s two storage forms. | Shorten an eight-byte field by one. |
 | [push_type_info](../../verification/llvm/tds.push_type_info.saw) | 3 | Emit the header, including the low width bytes, numeric fields and either an explicit or zero collation. | Clear the final byte of a header without a collation. |
 | [Observed type bytes](../../verification/llvm/tds.observe_type_info.saw) | 1 | Read any logical byte after an eight-byte header. | Substitute the preceding byte for the SQL sort ID. |
+
+The bulk checks isolate XML because its physical tag changes for bulk transfer. The partition law assigns every kind byte to exactly one case and checks that XML and INT belong to opposite cases. Both checks call the same compiled conversion function.
 
 The [wire reader](../../tds/codec/type_info.blood) permits zero when receiving a short column capacity. The [declaration path](../../tds/codec/declared_type.blood) requires a positive capacity for outgoing character and binary columns. The contract checks each direction separately.
 
