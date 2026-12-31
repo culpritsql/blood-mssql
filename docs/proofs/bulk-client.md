@@ -65,6 +65,35 @@ column count above 1,024 preempts any access to the order count. With at most
 array is readable. Per-owner controls change the error kind, rejection stage
 or diagnostic.
 
+### Identifier admission and slot ownership
+
+[The compiled name insertion](../../verification/llvm/mssql.append_identifier.saw)
+checks seven cases. With two allocated slots the first insertion and
+the append after a different one-byte name preserve the backing pointer
+and capacity. The contract checks all 48 bytes of the resulting slots,
+including the arbitrary spare slot when only one is used. It checks
+the same footprint and the complete diagnostic on a duplicate.
+Each occupied slot and the argument range over legal one-byte ASCII
+identifiers. The inactive vector has no readable fields on the four
+validation failures. These cover lengths from 385 through 2⁶³−1 with
+unreadable text, each one-byte blank, a NUL and 129 ASCII letters.
+
+[The comparison profile](../../tools/llvm/string_lookup.blood)
+uses the same [checked block isolation](../../tools/llvm/lookup_comparison.blood)
+as result lookups. It runs before inlining because the optimizer
+duplicates the comparison. The check binds the exact string equality
+routine and its byte operands, preserves the original definitions
+and globals, and checks both call sites in the optimized caller.
+The retained helper declaration has no implementation in the proof
+module. Reaching it fails symbolic execution. As a boundary control,
+comparing two identical 17-byte inline names reached that declaration
+and failed. The registered negative check instead requires a concrete
+counterexample to leaving the old first slot untouched.
+
+This proof excludes vector growth, longer comparisons, and general
+text cloning or release. The diagnostic checks cover the indicated
+invalid names without requiring an initialized vector.
+
 ### Catalog rejection paths
 
 The [catalog reader](../../verification/llvm/mssql.read_catalog.saw)

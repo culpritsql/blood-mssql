@@ -1,0 +1,105 @@
+// Check name validation before the vector can be inspected. All
+// diagnostics include the static text and its complete descriptor.
+enable_what4_eval;
+set_path_sat_solver "z3";
+
+let verify_identifier_error name width expected = do {
+    owner <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    out <- result_buffer 6;
+    llvm_execute_func [out,owner,name];
+    message <- rejected_table out {{ 0 : [8] }};
+    binding_text message width expected;
+};
+
+let inline_name byte = {{ [(zero : [56]) # byte,0,0x8100000000000000] : [3][64] }};
+let identifier_source words = do {
+    value <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    llvm_points_to value (llvm_term words);
+    return value;
+};
+let external_name pointer size = do {
+    value <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    llvm_points_to_at_type (llvm_elem value 0) (llvm_pointer (llvm_int 8)) pointer;
+    llvm_points_to (llvm_elem value 1) (llvm_term size);
+    llvm_points_to (llvm_elem value 2) (llvm_term {{ 0 : [64] }});
+    return value;
+};
+let blank = {{ \(c : [8]) -> (c == 32) || (c == 9) || (c == 10) || (c == 12) || (c == 13) }};
+let legal_byte label = do {
+    c <- llvm_fresh_var label (llvm_int 8);
+    llvm_precond {{ (c > 0) && (c < 128) && ~(blank c) }};
+    return c;
+};
+
+// The writable destination has exactly two physical slots. Check
+// the consumed and untouched bytes, capacity, address and result.
+let names = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64];
+let retain_names vec data count = llvm_points_to vec (llvm_struct_value [
+    data,llvm_term count,llvm_term {{ 2 : [64] }}
+]);
+let add fresh duplicate = verify_reader (do {
+    (sentinel,initial) <- runtime_empty_bytes;
+    vec <- llvm_alloc names;
+    pair <- llvm_alloc (llvm_array 2 (llvm_array 3 (llvm_int 64)));
+    candidate <- legal_byte "candidate";
+    previous <- legal_byte "previous";
+    spare <- llvm_fresh_var "spare" (llvm_array 3 (llvm_int 64));
+    let before = inline_name previous;
+    let desired = inline_name candidate;
+    value <- identifier_source desired;
+    llvm_points_to (llvm_elem pair 0) (llvm_term before);
+    llvm_points_to (llvm_elem pair 1) (llvm_term spare);
+    if fresh then retain_names vec pair {{ 0 : [64] }}
+    else do {
+        retain_names vec pair {{ 1 : [64] }};
+        if duplicate then llvm_precond {{ candidate == previous }} else llvm_precond {{ candidate != previous }};
+    };
+    out <- result_buffer 6;
+    llvm_execute_func [out,vec,value];
+    llvm_points_to sentinel initial;
+    if fresh then do {
+        result_tag out {{ 0 : [8] }};
+        retain_names vec pair {{ 1 : [64] }};
+        llvm_points_to (llvm_elem pair 0) (llvm_term desired);
+        llvm_points_to (llvm_elem pair 1) (llvm_term spare);
+    } else do {
+        llvm_points_to (llvm_elem pair 0) (llvm_term before);
+        if duplicate then do {
+            message <- rejected_table out {{ 0 : [8] }};
+            binding_text message 25 {{ "duplicate bulk identifier" }};
+            retain_names vec pair {{ 1 : [64] }};
+            llvm_points_to (llvm_elem pair 1) (llvm_term spare);
+        } else do {
+            result_tag out {{ 0 : [8] }};
+            retain_names vec pair {{ 2 : [64] }};
+            llvm_points_to (llvm_elem pair 1) (llvm_term desired);
+        };
+    };
+});
+first <- add true false;
+distinct <- add false false;
+repeated <- add false true;
+
+large <- verify_reader (do {
+    bytes <- llvm_fresh_var "bytes" (llvm_int 64);
+    llvm_precond {{ (bytes > 384) && (bytes <= 0x7fffffffffffffff) }};
+    pointer <- llvm_symbolic_alloc true 1 bytes;
+    name <- external_name pointer bytes;
+    verify_identifier_error name 22 {{ "invalid SQL identifier" }};
+});
+space <- verify_reader (do {
+    byte <- llvm_fresh_var "blank" (llvm_int 8);
+    llvm_precond {{ blank byte }};
+    name <- identifier_source (inline_name byte);
+    verify_identifier_error name 22 {{ "invalid SQL identifier" }};
+});
+nul <- verify_reader (do {
+    name <- identifier_source (inline_name {{ 0 : [8] }});
+    verify_identifier_error name 21 {{ "NUL in SQL identifier" }};
+});
+limit <- verify_reader (do {
+    buffer <- llvm_alloc_readonly (llvm_array 129 (llvm_int 8));
+    llvm_points_to buffer (llvm_term {{ [97 | _ <- ([0 .. 128] : [129][8])] : [129][8] }});
+    name <- external_name buffer {{ 129 : [64] }};
+    verify_identifier_error name 23 {{ "SQL identifier too long" }};
+});
