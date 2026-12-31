@@ -1,0 +1,176 @@
+// An initialized, non-migrating thread with the buffer cache disabled,
+// no prior heap charges and a fixed allocation budget. The thread block
+// and deadline must survive the operation unchanged.
+let uncached_flags = {{ (reverse (split (0x00000000a0000000 : [64]) : [8][8])) # (zero : [504][8]) }};
+let check_uncached_state limit allocs bytes = do {
+    llvm_points_to (llvm_global "__blood_rt_tls") (llvm_term uncached_flags);
+    llvm_points_to (llvm_global "__blood_heap_deadline") (llvm_term limit);
+    llvm_points_to (llvm_global "__blood_heap_allocs") (llvm_term allocs);
+    llvm_points_to (llvm_global "__blood_heap_bytes") (llvm_term bytes);
+};
+let uncached_with_limit limit = do {
+    llvm_alloc_global "__blood_rt_tls";
+    llvm_alloc_global "__blood_heap_allocs";
+    llvm_alloc_global "__blood_heap_deadline";
+    llvm_alloc_global "__blood_heap_bytes";
+    check_uncached_state limit {{ 0 : [64] }} {{ 0 : [64] }};
+};
+let uncached_counters = check_uncached_state {{ 1 : [64] }};
+let uncached_thread = uncached_with_limit {{ 1 : [64] }};
+
+// Independent thresholds for usable capacity. The eight-byte guard word
+// is part of the charged allocation and cannot be used for frame bytes.
+let reserved_capacity = {{ \(size : [64]) ->
+    if size <= 56 then 56 else if size <= 64 then 64 else if size <= 96 then 96
+    else if size <= 128 then 128 else if size <= 192 then 192 else if size <= 256 then 256
+    else if size <= 384 then 384 else if size <= 512 then 512 else if size <= 768 then 768
+    else if size <= 1024 then 1024 else if size <= 1536 then 1536 else if size <= 2048 then 2048
+    else if size <= 3072 then 3072 else if size <= 4096 then 4096 else size }};
+
+let uncached_block room = do {
+    uncached_counters {{ 1 : [64] }} {{ room + 8 }};
+    llvm_symbolic_alloc false 1 {{ room + 8 }};
+};
+let fixed_block = do {
+    bytes <- uncached_block {{ 56 : [64] }};
+    let block = llvm_cast_pointer bytes (llvm_array 64 (llvm_int 8));
+    llvm_points_to_at_type (llvm_elem block 56) (llvm_int 64) (llvm_term {{ 0 : [64] }});
+    return bytes;
+};
+let reservation_range = {{ \(size : [64]) -> (size >= 37) && (size <= 65535) }};
+let verify_reservation capacity = verify_reader (do {
+    uncached_thread;
+    size <- llvm_fresh_var "requested" (llvm_int 64);
+    llvm_precond {{ reservation_range size }};
+    let z = llvm_term {{ 0 : [64] }};
+    let site = llvm_global ".site_.fn_f4a1ac4bbb2627aa9b6124368d6a8989_7";
+    llvm_execute_func [z, z, z, z, llvm_term size, llvm_term {{ 1 : [1] }}, site];
+    bytes <- uncached_block {{ reserved_capacity size }};
+    llvm_return (llvm_struct_value [bytes, llvm_term size, llvm_term {{ capacity size }}]);
+});
+
+// An aligned three-slot vector grows from index two to four entries.
+// Bind the guard to the actual allocation, beyond all four entries.
+let allocated_slots = do {
+    uncached_counters {{ 1 : [64] }} {{ 264 : [64] }};
+    slots <- llvm_alloc (llvm_array 33 (llvm_int 64));
+    llvm_points_to (llvm_elem slots 32) (llvm_term {{ 0 : [64] }});
+    return slots;
+};
+let verify_slot_reservation actual = verify_reader (do {
+    uncached_thread;
+    let z = llvm_term {{ 0 : [64] }};
+    let site = llvm_global ".site_.fn_4a25f2d28ab31bb090987634a60990f6_10";
+    llvm_execute_func [z, llvm_term {{ 2 : [64] }}, z, llvm_term {{ 64 : [64] }}, llvm_term {{ 8 : [64] }}, site];
+    slots <- allocated_slots;
+    llvm_return (llvm_struct_value [slots, llvm_term actual]);
+});
+
+// A CellPlan occupies 56 bytes. The number of whole plan slots can
+// differ from both the number requested and the number of usable bytes.
+let plan_width = {{ \(count : [64]) -> (count >= 1) && (count <= 4096) }};
+let plan_allocation_bytes = {{ \(count : [64]) -> reserved_capacity (56 * count) }};
+let plan_capacity = {{ \(count : [64]) -> plan_allocation_bytes count / 56 }};
+let allocated_plans count = do {
+    uncached_counters {{ 1 : [64] }} {{ plan_allocation_bytes count + 8 }};
+    llvm_symbolic_alloc false 8 {{ plan_allocation_bytes count + 8 }};
+};
+let verify_plan_reservation expected = verify_reader (do {
+    uncached_thread;
+    count <- llvm_fresh_var "fields" (llvm_int 64);
+    llvm_precond {{ plan_width count }};
+    let z = llvm_term {{ 0 : [64] }};
+    let site = llvm_global ".site_.fn_422c379c240d7b12ece179a6b1441f69_1";
+    llvm_execute_func [z, z, z, llvm_term {{ 56 : [64] }}, llvm_term count, llvm_term {{ 0 : [1] }}, site];
+    plans <- allocated_plans count;
+    llvm_return (llvm_struct_value [plans, z, llvm_term {{ expected count }}]);
+});
+
+// Active bytes of the handle return descriptor. The second and third
+// positions are input parameters, so neither has an output slot.
+let inspect_handle_slots slots bytes tag = do {
+    llvm_points_to (llvm_elem bytes 0) (llvm_term {{ 1 : [8] }});
+    empty <- llvm_fresh_pointer (llvm_int 8);
+    llvm_points_to_at_type (llvm_elem bytes 8) (llvm_pointer (llvm_int 8)) empty;
+    llvm_points_to empty (llvm_term {{ 0 : [8] }});
+    llvm_points_to_at_type (llvm_elem slots 2) (llvm_array 3 (llvm_int 64)) (llvm_term {{ zero : [3][64] }});
+    let descriptor = declaration_bytes tag {{ 4 : [32] }}
+        {{ 0 : [32] }} {{ 0 : [16] }} {{ zero : [6][8] }};
+    llvm_points_to_at_type (llvm_elem bytes 40) (llvm_array 17 (llvm_int 8)) (llvm_term descriptor);
+    llvm_points_to_at_type (llvm_elem bytes 60) (llvm_array 4 (llvm_int 8)) (llvm_term {{ [3,0,0,1] : [4][8] }});
+    llvm_points_to (llvm_elem bytes 64) (llvm_term {{ 0 : [8] }});
+    llvm_points_to (llvm_elem bytes 128) (llvm_term {{ 0 : [8] }});
+};
+
+// Leave metadata, spare field capacity and each field body uninitialized.
+let projection_arguments active retained = do {
+    llvm_alloc_global "__blood_buf_empty";
+    llvm_points_to (llvm_global "__blood_buf_empty") (llvm_global_initializer "__blood_buf_empty");
+    count <- llvm_fresh_var "field count" (llvm_int 64);
+    if active then llvm_precond {{ (count >= 1) && (count <= 4096) }}
+    else llvm_precond {{ count == 0 }};
+    let ptr = llvm_pointer (llvm_int 8);
+    let u64 = llvm_int 64;
+    let layout = llvm_struct_type [row_buffer_type,ptr,u64,u64];
+    input <- llvm_alloc_readonly layout;
+    fields <- if retained then llvm_symbolic_alloc true 4 {{ if count == 0 then 24 else count * 24 }}
+              else return llvm_null;
+    llvm_points_to (llvm_elem input 1) fields;
+    llvm_points_to (llvm_elem input 2) (llvm_term count);
+    return (input,fields,count);
+};
+let encoder_image encoder plans capacity fields count = do {
+    let none = llvm_term {{ 0 : [64] }};
+    let buffer = llvm_struct_value [llvm_null,none,none,none];
+    let slots = llvm_struct_value [plans,none,llvm_term capacity];
+    llvm_points_to encoder (llvm_struct_value [buffer,slots,fields,llvm_term count]);
+};
+
+let retain_vector data offset used room slots n capacity = do {
+    llvm_points_to_at_type (llvm_elem data offset) (llvm_pointer (llvm_int 8)) slots;
+    llvm_points_to_at_type (llvm_elem data used) (llvm_int 64) (llvm_term n);
+    llvm_points_to_at_type (llvm_elem data room) (llvm_int 64) (llvm_term capacity);
+};
+let stream_policies = do {
+    nvarchar <- llvm_fresh_var "UTF-16 policy" (llvm_int 8);
+    varchar <- llvm_fresh_var "varchar policy" (llvm_int 8);
+    llvm_precond {{ (nvarchar <= 1) && (varchar <= 1) }};
+    features <- llvm_fresh_var "features" (llvm_int 16);
+    llvm_precond {{ (take `{8} features <= 1) && (drop `{8} features <= 2) }};
+    native <- llvm_alloc_readonly (llvm_int 16);
+    llvm_points_to native (llvm_term features);
+    options <- llvm_alloc_readonly (llvm_int 16);
+    llvm_points_to options (llvm_term {{ varchar # nvarchar }});
+    return (native, options, (features, varchar, nvarchar));
+};
+let installed_stream stream box vectors policy kind = do {
+    let (declarations,receipts,n,c,d,count) = vectors;
+    let (features,varchar,nvarchar) = policy;
+    // The raw allocation address remains the only installed procedure box.
+    llvm_points_to_at_type (llvm_elem stream 56) (llvm_pointer (llvm_int 8)) box;
+    llvm_points_to_at_type box (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    retain_vector box 12 13 14 receipts n d;
+    llvm_points_to (llvm_elem box 15) (llvm_term {{ 0 : [64] }});
+    llvm_points_to_at_type (llvm_elem box 16) (llvm_int 56)
+        (llvm_term {{ (zero : [8]) # features # (zero : [32]) }});
+    retain_vector box 17 18 19 declarations n c;
+    llvm_points_to (llvm_elem box 20) (llvm_term count);
+    llvm_points_to (llvm_elem box 21) (llvm_term {{ 0 : [64] }});
+
+    // Reply, pending metadata, counters, policy, RPC kind and initial phase.
+    llvm_points_to_at_type stream (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    llvm_points_to_at_type (llvm_elem stream 12) (llvm_array 13 (llvm_int 64)) (llvm_term {{ zero : [13][64] }});
+    llvm_points_to_at_type (llvm_elem stream 25) (llvm_int 32) (llvm_term {{ 0 : [32] }});
+    llvm_points_to_at_type (llvm_elem stream 26) (llvm_array 11 (llvm_int 64)) (llvm_term {{ zero : [11][64] }});
+    llvm_points_to_at_type (llvm_elem stream 37) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    llvm_points_to_at_type (llvm_elem stream 38) (llvm_array 3 (llvm_int 64)) (llvm_term {{ zero : [3][64] }});
+    llvm_points_to_at_type (llvm_elem stream 41) (llvm_int 64)
+        (llvm_term {{ (0 : [16]) # kind # features # varchar # nvarchar }});
+
+    // No scan in progress, no queued bytes, no interruption or failure.
+    llvm_points_to (llvm_elem stream 42) (llvm_term {{ 0 : [64] }});
+    llvm_points_to_at_type (llvm_elem stream 45) (llvm_array 2 (llvm_int 64)) (llvm_term {{ zero : [2][64] }});
+    llvm_points_to_at_type (llvm_elem stream 47) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    llvm_points_to_at_type (llvm_elem stream 52) (llvm_array 4 (llvm_int 64)) (llvm_term {{ zero : [4][64] }});
+    llvm_points_to_at_type (llvm_elem stream 57) (llvm_array 3 (llvm_int 64)) (llvm_term {{ zero : [3][64] }});
+};

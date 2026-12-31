@@ -3,3 +3,83 @@ let binding out text values count = llvm_execute_func [out,text,values,count];
 let usage = {{ 11 : [64] }};
 before_binding <- rejected_statement binding false usage;
 before_empty <- rejected_statement binding true usage;
+
+// Zero arguments leave no marker available. A leading question mark
+// therefore fails for every following byte sequence, including digits.
+enable_what4_eval;
+let no_arguments small select outcome = do {
+    let inline = if small then {{ True }} else {{ False }};
+    proof <- verify_reader (do {
+        (text,data,n) <- adapter_text small;
+        let first = {{ arrayLookup data 0 }};
+        let second = {{ arrayLookup data 1 }};
+        llvm_precond {{ select n first second }};
+        out <- result_buffer 29;
+        binding out text llvm_null (llvm_term {{ 0 : [64] }});
+        outcome out n first second;
+    });
+    return {{ \(s:Bit) n a b -> (s == inline) && (~s || (n <= 23)) && select n a b }};
+};
+
+let first_field out = llvm_elem (llvm_elem out 1) 0;
+let empty_parameters out = do {
+    result_tag out {{ 0 : [8] }};
+    let params = llvm_elem (llvm_elem out 1) 3;
+    llvm_points_to_at_type params (llvm_array 3 (llvm_int 64)) (llvm_term {{ zero : [3][64] }});
+};
+let empty_bound out n a b = do {
+    empty_parameters out;
+    literal <- llvm_fresh_pointer (llvm_int 8);
+    llvm_points_to_at_type (first_field out) (llvm_pointer (llvm_int 8)) literal;
+    llvm_points_to literal (llvm_term {{ 0 : [8] }});
+    let extent = llvm_elem (llvm_elem out 1) 1;
+    llvm_points_to_at_type extent (llvm_array 2 (llvm_int 64)) (llvm_term {{ zero : [2][64] }});
+};
+let copied_sql out n a b = do {
+    empty_parameters out;
+    let value = llvm_cast_pointer (first_field out) (llvm_array 24 (llvm_int 8));
+    llvm_points_to (llvm_elem value 0) (llvm_term a);
+    llvm_conditional_points_to {{ n == 2 }} (llvm_elem value 1) (llvm_term b);
+    llvm_points_to (llvm_elem value 23) (llvm_term {{ (128 + drop `{56} n) : [8] }});
+};
+
+// Exhaust the complete one- and two-byte UTF-8 languages. NUL
+// precedes lexical handling even inside an unterminated quote.
+let brief = {{ \(n:[64]) (a:[8]) (b:[8]) ->
+    ((1 <= n) && (n <= 2)) &&
+    (((a < 128) && ((n == 1) || (b < 128))) ||
+     ((n == 2) && (a >= 194) && (a <= 223) && (b >= 128) && (b < 192))) }};
+let opens = {{ \(a:[8]) -> elem a [39,34,91] }};
+let invalid = {{ \(n:[64]) (a:[8]) (b:[8]) ->
+    (a == 0) || (a == 63) || ((n == 2) && ((b == 0) || (~(opens a) && (b == 63)))) }};
+let last_opens = {{ \(n:[64]) a b -> (n == 2) && ~(opens a) && opens b }};
+let incomplete = {{ \(n:[64]) a b ->
+    (opens a && ((n == 1) || (b != (if a == 91 then 93 else a)))) ||
+    ((n == 2) && (a == 47) && (b == 42)) || last_opens n a b }};
+let refused = {{ \n a b -> invalid n a b || incomplete n a b }};
+let binding_error out n a b = do {
+    let code = {{ if invalid n a b then usage else 6 : [64] }};
+    let offset = {{ (if ~(invalid n a b) && last_opens n a b then 1 else 0) : [64] }};
+    statement_failure out code offset;
+};
+let leading_error out n a b = statement_usage out usage;
+
+let statements small = do {
+    empty <- no_arguments small {{ \(n:[64]) (_:[8]) (_:[8]) -> n == 0 }} empty_bound;
+    success <- no_arguments small {{ \n a b -> brief n a b && ~(refused n a b) }} copied_sql;
+    failure <- no_arguments small {{ \n a b -> brief n a b && refused n a b }} binding_error;
+    prefix <- no_arguments small {{ \(n:[64]) (a:[8]) (_:[8]) ->
+        (n > 2) && (n <= 25165824) && elem a [0,63] }} leading_error;
+    return {{ \s n a b -> [empty s n a b, success s n a b, failure s n a b, prefix s n a b] }};
+};
+inline <- statements true;
+external <- statements false;
+let scope = {{ \s n a b -> (~s || (n <= 23)) && (
+    (n == 0) || ((n == 1) && (a < 0x80)) ||
+    ((n == 2) && (((a || b) < 0x80) ||
+                  (((a && 0xe0) == 0xc0) && (a > 0xc1) && ((b && 0xc0) == 0x80)))) ||
+    ((3 <= n) && (n <= 25165824) && ((a == 0) || (a == 63)))) }};
+let coverage = {{ \s n a b ->
+    sum [ if seen then (1:Integer) else 0 | seen <- inline s n a b # external s n a b ]
+    == (if scope s n a b then 1 else 0) }};
+prove_partition "mssql.sql.unbound_statements.part-1" coverage;

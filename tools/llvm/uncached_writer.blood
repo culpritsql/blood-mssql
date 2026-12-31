@@ -1,0 +1,97 @@
+/// Each admitted writer has one complete symbol, one uncached
+/// invocation of the real allocator, and a separately verified grant.
+namespace checks
+
+priv const REGROW_SLOW: str = "blood$$std.rt.buf_regrow_u8_val_slow$$86dbf92f765a75f287c136663f1f1675"
+
+priv fn reservation_thread() -> ThreadBindings {
+    .{ runtime: 9, allocations: 3, bytes: 3, deadline: 3 }
+}
+
+priv fn require_reservation_scope(spec: Contract) fails { Failure } {
+    let shape: ReturnShape = if spec.name == OUTPUT_RESERVATION { .Pair } else { .Triple }
+    if spec.extraction != .UncachedWriter || spec.thread != .Some(reservation_thread()) ||
+        spec.return_shape != .Some(shape) || !spec.groups.is_empty()
+    {
+        fail .Evidence("wrong allocator, aggregate or execution scope")
+    }
+    if spec.name == PLAN_RESERVATION && spec.partition_law != .Some("tds.bulk_plan_grant") {
+        fail .Evidence("missing bulk allocation size proof")
+    }
+    if spec.name == "tds.prelogin_request" && spec.partition_law != .Some("tds.prelogin_size") {
+        fail .Evidence("missing dynamic reservation proof")
+    }
+}
+
+priv fn prepare_uncached_writer(dir: str, spec: Contract, symbol: str)
+    needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    require_reservation_scope(spec)?
+    let ir = verified_ir(dir, spec.name, .Aggregate)?
+    let initialized = if spec.name == OUTPUT_RESERVATION {
+        normalize_return(ir, ALIGNED_GROW_SLOW, .Pair, true)?
+    } else { normalize_return(ir, REGROW_SLOW, .Triple, true)? }
+    let expected = lower_fresh_address(initialized, spec.name, symbol)?
+    write_verified_ir(dir, spec.name, .Aggregate, expected)?
+}
+
+priv struct ReservationCheck {
+    priv symbol: str,
+    // Nominal bytes requested, before class rounding or guards.
+    priv witness_bytes: u64,
+    priv positive: str,
+    priv wrong: str,
+}
+
+// All writer classes must bind their control to a reachable allocation.
+// The upper bound is attainable with a maximal federated instance name.
+priv fn reservation_check(spec: Contract) -> ReservationCheck from {} fails { Failure } {
+    require_reservation_scope(spec)?
+    if spec.name == OUTPUT_RESERVATION || spec.name == PLAN_RESERVATION { return vector_reservation(spec)? }
+    let at: u64 = match spec.name {
+        "tds.encode_unprepare" => 37,
+        "tds.encode_prelogin" => 39,
+        "tds.prelogin_request" => 65535,
+        _ => fail .Evidence("unregistered allocation witness"),
+    }
+    let positive = "allocation <- verify_reservation reserved_capacity;"
+    let wrong = "allocation <- verify_reservation {{ \\bytes -> reserved_capacity bytes - (if bytes == $at then 1 else 0) }};"
+    .{ symbol: FRESH_BYTES_SYMBOL.clone(), witness_bytes: at, positive, wrong }
+}
+
+priv fn reservation_script(check: ReservationCheck) -> str from {} fails { Failure } {
+    let script = proof_script(check.positive, [check.wrong.clone()])?
+    "set_path_sat_solver \"z3\";\nenable_what4_eval;\n$script"
+}
+
+// A reservation is an additional proof at a runtime entry point. Keep it
+// separate from direct source coverage and from the writer's obligations.
+priv fn reservation_evidence(contracts: [Contract]) -> str from {} fails { Failure } {
+    let table = "writer\tsymbol\twitness_bytes\tproved\tcounterexamples\ttranscript\n"
+    for spec in contracts {
+        if spec.extraction != .UncachedWriter { continue }
+        let check = reservation_check(spec)?
+        append_cells(mut table, [
+            spec.name.clone(), check.symbol.clone(), "${check.witness_bytes}", "1", "1", "llvm/${spec.name}.grant.log",
+        ])?
+    }
+    move table
+}
+
+// The independent root cannot use the caller's assumptions. Its own
+// checks establish a fresh, writable result, exact length and rounded
+// capacity for every admitted request. Nothing is installed as an
+// override in the subsequent writer run.
+priv fn verify_writer_grant(batch: Batch, session: ProofRun, library: SawLibrary, spec: Contract)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, ProofStopped }
+{
+    let check = reservation_check(spec)?
+    let script = reservation_script(check)?
+    let name = "${spec.name}.grant"
+    let shared = needed_helpers(library, script)
+    let prefix = module_prefix(spec.name, check.symbol)
+    let run = "$prefix$shared\n$script"
+    require_comparison_free(session.directory, "${spec.name}.bc", check.symbol)?
+    run_symbolic_file(batch, session, name, check.symbol, 1, run, 1)?
+    say("$name verified the compiled reservation and rejected the altered capacity")?
+}

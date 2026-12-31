@@ -4,7 +4,7 @@ The [runner](../../tools/llvm/run.blood) checks emitted LLVM for the [response d
 
 The checks use SAW with path satisfiability and vacuity detection, no function overrides and no manual LLVM edits. See the [toolchain and trust boundary](../../verification/llvm/README.md) and [reader setup](symbolic-readers.md). Each function receives a legal memory layout for the fields under observation. Hidden fields are either uninitialized, opaque words or deliberately fixed. Opaque words are useful for checking preservation, but are never a claim that arbitrary pointer bits form valid Blood objects. The [shared specifications](../../verification/llvm/response.saw) state the expected type and value extents independently of the emitted instructions. A short physical fragment can have a known endpoint beyond its length. The field scanner may then wait for more bytes without rereading the prefix.
 
-These tables describe 60 functions, 158 positive partitions and 60 negative controls. The type and value window entries reuse existing coverage with shared expectation code. The totals exclude separate evidence for [reader and message arithmetic](symbolic-readers.md), [stream progress](symbolic-streams.md), [compiled response loops](response-loops.md) and [server state](reply-induction.md).
+These tables describe 60 functions, 163 positive partitions and 60 negative controls. The type and value window entries reuse existing coverage with shared expectation code. The totals exclude separate evidence for [reader and message arithmetic](symbolic-readers.md), [stream progress](symbolic-streams.md), [compiled response loops](response-loops.md) and [server state](reply-induction.md).
 
 ## Reader boundaries and dispatch
 
@@ -102,8 +102,8 @@ LLVM's own output. No helper is replaced with an assumed specification.
 | [metadata_window](../../verification/llvm/tds.metadata_window.saw) | 17 | Every width and offset at count, size and flag guards. For width one check every type family through the trailing name length. The ordinary last-column case also varies the previous offset and all legal widths. Earlier columns and unbounded repetitions are outside this loop partition. |
 | [value_window](../../verification/llvm/tds.value_window.saw), [scan_value](../../verification/llvm/tds.scan_value.saw) | 3 | Every non-PLP logical and physical family, width and fragment, including legacy pointers and variant lengths. Verify the endpoint, waiting, type errors and token-size limits with arbitrary offsets in the scanner. |
 | [scan_plp](../../verification/llvm/tds.scan_plp.saw) | 3 | All partial-length-prefixed totals, NULL and unknown totals, token offsets, and fresh or resumed counts with received bytes bounded by the offset. Follow at most one new nonempty chunk before a missing or zero next header. Check progress, limits, cursor, open state and count. |
-| [advance_reply](../../verification/llvm/tds.advance_reply.saw), [ReplyStream.next](../../verification/llvm/tds.ReplyStream.next.saw) | 3 | RETURNSTATUS and every incomplete next completion, then separately an empty queue or any one-byte prefix at an empty row boundary. Account for every phase and text policy, all incoming type settings, exhausted set quota and retained errors with static or inline strings. Check all 32 bytes of a previously stored error on return. No procedure is active. The additional stopped-stream check below also applies. |
-| [take_event](../../verification/llvm/tds.take_event.saw) | 3 | Publication and suppression under both discard settings for empty metadata, one pending row with an opaque owned descriptor, one closed set or neither. Observe descriptor transfer and the set counter. Deep column copying is excluded. |
+| [advance_reply](../../verification/llvm/tds.advance_reply.saw), [ReplyStream.next](../../verification/llvm/tds.ReplyStream.next.saw) | 4 | RETURNSTATUS and every incomplete next completion, then separately an empty queue or any one-byte prefix at an empty row boundary. Account for every phase and text policy, all incoming type settings, exhausted set quota and retained errors with static or inline strings. Check all 32 bytes of a previously stored error on return. No procedure is active. The diagnostic and stopped-stream checks below also apply. |
+| [take_event](../../verification/llvm/tds.take_event.saw) | 3 | Publication and suppression under both discard settings for metadata, one pending row with an opaque owned descriptor, one closed set or neither. Check descriptor transfer and the set counter. Suppressed metadata can have 0–4,096 columns with no readable payload. The column vector descriptor and all unconsumed row and set slots must survive. Published metadata is empty with any valid spare capacity. Deep copying of nonempty columns is excluded. |
 | [ReplyStream.finish](../../verification/llvm/tds.ReplyStream.finish.saw), [ReplyStream.finish_with_outputs](../../verification/llvm/tds.ReplyStream.finish_with_outputs.saw) | 2 | Drained queue, empty collections and no named call. Active strings mix static and inline storage. Final is necessary and a stopped stream retains its original error and diagnostic even after Final. Failure and cancellation suppress status. Ordinary streams yield no procedure outputs. |
 | [ReplyStream.next_batch](../../verification/llvm/tds.ReplyStream.next_batch.saw) | 3 | An empty queue or any first octet, every phase, raw and discard bit, reply kind and set quota. Only a non-raw Query or Cancel is eligible. A sticky error precedes a mode failure. The row phase is empty. All text and incoming type settings vary. Active strings use static or inline storage. A stored error is checked in full on return. Also cover pull through diagnostic delivery and retention below. |
 | [advance_batch](../../verification/llvm/tds.advance_batch.saw) | 2 | One RETURNSTATUS or DONE family token at the queue head, through 17 arbitrary available bytes including a suffix. Every status value, flag, command, row count and prior failure state. Verify the event payload, cursor, set closure, phase and statement count. The vectors have a spare slot and set descriptors own no live row storage. |
@@ -122,13 +122,45 @@ conditions constrain the initial 480 bytes.
 | --- | ---: | --- |
 | [read_return_header](../../verification/llvm/tds.read_return_header.saw) | 2 | Every ordinal and contract size through 2,100. An input, occupied or out-of-range slot rejects before its name. For an unused output, cover empty or incomplete names against the inline declaration `@q`. Separately, a call with no outputs rejects any complete ordinal without reading the receipt table or suffix. |
 | [read_output_type](../../verification/llvm/tds.read_output_type.saw) | 10 | Every type tag, UserType, flag word and short metadata prefix through fourteen bytes. Vary declaration, profile, collation, width and nullability and track a static name of at most 128 bytes. Include JSON encoding, VECTOR dimensions and the downlevel VECTOR text rules. Exclude typed XML requiring schema names. |
-| [scan_output_value](../../verification/llvm/tds.scan_output_value.saw), [scan_output](../../verification/llvm/tds.scan_output.saw) | 6 | Start with a parsed header. Each scanner checks a concrete INTN prefix and partitions arbitrary fields into legacy LOB tags and all remaining tags. Measure any non-PLP field or resume a cached endpoint, including PLP. Check that waiting and refusal preserve the pending output and accumulated charge. A short token cannot wait once the shared 16 MiB limit is reached. The outer scanner excludes successful decode and receipt. |
+| [scan_output_value](../../verification/llvm/tds.scan_output_value.saw), [scan_output](../../verification/llvm/tds.scan_output.saw) | 10 | Six cases start with a parsed header. Each scanner checks a concrete INTN prefix and partitions arbitrary fields into legacy LOB tags and all remaining tags. Measure any non-PLP field or resume a cached endpoint, including PLP. Check that waiting, sizing errors and budget refusal preserve the pending output and accumulated charge. A short token cannot wait once the shared 16 MiB limit is reached. Four additional cases cover a fresh header and successful or refused INT or INTN receipt below. |
 | [read_return_value](../../verification/llvm/tds.read_return_value.saw) | 1 | A duplicate RETURNVALUE in any slot of a 1–2,100-entry contract must stop after the ordinal. Check preservation of every byte of the writable vector, count and previous ordinal. |
-| [complete_return](../../verification/llvm/tds.complete_return.saw) | 2 | A previously authorized INT or INTN output in the middle of three slots. Preserve both neighbors. On success move the complete column with the exact scalar bits or typed NULL and update receipt bookkeeping once. On refusal preserve all three slots. |
+| [complete_return](../../verification/llvm/tds.complete_return.saw) | 2 | A previously authorized INT or INTN output in the middle of three slots. Preserve both neighbors. On success move the complete column with the exact scalar bits or typed NULL and update receipt bookkeeping once. On refusal preserve all three slots. Vary static and inline names, both native capabilities and the previous large-output marker. |
 | [procedure_token](../../verification/llvm/tds.procedure_token.saw) | 1 | After RETURNSTATUS, every completion, status, count and duplicate return status. An inner DONEPROC with MORE cannot keep prior output receipts. Probe truncated and out-of-contract RETURNVALUE ordinals in every phase. |
 | [empty_returns](../../verification/llvm/tds.empty_returns.saw) | 1 | With an empty output map, check the empty receipt descriptor, zero received count, absent previous ordinal and clear large-value flag. |
 | [finish_procedure](../../verification/llvm/tds.finish_procedure.saw) | 1 | All completion phases with zero received outputs and 0–2,100 expected. Static empty slots avoid allocator calls. A failure or ATTENTION permits missing values. Cancellation and failure suppress status. |
 | [decode_procedure](../../verification/llvm/tds.decode_procedure.saw) | 2 | Empty contract, all caller kinds, oversize messages and every prefix of RETURNSTATUS with a completion, duplicate status or unauthorized output. Check status ownership, failure and cancellation. |
+
+With no pending header, `scan_output_value` waits through every split
+of INT and INTN metadata, including arbitrary name contents and all
+one-byte name lengths. The available slice can already contain the
+payload and later tokens. Once metadata is complete, an out-of-range,
+input-only or duplicate ordinal must fail without installing a pending
+header. Check every 16-bit ordinal, declaration map length from zero to
+2,100, earlier charge and both scanner and output descriptors. The
+declaration and receipt tables are read-only on these paths. The
+complete-header case excludes a valid unoccupied output declaration.
+
+The three additional `scan_output` checks start with an authorized
+integer header for `@q` at ordinal one of three. The complete field can
+be followed by arbitrary bytes up to the queue limit. The scanner either
+measures the field or resumes a cached endpoint. Inputs include every
+INTN prefix, both nullability settings, every signed 32-bit value, all
+text decoding policies and all prior charges from zero through 16 MiB.
+
+- A field over budget retains its pending header and all receipt state.
+- A field within budget with a malformed width or a forbidden NULL
+  consumes the pending header. No value is published or charged.
+- A valid field within budget moves to the middle slot. Check the returned
+  endpoint, the exact charge including the header and both untouched
+  neighbors. A trailing token cannot count toward this charge.
+
+These receipt checks assume prior declaration, name and ordering
+validation. They also allow independent state combinations that those
+earlier checks would exclude. In `ReturnValues`, capability bytes 36
+and 37 must survive. Byte 38 records whether the previous output was
+large. A successful integer receipt clears that flag. Failure preserves
+it. This proof excludes header interpretation, ownership of heap names
+and publication of the final result.
 
 ## Extraction of column and output metadata
 
@@ -143,11 +175,11 @@ applies to the proof artifacts only. The driver build is unchanged.
 
 ## Assumptions and outstanding cases
 
-The public ordered pull also starts three bytes into a query queue with
-an empty scanner. It reads any prefix of one INFO or ERROR with empty
+Both public pulls also start three bytes into a queue with an empty
+scanner and no active rows or named call. Each reads any prefix of one INFO or ERROR with empty
 text fields and up to one arbitrary trailing byte. The declared length
 ranges over all 16-bit words. The message number, line, state, severity,
-phase, failure flags and diagnostic budget all vary. Each valid event
+phase, failure flags and diagnostic budget all vary. An ordered event
 carries the current message. The reply retains its first error and
 appends INFO to zero or one prior entries with spare capacity. Check the
 active fields, untouched INFO slots, failure and fatal flags, head and
@@ -155,6 +187,15 @@ accounting, and the sticky cause tag with the retained error on failure.
 A complete high-severity INFO can charge a diagnostic slot before
 rejection. An incomplete frame waits without advancing the head unless
 a final DONE already forbids more input.
+
+Ordered delivery stops at the event and leaves a trailing byte to the
+next pull. Typed and raw delivery, discard and interruption consume the
+diagnostic without an event and classify that byte in the same call.
+An invalid trailing tag must preserve the charge and the first ERROR,
+including an ERROR just received. Check that the retained diagnostic
+also appears in the returned failure. The ordered entry point covers
+query and cancellation modes. The typed entry point also covers RPC and
+its cancellation with either raw or discard flag.
 
 The [ordered pull](../../tds/response/stream/batch.blood) shares the first-byte and diagnostic oracles with the typed path. Its local proofs exclude arbitrary strings, allocated row ownership and execution of visitor code. The [ordered history model](reply-induction.md#ordered-sqlbatch-projection) separately checks event order and delivery cutoffs. The [wire fixtures](../../tds/response/stream/batch_tests.blood) and [encrypted driver cases](../../mssql/fault/batch_tests.blood) exercise complete calls.
 

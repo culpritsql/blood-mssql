@@ -1,0 +1,97 @@
+// The guard gives a strictly decreasing number of unvisited rows.
+// The wrapper must use its cursor and descriptor only along the live
+// edge, and feed the cursor back only after a successful insertion.
+namespace checks
+
+priv struct RecordSlots {
+    priv records: str,
+    priv item: str,
+    priv result: str,
+}
+
+priv fn record_slots(block: str, entry: [str]) -> RecordSlots from {} fails { Failure } {
+    let records = release_value(entry[0], "alloca %0, align 8")?
+    let item = release_value(entry[1], "alloca %1, align 8")?
+    let result = release_value(entry[2], "alloca %2, align 8")?
+    require_local_count(block, records, 7)?
+    require_local_count(block, item, 4)?
+    require_local_count(block, result, 7)?
+    .{ records: move records, item: move item, result: move result }
+}
+
+priv fn record_count(lines: [str]) -> str from {} fails { Failure } {
+    let size = release_value(lines[0], "getelementptr inbounds nuw i8, ptr %arg, i64 32")?
+    release_value(lines[1], "load i64, ptr $size, align 8, !range !1, !noundef !2")?
+}
+
+// The trusted reservation receives the same count as the guard. All
+// three returned fields must initialize the sole result vector.
+priv fn require_record_reservation(lines: [str], records: str) fails { Failure } {
+    let count = record_count(lines[..2])?
+    let triple = "{ i64, i64, i64 }"
+    let grant = release_value(lines[2], "call fastcc $triple @\"$RECORD_ALLOCATION\"(i64 $count)")?
+    let dest = records.clone()
+    let at = 3u64
+    for i in 0..3 {
+        let word = release_value(lines[at], "extractvalue $triple $grant, $i")?
+        if i != 0 {
+            at += 1
+            dest = release_value(lines[at], "getelementptr inbounds nuw i8, ptr $records, i64 ${i * 8}")?
+        }
+        at += 1
+        if lines[at] != "  store i64 $word, ptr $dest, align 8" { fail .Evidence("wrong reserved vector") }
+        at += 1
+    }
+}
+
+priv fn current_record(block: str, locals: [str], source: str, count: str) -> str from {} fails { Failure } {
+    let fields = continuation_arm(block, "bb67")?.split("\n")
+    if fields.len() != 9 { fail .Evidence("unexpected record guard") }
+    let row = release_value(locals[0], "alloca ptr, align 8")?
+    let next = release_value(locals[1], "alloca i64, align 8")?
+    let slots = [next.clone(), row.clone()]
+    check_projection_lifetime(fields[1..3], "start", slots)?
+    let advanced = release_value(fields[4], "load i64, ptr $next, align 8")?
+    let selected = release_value(fields[5], "load ptr, ptr $row, align 8")?
+    check_projection_lifetime(fields[6..8], "end", slots)?
+    let cursor = release_value(fields[0], "phi i64 [ 0, %bb52 ], [ $advanced, %codeRepl5 ]")?
+    let args = "i64 $cursor, ptr $source, i64 $count, ptr $next, ptr $row"
+    let live = release_value(fields[3], "call i1 @\"<next.call>\"($args)")?
+    if fields[8] != "  br i1 $live, label %codeRepl3, label %bb74" {
+        fail .Evidence("incorrect record guard edge")
+    }
+    require_private_value(block, advanced)?
+    require_private_value(block, selected)?
+    move selected
+}
+
+priv fn require_mapped_record(
+    block: str, slots: RecordSlots, positions: RecordMapping, data: str, row: str,
+) fails { Failure } {
+    let fields = continuation_arm(block, "codeRepl3")?.split("\n")
+    if fields.len() != 3 { fail .Evidence("unexpected record mapping") }
+    check_projection_lifetime(fields[..1], "start", [slots.result.clone()])?
+    let args = "i64 ${positions.count}, i64 ${positions.allocation.address}, ptr $data, ptr ${slots.result}, ptr $row"
+    let failed = release_value(fields[1], "call i1 @\"<map.call>\"($args)")?
+    if fields[2] != "  br i1 $failed, label %bb94, label %codeRepl5" { fail .Evidence("wrong decode edge") }
+    let pushed = continuation_arm(block, "codeRepl5")?.split("\n")
+    if pushed.len() != 4 ||
+        pushed[1] != "  call void @\"<payload.call>\"(ptr ${slots.item}, ptr ${slots.result})" ||
+        pushed[2] != "  call void @\"<insert.call>\"(ptr ${slots.records}, ptr ${slots.item})" ||
+        pushed[3] != "  br label %bb67" {
+        fail .Evidence("detached record insertion")
+    }
+    check_projection_lifetime(pushed[..1], "start", [slots.item.clone()])?
+}
+
+priv fn require_record_iteration(
+    block: str, locals: [str], active: [str], positions: RecordMapping, slots: RecordSlots,
+) fails { Failure } {
+    let data = release_value(active[0], "inttoptr i64 ${positions.allocation.address} to ptr")?
+    require_record_reservation(active[2..13], slots.records)?
+    let source = release_value(active[13], "getelementptr inbounds nuw i8, ptr %arg, i64 24")?
+    let count = record_count(active[14..16])?
+    if active[16] != "  br label %bb67" { fail .Evidence("wrong record loop entry") }
+    let row = current_record(block, locals, source, count)?
+    require_mapped_record(block, slots, positions, data, row)?
+}

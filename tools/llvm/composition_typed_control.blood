@@ -16,18 +16,20 @@ priv fn require_typed_profile(spec: CompositionProof) fails { Failure } {
     for i in 0..spec.regions.len() {
         let part = spec.regions[i]
         let required = intended.regions[i]
-        if part.name != required.name || part.blocks != required.blocks || part.split_header || part.goals != required.goals {
+        if part.name != required.name || part.blocks != required.blocks || part.split_header != required.split_header ||
+            part.goals != required.goals || part.transition.expected != required.transition.expected ||
+            part.transition.incorrect != required.transition.incorrect {
             fail .Evidence("wrong record mapping region")
         }
     }
 }
 
-priv fn checked_columns(block: str, entry: [str], header: str) -> str from {} fails { Failure } {
-    let grant = slot_grant(entry[8..15], "<runtime.call>", .FreshVector)?
+priv fn checked_columns(block: str, setup: [str], header: str) -> str from {} fails { Failure } {
+    let grant = slot_grant(setup[..7], "<runtime.call>", .FreshVector)?
     let arguments = "ptr ${grant.data}, i64 ${grant.address}, ptr $header, i64 ${grant.capacity}"
-    let names = release_value(entry[16], "inttoptr i64 ${grant.address} to ptr")?
-    if entry[15] != "  call void @\"<columns.call>\"($arguments)" ||
-        entry[17] != "  call void @llvm.assume(i1 true) [ \"separate_storage\"(ptr $names, ptr $header) ]" {
+    let names = release_value(setup[8], "inttoptr i64 ${grant.address} to ptr")?
+    if setup[7] != "  call void @\"<columns.call>\"($arguments)" ||
+        setup[9] != "  call void @llvm.assume(i1 true) [ \"separate_storage\"(ptr $names, ptr $header) ]" {
         fail .Evidence("detached column vector")
     }
     require_local_count(block, grant.address, 4)?
@@ -38,40 +40,56 @@ priv fn checked_columns(block: str, entry: [str], header: str) -> str from {} fa
     move names
 }
 
-priv fn resolver_result(entry: [str], names: str) -> str from {} fails { Failure } {
-    let source = release_value(entry[3], "alloca ptr, align 8")?
-    let size = release_value(entry[4], "alloca i64, align 8")?
-    if entry[20] != "  call void @\"<source.call>\"(ptr %arg, ptr $size, ptr $source)" {
+priv fn resolver_result(locals: [str], view: [str], names: str) -> str from {} fails { Failure } {
+    let source = release_value(locals[0], "alloca ptr, align 8")?
+    let size = release_value(locals[1], "alloca i64, align 8")?
+    let slots = [size.clone(), source.clone()]
+    check_projection_lifetime(view[..2], "start", slots)?
+    if view[2] != "  call void @\"<source.call>\"(ptr %arg, ptr $size, ptr $source)" {
         fail .Evidence("wrong row shape source")
     }
-    let count = release_value(entry[21], "load i64, ptr $size, align 8")?
-    let actual = release_value(entry[22], "load ptr, ptr $source, align 8")?
+    let count = release_value(view[3], "load i64, ptr $size, align 8")?
+    let actual = release_value(view[4], "load ptr, ptr $source, align 8")?
+    check_projection_lifetime(view[5..7], "end", slots)?
     let args = "ptr $names, i64 2, ptr $actual, i64 $count"
-    release_value(entry[25], "call fastcc { i64, i64, i64 } @\"$NAME_RESOLUTION\"($args)")?
+    release_value(view[7], "call fastcc { i64, i64, i64 } @\"$NAME_RESOLUTION\"($args)")?
+}
+
+priv struct RecordMapping {
+    priv allocation: BufferAllocation,
+    priv count: str,
+}
+
+priv fn resolved_positions(entry: [str], result: str) -> RecordMapping from {} fails { Failure } {
+    let extract = "extractvalue { i64, i64, i64 } $result"
+    let address = release_value(entry[0], "$extract, 0")?
+    let count = release_value(entry[1], "$extract, 1")?
+    let room = release_value(entry[2], "$extract, 2")?
+    let refused = release_value(entry[3], "icmp eq i64 $room, -1")?
+    let success = release_value(entry[4], "icmp eq i1 $refused, false")?
+    let (ready, failed) = status_edges(entry[5], success)?
+    if ready != "bb52" || failed != "bb65" { fail .Evidence("wrong column resolution edge") }
+    .{ allocation: .{ address: move address, room: move room }, count: move count }
 }
 
 priv fn require_typed_edges(spec: CompositionProof, reviewed: str) fails { Failure } {
     require_typed_profile(spec)?
     let block = composition_body(reviewed)?
     let parts = block.split("\n\n")
-    if parts.len() != 10 { fail .Evidence("unexpected mapping control flow") }
+    if parts.len() != 13 { fail .Evidence("unexpected mapping control flow") }
     let entry = parts[0].split("\n")
-    if entry.len() != 32 { fail .Evidence("truncated mapping setup") }
-    let header = release_value(entry[5], "alloca %0, align 8")?
-    let names = checked_columns(block, entry, header)?
-    let result = resolver_result(entry, names)?
-    let extract = "extractvalue { i64, i64, i64 } $result"
-    let code = release_value(entry[26], "$extract, 0")?
-    let detail = release_value(entry[27], "$extract, 1")?
-    let tag = release_value(entry[28], "$extract, 2")?
-    let refused = release_value(entry[29], "icmp eq i64 $tag, -1")?
-    let success = release_value(entry[30], "icmp eq i1 $refused, false")?
-    let (ready, failed) = status_edges(entry[31], success)?
+    if entry.len() != 35 { fail .Evidence("truncated mapping setup") }
+    let header = release_value(entry[7], "alloca %0, align 8")?
+    let names = checked_columns(block, entry[11..21], header)?
+    let result = resolver_result(entry[5..7], entry[21..29], names)?
+    let positions = resolved_positions(entry[29..], result)?
     let drop = "  call void @$DROP_NAMES(ptr nonnull $header)"
-    let error = continuation_arm(block, failed)?
-    let active = continuation_arm(block, ready)?.split("\n")
-    if error != "$drop\n  br label %bb112" || active.len() != 19 || active[1] != drop {
+    let error = continuation_arm(block, "bb65")?
+    let active = continuation_arm(block, "bb52")?.split("\n")
+    if error != "$drop\n  br label %bb112" || active.len() != 17 || active[1] != drop {
         fail .Evidence("missing column release")
     }
-    require_record_result(block, entry, active, failed, [move code, move detail, "-1"])?
+    let slots = record_slots(block, entry[8..11])?
+    require_record_iteration(block, entry[3..5], active, positions, slots)?
+    require_record_result(block, entry[..3], positions, slots)?
 }

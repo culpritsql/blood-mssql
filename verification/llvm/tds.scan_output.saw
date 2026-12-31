@@ -22,3 +22,70 @@ let resumed first legacy = verify_reader (do {
 int_field <- resumed true {{ False }};
 non_lob <- resumed false {{ False }};
 lob <- resumed false {{ True }};
+
+// A complete integer field may share this queue with later tokens. Start
+// with its authorized @q header and either an untouched or a cached field
+// endpoint. The receipt budget includes the header exactly once.
+let final_field publish ceiling = verify_reader (do {
+    format <- llvm_fresh_var "format" (llvm_int 8);
+    nullable <- llvm_fresh_var "nullable" (llvm_int 8);
+    cached <- llvm_fresh_var "cached" (llvm_int 64);
+    len <- llvm_fresh_var "available" (llvm_int 64);
+    charged <- llvm_fresh_var "priorBytes" (llvm_int 64);
+    policy <- llvm_fresh_var "decoding" (llvm_int 16);
+    memory <- llvm_fresh_cryptol_var "memory" {| Array [64] [8] |};
+    llvm_precond {{ (nullable <= 1) && ((format == 20) || (format == 21)) && ((policy && 0xfefe) == 0) }};
+    llvm_precond {{ (cached <= 1) && (len <= 16777216 + 32767) && (charged <= 16777216) }};
+    let fixed = {{ format == 20 }};
+    let header = {{ [0xac,1,0,2,64,0,113,0,1,0,0,0,0,0,0,if fixed then 0x38 else 0x26] : [16][8] }};
+    llvm_precond {{ (arrayRangeLookup memory 0 == header) && (fixed || (arrayLookup memory 16 == 4)) }};
+    let start = {{ (if fixed then 16 else 17) : [64] }};
+    let first = {{ arrayLookup memory 17 }};
+    let size = {{ if fixed then 4 else 1 + ((zero : [56]) # first) }};
+    let end = {{ start + size }};
+    llvm_precond {{ end <= len }};
+    let absent = {{ ~fixed && (first == 0) }};
+    let number = {{ join (reverse (arrayRangeLookup memory (if fixed then 16 else 18) : [4][8])) }};
+    let budget = {{ charged + end > 16777216 }};
+    let valid = {{ ~budget && (fixed || (first == 4) || (absent && (nullable == 1))) }};
+    if ceiling then llvm_precond budget else llvm_precond {{ ~budget }};
+    if publish then llvm_precond valid else llvm_precond {{ ~valid }};
+
+    src <- llvm_symbolic_alloc true 1 len;
+    llvm_points_to_array_prefix src memory len;
+    scan <- llvm_alloc (llvm_array 5 (llvm_int 64));
+    let state columns offset = llvm_term {{ [0,0,0,columns,offset] }};
+    llvm_points_to scan (state cached {{ if cached == 1 then end else start }});
+    let name = {{ [0x0000000000007140,0,0x8200000000000000] : [3][64] }};
+    (column,wire) <- integer_output name {{ 0 : [32] }} {{ 0 : [16] }} nullable format;
+    let pending = llvm_term {{ [1] # column # wire # [1,start] }};
+    (ty,count,before,after,verifySlots) <- integer_receipts;
+    outputs <- llvm_alloc (llvm_struct_type [
+        llvm_array 12 (llvm_int 64), ty, llvm_array 4 (llvm_int 64), llvm_int 64
+    ]);
+    expected <- llvm_fresh_var "declaration" (llvm_array 4 (llvm_int 64));
+    let field n = llvm_elem outputs n;
+    llvm_points_to (field 0) pending;
+    llvm_points_to (field 1) before;
+    llvm_points_to (field 2) (llvm_term expected);
+    llvm_points_to (field 3) (llvm_term charged);
+    decoding <- llvm_alloc_readonly (llvm_int 16);
+    llvm_points_to decoding (llvm_term policy);
+    out <- result_buffer 4;
+    llvm_execute_func [out,scan,src,llvm_term len,outputs,decoding];
+
+    result_tag out {{ (if valid then 0 else 1) : [8] }};
+    llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8)
+        (llvm_term {{ (if valid then 1 else if budget then 2 else 0) : [8] }});
+    if publish then llvm_points_to (llvm_elem (llvm_elem out 1) 1) (llvm_term end) else return ();
+    llvm_points_to scan (state {{ 1 : [64] }} end);
+    if ceiling then llvm_points_to (field 0) pending
+    else llvm_points_to_at_type (field 0) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    llvm_points_to (field 1) (after valid {{ if valid then count + 1 else count }});
+    llvm_points_to (field 2) (llvm_term expected);
+    llvm_points_to (field 3) (llvm_term {{ if valid then charged + end else charged }});
+    verifySlots publish valid absent number column;
+});
+stored <- final_field true false;
+refused <- final_field false false;
+overflow <- final_field false true;

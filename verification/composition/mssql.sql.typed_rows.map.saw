@@ -1,0 +1,109 @@
+set_path_sat_solver "yices";
+enable_what4_eval;
+// The generated specialization reads a checked id and a nullable
+// label. Decode failures must stop before any append.
+let vector = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64];
+let mapped_row count ordinals width data = do {
+    llvm_alloc_global "__blood_buf_empty";
+    llvm_points_to (llvm_global "__blood_buf_empty") (llvm_global_initializer "__blood_buf_empty");
+    raw <- llvm_fresh_var "mapping address" (llvm_int 64);
+    room <- llvm_fresh_var "input storage" (llvm_int 64);
+    row <- llvm_alloc_readonly vector;
+    llvm_points_to row (llvm_struct_value [data,llvm_term width,llvm_term room]);
+    result <- llvm_alloc (llvm_array 5 (llvm_int 64));
+    let convert = llvm_execute_func [llvm_term count,llvm_term raw,ordinals,result,row];
+    let reject = do {
+        convert;
+        llvm_points_to_at_type result (llvm_int 8) (llvm_term {{ 1 : [8] }});
+        llvm_points_to (llvm_elem result 1) (llvm_term {{ 8 : [64] }});
+        llvm_points_to (llvm_elem result 2) (llvm_term {{ 0 : [64] }});
+        llvm_return (llvm_term {{ 1 : [1] }});
+    };
+    let accept text integer = do {
+        convert;
+        llvm_points_to_at_type result (llvm_int 8) (llvm_term {{ 0 : [8] }});
+        llvm_points_to_at_type (llvm_elem result 1) (llvm_array 32 (llvm_int 8))
+            (llvm_term {{ text # integer : [32][8] }});
+        llvm_return (llvm_term {{ 0 : [1] }});
+    };
+    return (accept,reject);
+};
+
+// Indices are little-endian u32 words. The input and mapping arrays
+// have precisely the logical lengths, including zero and partial maps.
+let indexed = do {
+    count <- llvm_fresh_var "mapping count" (llvm_int 64);
+    width <- llvm_fresh_var "input width" (llvm_int 64);
+    llvm_precond {{ (count < (1 << 48)) && (width < (1 << 48)) }};
+    ordinals <- llvm_symbolic_alloc true 4 {{ count * 4 }};
+    mapping <- llvm_fresh_cryptol_var "ordinals" {| Array [64] [8] |};
+    llvm_points_to_array_prefix ordinals mapping {{ count * 4 }};
+    let key = {{ zero # join (reverse (arrayRangeLookup mapping 0 : [4][8])) : [64] }};
+    let pos = {{ zero # join (reverse (arrayRangeLookup mapping 4 : [4][8])) : [64] }};
+    data <- llvm_symbolic_alloc true 8 {{ width * 48 }};
+    source <- llvm_fresh_cryptol_var "database cells" {| Array [64] [8] |};
+    llvm_points_to_array_prefix data source {{ width * 48 }};
+    (accept,reject) <- mapped_row count ordinals width data;
+    let id_tag = {{ arrayLookup source (48 * key) }};
+    let label_tag = {{ arrayLookup source (48 * pos) }};
+    let first = {{ (count >= 1) && (key < width) }};
+    let second = {{ (count >= 2) && (pos < width) && first && (id_tag == 2) }};
+    llvm_precond {{ (~first || (id_tag < 7)) && (~second || (label_tag < 7)) }};
+    let integer = {{ arrayRangeLookup source (48 * key + 8) : [8][8] }};
+    let label = {{ arrayRangeLookup source (48 * pos + 8) : [24][8] }};
+    let decoded text = accept text integer;
+    return (second,label_tag,label,decoded,reject);
+};
+
+let packed_label payload size = do {
+    llvm_precond {{ (size <= 23) && ((size == 0) || (((payload@0) && 0xc0) != 0x80)) }};
+    return {{ [if i < size then b else 0 | i <- [0 .. 22] | b <- payload] # [size + 128] }};
+};
+
+invalid <- verify_yices (do {
+    (second,tag,_,_,reject) <- indexed;
+    llvm_precond {{ ~second || ((tag != 0) && (tag != 4)) }};
+    reject;
+});
+
+null_label <- verify_yices (do {
+    (second,tag,_,accept,_) <- indexed;
+    llvm_precond {{ second && (tag == 0) }};
+    accept {{ (zero : [16][8]) # (~zero : [8][8]) }};
+});
+
+inline_label <- verify_yices (do {
+    (second,tag,label,accept,_) <- indexed;
+    llvm_precond {{ second && (tag == 4) }};
+    text <- packed_label {{ take label : [23][8] }} {{ (label@23) - 128 }};
+    accept text;
+});
+
+// An external source shorter than 24 bytes also returns inline text.
+// Supply both physical orders and initialize only the active fields.
+let external_cells swapped = verify_yices (do {
+    let order = if swapped then {{ [1,0] : [2][32] }} else {{ [0,1] : [2][32] }};
+    ordinals <- llvm_alloc_readonly (llvm_array 2 (llvm_int 32));
+    llvm_points_to ordinals (llvm_term order);
+    fields <- llvm_alloc_readonly (llvm_array 12 (llvm_int 64));
+    let key = if swapped then 6 else 0;
+    let pos = if swapped then 0 else 6;
+    let cell i tag = llvm_points_to_at_type (llvm_elem fields i) (llvm_int 8) (llvm_term tag);
+    cell key {{ 2 : [8] }};
+    cell pos {{ 4 : [8] }};
+    id <- llvm_fresh_var "id" (llvm_int 64);
+    llvm_points_to (llvm_elem fields (if swapped then 7 else 1)) (llvm_term id);
+    size <- llvm_fresh_var "label bytes" (llvm_int 8);
+    let len = {{ zero # size : [64] }};
+    source <- llvm_fresh_cryptol_var "label" {| Array [64] [8] |};
+    text <- packed_label {{ arrayRangeLookup source 0 : [23][8] }} size;
+    data <- llvm_symbolic_alloc true 1 len;
+    llvm_points_to_array_prefix data source len;
+    let column = llvm_elem fields (if swapped then 1 else 7);
+    external_label (llvm_cast_pointer column (llvm_array 3 (llvm_int 64))) data len;
+    let width = {{ 2 : [64] }};
+    (accept,_) <- mapped_row width ordinals width fields;
+    accept text {{ reverse (split id : [8][8]) }};
+});
+ordered <- external_cells false;
+reordered <- external_cells true;

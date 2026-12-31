@@ -1,0 +1,66 @@
+/// Both vectors start without storage. The aligned slot initializer
+/// requests three elements by highest index. The bulk projection
+/// requests a count in item mode and bypasses growth for an empty view.
+namespace checks
+
+priv const OUTPUT_RESERVATION: str = "tds.handle_output"
+priv const ALIGNED_GROW_SLOW: str = "blood$$std.rt.buf_grow_val_slow$$086fd21d49d68fe07a3439b208ed18df"
+
+priv fn vector_reservation(spec: Contract) -> ReservationCheck from {} fails { Failure } {
+    if spec.name == OUTPUT_RESERVATION {
+        return .{
+            symbol: ALIGNED_VECTOR_SYMBOL.clone(),
+            witness_bytes: 192,
+            positive: "allocation <- verify_slot_reservation {{ 4 : [64] }};",
+            wrong: "allocation <- verify_slot_reservation {{ 3 : [64] }};",
+        }
+    }
+    if spec.name != PLAN_RESERVATION { fail .Evidence("unregistered vector grant") }
+    .{
+        symbol: FRESH_BYTES_SYMBOL.clone(),
+        witness_bytes: 229376,
+        positive: "allocation <- verify_plan_reservation plan_capacity;",
+        wrong: "allocation <- verify_plan_reservation {{ \\count -> plan_capacity count - (if count == 4096 then 1 else 0) }};",
+    }
+}
+
+priv fn checked_projection_size(lines: [str]) -> (str, str) from {} fails { Failure } {
+    let width = release_value(lines[0], "getelementptr inbounds nuw i8, ptr %arg_0, i64 40")?
+    let count = release_value(lines[1], "load i64, ptr $width, align 8, !range !0, !noundef !1")?
+    let address = release_value(lines[2], "getelementptr inbounds nuw i8, ptr %arg_0, i64 32")?
+    let fields = release_value(lines[3], "load ptr, ptr $address, align 8")?
+    let empty = release_value(lines[4], "icmp eq i64 $count, 0")?
+    let present = release_value(lines[5], "icmp ne ptr $fields, null")?
+    let valid = release_value(lines[6], "or i1 $empty, $present")?
+    if lines[7] != "  call void @llvm.assume(i1 $valid)" { fail .Evidence("wrong projection invariant") }
+    let _ = release_value(lines[8], "select i1 $empty, ptr @__blood_buf_empty, ptr $fields")?
+    (move count, move empty)
+}
+
+priv fn checked_plan_gate(branch: str, empty: str, label: str) -> str from {} fails { Failure } {
+    let prefix = "  br i1 $empty, label %"
+    if !branch.starts_with(prefix) { fail .Evidence("missing plan width branch") }
+    let .Ok(paths) = try std.text.split_once(branch[prefix.len()..], ", label %") else { fail .Evidence("plan branch") }
+    let .Ok(block) = try std.text.split_once(label, ":") else { fail .Evidence("missing allocation block") }
+    if paths.before == paths.after || block.before != paths.after || block.after.trim() != "; preds = %entry_alloca" ||
+        !local_value("%${paths.before}") || !local_value("%${paths.after}") {
+        fail .Evidence("expected only the nonempty projection at the allocator")
+    }
+    move paths.before
+}
+
+// LLVM prints the count metadata on the actual input load. Require
+// the full stated interval and a single edge into the growth block.
+priv fn checked_plan_address(ir: str, lines: [str], tail: str) -> str from {} fails { Failure } {
+    if lines.len() != 19 || !lines[10].is_empty() || !ir.contains("\n!0 = !{i64 0, i64 281474976710656}\n!1 = !{}\n") {
+        fail .Evidence("unreviewed plan prefix or count metadata")
+    }
+    let (count, empty) = checked_projection_size(lines[..9])?
+    let finish = checked_plan_gate(lines[9], empty, lines[11])?
+    let .Ok(join) = try std.text.split_once(tail, "\n") else { fail .Evidence("missing plan transfer") }
+    let entry: Vec<str> = [lines[11].clone(), marked_growth(lines[12])?]
+    for line in lines[13..] { entry.push(line.clone()) }
+    entry.push(join.before.clone())
+    let grant = plan_grant(entry, count, finish)?
+    move grant.address
+}

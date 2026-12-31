@@ -1,0 +1,187 @@
+namespace checks
+
+priv fn writer_fixture(prefix: str, computed: bool) -> str from {} fails { Failure } {
+    let owner = "\ndefine hidden fastcc void @\"writer\"(ptr %out, ptr dereferenceable(24) %arg_0, i1 noundef %arg_1) {\n"
+    let grant = replace_once(grant_fixture(computed)?, "<runtime.call>", FRESH_BYTES_SYMBOL)?
+    "${owner}entry_alloca:\n$prefix$grant  ret void\n}\n"
+}
+
+priv fn changed_writer(source: str, before: str, after: str) fails { Failure } {
+    let variant = replace_once(source, before, after)?
+    assert (try lower_fresh_address(variant, "tds.encode_unprepare", "writer")) is .Err(.Evidence(_))
+}
+
+test "uncached writer rejects prior effects or a different grant, cast or address" {
+    let before = "  %local = alloca ptr, align 8\n"
+    let ir = writer_fixture(before, false)?
+    let upgraded = lower_fresh_address(ir, "tds.encode_unprepare", "writer")?
+    let original = "  call void @llvm.assume(i1 true) [ \"nonnull\"(ptr %buffer) ]"
+    let check = "  %blood.proof.nonnull = icmp ne ptr %buffer, null\n  call void @llvm.assume(i1 %blood.proof.nonnull)"
+    assert upgraded == replace_once(ir, original, check)?
+    assert (try lower_fresh_address(upgraded, "tds.encode_unprepare", "writer")) is .Err(.Evidence(_))
+    assert (try lower_fresh_address(ir, "tds.encode_unprepare", "other")) is .Err(.Evidence(_))
+    assert (try lower_fresh_address(ir, "tds.encode_prelogin", "writer")) is .Err(.Evidence(_))
+    changed_writer(ir, before, "  store i64 0, ptr %out\n")?
+    changed_writer(ir, before, "  call void @other()\n")?
+    changed_writer(ir, before, "  br label %skip\n")?
+    changed_writer(ir, "%local", FRESH_ADDRESS)?
+    changed_writer(ir, FRESH_BYTES_SYMBOL, "other")?
+    changed_writer(ir, "_7 to i64", "_8 to i64")?
+    changed_writer(ir, "i64 37,", "i64 38,")?
+    changed_writer(ir, "#11,", "#11 [ \"align\"(ptr %out, i64 8) ],")?
+    changed_writer(ir, "%field2, 36", "%field2, 37")?
+    changed_writer(ir, "%field1, 36", "%field1, 35")?
+    changed_writer(ir, "i64 %field0 to ptr", "i64 %field1 to ptr")?
+    changed_writer(ir, "to ptr\n", "to ptr addrspace(1)\n")?
+    changed_writer(ir, "(ptr %buffer)", "(ptr %local)")?
+    changed_writer(ir, original, "$original\n$original")?
+}
+
+priv fn dynamic_writer() -> str from {} fails { Failure } {
+    let code = "  %fixed = select i1 %arg_1, i64 45, i64 39\n"
+    code.push("  %a = getelementptr inbounds nuw i8, ptr %arg_0, i64 8\n")
+    code.push("  %len = load i64, ptr %a, align 8\n")
+    code.push("  %b = getelementptr inbounds nuw i8, ptr %arg_0, i64 16\n")
+    code.push("  %high = load i64, ptr %b, align 8\n")
+    code.push("  %embedded = icmp slt i64 %high, -6917529027641081856\n")
+    code.push("  %header = lshr i64 %high, 56\n")
+    code.push("  %short = and i64 %header, 31\n")
+    code.push("  %width = select i1 %embedded, i64 %short, i64 %len\n")
+    code.push("  %count = add nuw i64 %fixed, %width\n")
+    writer_fixture(code, true)?
+}
+
+test "uncached writer checks PRELOGIN length from the original arguments" {
+    let source = dynamic_writer()?
+    let _ = lower_fresh_address(source, "tds.prelogin_request", "writer")?
+    for changed in [
+        replace_once(source, "i64 45, i64 39", "i64 39, i64 45")?,
+        replace_once(source, "ptr %arg_0, i64 8", "ptr %arg_0, i64 16")?,
+        replace_once(source, "slt i64", "ult i64")?,
+        replace_once(source, "%high, 56", "%high, 55")?,
+        replace_once(source, "%header, 31", "%header, 15")?,
+        replace_once(source, "%short, i64 %len", "%len, i64 %short")?,
+        replace_once(source, "%fixed, %width", "%fixed, %high")?,
+        replace_once(source, "%count, i1 true", "%len, i1 true")?,
+    ] {
+        assert (try lower_fresh_address(changed, "tds.prelogin_request", "writer")) is .Err(.Evidence(_))
+    }
+}
+
+test "uncached writer refuses an unregistered reservation scope" {
+    let scopes = uncached_contracts()
+    let .Some(contract) = scopes.try_remove(2) else { fail Failure.Evidence("missing PRELOGIN scope") }
+    require_reservation_scope(contract)?
+    contract.groups = [1, 2]
+    assert (try require_reservation_scope(contract)) is .Err(.Evidence(_))
+    contract.groups = []
+    contract.thread = .Some(.{ runtime: 9 })
+    assert (try require_reservation_scope(contract)) is .Err(.Evidence(_))
+    contract.thread = .Some(reservation_thread())
+    contract.return_shape = .Some(.Pair)
+    assert (try require_reservation_scope(contract)) is .Err(.Evidence(_))
+    contract.return_shape = .Some(.Triple)
+    contract.partition_law = .None
+    assert (try require_reservation_scope(contract)) is .Err(.Evidence(_))
+}
+
+test "each grant and its reachable control are checked before the writer" {
+    let writers = uncached_contracts()
+    let table = reservation_evidence(writers)?
+    assert writers.len() == 5
+    assert table.trim().split("\n").len() == writers.len() + 1
+    for spec in writers {
+        let marker = "${spec.name}.grant"
+        let check = reservation_check(spec)?
+        let size = check.witness_bytes
+        let scopes = ScriptScopes {}
+        contract_scopes(mut scopes, spec, "${spec.expected}")?
+        assert scopes.count == 2
+        let pair = std.text.split_once(scopes.text, "// ${spec.name}\n")?
+        assert pair.before.starts_with("// $marker\n")
+        assert pair.before.contains(reservation_script(check)?)
+        if spec.name == "tds.handle_output" {
+            assert check.symbol == ALIGNED_VECTOR_SYMBOL && size == 192
+            assert check.positive.contains("verify_slot_reservation {{ 4 : [64] }}")
+            assert check.wrong.contains("verify_slot_reservation {{ 3 : [64] }}")
+        } else {
+            assert check.symbol == FRESH_BYTES_SYMBOL
+            if spec.name == "tds.BulkLayout.encoder" {
+                assert size == 229376 && check.positive.contains("verify_plan_reservation plan_capacity")
+                assert check.wrong.contains("if count == 4096 then 1 else 0")
+            } else {
+                assert pair.before.contains("if bytes == $size then 1 else 0")
+            }
+        }
+        assert pair.before.contains("BLOOD_CONTROL_1") && pair.after.contains("BLOOD_CONTROL_1")
+        assert !pair.after.contains(check.positive) && !pair.after.contains(check.wrong)
+        assert table.contains("${spec.name}\t${check.symbol}\t$size\t1\t1\tllvm/$marker.log\n")
+    }
+}
+
+test "an unknown writer cannot borrow another allocator control or its evidence" {
+    let writers = uncached_contracts()
+    let .Some(writer) = writers.try_remove(0) else { fail Failure.Evidence("empty writer list") }
+    writer.name = "tds.other"
+    let scopes = ScriptScopes {}
+    assert (try contract_scopes(mut scopes, writer, writer.expected)) is .Err(.Evidence(_))
+    assert scopes.count == 0
+    assert (try reservation_evidence([move writer])) is .Err(.Evidence(_))
+}
+
+test "aligned grant requires the original slot ABI, pointer and pair" {
+    let source = slot_prefix("writer", ALIGNED_VECTOR_SYMBOL)
+    let ir = replace_once(source, "bb:", "entry_alloca:")?
+    let _ = lower_fresh_address(ir, OUTPUT_RESERVATION, "writer")?
+    for changed in [
+        replace_once(ir, ALIGNED_VECTOR_SYMBOL, FRESH_BYTES_SYMBOL)?,
+        replace_once(ir, "i64 2,", "i64 3,")?,
+        replace_once(ir, "i64 64,", "i64 56,")?,
+        replace_once(ir, "i64 8,", "i64 4,")?,
+        replace_once(ir, "i64 %addr to ptr", "i64 %cap to ptr")?,
+        replace_once(ir, "entry_alloca:\n", "entry_alloca:\n  call void @other()\n")?,
+    ] {
+        assert (try lower_fresh_address(changed, OUTPUT_RESERVATION, "writer")) is .Err(.Evidence(_))
+    }
+    let spec = reserved_frame(contract(OUTPUT_RESERVATION, .UncachedWriter, 1, "correct", "wrong"))
+    assert (try reservation_check(spec)) is .Err(.Evidence(_))
+}
+
+priv fn plan_writer_fixture() -> str from {} fails { Failure } {
+    let source = "\ndefine hidden fastcc void @\"plans\"(ptr %out, ptr dereferenceable(56) %arg_0) {\nentry_alloca:\n"
+    source.push("  %field_count = getelementptr inbounds nuw i8, ptr %arg_0, i64 40\n")
+    source.push("  %requested = load i64, ptr %field_count, align 8, !range !0, !noundef !1\n")
+    source.push("  %field_slot = getelementptr inbounds nuw i8, ptr %arg_0, i64 32\n")
+    source.push("  %fields = load ptr, ptr %field_slot, align 8\n")
+    source.push("  %empty = icmp eq i64 %requested, 0\n  %present = icmp ne ptr %fields, null\n")
+    source.push("  %valid = or i1 %empty, %present\n  call void @llvm.assume(i1 %valid)\n")
+    source.push("  %view = select i1 %empty, ptr @__blood_buf_empty, ptr %fields\n")
+    source.push("  br i1 %empty, label %codeRepl4, label %bb3\n\nbb3: ; preds = %entry_alloca\n")
+    let marker = "  %grant ="
+    let .Ok(block) = try std.text.split_once(projection_fixture(), marker) else { fail .Evidence("plan fixture") }
+    source.push(marker)
+    source.push(replace_once(block.after, "<runtime.call>", FRESH_BYTES_SYMBOL)?)
+    source.push("\n!0 = !{i64 0, i64 281474976710656}\n!1 = !{}\n")
+    move source
+}
+
+test "plan grant requires an intact zero-width bypass and the exact projected count" {
+    let source = plan_writer_fixture()?
+    let _ = lower_fresh_address(source, PLAN_RESERVATION, "plans")?
+    for changed in [
+        replace_once(source, "i64 40", "i64 48")?,
+        replace_once(source, "281474976710656", "4096")?,
+        replace_once(source, "%requested, 0", "%requested, 1")?,
+        replace_once(source, "i1 %valid)", "i1 %empty)")?,
+        replace_once(source, "br i1 %empty", "br i1 %present")?,
+        replace_once(source, "label %codeRepl4, label %bb3", "label %bb3, label %codeRepl4")?,
+        replace_once(source, "; preds = %entry_alloca", "; preds = %entry_alloca, %other")?,
+        replace_once(source, "i64 56, i64 %requested", "i64 56, i64 1")?,
+        replace_once(source, "i1 false", "i1 true")?,
+        replace_once(source, "br label %codeRepl4", "br label %bb3")?,
+    ] {
+        assert (try lower_fresh_address(changed, PLAN_RESERVATION, "plans")) is .Err(.Evidence(_))
+    }
+    let spec = reserved_frame(contract(PLAN_RESERVATION, .UncachedWriter, 3, "correct", "wrong"))
+    assert (try reservation_check(spec)) is .Err(.Evidence(_))
+}

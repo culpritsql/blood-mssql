@@ -1,15 +1,32 @@
-// Row conversion is an opaque call. Its result vector must be the one
-// transferred on success or released before forwarding the row error.
+// Each exit with a resolved map releases that map exactly once when
+// owned. Only a conversion error releases partially built records.
 namespace checks
 
 priv const DROP_RECORDS: str = "__blood_drop_t_f0dc2f720f2e6c3669bdccffc2852efc"
 
-priv fn record_error(block: str, result: str, records: str) -> Vec<str> from {} fails { Failure } {
+priv fn require_position_release(
+    block: str, branch: [str], allocation: BufferAllocation, marker: str, free: str, join: str,
+) fails { Failure } {
+    let borrowed = release_value(branch[0], "icmp eq i64 ${allocation.room}, 0")?
+    if branch[1] != "  br i1 $borrowed, label %$join, label %$free" {
+        fail .Evidence("wrong position ownership test")
+    }
+    let release = continuation_arm(block, free)?.split("\n")
+    if release.len() != 2 || release[1] != "  br label %$join" { fail .Evidence("wrong position release") }
+    require_sized_release(release[0], marker, allocation, 4, false)?
+}
+
+priv fn record_error(block: str, slots: RecordSlots, positions: BufferAllocation) -> Vec<str> from {} fails { Failure } {
     let fields = continuation_arm(block, "bb94")?.split("\n")
-    if fields.len() != 7 || fields[4] != "  call void @$DROP_RECORDS(ptr nonnull $records)" {
+    if fields.len() != 7 || fields[4] != "  call void @$DROP_RECORDS(ptr nonnull ${slots.records})" {
         fail .Evidence("wrong partial record release")
     }
-    let field = "getelementptr inbounds nuw i8, ptr $result, i64"
+    require_position_release(block, fields[5..], positions, "failed.release", "bb101", "bb103")?
+    let finish = "  call void @llvm.lifetime.end.p0(i64 40, ptr nonnull ${slots.result})"
+    if continuation_arm(block, "bb103")? != "$finish\n  br label %bb112" {
+        fail .Evidence("unfinished record failure")
+    }
+    let field = "getelementptr inbounds nuw i8, ptr ${slots.result}, i64"
     let code = release_value(fields[0], "$field 8")?
     let detail = release_value(fields[2], "$field 16")?
     [
@@ -19,15 +36,24 @@ priv fn record_error(block: str, result: str, records: str) -> Vec<str> from {} 
     ]
 }
 
-priv fn record_vector(block: str, entry: [str], records: str) -> Vec<str> from {} fails { Failure } {
-    let publish = continuation_arm(block, "codeRepl2")?.split("\n")
+priv fn record_vector(
+    block: str, entry: [str], records: str, positions: BufferAllocation,
+) -> Vec<str> from {} fails { Failure } {
+    let finish = continuation_arm(block, "bb74")?.split("\n")
+    if finish.len() != 2 { fail .Evidence("unfinished record success") }
+    require_position_release(block, finish, positions, "complete.release", "bb77", "codeRepl7")?
+    let publish = continuation_arm(block, "codeRepl7")?.split("\n")
     let address = release_value(entry[0], "alloca i64, align 8")?
     let length = release_value(entry[1], "alloca i64, align 8")?
     let capacity = release_value(entry[2], "alloca i64, align 8")?
     let args = "ptr $records, ptr $capacity, ptr $length, ptr $address"
-    if publish.len() != 11 || publish[3] != "  call void @\"<publish.call>\"($args)" {
+    if publish.len() != 11 || publish[3] != "  call void @\"<publish.call>\"($args)" ||
+        publish[10] != "  br label %bb112" {
         fail .Evidence("wrong record publication")
     }
+    let slots = [capacity.clone(), length.clone(), address.clone()]
+    check_projection_lifetime(publish[..3], "start", slots)?
+    check_projection_lifetime(publish[7..10], "end", slots)?
     [
         release_value(publish[6], "load i64, ptr $address, align 8")?,
         release_value(publish[5], "load i64, ptr $length, align 8")?,
@@ -36,21 +62,15 @@ priv fn record_vector(block: str, entry: [str], records: str) -> Vec<str> from {
 }
 
 priv fn require_record_result(
-    block: str, entry: [str], active: [str], failed: str, mapping: [str],
+    block: str, entry: [str], positions: RecordMapping, slots: RecordSlots,
 ) fails { Failure } {
-    let records = release_value(entry[6], "alloca %0, align 8")?
-    let result = release_value(entry[7], "alloca %1, align 8")?
-    let target = "  %targetBlock = call i1 @\"<records.effect>\"("
-    if !active[17].starts_with(target) || !active[17].ends_with(", ptr $result, ptr $records)") ||
-        active[18] != "  br i1 %targetBlock, label %bb74, label %bb94" {
-        fail .Evidence("detached record loop result")
-    }
-    let error = record_error(block, result, records)?
-    let success = record_vector(block, entry, records)?
+    let mapping = [positions.allocation.address.clone(), positions.count.clone(), "-1"]
+    let error = record_error(block, slots, positions.allocation)?
+    let success = record_vector(block, entry, slots.records, positions.allocation)?
     let transfer = continuation_arm(block, "bb112")?.split("\n")
     if transfer.len() != 7 { fail .Evidence("unexpected record return") }
     for i in 0..3 {
-        let phi = "phi i64 [ ${mapping[i]}, %$failed ], [ ${error[i]}, %bb103 ], [ ${success[i]}, %codeRepl2 ]"
+        let phi = "phi i64 [ ${mapping[i]}, %bb65 ], [ ${error[i]}, %bb103 ], [ ${success[i]}, %codeRepl7 ]"
         let lane = release_value(transfer[i], phi)?
         if !transfer[3 + i].ends_with(", i64 $lane, $i") { fail .Evidence("changed record return field") }
     }

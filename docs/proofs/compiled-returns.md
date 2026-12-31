@@ -97,6 +97,10 @@ identifies these profiles.
   and [packet](../../verification/llvm/mssql.sql.observe_bulk_byte.saw)
   callers continue to observe actual contents, including out-of-range
   indices.
+* [Certificate name selection](../../verification/llvm/mssql.verified_host.saw)
+  checks both fields of the borrowed slice after the Compare profile
+  merges the two returns. The [caller](../../verification/llvm/mssql.observe_verified_host.saw)
+  independently checks bytes and out-of-range indices.
 * [Bulk width](../../verification/llvm/tds.check_bulk_width.saw) uses the
   ordinary Packet profile. It checks both 64-bit counts in full and the
   exact error when they differ.

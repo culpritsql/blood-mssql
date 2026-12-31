@@ -1,0 +1,120 @@
+/// Check every operation before the nonnull bundle independently of
+/// executing that bundle. The writer must start from the same thread
+/// state and empty grant as the separate compiled allocator proof.
+namespace checks
+
+priv const FRAME_SLOT: str = "alloca { ptr, i64, i64 }, align 8"
+priv const FRESH_ADDRESS: str = "%blood.proof.nonnull"
+
+// The compatibility entry stores an empty string in a local slot.
+// There are no earlier writes to the selected runtime globals.
+priv fn require_empty_instance(lines: [str]) fails { Failure } {
+    if lines.len() != 6 { fail .Evidence("unexpected compatibility entry") }
+    let slot = release_value(lines[0], FRAME_SLOT)?
+    let literal = composition_operation(lines[1])?
+    if !literal.starts_with("store ptr @.qstr_") || !literal.ends_with(", ptr $slot, align 8") {
+        fail .Evidence("unexpected compatibility string")
+    }
+    for i in 1u64..3u64 {
+        let field = release_value(lines[2*i], "getelementptr inbounds nuw i8, ptr $slot, i64 ${8*i}")?
+        if lines[2*i+1] != "  store i64 0, ptr $field, align 8" { fail .Evidence("expected empty string") }
+    }
+}
+
+// This is the dataflow used by the checked size law for both string
+// representations. Follow SSA names from the inputs through the add.
+priv fn request_grant(lines: [str]) -> GrantSize from {} fails { Failure } {
+    if lines.len() != 10 { fail .Evidence("unexpected PRELOGIN length computation") }
+    let fixed = release_value(lines[0], "select i1 %arg_1, i64 45, i64 39")?
+    let size = release_value(lines[1], "getelementptr inbounds nuw i8, ptr %arg_0, i64 8")?
+    let count = release_value(lines[2], "load i64, ptr $size, align 8")?
+    let capacity = release_value(lines[3], "getelementptr inbounds nuw i8, ptr %arg_0, i64 16")?
+    let high = release_value(lines[4], "load i64, ptr $capacity, align 8")?
+    let small = release_value(lines[5], "icmp slt i64 $high, -6917529027641081856")?
+    let marker = release_value(lines[6], "lshr i64 $high, 56")?
+    let short = release_value(lines[7], "and i64 $marker, 31")?
+    let length = release_value(lines[8], "select i1 $small, i64 $short, i64 $count")?
+    .Computed(release_value(lines[9], "add nuw i64 $fixed, $length")?)
+}
+
+priv fn entry_size(subject: str, prefix: [str]) -> GrantSize from {} fails { Failure } {
+    let instructions: Vec<str> = []
+    let declaration = "call void @llvm.experimental.noalias.scope.decl(metadata !"
+    for line in prefix {
+        let op = composition_operation(line)?
+        if op.starts_with(declaration) && op.ends_with(")") && thread_attribute(op[declaration.len()..op.len()-1]) {
+            continue
+        }
+        if subject == "tds.encode_unprepare" && (op == FRAME_SLOT || op == "alloca ptr, align 8") { continue }
+        instructions.push(line.clone())
+    }
+    if subject == "tds.prelogin_request" { return request_grant(instructions)? }
+    if subject == "tds.encode_prelogin" {
+        require_empty_instance(instructions)?
+        return .Inclusive(39)
+    }
+    if subject != "tds.encode_unprepare" || !instructions.is_empty() {
+        fail .Evidence("unreviewed writer or prior effect")
+    }
+    .Fixed(37)
+}
+
+// The emitted call still targets the real regrow routine. Normalize its
+// spelling only in a local copy for the shared grant checker.
+priv fn marked_growth(line: str) -> str from {} fails { Failure } {
+    replace_once(line, "@\"$FRESH_BYTES_SYMBOL\"(", "@\"<runtime.call>\"(")?
+}
+
+priv fn reservation_guard(lines: [str], size: GrantSize) -> StorageGrant from {} fails { Failure } {
+    if lines.len() != 10 { fail .Evidence("expected a complete byte grant") }
+    let edges: Vec<str> = []
+    edges.push(marked_growth(lines[0])?)
+    let .Ok(metadata) = try std.text.split_once(lines[0], " to i64)) #") else {
+        fail .Evidence("wrong growth site")
+    }
+    let .Ok(ids) = try std.text.split_once(metadata.after, ", !noalias !") else { fail .Evidence("wrong growth attributes") }
+    if !thread_attribute(ids.before) || !thread_attribute(ids.after) { fail .Evidence("unexpected growth metadata") }
+    for line in lines[1..] { edges.push(line.clone()) }
+    require_byte_grant(edges, size)?
+}
+
+priv fn straight_line_address(subject: str, lines: [str]) -> str from {} fails { Failure } {
+    if subject == OUTPUT_RESERVATION {
+        if lines.len() != SLOT_PREFIX_LINES { fail .Evidence("expected a single output grant") }
+        let grant = slot_grant(lines, ALIGNED_VECTOR_SYMBOL)?
+        return move grant.data
+    }
+    if lines.len() < 10 { fail .Evidence("incomplete writer prefix") }
+    let start = lines.len() - 10
+    let size = entry_size(subject, lines[..start])?
+    let grant = reservation_guard(lines[start..], size)?
+    move grant.data
+}
+
+priv fn lower_fresh_address(ir: str, subject: str, symbol: str) -> str from {} fails { Failure } {
+    let signature = "\ndefine hidden fastcc void @\"$symbol\"("
+    let .Ok(owner) = try std.text.split_once(ir, signature) else { fail .Evidence("expected writer function") }
+    let .Ok(entry) = try std.text.split_once(owner.after, "\nentry_alloca:\n") else { fail .Evidence("missing writer entry") }
+    if entry.before.contains("\n") || ir.contains(FRESH_ADDRESS) || ir.contains("%\"blood.proof.nonnull\"") {
+        fail .Evidence("ambiguous writer entry or reserved SSA name")
+    }
+    if subject == "tds.prelogin_request" &&
+        !entry.before.contains("dereferenceable(24) %arg_0, i1 noundef %arg_1)") {
+        fail .Evidence("wrong instance and offer arguments")
+    }
+    let marker = "  call void @llvm.assume(i1 true) [ \"nonnull\""
+    let .Ok(split) = try std.text.split_once(entry.after, marker) else { fail .Evidence("missing nonnull bundle") }
+    if owner.before.contains(marker) || split.after.contains(marker) { fail .Evidence("multiple nonnull bundles") }
+    let .Ok(end) = try std.text.split_once(split.after, "\n") else { fail .Evidence("unterminated nonnull bundle") }
+    let bundle = "$marker${end.before}"
+    let prefix = "${split.before}$bundle"
+    let lines = prefix.split("\n")
+    let data = if subject == PLAN_RESERVATION {
+        if !entry.before.contains("dereferenceable(56) %arg_0)") { fail .Evidence("wrong plan input") }
+        checked_plan_address(ir, lines, end.after)?
+    } else { straight_line_address(subject, lines)? }
+    let checked = "  $FRESH_ADDRESS = icmp ne ptr $data, null\n  call void @llvm.assume(i1 $FRESH_ADDRESS)"
+    let lowered = replace_once(ir, "\n$bundle\n", "\n$checked\n")?
+    if replace_once(lowered, "\n$checked\n", "\n$bundle\n")? != ir { fail .Evidence("irreversible nonnull guard") }
+    move lowered
+}

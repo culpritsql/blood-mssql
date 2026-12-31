@@ -34,12 +34,13 @@ Induction gives these safety properties for every finite trace prefix. The progr
 
 ## Compiled contracts
 
-The [LLVM runner](../../verification/llvm/README.md) checks unmodified Blood 0.0.28 development IR or its documented LLVM 21 optimizer output. The following contracts use the little-endian 64-bit ABI. The 18 targets below have 83 proof cases and 18 separate altered postconditions. Each altered postcondition must fail on an actual model input.
+The [LLVM runner](../../verification/llvm/README.md) checks Blood 0.0.28 development IR, including the documented LLVM 21 optimization passes and [fully assembled returns](compiled-returns.md). The following contracts use the little-endian 64-bit ABI. The 19 targets below have 87 proof cases and 19 separate altered postconditions. Each altered postcondition must fail on an actual model input.
 
 | Decision | Domain and observed fields |
 | --- | --- |
 | [Constructor mismatch](../../verification/llvm/mssql.prepare_endpoint.saw) | All three authentication tags with the wrong constructor and every deadline. Only the tag is initialized. The result is a configuration refusal before any credential or host operation. |
 | [Trust store](../../verification/llvm/mssql.require_roots.saw) | Every anchor count below 2⁴⁸, the compiler's vector length range. Zero alone fails with a trust-stage configuration error. No certificate bytes are inputs. |
+| [Server name borrow](../../verification/llvm/mssql.verified_host.saw) | For inline and backed strings with or without a certificate override, return the exact pointer to the selected bytes and the complete byte count. Includes empty names. This establishes selection independently of TLS validation. |
 | [Server name observation](../../verification/llvm/mssql.observe_verified_host.saw) | A supplied certificate name wins over the destination. Check every byte and out-of-range probe with inline and ordinary external storage, initializing only the selected name and option marker. A nonempty string starts on a UTF-8 boundary. Name validation is separate. |
 | [ALPN](../../verification/llvm/mssql.check_selection.saw) | Absent, inline lengths 0–23 with arbitrary storage bytes, or external with any nonnegative signed capacity, arbitrary length metadata and seven readable bytes. Accept absence or exactly `tds/8.0`. The comparison pass expands `memcmp` into ordinary LLVM loads. The altered contract accepts `tds/8.1` and Z3 supplies exactly that length-seven witness. |
 | [Login fields](../../verification/llvm/mssql.login_fields.saw) | All 64 combinations of authentication tag and name storage preserve borrowed pointers, lengths, credential selection, requested packet size, read-only intent, UTF-8 setting and bearer negotiation bit. Bulk capability is always set. |
