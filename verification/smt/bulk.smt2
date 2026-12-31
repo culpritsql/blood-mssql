@@ -490,3 +490,185 @@
              (= code 4) (not (= (slot-owners (and consumed-row (= code 7))) 1))))
 (check-sat)
 (pop 1)
+
+; mssql.insert_bulk has four independent options followed by ORDER.
+; The input bytes and edges are checked in continuation_clause_slots.
+; A packed four-bit reference supplies independent ranks and coverage.
+(push 1)
+(declare-const check-constraints Bool)
+(declare-const table-lock Bool)
+(declare-const keep-nulls Bool)
+(declare-const fire-triggers Bool)
+(declare-const keep-identity Bool)
+(define-fun pack-flags ((a Bool) (b Bool) (c Bool) (d Bool)) Int
+    (+ (unit a) (* 2 (unit b)) (* 4 (unit c)) (* 8 (unit d))))
+(define-fun flags () Int (pack-flags check-constraints table-lock keep-nulls fire-triggers))
+(define-fun bit-set ((mask Int) (i Int)) Bool
+    (= 1 (mod (ite (= i 0) mask (ite (= i 1) (div mask 2)
+              (ite (= i 2) (div mask 4) (div mask 8)))) 2)))
+(define-fun option-on ((i Int)) Bool
+    (ite (= i 0) check-constraints (ite (= i 1) table-lock
+        (ite (= i 2) keep-nulls fire-triggers))))
+(declare-const mask Int)
+(declare-const stage Int)
+(assert (and (<= 0 mask 15) (<= 0 stage 3)))
+(echo "bulk.clause_flags")
+(push 1)
+(assert (and (= flags 15) (= stage 3) keep-identity))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (and
+    (<= 0 flags 15) (= (option-on stage) (bit-set flags stage))
+    (= mask (pack-flags (bit-set mask 0) (bit-set mask 1)
+                        (bit-set mask 2) (bit-set mask 3))))))
+(check-sat)
+(pop 1)
+; Reading byte 28 instead of 26 would inject KEEP_NULLS.
+(push 1)
+(assert (and (= stage 2) (= flags 0) keep-identity (not (= keep-identity (bit-set flags stage)))))
+(check-sat)
+(pop 1)
+
+; Each live slot names the unique option with that many enabled
+; predecessors. A vacant position is -1. The proof advances one of
+; the four tests and tracks an arbitrary slot in the five-slot result.
+(define-fun preceding ((k Int)) Int
+    (+ (unit (and (> k 0) (bit-set flags 0))) (unit (and (> k 1) (bit-set flags 1)))
+       (unit (and (> k 2) (bit-set flags 2))) (unit (and (> k 3) (bit-set flags 3)))))
+(declare-const watched Int)
+(declare-const old-clause Int)
+(declare-const candidate Int)
+(assert (<= 0 watched 4))
+(define-fun clause-at ((k Int) (item Int)) Bool
+    (ite (< watched (preceding k))
+        (and (<= 0 item) (< item k) (bit-set flags item) (= watched (preceding item)))
+        (= item (- 1))))
+(define-fun filled () Int (preceding stage))
+(define-fun added-at ((offset Int)) Int
+    (ite (and (option-on stage) (= watched offset)) stage old-clause))
+(echo "bulk.clause_prefix")
+(push 1)
+(assert (and (= flags 10) (= stage 3) (= watched 0) (clause-at stage old-clause)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (clause-at stage old-clause))
+(assert (not (and (clause-at 0 (- 1)) (<= 0 filled stage)
+    (= (+ filled (unit (option-on stage))) (preceding (+ stage 1)))
+    (clause-at (+ stage 1) (added-at filled))
+    (=> (clause-at (+ stage 1) candidate) (= candidate (added-at filled)))
+    (=> (and (<= 0 candidate stage) (bit-set flags candidate))
+        (and (< (preceding candidate) (preceding (+ stage 1)))
+             (=> (= watched (preceding candidate)) (= candidate (added-at filled)))))
+    (=> (and (option-on stage) (= watched filled)) (= old-clause (- 1)))
+    (=> (and (< watched filled) (option-on stage)) (= old-clause (added-at filled))))))
+(check-sat)
+(pop 1)
+; Incrementing the index before the write leaves the intended slot empty.
+(push 1)
+(assert (and (= flags 15) (= stage 3) (= watched 3) (clause-at stage old-clause)
+             (not (clause-at 4 (added-at (+ filled 1))))))
+(check-sat)
+(pop 1)
+
+; The fifth slot is reached only after four prior appends. Growth is
+; an external grant with at least one free slot and preserved prefix.
+; These are the descriptor dimensions used by sql_append_field.
+(define-fun slot-limit () Int 288230376151711744) ; 2^58
+(declare-const before-append Int)
+(declare-const old-space Int)
+(declare-const grant Int)
+(assert (and (<= 0 before-append 4) (<= before-append old-space) (< old-space slot-limit)))
+(define-fun fits-slot () Bool (< before-append old-space))
+(assert (=> (not fits-slot) (and (< before-append grant) (< grant slot-limit))))
+(define-fun active-space () Int (ite fits-slot old-space grant))
+(define-fun slot-end () Int (+ (* 24 before-append) 24))
+(echo "bulk.clause_extent")
+(push 1)
+(assert (and (= before-append 4) (= old-space 4) (= grant 5) (= slot-end (* 24 grant))))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (and
+    (= (not fits-slot) (= before-append old-space))
+    (<= 1 (+ before-append 1) 5)
+    (< before-append active-space slot-limit)
+    (= slot-end (* 24 (+ before-append 1)))
+    (<= 24 slot-end (* 24 active-space))
+    (< (* 24 active-space) 9223372036854775808))))
+(check-sat)
+(pop 1)
+; A doubled descriptor stride can wrap the signed extent bound.
+(push 1)
+(assert (and (= before-append 4) (= old-space 4) (= grant (- slot-limit 1))
+             (>= (* 48 active-space) 9223372036854775808)))
+(check-sat)
+(pop 1)
+
+; codeRepl27 skips ORDER when there are no hints. Otherwise bb240
+; selects the rejection at codeRepl34 or the single append at bb282.
+(declare-const hints Int)
+(declare-const bad-order Bool)
+(declare-const last-literal Int)
+(assert (<= 0 hints 281474976710655))
+(define-fun has-order () Bool (> hints 0))
+(define-fun abandon () Bool (and has-order bad-order))
+(define-fun append-order () Bool (and has-order (not bad-order)))
+(define-fun literals () Int (preceding 4))
+(define-fun final-count () Int (+ literals (unit append-order)))
+(define-fun with-list () Bool (and (not abandon) (> final-count 0)))
+(define-fun clause-result () Int
+    (ite (and append-order (= watched literals)) 4 last-literal))
+(echo "bulk.clause_order")
+(push 1)
+(assert (and (= flags 15) (= hints 1) (= watched 4) (clause-at 4 last-literal)
+             (= final-count 5) (= clause-result 4)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (clause-at 4 last-literal))
+(assert (not (and
+    (<= 0 literals final-count 5)
+    (= with-list (and (not abandon) (or (> flags 0) has-order)))
+    (= (= clause-result 4) (and append-order (= watched (- final-count 1))))
+    (= (< watched final-count) (not (= clause-result (- 1))))
+    (=> (< watched literals) (= clause-result last-literal))
+    (=> (or abandon (= hints 0)) (= clause-result last-literal)))))
+(check-sat)
+(pop 1)
+; Treating an absent ORDER as a successful append manufactures WITH.
+(push 1)
+(assert (and (= flags 0) (= hints 0) (not bad-order)
+             (not (= with-list (> (+ literals (unit (not bad-order))) 0)))))
+(check-sat)
+(pop 1)
+
+; Runtime owners denote the current descriptor after any successful
+; growth. The vector is dropped at codeRepl34, bb406 or bb314.
+(declare-const statement-owned Bool)
+(define-fun no-options () Bool (and (not abandon) (= final-count 0)))
+(define-fun vector-releases ((reject Bool)) Int
+    (+ (unit reject) (unit with-list) (unit no-options)))
+(define-fun output-transfers () Int (+ (unit with-list) (unit no-options)))
+(define-fun statement-releases () Int (unit (and abandon statement-owned)))
+(echo "bulk.clause_release")
+(push 1)
+(assert (and (= flags 15) (= hints 1) abandon statement-owned (= statement-releases 1)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (and
+    (= (vector-releases abandon) 1)
+    (= output-transfers (unit (or (= hints 0) (not bad-order))))
+    (= (+ statement-releases (ite statement-owned output-transfers 0)) (unit statement-owned))
+    (=> append-order (and with-list (= output-transfers 1)))
+    (=> abandon (and (= final-count literals) (= output-transfers 0))))))
+(check-sat)
+(pop 1)
+; Omitting the error-arm drop loses the only owner of the clause vector.
+(push 1)
+(assert (and (= hints 1) bad-order (= flags 1) (not (= (vector-releases false) 1))))
+(check-sat)
+(pop 1)
+(pop 1)

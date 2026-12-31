@@ -369,6 +369,26 @@ and drops retain responsibility for their contracts. These checks cover
 the compiled decisions and writes between those calls. They do not prove
 arbitrary runtime allocator behavior or server acceptance of the SQL.
 
+Five [arithmetic obligations](../../verification/smt/bulk.smt2) connect
+the individual slots. `clause_flags` checks both directions of the
+four-bit encoding independently of `keep_identity`. `clause_prefix`
+starts with vacant slots. At each option, an arbitrary observed slot
+keeps its existing clause or receives the new literal at the number of
+enabled predecessors. This proves unique membership and original order
+for every one of the 16 flag combinations. `clause_extent` bounds each
+24-byte write in up to five live slots, assuming growth supplies a
+preserved prefix and spare space below the same 2⁵⁸ capacity limit.
+
+For every hint count below 2⁴⁸ and either ORDER outcome, `clause_order`
+checks the optional last slot and the condition for emitting `WITH`.
+`clause_release` counts one vector drop on each exit, with an owned
+statement released on rejection or transferred on success. These are
+independent arithmetic models of the [checked branches and storage
+edges](../../tools/llvm/continuation_clause_slots.blood). They rely on
+the external operations honoring the ownership contracts above. Each
+obligation admits an input and rejects a separate altered rule,
+including the missing error-arm drop.
+
 ## Admission and release in the compiled client
 
 The [projection contract](../../verification/llvm/tds.BulkLayout.new.saw) supplies no readable column data. It checks the empty projection and every count above 4,096 that fits a 64-bit signed allocation of 56-byte columns. The [row contract](../../verification/llvm/tds.BulkLayout.row.saw) exposes only the layout's field count and no readable values. Every mismatched width fails with a value error. The layout has between one and 4,096 fields. The driver applies its own 1,024-column limit. The driver also uses a [reusable row encoder](bulk-format.md#row-storage-and-lifetime).
