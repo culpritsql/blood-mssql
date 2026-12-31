@@ -96,13 +96,35 @@ early_nul <- verify_reader (do {
     check_field false text cap n {{ 0 : [16] }} {{ True }};
 });
 
+// The scalar supplies four bytes including padding. For widths one to
+// four the only possible writes are in [n - 4, n + 3). Place all seven
+// bytes at a constant offset, keeping padding even past the live prefix.
+let place_suffix = {{ \(w:[8]) (window:[7][8]) -> window >>> (4 - w) }};
+let notification_suffix = {{ \(n:[64]) (w:[8]) (octets:[4][8]) ->
+    arrayRangeUpdate (arrayConstant (0x41 : [8])) (n - 4)
+                     (place_suffix w (octets # "AAA")) : Array [64] [8] }};
+let suffix_preserved = {{ \(n:[64]) (w:[8]) (octets:[4][8]) (i:[64]) ->
+    (n < 4) || (n >= 2^^63) || (w < 1) || (w > 4)
+      || (arrayLookup (notification_suffix n w octets) i
+          == arrayLookup (arrayRangeUpdate (arrayConstant (0x41 : [8]))
+                              (n - ((0 : [56]) # w)) octets) i) }};
+
+// Every source byte owns one position. The original four-byte field
+// starts exactly w bytes before the end of the live prefix.
+let suffix_positions = {{ \(w:[8]) -> place_suffix w [0 .. 6] }};
+let suffix_partition = {{ \(w:[8]) ->
+    (w < 1) || (w > 4)
+      || ((and [ sum [if k == j then (1:Integer) else 0 | k <- suffix_positions w] == 1
+                 | j <- [0 .. 6] ])
+          && and [ (suffix_positions w)@((4-w)+j) == j | j <- [0 .. 3] ]) }};
+
 // A canonical final scalar after ASCII A bytes, either crossing the SIMD
 // boundary at byte 16 or closing the largest input below the 32-byte probe.
 let final_scalar small n width = verify_reader (do {
     w <- width;
     (scalar, utf8, _) <- scalar_encodings w;
     let prefix = {{ n - ((0 : [56]) # w) }};
-    let memory = {{ arrayRangeUpdate (arrayConstant (0x41 : [8])) prefix utf8 : Array [64] [8] }};
+    let memory = {{ notification_suffix n w utf8 }};
     text <- symbolic_string small memory n;
     cap <- llvm_fresh_var "cap" (llvm_int 16);
     let units = {{ prefix + (if scalar < 65536 then 1 else 2) }};
@@ -111,3 +133,9 @@ let final_scalar small n width = verify_reader (do {
 inline_final <- final_scalar true {{ 17 : [64] }} field_width;
 external_final <- final_scalar false {{ 17 : [64] }} field_width;
 long_final <- final_scalar false {{ 31 : [64] }} field_width;
+
+// A changed input byte must prevent the partition receipt.
+preserved <- prove w4 suffix_preserved;
+caseProofResult preserved
+    (\proof -> prove_partition "tds.notification_suffix.part-1" suffix_partition)
+    (\witness -> fail "changed notification input byte");

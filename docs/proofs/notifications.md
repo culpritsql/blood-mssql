@@ -171,7 +171,13 @@ a client-side XML parser with network or file access.
 * The compiled [field counter](../../verification/llvm/tds.notification_field_bytes.saw)
   checks all 16-bit budgets, empty and over-limit descriptors, canonical
   single scalars, ASCII prefixes through 23 bytes inline or 31 externally,
-  and selected mixed-width boundaries. The [header size](../../verification/llvm/tds.notification_header_bytes.saw)
+  and selected mixed-width boundaries. For a final scalar after ASCII,
+  the input model places four bytes, including any padding, within seven
+  fixed positions. Before issuing a partition receipt, the verifier
+  checks that every input byte matches a direct write at the end of the
+  prefix. It then checks a unique destination for each of the seven
+  positions and the exact start of the four-byte field for widths 1–4.
+  The [header size](../../verification/llvm/tds.notification_header_bytes.saw)
   checks both length words, packet sizes, and the optional timeout.
   [Batch](../../verification/llvm/tds.encode_notified_batch.saw) and
   [RPC](../../verification/llvm/tds.encode_notified_rpc.saw) contracts
