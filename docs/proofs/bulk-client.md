@@ -94,6 +94,63 @@ This proof excludes vector growth, longer comparisons, and general
 text cloning or release. The diagnostic checks cover the indicated
 invalid names without requiring an initialized vector.
 
+### Building the projected query
+
+The [compiled projection writer](../../verification/llvm/mssql.projected_query.saw)
+receives a projection and a separate bracketed table field. Those fields
+are already rendered by the caller. For the following pairs of byte lengths
+the proof quantifies over every payload bit. It checks every output byte
+against `SELECT TOP (0) `, the projection, ` FROM ` and the table field, in
+that order. The other fields in the 72-byte address are unreadable.
+
+| Projection | Table | First heap allocation |
+| ---: | ---: | --- |
+| 1 | 3 | Append the table |
+| 1 | 34 | Append the table |
+| 4 | 24 | Append the second SQL literal |
+| 8 | 23 | Append the second SQL literal |
+| 10 | 3 | Append the projection |
+| 23 | 12 | Append the projection |
+| 24 | 11 | Append the projection |
+
+Short inputs occupy inline descriptors with arbitrary padding. Longer
+inputs use separate read-only storage. Each execution starts on one
+non-migrating thread with an initialized, empty, disabled buffer cache,
+zero charges and an allocation limit of one. The runtime's thread-local
+slots are distinct from the SQL inputs. The proof follows the compiled
+allocator to a successful fresh `malloc` and uses SAW's allocation model.
+It checks the returned pointer, length and capacity, a single 64-byte
+charge, the unchanged thread block and limit, and the zero guard after
+56 usable bytes. Two negative checks reverse the table bytes or claim
+55 usable bytes.
+
+SAW tracks the allocation address as a pointer even inside a 64-bit
+integer. The [address check](../../tools/llvm/string_address.blood)
+expands one `llvm.uadd.with.overflow.i64` invocation in the named growth
+helper into modular addition and unsigned comparison. It reconstructs
+the original pair. Both original field reads, both branches and the
+overflow trap remain in the module. The only discarded LLVM use-order
+directives belong to the two operands whose use counts changed. The
+checks validate the permutations, require reversible edits and reject
+unexpected outputs from LLVM assembly. The five retained string builders
+also pass the [complete-field checks](../../tools/llvm/string_returns.blood)
+before symbolic execution.
+
+The required `mssql.projected_address` law compares the result and carry
+against an independent 65-bit sum for all pairs of 64-bit words. Given a
+nonzero allocation whose last byte fits the address space, it also proves
+that every offset below 64 stays within that allocation without wrapping.
+It checks the seven choices above fit the 25–56 byte class on the first
+growth and at completion. The expansion relies on defined operands and a
+flat 64-bit address space. The inputs have no undefined descriptor words
+on the selected path. In the successful allocation model the data pointer
+is fresh and its block does not wrap.
+
+These checks do not prove identifier quoting, server acceptance, allocation
+failure, caching, or a later release by the caller. They do not cover a
+second growth. For example, a three-byte projection first reaches 24 bytes
+with ` FROM ` and needs a second allocation for a nonempty table.
+
 ### Catalog rejection paths
 
 The [catalog reader](../../verification/llvm/mssql.read_catalog.saw)
