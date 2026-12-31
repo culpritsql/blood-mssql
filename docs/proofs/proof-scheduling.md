@@ -89,6 +89,7 @@ The external clock includes startup and publication.
 | `89220f1` | 4 | 440 | 2,472 | 726 | 95m56.64s | Unmeasured |
 | `20f23b6` (revision `5263917`) | 10 | 507 | 2,767 | 818 | 20m53.56s | 20m54.80s |
 | `6dfa727` (revision `e22b409`) | 10 | 583 | 3,023 | 925 | 26m25.06s | 26m37.25s |
+| `bcf95e2` (revision `8eb3c2f`) | 10 | 595 | 3,147 | 949 | 36m49.49s | 36m54.21s |
 
 The first run started 1,403 SAW processes. The second started 834.
 Running a changed expectation in an isolated scope inside the same
@@ -108,6 +109,21 @@ subjects directly. It also checked 54 partition laws separately. The
 937 proof transcripts and one declaration preflight include the
 negative controls. The ten-minute goal is still open. On the external
 clock that run exceeded it by 16m37s.
+
+The connection pool added 36 subjects. The fourth run checked 567 of
+796 directly, with 58 additional partition laws. Of the 229 subjects
+without a direct contract, 225 belong to the native client, three to
+the protocol and one to the adapter. The [file inventory](contract-backlog.md)
+lists the gaps. Eight existing gaps closed and 32 newly added subjects
+still need a direct contract.
+
+The fourth run checked 2,620 direct, 377 loop, 103 composition, 42
+continuation and five allocation goals. The 961 proof transcripts
+exclude the declaration preflight. The offline checks ran concurrently
+for part of this measurement, alongside other builds on the same host.
+The external clock exceeded the ten-minute goal by 26m54s. Compare
+isolated runs on a quiet host before attributing elapsed changes to
+solver cost.
 
 ## Acceptance
 

@@ -214,6 +214,25 @@ seconds with the LLVM development backend. Each negative control still
 requires a changed revision, fresh execution and the expected failure.
 Compare full runs separately from this single stage.
 
+## Blood 0.0.28
+
+These runs kept seven workers, three VM groups, all eight native modes
+and a separate baseline for each mutation worker. The CPU column sums
+reported user and system time for the process tree. Dividing by elapsed
+time gives the average number of busy cores attributed to this run.
+
+| Scope | Native tests | VM tests | Source mutations | CPU seconds | Busy cores | Elapsed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Compiler upgrade | 893 | 646 | 263 | 2,313.01 | 4.72 | 8m10s |
+| Connection pool | 912 | 650 | 275 | 2,303.07 | 4.46 | 8m36s |
+| Checkout error paths and benchmark validation at `8eb3c2f` | 913 | 650 | 275 | 2,431.59 | 3.25 | 12m29s |
+
+The last two runs executed exactly 5,588,932,304 VM instructions each.
+All 650 test names and 755 case counts matched. In the last run the
+compiled proofs were running at the same time. It used 5.6% more
+reported CPU time and 45.2% more elapsed time. Use separate runs when
+comparing development cycle times.
+
 ## Measuring work inside a test
 
 The 802-test run took 239.07 seconds. It ran 907 cases in each of

@@ -48,6 +48,7 @@ All three packages work with stock Blood. The optional [`sql.Db` provider](upstr
 
 - **Queries** — Bind parameters, reuse prepared statements and read multiple result sets.
 - **Streaming** — Pull one row at a time or let a callback continue, drain or cancel a query.
+- **[Connection pooling](docs/pool.md)** — Borrow a session exclusively and reset it before reuse.
 - **Transactions** — Set isolation, create savepoints and roll back a failed operation.
 - **Bulk copy** — Send rows directly from a producer without collecting them all in memory.
 - **Procedures** — Pass table-valued parameters and read output values and return status.
