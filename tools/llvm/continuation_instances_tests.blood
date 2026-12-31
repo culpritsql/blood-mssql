@@ -1,0 +1,128 @@
+namespace checks
+
+test "pool families require seven exact owners and twelve ordered return roles" {
+    let specs = session_proofs()
+    check_session_catalog(specs)?
+    assert specs.len() == 7
+    let aliases: Vec<str> = []
+    let roles = 0u64
+    let scripts: Vec<str> = []
+    for spec in specs {
+        aliases.push(spec.subject.clone())
+        roles += spec.regions.len()
+        check_continuation_roles(spec)?
+        register_continuation_files(mut scripts, spec)?
+    }
+    assert roles == 12 && scripts.len() == 11
+    assert aliases == [
+        "mssql.Pool.with_session.query", "mssql.Pool.with_session.exec", "mssql.Pool.with_session.unit",
+        "mssql.Pool.query.body", "mssql.Pool.exec.body", "mssql.Pool.query.call", "mssql.Pool.exec.call",
+    ]
+    assert (try check_session_catalog([])).is_err()
+    for i in 0..specs.len() {
+        let missing = specs[..i].to_vec()
+        missing.append_move(specs[(i + 1)..].to_vec())
+        assert (try check_session_catalog(missing)).is_err()
+        let duplicate = specs.clone()
+        duplicate[i] = specs[(i + 1) % specs.len()].clone()
+        assert (try check_session_catalog(duplicate)).is_err()
+    }
+}
+
+test "a role cannot borrow another compiled owner, transition or selector" {
+    let spec = command_call(query_command())
+    spec.specialization = command_body(query_command()).specialization
+    assert (try check_continuation_roles(spec)).is_err()
+    let alias = session_loan(query_session())
+    alias.subject = "mssql.Pool.with_session.rows"
+    assert (try check_continuation_roles(alias)).is_err()
+    let command = command_call(exec_command())
+    command.inline_selection = command_call(query_command()).inline_selection
+    assert (try check_continuation_roles(command)).is_err()
+    let ready = command_body(exec_command())
+    ready.regions[0].name = "failed"
+    assert (try check_continuation_roles(ready)).is_err()
+    let edit = command_body(query_command())
+    edit.regions[0].transition.incorrect = "no-op"
+    assert (try check_continuation_roles(edit)).is_err()
+    let ordinary = pool_shutdown()
+    ordinary.specialization = alias.specialization.clone()
+    assert (try check_continuation_roles(ordinary)).is_err()
+}
+
+test "module indexing rejects unexpected and duplicate pool monomorphizations" {
+    let wanted = RequestedModules {}
+    let modules = Modules { directory: "" }
+    let listing = ""
+    for spec in session_proofs() {
+        request_continuation(mut wanted, spec)?
+        let .Some(target) = spec.specialization else { fail Failure.Evidence("expected specialization") }
+        listing.push("define hidden void @${target.symbol}()\n")
+    }
+    index_shard(mut modules, "pool.ll", listing, wanted)?
+    assert modules.primary.len() == 7 && !modules.primary.contains(SESSION_SOURCE)
+    assert modules.primary.get("mssql.Pool.query.body")?.symbol == query_command().body
+    assert modules.primary.get("mssql.Pool.query.call")?.symbol == query_command().outer
+    let query = query_session()
+    assert (try request_continuation(mut wanted, session_loan(query))).is_err()
+    let changed = replace_once(query.loan, "36c59", "36c58")?
+    assert source_symbol(changed) == .Some(SESSION_SOURCE)
+    assert (try index_shard(mut modules, "unexpected.ll", "define hidden void @$changed()", wanted)).is_err()
+    assert (try index_shard(mut modules, "repeated.ll", listing, wanted)).is_err()
+    wanted.bodies.insert(SESSION_SOURCE.clone(), true)
+    assert (try requested_body(wanted, SESSION_SOURCE, query.loan)).is_err()
+}
+
+test "pool focus selects all siblings once plus the exact prerequisite families" {
+    let catalog = llvm_contracts()
+    let proofs = outlined_proofs()
+    let loans = ["mssql.Pool.with_session.query", "mssql.Pool.with_session.exec", "mssql.Pool.with_session.unit"]
+    for source in [SESSION_SOURCE, "mssql.Pool.query", "mssql.Pool.exec"] {
+        let chosen = select_proofs(catalog, proofs, [source.clone()])?
+        let owners = selected_owners(chosen)
+        assert owners.contains("mssql.checkout") && owners.contains("mssql.reserve_connection")
+        assert selected_subjects(chosen).contains("mssql.settle_session")
+        for loan in loans { assert owners.contains(loan) }
+        let count = if source == SESSION_SOURCE { 5u64 } else { 7u64 }
+        assert owners.len() == count
+        let _ = proof_plan(chosen)?
+        for spec in session_proofs() {
+            if continuation_owner(spec) != source { continue }
+            let alias = select_proofs(catalog, proofs, [spec.subject.clone()])?
+            assert selected_owners(alias) == owners && selected_subjects(alias) == selected_subjects(chosen)
+        }
+    }
+    assert (try select_proofs(catalog, proofs, ["mssql.Pool.with_session.body"])) is .Err(.Usage(_))
+}
+
+test "session evidence names original sources and refuses crossed or missing result symbols" {
+    let parts: Vec<OutlinedProof> = []
+    let results = Map.new<str, RegionEvidence>()
+    for spec in session_proofs() {
+        let .Some(target) = spec.specialization else { fail Failure.Evidence("missing pool specialization") }
+        let labels = region_symbols(target.source, spec.regions, target.symbol)?
+        results.insert(spec.subject.clone(), .{ symbol: target.symbol.clone(), targets: move labels })
+        parts.push(.Continuation(spec.clone()))
+    }
+    let table = region_tables(parts, results)?.continuation
+    assert table.trim().split("\n").len() == 13
+    for spec in session_proofs() {
+        let entry = results.get(spec.subject)?
+        let source = continuation_owner(spec)
+        for i in 0..spec.regions.len() {
+            let role = spec.regions[i].name
+            let row = "$source\t${entry.symbol}\t$role\t${entry.targets[i]}\t1\t1\t"
+            assert table.split(row).len() == 2
+        }
+    }
+    let first = results.remove("mssql.Pool.with_session.query")
+    assert (try region_tables(parts, results)).is_err()
+    let .Some(removed) = first else { fail Failure.Evidence("missing query") }
+    let crossed = results.get("mssql.Pool.with_session.exec")?
+    results.insert("mssql.Pool.with_session.query", move crossed)
+    assert (try region_tables(parts, results)).is_err()
+    let altered = removed.clone()
+    altered.targets[0] = altered.targets[1].clone()
+    results.insert("mssql.Pool.with_session.query", move altered)
+    assert (try region_tables(parts, results)).is_err()
+}

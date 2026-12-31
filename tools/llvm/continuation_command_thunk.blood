@@ -1,0 +1,63 @@
+// The public wrapper stores a generated function pointer. Check its
+// compiler-emitted forwarding definition in the caller's original shard.
+namespace checks
+
+priv fn require_command_thunk(ir: str, command: PoolCommand) fails { Failure } {
+    let thunk = command_thunk(command)?
+    let result = command.result
+    if !ir.contains("\n$result = type { i8, [26 x i64] }\n") {
+        fail .Evidence("wrong callback result layout")
+    }
+    let sret = "ptr noalias nonnull sret($result) align 8"
+    let shared = "ptr nonnull align 8 dereferenceable(1040) %arg_0"
+    let text = "ptr noalias nonnull readonly align 8 dereferenceable(24) %arg_1"
+    let params = "ptr noalias readonly align 8 %arg_2_ptr, i64 noundef %arg_2_len"
+    let services = "ptr noalias nonnull readonly align 8 dereferenceable(8) %arg_3"
+    let callback = "define hidden fastcc void @${command.body}($sret dereferenceable(216) %__sret"
+    require_declaration(ir, "$callback, $shared, $text, $params, $services) inlinehint #", " {")?
+    let output = "$sret %t_0"
+    let prefix = "define linkonce_odr hidden fastcc void @$thunk($output, ptr %t_1, ptr %env) alwaysinline #"
+    require_declaration(ir, prefix, " {")?
+    let .Ok(definition) = try std.text.split_once(ir, "\n$prefix") else { fail .Evidence("missing command thunk") }
+    let .Ok(body) = try std.text.split_once(definition.after, "\n") else { fail .Evidence("missing captures") }
+    let address = "getelementptr inbounds [3 x ptr], ptr %env, i64 0, i64"
+    let argument = "ptr nonnull readonly align 8"
+    let args = "$output, ptr %t_1, $argument %c_0, ptr %v_1.p, i64 %v_1.l, $argument %c_2"
+    let operations: Vec<str> = [
+        "entry:",
+        "  %cp_0 = $address 0", "  %c_0 = load ptr, ptr %cp_0, align 8",
+        "  %cp_1 = $address 1", "  %c_1 = load ptr, ptr %cp_1, align 8",
+        "  %v_1 = load { ptr, i64 }, ptr %c_1, align 8",
+        "  %v_1.p = extractvalue { ptr, i64 } %v_1, 0",
+        "  %v_1.l = extractvalue { ptr, i64 } %v_1, 1",
+        "  %cp_2 = $address 2", "  %c_2 = load ptr, ptr %cp_2, align 8",
+        "  tail call fastcc void @${command.body}($args)", "  ret void", "}", "",
+    ]
+    if !body.after.starts_with(std.text.join(operations, "\n")) { fail .Evidence("misrouted pool capture") }
+}
+
+priv fn check_command_forwarder(modules: Modules, outer: Definition, command: PoolCommand)
+    needs { std.sys.Fs } fails { Failure }
+{
+    let name = command_body(command).subject
+    let .Ok(body) = try modules.primary.get(name) else { fail .Evidence("missing command closure") }
+    if outer.symbol != command.outer || body.symbol != command.body || outer.shard != body.shard {
+        fail .Evidence("incorrect command specialization")
+    }
+    let ir = read_text("${modules.directory}/${outer.shard}")?
+    if !calls_subject(ir, outer.symbol, command.session.loan) { fail .Evidence("wrong command borrower") }
+    require_command_thunk(ir, command)?
+}
+
+// Bind every alias-scope marker, including each distinct argument position.
+priv fn bind_command_capture(ir: str, reviewed: str, command: PoolCommand) -> str from {} fails { Failure } {
+    let thunk = command_thunk(command)?
+    let output = "ptr noalias nonnull sret(%3) align 8"
+    require_declaration(ir, "declare hidden fastcc void @$thunk($output, ptr, ptr) #", "")?
+    let bound = replace_once(reviewed, "@<command.thunk>", "@$thunk")?
+    for suffix in [": %__sret", ": %arg_1", ": %arg_2", ""] {
+        let marker = "!\"<command.inline>$suffix\""
+        bound = replace_once(bound, marker, "!\"${command.session.loan}$suffix\"")?
+    }
+    move bound
+}

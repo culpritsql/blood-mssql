@@ -1,0 +1,74 @@
+// The checkout tag alone selects the successful execution path. The
+// borrower result (including an application error) and release result
+// occupy disjoint fields. Both must be preserved on every normal return.
+namespace checks
+
+priv fn require_session_edges(spec: ContinuationProof, block: str) fails { Failure } {
+    let parts = block.split("\n\n")
+    if parts.len() != 4 { fail .Evidence("unexpected session return paths") }
+    let entry = row_operations(parts[0])?
+    if spec.boundary == .SessionCall { return require_command_edges(block, entry)? }
+    let body = std.text.join(entry, "\n")
+    if spec.boundary == .SessionBody { return require_callback_edges(block, body, session_command(spec))? }
+    let (issued, refused) = channel_arms(body, [
+        std.text.trim_view(row_clear("%i", 1016)).to_owned(),
+        "call fastcc void @\"<mssql.checkout.effect>\"(ptr sret(%11) align 8 %i8, ptr %arg1, ptr %arg3)",
+    ], "%i8", 1)?
+    require_stream_arm(block, refused, [
+        "call void @\"<refused.call>\"(ptr %arg, ptr %i8)",
+        "br label %common.ret",
+    ])?
+    require_stream_arm(block, "common.ret", ["ret void"])?
+    let steps = row_operations(continuation_arm(block, issued)?)?
+    let slots = "ptr %i8, ptr %i, ptr %i4, ptr %i14.loc, ptr %i16.loc, ptr %i18.loc"
+    if steps.len() != 16 || steps[0] != "  call void @\"<issued.call>\"($slots)" {
+        fail .Evidence("invalid session handoff")
+    }
+    let sources: Vec<str> = []
+    for field in ["%i14", "%i16", "%i18"] {
+        require_policy_reload(steps[1 + sources.len()], field, "i64")?
+        sources.push("$field.reload")
+    }
+    let release = release_value(steps[4], "getelementptr inbounds nuw i8, ptr %arg, i64 8")?
+    require_session_receipt(block, steps[5..], release, sources, false)?
+}
+
+priv fn require_callback_edges(block: str, entry: str, command: PoolCommand) fails { Failure } {
+    let name = command_operation(command)
+    let args = "ptr sret(%0) align 8 %i7, ptr %arg1, ptr %arg2, ptr %arg3, i64 %arg4, ptr %arg5"
+    let (ready, failed) = channel_arms(entry, [
+        "%i8 = icmp sgt i64 %arg4, -1", "call void @llvm.assume(i1 %i8)",
+        "call fastcc void @\"<$name.effect>\"($args)",
+    ], "%i7", 1)?
+    let success = if command.session.label == "query" { "ptr %i7, ptr %arg" } else { "ptr %i7, ptr %i6, ptr %arg" }
+    require_stream_arm(block, ready, ["call void @\"<ready.call>\"($success)", "br label %bb19"])?
+    require_stream_arm(block, failed, ["call void @\"<failed.call>\"(ptr %i7, ptr %i, ptr %arg)", "br label %bb19"])?
+    require_stream_arm(block, "bb19", ["ret void"])?
+}
+
+priv fn require_session_receipt(
+    block: str, steps: [str], release: str, sources: [str], inlined: bool,
+) fails { Failure } {
+    if steps.len() != 11 { fail .Evidence("incomplete session receipt") }
+    let (connection, returned, value, report) = if inlined { ("%i6", "%i9", "%i7", "%i8") }
+        else { ("%i4", "%i7", "%i5", "%i6") }
+    let services = if inlined { "ptr nonnull readonly align 8 dereferenceable(8) %arg5" } else { "ptr %arg3" }
+    let closure = if inlined { "ptr nonnull readonly align 8 dereferenceable(16) %i12" } else { "ptr %arg2" }
+    let edge = if inlined { ", !noalias !1" } else { "" }
+    let copy = if inlined { ", !noalias !2" } else { "" }
+    let call = "ptr sret(%3) align 8 $value, ptr $connection, $closure, $services"
+    let ticket = pool_triple(block, steps[2..5], sources)?
+    let settle = "ptr sret(%10) align 8 $report, $ROW_TUPLE $ticket, ptr $returned, $services"
+    if steps[0] != "  call fastcc void @\"<mssql.invoke_session.effect>\"($call)$edge" ||
+        steps[1] != "${pool_copy("memcpy", returned, connection, 1016)}$copy" ||
+        steps[5] != "  call fastcc void @\"<mssql.settle_session.effect>\"($settle)$edge"
+    { fail .Evidence("wrong settlement after borrowing") }
+    let output = release_value(steps[6], "getelementptr inbounds nuw i8, ptr %arg, i64 504")?
+    let scope = if inlined { ", !noalias !7" } else { "" }
+    let tag = if inlined { ", !alias.scope !1, !noalias !7" } else { "" }
+    let end = if inlined { "%bb38" } else { "%common.ret" }
+    if steps[7] != "${pool_copy("memmove", output, value, 216)}$scope" ||
+        steps[8] != "${pool_copy("memmove", release, report, 496)}$scope" ||
+        steps[9] != "  store i8 0, ptr %arg, align 1$tag" || steps[10] != "  br label $end"
+    { fail .Evidence("partial or displaced pool receipt") }
+}

@@ -1,0 +1,65 @@
+// Opaque calls must have matching prototypes and exact specialization.
+// The inlined public command also retains an unreachable copy of its borrower.
+namespace checks
+
+priv fn session_abi(name: str, symbol: str) -> str from {} fails { Failure } {
+    let start = "declare hidden fastcc void @\"$symbol\"(ptr noalias nonnull sret"
+    let shared = "ptr nonnull align 8 dereferenceable"
+    let owned = "ptr noalias nonnull align 8 dereferenceable"
+    let borrowed = "ptr noalias nonnull readonly align 8 dereferenceable"
+    let host = "$borrowed(8)"
+    let connection = "$owned(1016)"
+    let args = match name {
+        "mssql.checkout" => "(%11) align 8 dereferenceable(1048), $shared(568), $host",
+        "mssql.invoke_session" => "(%3) align 8 dereferenceable(216), $connection, $borrowed(16), $host",
+        "mssql.settle_session" => "(%10) align 8 dereferenceable(496), $ROW_TUPLE, $connection, $host",
+        "mssql.PooledSession.query" | "mssql.PooledSession.exec" => {
+            let params = "ptr noalias readonly align 8, i64 noundef"
+            "(%0) align 8 dereferenceable(216), $shared(1040), $borrowed(24), $params, $host"
+        },
+        _ => fail .Evidence("unknown session effect"),
+    }
+    "$start$args) #"
+}
+
+priv fn invocation_symbol(spec: ContinuationProof) -> str from {} fails { Failure } {
+    if spec.boundary == .SessionCall { return session_command(spec).session.invoke }
+    for session in [query_session(), exec_session(), unit_session()] {
+        if spec.subject == "$SESSION_SOURCE.${session.label}" { return session.invoke.clone() }
+    }
+    fail .Evidence("unregistered pool invocation")
+}
+
+priv fn require_session_effect(spec: ContinuationProof, modules: Modules, name: str, symbol: str) fails { Failure } {
+    let expected = match name {
+        "mssql.invoke_session" => invocation_symbol(spec)?,
+        "mssql.checkout" | "mssql.settle_session" => {
+            let .Ok(body) = try modules.primary.get(name) else { fail .Evidence("missing pool prerequisite") }
+            move body.symbol
+        },
+        _ => session_command(spec).operation,
+    }
+    if symbol != expected { fail .Evidence("wrong pool effect specialization") }
+}
+
+priv fn bind_session(
+    ir: str, reviewed: str, spec: ContinuationProof, owner: str, modules: Modules,
+) -> str from {} fails { Failure } {
+    check_session_profile(spec)?
+    let _ = checked_owner(spec.subject, spec.specialization, owner)?
+    let bound = reviewed.clone()
+    let copies: Vec<str> = []
+    if spec.boundary == .SessionCall {
+        let command = session_command(spec)
+        bound = bind_command_capture(ir, reviewed, command)?
+        copies.push(command.session.loan.clone())
+    }
+    for name in session_effects(spec) {
+        let symbol = effect_symbol(ir, owner, name, modules)?
+        require_session_effect(spec, modules, name, symbol)?
+        require_declaration(ir, session_abi(name, symbol)?, " align 64")?
+        require_effect_count(ir, owner, symbol, 1, .Function, copies)?
+        bound = replace_once(bound, "<$name.effect>", symbol)?
+    }
+    move bound
+}

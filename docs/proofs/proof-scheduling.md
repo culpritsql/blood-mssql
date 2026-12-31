@@ -19,6 +19,14 @@ reached subject. Follow each subject once, even when two callers depend on
 it. This closure concerns **registered proof obligations**. A function
 may still have unmodeled dependencies or callers outside the selection.
 
+[Specialized continuations](../../tools/llvm/continuation_instances.blood)
+keep each complete generated symbol under its own artifact name. Selecting
+the common source or any instance includes every registered sibling plus
+the union of their prerequisites. The continuation report uses the original
+source and the exact symbol for each role. For example, selecting
+`mssql.Pool.query.body` includes the callback, the public shortcut and
+all three selected instances of `mssql.Pool.with_session`.
+
 A repeated argument with the same spelling is an error. A caller and its
 observer may both be selected. They contribute the same obligations once,
 in registry order, regardless of command-line order.
