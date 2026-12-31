@@ -1,0 +1,170 @@
+/// In-memory TLS pair. Alternate the first two flights explicitly so tests can
+/// inject socket faults into either half without relying on a host scheduler.
+namespace mssql
+
+priv fn pending_handshake(
+    move hs: tls.io.Handshake,
+) -> tls.io.Handshake needs { std.sys.Net, tls.Tls } fails { PeerError } {
+    let step = try { hs.advance()? } catch { e => fail PeerError.Tls(move e) }
+    match move step {
+        .Waiting { hs: pending } => pending,
+        .Open { stream } => { stream.close(); fail PeerError.Assertion("unexpected early handshake") },
+    }
+}
+
+priv fn simulated_client_hello(
+    client: tls.Client, move socket: std.os.Fd, deadline: Deadline,
+) -> (tls.io.Handshake, Watch)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, tls.Tls } fails { ErrorKind, PeerError }
+{
+    let seed: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut seed)
+    let (fd, watch) = try { prepare_socket(move socket, mut seed, deadline)? } catch { e => fail move e.kind }
+    errdefer { let _ = release_watch(move watch) }
+    let hs = try {
+        tls.io.Handshake.from_client_manual(client, move fd, seed, std.sys.Clock.wall())?
+    } catch { e => fail PeerError.Tls(move e) }
+    (pending_handshake(move hs)?, watch)
+}
+
+priv fn simulated_server_hello(
+    server: tls.Server, move fd: std.os.Fd, seed: [u8; 32],
+) -> tls.io.Handshake needs { std.sys.Net, tls.Tls } fails { PeerError } {
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch {
+        e => { std.sys.Net.close_quiet(move fd); fail PeerError.Io(move e) },
+    }
+    let hs = try {
+        tls.io.Handshake.server_manual(server, move fd, seed)?
+    } catch { e => fail PeerError.Tls(move e) }
+    pending_handshake(move hs)?
+}
+
+priv fn connected_pair() -> (Transport, Peer)
+    needs { std.sim.ClockCtrl, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, tls.Tls }
+    fails { PeerError, tls.CertRejected, std.sys.IoError, ErrorKind }
+{
+    let config = simulated_pair_config()?
+    defer close_pair_config(move config)
+    start_pair(config)?
+}
+
+// Client roots and the server identity are immutable for a replay sweep.
+// Every handshake below still uses its own pair of connections and sockets.
+priv linear struct PairConfig {
+    priv client: tls.Client,
+    priv server: tls.Server,
+}
+
+priv fn simulated_pair_config() -> PairConfig
+    needs { std.sim.ClockCtrl, std.sys.Clock, std.sys.Random, tls.Tls } fails { PeerError, tls.CertRejected, ErrorKind }
+{
+    let cert = simulated_certificate()?
+    defer std.mem.volatile_zero(mut cert.signing_key)
+    let config = tls.ClientConfig {
+        server_name: validate_config(test_config())?, roots: simulated_roots(cert)?, alpn: [TDS_ALPN],
+    }
+    let server = test_listener_identity(cert, [TDS_ALPN])?
+    PairConfig { client: tls.Client.from_config(move config), server: move server }
+}
+
+priv fn replay_config() -> PairConfig
+    needs { tls.Tls } fails { PeerError, tls.CertRejected, ErrorKind }
+{
+    // Identity generation must leave each replay's simulator in its initial state.
+    provide { SimulatedNetwork } { simulated_pair_config()? }
+}
+
+priv fn close_pair_config(move pair: PairConfig) needs { tls.Tls } {
+    let PairConfig { client, server } = move pair
+    tls.Tls.close_server(move server)
+    client.close()
+}
+
+priv fn start_pair(config: PairConfig) -> (Transport, Peer)
+    needs { std.sim.ClockCtrl, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, tls.Tls }
+    fails { PeerError, std.sys.IoError, ErrorKind }
+{
+    std.sim.ClockCtrl.set_wall_base(SIMULATED_WALL_NS)
+    let seed: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut seed)
+    fill_seed(mut seed)?
+    let deadline = after_ms(SIMULATED_CONNECT_MS)
+    let (client_fd, server_fd) = std.sim.SimNet.pair()?
+    let (client_hs, watch) = try {
+        simulated_client_hello(config.client, move client_fd, deadline)?
+    } catch { e => { std.sys.Net.close_quiet(move server_fd); fail e } }
+    errdefer { let _ = release_watch(move watch) }
+    let server_hs = try {
+        simulated_server_hello(config.server, move server_fd, seed)?
+    } catch { e => { client_hs.close(); fail e } }
+    let stream = try {
+        advance_handshake(move client_hs, mut watch, deadline)?
+    } catch { e => { server_hs.close(); fail e } }
+    errdefer stream.close()
+    let last = try { server_hs.advance()? } catch { e => fail PeerError.Tls(move e) }
+    match move last {
+        .Waiting { hs } => { hs.close(); fail PeerError.Assertion("missing client finished") },
+        .Open { stream: remote } => (Transport { stream, watch }, Peer { stream: remote, end_ns: deadline.end_ns }),
+    }
+}
+
+// The exercise borrows both endpoints. In either outcome the harness owns
+// their teardown and verifies that the simulator has no remaining handles.
+@inline
+priv fn with_ready_pair(config: PairConfig, exercise: |mut Conn, mut Peer| -> () fails E)
+    needs {
+        std.sim.ClockCtrl, std.sim.NetCtrl, std.sys.Net, std.sys.Clock, std.sys.Poll,
+        std.sys.Random, tls.Tls, std.test.Asserts,
+    }
+    fails { PeerError, std.sys.IoError, ErrorKind, E }
+{
+    let (transport, peer) = start_pair(config)?
+    let c = ready_connection(move transport)
+    defer {
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+    exercise(mut c, mut peer)?
+}
+
+@tag("fault")
+test "authenticated sockets retain exactly one live registration until graceful close" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        assert network_resources() == NetworkResources { sockets: 2, pollers: 1 }
+        let fd = transport.stream.borrow_fd().raw_fd()
+        assert std.sim.NetCtrl.has_poll_reg(std.sim.NetCtrl.live_pollers()[0], fd)
+        assert std.sim.NetCtrl.is_nonblocking(fd)
+        assert transport.stream.alpn() == .Some(TDS_ALPN)
+        assert peer.stream.alpn() == .Some(TDS_ALPN)
+        let closed = release_transport(move transport, true)
+        assert closed == .None
+        assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+        let end: Result<(), PeerError> = try peer_fill(mut peer, 1)
+        assert end == .Err(.End)
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "replay cleanup releases both endpoints on failure and permits a fresh handshake" {
+    provide { tls.Unaudited, SimulatedNetwork } {
+        let config = replay_config()?
+        defer close_pair_config(move config)
+        let aborted = try {
+            with_ready_pair(config, |mut c, mut peer| {
+                assert !c.is_closed() && queued_ciphertext(peer)? == 0
+                fail Abort.Application
+            })?
+            false
+        } catch { Abort.Application => true, error => fail error }
+        assert aborted
+        assert_no_handles()
+        with_ready_pair(config, |mut c, mut peer| {
+            drive_exchange(mut c, mut peer, .Batch, true, 0)?
+        })?
+        assert_no_handles()
+    }
+}

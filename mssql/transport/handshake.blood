@@ -1,0 +1,98 @@
+/// No TDS bytes may be written until this handshake has authenticated the peer.
+namespace mssql
+
+priv const TDS_ALPN: str = "tds/8.0"
+
+priv fn tls_failure(move e: tls.Error) -> ErrorKind {
+    match move e {
+        .Io { fault } => io_failure(move fault),
+        other => .Tls(move other),
+    }
+}
+
+// MS-TDS 1.7 permits a peer to omit ALPN. There is still no fallback to plaintext.
+priv fn check_selection(selected: Option<str>) fails { ErrorKind } {
+    if selected is .Some(protocol) {
+        if protocol != TDS_ALPN { fail .Alpn }
+    }
+}
+
+priv fn fill_seed(mut seed: [u8; 32]) needs { std.sys.Random } fails { ErrorKind } {
+    let source = try { std.sys.Random.bytes(seed.len())? } catch { _ => fail ErrorKind.Random }
+    defer source.zeroize()
+    if source.len() != seed.len() { fail .Random }
+    let _ = std.slice.copy_bytes(mut seed, source.view_of())
+}
+
+priv fn configure_socket(
+    fd: std.os.Fd, mut seed: [u8; 32], deadline: Deadline,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Random } fails { ErrorKind } {
+    checkpoint(deadline)?
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => fail io_failure(move e) }
+    fill_seed(mut seed)?
+}
+
+// Ownership passes to the handshake only after both configuration and
+// registration succeed. Retain the first failed release in unwind order.
+priv fn prepare_socket(
+    move fd: std.os.Fd, mut seed: [u8; 32], deadline: Deadline,
+) -> (std.os.Fd, Watch) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let watch = try {
+        try { configure_socket(fd, mut seed, deadline)? } catch { e => fail rejected(.Handshake, move e) }
+        watch_socket(fd.borrow())?
+    } catch { primary => { close_failed_socket(move fd, mut primary); fail primary } }
+    (fd, watch)
+}
+
+// Before TLS takes ownership, close the raw descriptor even if the caller
+// cancelled. Do not displace a prior poller release failure.
+priv fn close_failed_socket(move fd: std.os.Fd, mut primary: Error) needs { std.sys.Net } {
+    defer {
+        let released = try std.sys.Net.close(move fd)
+        if move released is .Err(e) && primary.cleanup is .None { primary.cleanup = .Some(.Io(move e)) }
+    }
+}
+
+// A waiting handshake owns the descriptor. advance() consumes it on failure.
+priv fn advance_handshake(
+    move initial: tls.io.Handshake, mut watch: Watch, deadline: Deadline,
+) -> tls.io.Stream needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls } fails { ErrorKind } {
+    loop (hs: tls.io.Handshake = initial) {
+        try { checkpoint(deadline)? } catch { e => { hs.close(); fail e } }
+        let step = try { hs.advance()? } catch { e => fail tls_failure(move e) }
+        match move step {
+            .Open { stream } => break stream,
+            .Waiting { hs: pending } => {
+                let interest = if pending.wants_write() { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+                try {
+                    wait_ready(mut watch, pending.borrow_fd(), interest, deadline)?
+                } catch { e => { pending.close(); fail e } }
+                continue(pending)
+            }
+        }
+    }
+}
+
+priv fn secure_socket(
+    move socket: std.os.Fd,
+    move server_name: tls.ServerName,
+    move roots: tls.TrustStore,
+    deadline: Deadline,
+) -> Transport needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, tls.Tls } fails { Error } {
+    let seed: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut seed)
+    let (fd, watch) = prepare_socket(move socket, mut seed, deadline)?
+    let client = tls.ClientConfig { server_name, roots, alpn: [TDS_ALPN] }
+    let stream = try {
+        let initial = try {
+            tls.io.Handshake.client_manual(move client, move fd, seed, std.sys.Clock.wall())?
+        } catch { e => fail tls_failure(move e) }
+        std.mem.volatile_zero(mut seed)
+        let ready = advance_handshake(move initial, mut watch, deadline)?
+        errdefer ready.close()
+        check_selection(ready.alpn())?
+        checkpoint(deadline)?
+        move ready
+    } catch { kind => fail handshake_failure(move kind, move watch) }
+    Transport { stream, watch }
+}

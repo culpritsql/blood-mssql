@@ -1,0 +1,108 @@
+/// Small, independent server-side packet reader for the loopback fixtures.
+namespace mssql
+
+priv fn peer_write(
+    mut peer: Peer, bytes: [u8],
+) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    let sent = 0u64
+    while sent < bytes.len() {
+        let current: tls.io.Stream = move peer.stream
+        let (stream, flow) = current.write(bytes[sent..])
+        peer.stream = stream
+        match move flow {
+            .Moved { n } => {
+                if n == 0 || n > bytes.len() - sent { fail .Framing }
+                sent += n
+            }
+            .Blocked => wait_peer(peer.end_ns)?,
+            .Failed { error } => fail PeerError.Tls(move error),
+            .Ended => fail PeerError.End,
+        }
+    }
+    while peer.stream.wants_write() {
+        match peer.stream.flush() {
+            .Done => return,
+            .Pending => wait_peer(peer.end_ns)?,
+            .Failed { error } => fail PeerError.Tls(move error),
+        }
+    }
+}
+
+priv fn peer_fill(
+    mut peer: Peer, minimum: u64,
+) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    while peer.inbox.len() < minimum {
+        let current: tls.io.Stream = move peer.stream
+        let (stream, flow) = current.read(mut peer.inbox)
+        peer.stream = stream
+        match move flow {
+            .Moved { n } => if n == 0 { fail .End }
+            .Blocked => wait_peer(peer.end_ns)?,
+            .Failed { error } => fail PeerError.Tls(move error),
+            .Ended => fail PeerError.End,
+        }
+    }
+}
+
+priv fn expect_message(
+    mut peer: Peer, kind: u8, size: u16,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    let body: Vec<u8> = []
+    let sequence = 1u8
+    loop {
+        peer_fill(mut peer, 8)?
+        let header = peer.inbox.view_of()
+        if header[0] != kind { fail PeerError.Unexpected(header[0]) }
+        if header[1] > 1 || header[6] != sequence || header[7] != 0 { fail .Framing }
+        let last = header[1] == 1
+        let length = std.bytes.load_u16_be(header, 2)
+        if length < 8 || length > size || (!last && length != size) { fail .Framing }
+        peer_fill(mut peer, length.to_u64())?
+        body.push_bytes(peer.inbox.view_range(8, length.to_u64()))
+        peer.inbox.consume(length.to_u64())
+        if body.len() > 2_000_000 { fail .Framing }
+        if last { return body }
+        sequence = if sequence == 255 { 0u8 } else { sequence + 1 }
+    }
+}
+
+priv fn bytes_of(hex: str) -> Vec<u8> from {} fails { PeerError } {
+    try { std.text.from_hex(hex)? } catch { _ => fail PeerError.Payload }
+}
+
+priv fn response_packet(hex: str) -> Vec<u8> from {} fails { PeerError } {
+    let payload = bytes_of(hex)?
+    if payload.len() > 504 { fail .Payload }
+    let out: Vec<u8> = [4, 1]
+    out.push_u16_be((8 + payload.len()).to_u16())
+    out.push_bytes([0, 51, 1, 0])
+    out.push_bytes(payload.view_of())
+    out
+}
+
+priv fn respond(
+    mut peer: Peer, hex: str,
+) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    let bytes = response_packet(hex)?
+    peer_write(mut peer, bytes.view_of())?
+}
+
+// DONEINPROC with MORE and COUNT, RETURNSTATUS(0), then terminal DONEPROC.
+priv const RPC_CHANGED: str = "ff1100c10001000000000000007900000000fe0000e0000000000000000000"
+
+/// These tests use short NVARCHAR statements. Check the positional statement
+/// independently of the driver, including marker translation and batch order.
+priv fn expect_rpc_text(
+    mut peer: Peer, expected: str, descriptor_id: u64,
+) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    let packet = expect_statement(mut peer, 3, descriptor_id)?
+    let data = packet.view_of()
+    let units = std.utf16.utf8_to_utf16(expected)
+    if data.len() < 40 + units.len() * 2 || std.bytes.load_u16_le(data, 24) != 10 ||
+        data[30] != 0xe7 || std.bytes.load_u16_le(data, 38).to_u64() != units.len() * 2 {
+        fail .Payload
+    }
+    for i in 0..units.len() {
+        if std.bytes.load_u16_le(data, 40 + 2 * i) != units[i] { fail .Payload }
+    }
+}

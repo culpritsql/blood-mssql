@@ -1,0 +1,83 @@
+/// An independent two-set metadata reply and a physical INT4 bulk stream.
+/// The peer checks the two transaction headers and the header-free BCP data.
+namespace mssql
+
+priv const BULK_INT: str = "81010000000000000038016e00ff0100c1000000000000000000810700000000000000e700010904d0003400000000000100e700010904d000340000000000000032000000000000003200000000000000380000000000000038000000000000003200d102006e00ffff0000380000000000000000ff1100c10001000000000000007900000000fe0000e0000000000000000000"
+priv const BULK_METADATA_SQL: str = "SELECT TOP (0) * FROM [t]; SELECT name, collation_name, is_identity, is_computed, CONVERT(int,system_type_id), CONVERT(int,generated_always_type), is_hidden FROM sys.columns WHERE object_id=OBJECT_ID(@P1)"
+priv const INSERT_BULK_SQL: str = "INSERT BULK [t] ([n] int)"
+priv const BULK_ONE: str = "81010000000000000038016e00d12a000000fd000000000000000000000000"
+
+priv fn expect_bulk_setup(
+    mut peer: Peer, descriptor_id: u64,
+) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    expect_rpc_text(mut peer, BULK_METADATA_SQL, descriptor_id)?
+    expect_batch(mut peer, INSERT_BULK_SQL, descriptor_id)?
+}
+
+@tag("fault")
+test "Q07 encrypted metadata and setup carry the descriptor while BCP starts at COLMETADATA" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let sizes = queue_replies(c, mut peer, [BEGAN, "", BULK_INT, FINAL_DONE, "fd100000000100000000000000", ENDED])?
+        let sent = provide { ScriptedDelivery(move sizes) } {
+            c.tx<BulkResult>(|tx: Tx| -> BulkResult {
+                tx.bulk_insert(.{ table: "t" }, [[.Int(42)]])?
+            })?
+        }
+        assert sent.submitted == 1 && sent.result.counts == [1u64]
+        expect_transaction(mut peer, .Begin, 0)?
+        expect_bulk_setup(mut peer, PEER_DESCRIPTOR)?
+        let packet = expect_message(mut peer, 7, 512)?
+        assert std.enc.hex_str(packet.view_of()) == BULK_ONE
+        expect_transaction(mut peer, .Commit, PEER_DESCRIPTOR)?
+        drive_exchange(mut c, mut peer, .Batch, true, 0)?
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "Q07 a setup rejection sends no rows and a terminal key failure never authorizes commit" {
+    for accepted in [false, true] {
+        provide { SimulatedNetwork, tls.Unaudited } {
+            let (transport, peer) = connected_pair()?
+            let c = ready_connection(move transport)
+            errdefer c.close()
+            errdefer close_peer(move peer)
+            expect_active_begin(mut c, mut peer)?
+            let replies: Vec<str> = ["", BULK_INT]
+            if accepted { replies.push(FINAL_DONE.clone()) }
+            replies.push(DUPLICATE.clone())
+            let sizes = queue_replies(c, mut peer, replies.view_of())?
+            let result: Result<BulkResult, Error> = provide { ScriptedDelivery(move sizes) } {
+                try c.bulk_insert(.{ table: "t" }, [[.Int(42)]])
+            }
+            let assert .Err(e) = result
+            assert e.kind == .Server && e.outcome == .Completed
+            assert e.server is .Some(message) && message.number == 2627
+            expect_bulk_setup(mut peer, PEER_DESCRIPTOR)?
+            if accepted {
+                let packet = expect_message(mut peer, 7, 512)?
+                assert std.enc.hex_str(packet.view_of()) == BULK_ONE
+            }
+            check_poisoned_transaction(mut c, peer)?
+            finish_active(mut c, mut peer, false)?
+            c.close()
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}
+
+test "Q07 fixture catalog describes a complete two-packet request and one writable INT" {
+    let encoded = tds.encode_rpc(BULK_METADATA_SQL, [.Text("[t]")], 0)?
+    assert encoded.len() > 504 && encoded.len() <= 1008
+    let decoded = tds.decode_reply(bytes_of(BULK_INT)?, .Rpc)?
+    let target = BulkTarget { table: "t" }
+    let bound = plan_bulk(target, .{}, table_address(target)?, decoded.result)?
+    assert bound.statement == INSERT_BULK_SQL
+}

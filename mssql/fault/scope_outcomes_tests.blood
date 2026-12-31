@@ -1,0 +1,180 @@
+/// Separate four observations. The callback exits with its original reason,
+/// ATTENTION recovery uses Error.cleanup, rollback keeps its own full error
+/// and a failed poller close belongs to the final consuming close_checked.
+namespace mssql
+
+priv fn secondary_message() -> tds.ServerMessage {
+    .{ number: 1205, state: 1, severity: 13, message: "", server: "", procedure: "", line: 0 }
+}
+
+priv fn check_scope_primary(exit: ScopeExit, fault: ScopeFault) needs { std.test.Asserts } {
+    if fault is .ApplicationError | .RollbackDeadline {
+        assert exit == .Application
+        return
+    }
+    let assert .Driver(e) = exit
+    if fault == .ServerError {
+        assert failed_call(e.clone()) == expected_statement(.Server)
+        return
+    }
+    assert e.kind == .Cancelled && e.outcome == .Unknown
+    assert e.stage == (if fault == .ShortRpc { Stage.Send } else { Stage.Receive })
+    match fault {
+        .ShortAttention => assert e.cleanup == .Some(.Io(scoped_write_error())),
+        .MalformedRace | .MalformedAck => assert e.cleanup is .Some(.Wire(.Protocol(_))),
+        .SilentAck => assert e.cleanup == .Some(.Timeout),
+        _ => assert e.cleanup.is_none(),
+    }
+    match fault {
+        .ShortRpc | .ShortAttention => assert e.server.is_none(),
+        .MalformedRace => assert e.server == .Some(secondary_message()),
+        _ => {
+            let assert .Failed(duplicate) = expected_statement(.Server)
+            assert e.server == duplicate.server
+        }
+    }
+}
+
+priv fn expected_scope_rollback(fault: ScopeFault) -> Option<Error> {
+    match fault {
+        .ShortRollback => .Some(.{ stage: .Send, kind: .Io(scoped_write_error()), outcome: .Unknown }),
+        .SilentRollback => .Some(.{ stage: .Receive, kind: .Timeout, outcome: .Unknown }),
+        .RollbackDeadline => .Some(.{ stage: .Bind, kind: .Timeout, outcome: .NotSent }),
+        .RejectedRollback | .ServerError | .ApplicationError => .Some(.{
+            stage: .Receive, kind: .Server, outcome: .Unknown, server: .Some(secondary_message()),
+        }),
+        _ => .None,
+    }
+}
+
+priv fn check_scope_wire(mut peer: Peer, fault: ScopeFault)
+    needs { std.sys.Net, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls, std.test.Asserts }
+    fails { PeerError, std.sys.IoError }
+{
+    expect_transaction(mut peer, .Begin, 0)?
+    if !(fault is .ShortRpc | .ApplicationError | .RollbackDeadline) {
+        check_transcript(mut peer, .Rpc, 42, PEER_DESCRIPTOR)?
+    }
+    if !(fault is .ShortRpc | .ShortAttention | .ServerError | .ApplicationError | .RollbackDeadline) {
+        expect_attention(mut peer)?
+    }
+    if fault is .Recovered | .SilentRollback | .RejectedRollback | .ServerError | .ApplicationError {
+        expect_transaction(mut peer, .Rollback, PEER_DESCRIPTOR)?
+    }
+    assert peer.inbox.is_empty()
+    let prefix = peer.stream.buffered_read() + queued_ciphertext(peer)?
+    if fault is .ShortRpc | .ShortAttention | .ShortRollback {
+        assert prefix == SCOPE_PREFIX
+        assert (try peer_fill(mut peer, 1)) == .Err(.Tls(.Truncated { at: .Connected }))
+    } else { assert prefix == 0 }
+}
+
+priv fn observe_scope(mut c: Conn, mut peer: Peer, fault: ScopeFault, reject_close: bool)
+    -> Option<Error> from {} needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl,
+        std.tasks.Tasks, tls.Tls, std.test.Asserts,
+    }
+    fails { PeerError, std.sys.IoError }
+{
+    assert c.scoped_rollback_error().is_none()
+    let sizes = queue_replies(c, mut peer, scoped_responses(fault).view_of())?
+    let before = std.sim.ClockCtrl.peek_ns()
+    let exit = provide { ScriptedDelivery(move sizes) } {
+        if reject_close {
+            provide { RejectPoll(.Close) } { interrupt_scope(mut c, fault) }
+        } else { interrupt_scope(mut c, fault) }
+    }
+    let elapsed = std.sim.ClockCtrl.peek_ns() - before
+    if fault == .SilentAck { assert elapsed == c.cleanup_timeout_ms * NS_PER_MS }
+    if fault == .SilentRollback { assert elapsed == 20 * NS_PER_MS }
+    check_scope_primary(exit, fault)
+    let secondary = c.scoped_rollback_error()
+    assert secondary == expected_scope_rollback(fault)
+    if fault == .Recovered {
+        assert observe_call_boundary(c)? == .Idle
+        check_scope_wire(mut peer, fault)?
+        drive_exchange(mut c, mut peer, .Batch, true, 0)?
+    } else {
+        assert observe_call_boundary(c)? == .Retired
+        assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+        check_retired(mut c)
+        check_scope_wire(mut peer, fault)?
+    }
+    assert c.scoped_rollback_error() == secondary
+    move secondary
+}
+
+priv fn finish_scope_case(move transport: Transport, move peer: Peer, fault: ScopeFault, reject_close: bool)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl,
+        std.tasks.Tasks, tls.Tls, std.test.Asserts,
+    }
+    fails { PeerError, std.sys.IoError }
+{
+    let c = ready_connection(move transport)
+    errdefer c.close()
+    errdefer close_peer(move peer)
+    let secondary = observe_scope(mut c, mut peer, fault, reject_close)?
+    // The injection ended before this call. Only a failure retained from
+    // earlier retirement can be reported here.
+    let shutdown = c.close_checked()
+    if reject_close && fault != .Recovered {
+        assert shutdown == .Some(.Io(poll_fault(.Close)))
+    } else { assert shutdown.is_none() }
+    close_peer(move peer)
+    assert_no_handles()
+    assert secondary == expected_scope_rollback(fault)
+}
+
+@tag("fault")
+@timeout(ms: 15000)
+test "scoped RPC cancellation rollback and release preserve separate original and secondary failures" {
+    let checked = 0u64
+    for fault in [
+        ScopeFault.ShortRpc, .ShortAttention, .MalformedRace, .MalformedAck, .SilentAck,
+        .Recovered, .ShortRollback, .SilentRollback, .RejectedRollback,
+        .ServerError, .ApplicationError, .RollbackDeadline,
+    ] {
+        for reject_close in [false, true] {
+            provide { SimulatedNetwork, tls.Unaudited, std.tasks.PoolTasks } {
+                let (transport, peer) = connected_pair()?
+                let log = std.sync.Shared.new_mutex<CallReleases>(.{})
+                defer std.sync.Shared.release_mutex<CallReleases>(move log)
+                let client = transport.stream.borrow_fd().raw_fd()
+                let server = peer.stream.borrow_fd().raw_fd()
+                provide { CountPollReleases(log), CountSocketReleases(log) } {
+                    finish_scope_case(move transport, move peer, fault, reject_close)?
+                }
+                let once = std.sync.Shared.with_mutex<CallReleases, bool>(log, |mut closed: CallReleases| {
+                    closed.pollers == 1 && client != server && closed.sockets == [client, server]
+                })
+                assert once
+                checked += 1
+            }
+        }
+    }
+    assert checked == 24
+}
+
+@tag("fault")
+test "an explicit rollback returns its server error directly and retains the distinct shutdown failure" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        expect_active_begin(mut c, mut peer)?
+        let sizes = queue_replies(c, mut peer, [rejected_rollback()])?
+        let attempt = provide { ScriptedDelivery(move sizes), RejectPoll(.Close) } { try c.rollback() }
+        let assert .Err(rollback) = attempt
+        check_retired(mut c)
+        assert c.scoped_rollback_error().is_none()
+        expect_transaction(mut peer, .Rollback, PEER_DESCRIPTOR)?
+        assert peer.inbox.is_empty() && peer.stream.buffered_read() == 0 && queued_ciphertext(peer)? == 0
+        let shutdown = c.close_checked()
+        close_peer(move peer)
+        assert_no_handles()
+        assert shutdown == .Some(.Io(poll_fault(.Close)))
+        assert expected_scope_rollback(.RejectedRollback) == .Some(rollback)
+    }
+}

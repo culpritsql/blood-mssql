@@ -1,0 +1,161 @@
+/// Collect actual observations for each distinct prefix with the scheduler
+/// granted only inside the test. The verifier traverses those measurements
+/// using integer snapshot IDs. The model supplies stimuli, never outcomes.
+namespace mssql
+
+// Absent, connected and released, plus each of 1 + 4 + 16 write histories
+// before and after the flush.
+priv const TRANSPORT_PATHS: u64 = 45
+
+priv struct Realization {
+    priv state: Ownership,
+    priv writes: Vec<TransportEvent> = [],
+}
+
+priv struct Measurement {
+    priv start: u64,
+    priv event: TransportEvent,
+    priv end: u64,
+    priv sample: TransportSample,
+}
+
+priv struct TransportProbe {
+    priv paths: Vec<Realization> = [.{ state: .Absent }],
+    priv records: Vec<Measurement> = [],
+    priv released: Option<u64> = .None,
+    priv cursor: u64 = 0,
+    priv latest: u64 = 0,
+}
+
+// Keep distinct write histories even when their measured TLS byte counts
+// agree. Only fully released owners share a terminal node.
+priv fn register_path(mut p: TransportProbe, start: u64, event: TransportEvent, state: Ownership) -> u64 {
+    let index = p.paths.len()
+    let path = Realization { state }
+    if state == .Released {
+        if p.released is .Some(terminal) { return terminal }
+        p.released = .Some(index)
+    } else if event != .Connect {
+        path.writes = p.paths[start].writes.clone()
+        path.writes.push(event)
+    }
+    p.paths.push(move path)
+    index
+}
+
+priv fn measure_ownership(mut p: TransportProbe, model: OwnershipContract)
+    needs { std.tasks.Tasks, std.test.Asserts, tls.Tls } fails { PeerError, tls.CertRejected, std.sys.IoError, ErrorKind }
+{
+    let config = replay_config()?
+    defer close_pair_config(move config)
+    let start = 0u64
+    while start < p.paths.len() {
+        let state = p.paths[start].state
+        let events: Vec<TransportEvent> = []
+        verify.Model.actions(model, state, mut events)
+        for event in events {
+            // The test owner cannot borrow a missing socket or acquire twice.
+            if (state == .Absent && event == .Queue) || (state != .Absent && event == .Connect) { continue }
+            let sample = provide { SimulatedNetwork } {
+                let writes = p.paths[start].writes.view_of()
+                if event == .Fail(.Cancel) || event == .CancelWrite || event == .CancelRead {
+                    let reached = std.sync.WaitFlag.new()
+                    defer reached.close()
+                    interrupt_wait(reached, config, writes, event)?
+                } else { sample_history(config, writes, event)? }
+            }
+            let end = register_path(mut p, start, event, sample.state)
+            p.records.push(.{ start, event, end, sample })
+            assert p.paths.len() <= TRANSPORT_PATHS
+        }
+        start += 1
+    }
+}
+
+impl verify.Snapshot<u64> for TransportProbe {
+    fn save(p: Self) -> u64 { p.cursor }
+    fn restore(mut p: Self, move position: u64) { p.cursor = position; p.latest = 0 }
+}
+
+impl verify.Sut<Ownership, TransportEvent> for TransportProbe {
+    fn reset(mut p: Self) { p.cursor = 0; p.latest = 0 }
+
+    fn apply(mut p: Self, event: TransportEvent) fails { verify.Refused } {
+        for i in 0..p.records.len() {
+            if p.records[i].start == p.cursor && p.records[i].event == event {
+                p.cursor = p.records[i].end
+                p.latest = i
+                return
+            }
+        }
+        fail verify.Refused {}
+    }
+
+    fn observe(p: Self) -> Ownership { p.paths[p.cursor].state }
+}
+
+priv fn check_all_retries(p: TransportProbe) needs { std.test.Asserts } {
+    let events = [TransportEvent.Advance, .Block, .Cancel, .Expire]
+    for first in events {
+        for second in events {
+            let path: Vec<TransportEvent> = [.Queue, first, second, .Flush]
+            let reached = false
+            for actual in p.paths {
+                if actual.state == .Delivered && actual.writes == path { reached = true }
+            }
+            assert reached
+        }
+    }
+}
+
+// Change just one recorded observation, then restore it before the next mutant.
+priv struct WrongOutput {
+    priv pollers: u64 = 1,
+    priv late_ns: u64,
+    priv result: TransportEffect = .Write(.Some(1)),
+}
+
+priv fn swap_observation(mut row: Measurement, mut wrong: WrongOutput) {
+    match row.event {
+        .Fail(_) => std.mem.swap(mut row.sample.live.pollers, mut wrong.pollers),
+        .NoAck => std.mem.swap(mut row.sample.elapsed_ns, mut wrong.late_ns),
+        _ => std.mem.swap(mut row.sample.effect, mut wrong.result),
+    }
+}
+
+@tag("fault")
+@timeout(ms: 60000)
+test "recorded TLS transport histories refine ownership, deadlines and observable output" {
+    let model = OwnershipContract {}
+    let spec = verify.spec<OwnershipContract, Ownership, TransportEvent>(model)
+    let graph = spec.try_explore(.{ name: "ownership", deadlock: true })
+    graph.verdict.assert_proved()
+    assert graph.space.is_exhausted()
+    spec.try_liveness(graph.space, .{ name: "finite writes" }).assert_proved()
+    assert graph.verdict is .Proved { stats: .Graph { states: 10, edges: 58, depth: 5, .. } }
+    let probe = TransportProbe {}
+    provide { std.tasks.PoolTasks, tls.Unaudited } { measure_ownership(mut probe, model)? }
+    assert probe.paths.len() == TRANSPORT_PATHS && probe.records.len() == 186
+    check_all_retries(probe)
+    spec.try_conform(graph.space, mut probe, .{ name: "transport" }).assert_proved()
+    let proof = spec.try_refine_out(
+        graph.space, mut probe, .{ name: "I/O and ownership" },
+        { state: Ownership => state }, matches_transport,
+    )
+    proof.assert_proved()
+    assert proof is .Proved { stats: .Graph { states: 45, edges: 186, depth: 5, .. } }
+    for event in [TransportEvent.Fail(.Poll(.Register)), .NoAck, .Block, .CancelWrite] {
+        let i = 0u64
+        while i < probe.records.len() && probe.records[i].event != event { i += 1 }
+        assert i < probe.records.len()
+        let wrong = WrongOutput { late_ns: 16 * NS_PER_MS }
+        if event == .CancelWrite { wrong.result = .Failed(.{ stage: .Send, kind: .Timeout, outcome: .Unknown }) }
+        swap_observation(mut probe.records[i], mut wrong)
+        let mutant = spec.try_refine_out(
+            graph.space, mut probe, .{ name: "ownership mutant" },
+            { state: Ownership => state }, matches_transport,
+        )
+        verify.breaks("observable transport defect", mutant, kind: .Some(.ConformOutput)).assert_caught()
+        swap_observation(mut probe.records[i], mut wrong)
+    }
+}

@@ -1,0 +1,242 @@
+/// Execute one validated request. Each path either restores synchronization or
+/// releases the channel before the public call returns.
+namespace mssql
+
+// An ordinary response can race ATTENTION. Keep its decoding choices
+// and declared procedure outputs together until one wins.
+priv struct ReplyPlan {
+    priv decoding: tds.TextDecoding = .{},
+    priv native: tds.IncomingTypes = tds.NO_NATIVE_TYPES,
+    priv outputs: Option<tds.ProcedureOutputs> = .None,
+}
+
+priv struct Request {
+    priv command: Command,
+    priv response: tds.ReplyKind,
+    priv framed: std.bytes.Bytes,
+    priv deadline: Deadline,
+    priv plan: ReplyPlan,
+}
+
+priv struct EncodedOperation {
+    priv kind: tds.PacketKind,
+    priv payload: std.bytes.Bytes,
+    priv outputs: Option<tds.ProcedureOutputs> = .None,
+}
+
+// Derive the permission check, wire payload and response grammar from
+// one operation. A transaction control can never be sent as a statement.
+@derive(Copy)
+priv enum Operation {
+    Batch(view str),
+    Rpc { text: view str, values: [tds.Value] },
+    Procedure { name: view str, arguments: [tds.ProcedureParam] },
+    Control(tds.TransactionRequest),
+    Prepare { text: view str, signature: view tds.PreparedSignature },
+    Execute { statement: view tds.PreparedStatement, values: [tds.Value] },
+    Unprepare(view tds.PreparedStatement),
+    NotifyBatch { text: view str, notification: view tds.QueryNotification },
+    NotifyRpc { text: view str, values: [tds.Value], notification: view tds.QueryNotification },
+}
+
+priv fn operation_command(operation: Operation) -> Command {
+    match operation {
+        .Batch(_) | .Rpc { .. } | .Procedure { .. } | .Prepare { .. } |
+        .Execute { .. } | .Unprepare(_) | .NotifyBatch { .. } | .NotifyRpc { .. } => .Statement,
+        .Control(request) => match request {
+            .Begin(_) => .Begin,
+            .Commit => .Commit,
+            .Rollback => .Rollback,
+            .Save(_) | .RollbackTo(_) => .Savepoint,
+        }
+    }
+}
+
+priv fn request_options(session: Session) -> tds.RequestOptions {
+    .{
+        native: session.native, collation: session.collation,
+        send_string_parameters_as_unicode: session.send_string_parameters_as_unicode,
+    }
+}
+
+priv fn procedure_operation(move encoded: tds.ProcedureRequest) -> EncodedOperation {
+    .{ kind: .Rpc, payload: move encoded.payload, outputs: .Some(move encoded.expected) }
+}
+
+priv fn encode_operation(
+    operation: Operation, id: u64, options: tds.RequestOptions, packet_size: u16,
+) -> EncodedOperation from {} fails { tds.Error } {
+    match operation {
+        .Batch(text) => .{ kind: .Batch, payload: tds.encode_batch(text, id)? },
+        .Rpc { text, values } => .{ kind: .Rpc, payload: tds.encode_rpc(text, values, id, options)? },
+        .NotifyBatch { text, notification } => .{
+            kind: .Batch, payload: tds.encode_notified_batch(text, id, notification, packet_size)?,
+        },
+        .NotifyRpc { text, values, notification } => .{
+            kind: .Rpc, payload: tds.encode_notified_rpc(text, values, id, notification, packet_size, options)?,
+        },
+        .Procedure { name, arguments } =>
+            procedure_operation(tds.encode_procedure(name, arguments, id, options)?),
+        .Prepare { text, signature } =>
+            procedure_operation(tds.encode_prepare(text, signature, id)?),
+        .Execute { statement, values } =>
+            .{ kind: .Rpc, payload: tds.encode_prepared(statement, values, id)? },
+        .Unprepare(statement) =>
+            .{ kind: .Rpc, payload: tds.encode_unprepare(statement, id) },
+        .Control(request) => .{ kind: .Transaction, payload: tds.encode_transaction(request, id)? },
+    }
+}
+
+priv fn prepare_statement(c: Conn, operation: Operation) -> Request from {} needs { std.sys.Clock } fails { Error } {
+    prepare_request(c, operation, after_ms(c.request_timeout_ms), c.decoding)?
+}
+
+// Control traffic and catalog data that decide a subsequent request
+// must remain strict, even when the caller opts in to replacement.
+priv fn prepare_request(
+    c: Conn, operation: Operation, deadline: Deadline, decoding: tds.TextDecoding = .{},
+) -> Request from {} needs { std.sys.Clock } fails { Error } {
+    let command = operation_command(operation)
+    try {
+        require_ready(c.session, command)?
+        checkpoint(deadline)?
+    } catch { e => fail rejected(.Bind, move e) }
+    try {
+        let encoded = encode_operation(
+            operation, descriptor(c.session.transaction), request_options(c.session), c.session.packet_size,
+        )?
+        let EncodedOperation { kind: packet, payload, outputs } = move encoded
+        defer payload.zeroize()
+        let framed = tds.frame(packet, payload.view_of(), c.session.packet_size)?
+        let response: tds.ReplyKind = if packet == .Rpc { .Rpc } else { .Query }
+        Request { command, response, framed, deadline, plan: .{ decoding, outputs, native: c.session.native.incoming(c.session.utf8) } }
+    } catch { e => fail rejected(.Bind, wire_error(move e)) }
+}
+
+priv fn send_request(
+    mut ch: Channel, mut session: Session, request: Request,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    try { checkpoint(request.deadline)? } catch { e => fail rejected(.Send, move e) }
+    try { wait_until_idle(mut ch, request.deadline)? } catch { e => {
+        retire(mut session)
+        fail rejected(.Send, move e)
+    } }
+    try {
+        checkpoint(request.deadline)?
+        transition(mut session, .Start)?
+    } catch { e => fail rejected(.Send, move e) }
+    try {
+        transfer(mut ch, request.framed.view_of(), session.packet_size, request.deadline)?
+        transition(mut session, .Flushed)?
+    } catch { e => fail uncertain(.Send, move e) }
+}
+
+priv fn reply_error(kind: tds.ReplyKind, move cause: ErrorKind) -> Error {
+    match kind {
+        .Login => rejected(.Login, move cause),
+        .Query | .Rpc => uncertain(.Receive, move cause),
+        .Cancel | .CancelRpc => uncertain(.Attention, move cause),
+    }
+}
+
+priv fn decoding_error(kind: tds.ReplyKind, move failure: tds.ReplyFailure) -> Error from {} {
+    let error = reply_error(kind, wire_error(move failure.cause))
+    error.server = move failure.server
+    move error
+}
+
+// Only the procedure that declared an output can authorize RETURNVALUE.
+// Preserve its contract if an ordinary reply wins an ATTENTION race.
+priv fn read_reply(
+    mut ch: Channel, packet_size: u16, kind: tds.ReplyKind, deadline: Deadline,
+    plan: ReplyPlan,
+) -> tds.ProcedureReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let bytes = try {
+        read_message(mut ch, packet_size, deadline)?
+    } catch { e => fail reply_error(kind, move e) }
+    try {
+        if plan.outputs is .Some(expected) {
+            return tds.decode_procedure(bytes.view_of(), kind, expected, plan.decoding, plan.native)?
+        }
+        tds.ProcedureReply { reply: tds.decode_reply_detailed(bytes.view_of(), kind, plan.decoding, plan.native)?, outputs: [] }
+    } catch { failure => fail decoding_error(kind, move failure) }
+}
+
+priv fn receive_response(
+    mut ch: Channel, mut session: Session, request: Request, cleanup_ms: u64,
+) -> tds.ProcedureResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let received = try {
+        read_reply(mut ch, session.packet_size, request.response, request.deadline, request.plan)?
+    } catch { error => {
+        if can_interrupt(session, request.command, error.kind) {
+            recover_interruption(mut ch, mut session, request, cleanup_ms, .None, mut error)
+        }
+        fail error
+    } }
+    let result = finish_response(mut ch, mut session, request, move received.reply)?
+    .{ result, outputs: move received.outputs }
+}
+
+priv fn accept_terminal(
+    mut ch: Channel, mut session: Session, request: Request, reply: tds.Reply,
+) needs { std.sys.Net, tls.Tls } fails { ErrorKind } {
+    let boundary = response_boundary(mut ch)?
+    complete_response(mut session, request.command, reply)?
+    // A proper TLS close after DONE does not undo a completed statement.
+    // A new transaction, however, cannot be handed to the caller unpinned.
+    if boundary is .PeerClosed {
+        retire(mut session)
+        if request.command is .Begin | .Savepoint { fail ErrorKind.EndOfStream }
+    }
+}
+
+priv fn finish_response(
+    mut ch: Channel, mut session: Session, request: Request, move reply: tds.Reply,
+) -> tds.QueryResult needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { Error } {
+    try {
+        accept_terminal(mut ch, mut session, request, reply)?
+    } catch { kind => {
+        let rolled_back = kind == .Server && !reply.fatal && request.command == .Statement
+        let outcome: Outcome = if rolled_back { .Completed } else { .Unknown }
+        fail Error { kind, stage: .Receive, outcome, server: move reply.server_error }
+    } }
+    if reply.failed {
+        fail Error { kind: .Server, stage: .Receive, outcome: .Completed, server: move reply.server_error }
+    }
+    // The final DONE is authoritative even when decoding consumed the rest
+    // of the budget. There is no outstanding command to interrupt or retry.
+    try { checkpoint(request.deadline)? } catch { e => {
+        withhold_result(mut session, request.command)
+        fail Error { kind: move e, stage: .Result, outcome: .Completed }
+    } }
+    move reply.result
+}
+
+priv fn release_exchange(
+    mut c: Conn, move ch: Channel,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if c.session.phase == .Ready {
+        replace_channel(mut c, .Some(move ch))
+    } else {
+        retire(mut c.session)
+        discard_channel(mut c, move ch)
+    }
+}
+
+priv fn execute_request(
+    mut c: Conn, move request: Request,
+) -> tds.ProcedureResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    defer request.framed.zeroize()
+    let .Some(ch) = c.channel.take() else { fail rejected(.Send, .Closed) }
+    defer release_exchange(mut c, move ch)
+    send_request(mut ch, mut c.session, request)?
+    receive_response(mut ch, mut c.session, request, c.cleanup_timeout_ms)?
+}
+
+priv fn run_statement(
+    mut c: Conn, operation: Operation,
+) -> tds.QueryResult from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let request = prepare_statement(c, operation)?
+    let received = execute_request(mut c, move request)?
+    move received.result
+}

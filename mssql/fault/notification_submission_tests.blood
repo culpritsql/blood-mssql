@@ -1,0 +1,241 @@
+/// Submission only. A simulated encrypted peer observes bytes from the
+/// public API, independently of the notification encoders or any broker.
+namespace mssql
+
+@derive(Copy, Eq)
+priv enum SubscriptionShape { Batch, EmptyRpc, BoundRpc }
+
+priv fn subscription(shape: SubscriptionShape) -> tds.QueryNotification {
+    .{ user_data: "Ω😀", options: "service=Q", timeout_seconds: if shape == .BoundRpc { .Some(258) } else { .None } }
+}
+
+priv fn submit_subscription(
+    mut c: Conn, shape: SubscriptionShape, request: tds.QueryNotification,
+) -> tds.QueryResult from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    match shape {
+        .Batch => c.query_with_notification(STREAM_BATCH, request)?,
+        .EmptyRpc => c.query_with_notification(STREAM_BATCH, request, .Some([]))?,
+        .BoundRpc => c.query_with_notification(STREAM_RPC, request, .Some([.Int(42)]))?,
+    }
+}
+
+// Reuse the independent ordinary wire witnesses. Keep the 18-byte
+// transaction header, omit the aggregate length and splice the statement
+// body after the second header. Both strings count UTF-16 bytes.
+priv const SERVICE_FIELD: str = "120073006500720076006900630065003d005100"
+
+priv fn subscription_body(state: CallBoundary, shape: SubscriptionShape) -> str {
+    let query: PublicCall = if shape == .BoundRpc { .Query(.Rpc) } else { .Query(.Batch) }
+    let packet = expected_call_packet(state, query)
+    let statement = packet[2 * (8 + 22)..]
+    if shape == .EmptyRpc {
+        // sp_executesql, positional SQL text, then empty NVARCHAR declarations.
+        return "ffff0a0000000000e7401f00000000001c00${statement}0000e7401f00000000000000"
+    }
+    statement.clone()
+}
+
+priv fn subscription_packet(state: CallBoundary, shape: SubscriptionShape) -> str {
+    let headers = expected_call_headers(state)
+    let transaction = headers[8..]
+    let fields = "0600a9033dd800de$SERVICE_FIELD"
+    let body = subscription_body(state, shape)
+    match shape {
+        .Batch => "0101005c0000010038000000${transaction}220000000100${fields}${body}",
+        .EmptyRpc => "0301007a0000010038000000${transaction}220000000100${fields}${body}",
+        .BoundRpc => "0301009d000001003c000000${transaction}260000000100${fields}02010000${body}",
+    }
+}
+
+@tag("fault")
+test "a subscription selects batch or positional RPC once without changing the next request" {
+    provide { SimulatedNetwork, tls.Unaudited, std.tasks.Tasks.Deterministic } {
+        let config = simulated_pair_config()?
+        defer close_pair_config(move config)
+        with_ready_pair(config, |mut c, mut peer| {
+            for shape in [SubscriptionShape.Batch, .EmptyRpc, .BoundRpc] {
+                if shape == .BoundRpc { expect_active_begin(mut c, mut peer)? }
+                let state: CallBoundary = if shape == .BoundRpc { .Active(PEER_DESCRIPTOR) } else { .Idle }
+                let rpc = shape != .Batch
+                let replies = queue_replies(c, mut peer, [if rpc { RPC_ROW } else { SINGLE_ROW }])?
+                let attempt = provide { ScriptedDelivery(move replies) } {
+                    try submit_subscription(mut c, shape, subscription(shape))
+                }
+                let assert .Ok(result) = move attempt
+                assert CallEffect.Rows(move result) == expected_row(rpc)
+                assert read_call_wire(mut peer)? == subscription_packet(state, shape)
+                assert observe_call_boundary(c)? == state
+                let next: PublicCall = if rpc { .Query(.Rpc) } else { .Query(.Batch) }
+                let sample = sample_open_call(mut c, mut peer, state, next)?
+                assert matches_edge(state, next, sample)
+            }
+            finish_active(mut c, mut peer, true)?
+        })?
+    }
+}
+
+// 8 packet + 22 aggregate and transaction + 10 fixed notification
+// + 456 user bytes + 18 option bytes. No SQL fits in the first packet.
+priv const SUBSCRIPTION_PACKET_SIZE: u16 = 514
+
+priv fn full_subscription() -> tds.QueryNotification {
+    .{ user_data: std.text.repeat("x", 228), options: "service=Q" }
+}
+
+@tag("fault")
+test "both subscription headers can fill the negotiated packet exactly before the statement" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let config = simulated_pair_config()?
+        defer close_pair_config(move config)
+        with_ready_pair(config, |mut c, mut peer| {
+            c.session.packet_size = SUBSCRIPTION_PACKET_SIZE
+            let headers = expected_call_headers(.Idle)
+            let transaction = headers[8..]
+            let user = std.text.repeat("7800", 228)
+            let size = SUBSCRIPTION_PACKET_SIZE.to_u64()
+            let fields = "fa010000${transaction}e40100000100c801${user}${SERVICE_FIELD}"
+            for shape in [SubscriptionShape.Batch, .BoundRpc] {
+                let rpc = shape == .BoundRpc
+                let replies = queue_replies(c, mut peer, ["", if rpc { RPC_ROW } else { SINGLE_ROW }])?
+                let result = provide { ScriptedDelivery(move replies) } {
+                    submit_subscription(mut c, shape, full_subscription())?
+                }
+                assert CallEffect.Rows(move result) == expected_row(rpc)
+                peer_fill(mut peer, size)?
+                let first = if rpc { "0300020200000100" } else { "0100020200000100" }
+                assert std.enc.hex_str(peer.inbox.view_range(0, size)) == "$first$fields"
+                peer.inbox.consume(size)
+                let second = if rpc { "0301006100000200" } else { "0101002400000200" }
+                let body = subscription_body(.Idle, shape)
+                assert read_call_wire(mut peer)? == "$second$body"
+            }
+        })?
+    }
+}
+
+// Even the idle socket probe must follow validation. Record either
+// direction, including a would-be read that the driver might tolerate.
+priv layer ObserveSubscriptionIo(calls: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Net
+    needs { std.sys.Net }
+{
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<u64, ()>(calls, |mut count: u64| { count += 1 })
+        fail std.sys.io(.Invalid, "write before subscription validation")
+    }
+
+    fn recv_upto(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _limit: u64) -> u64 fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<u64, ()>(calls, |mut count: u64| { count += 1 })
+        fail std.sys.io(.Invalid, "read before subscription validation")
+    }
+    ..
+}
+
+priv fn check_subscription_refusal(move attempt: Result<tds.QueryResult, Error>, move kind: ErrorKind)
+    needs { std.test.Asserts }
+{
+    let assert .Err(error) = move attempt
+    assert error == Error { kind: move kind, stage: .Bind }
+}
+
+priv fn reject_subscriptions(mut c: Conn)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.tasks.Tasks, std.test.Asserts }
+{
+    for shape in [SubscriptionShape.Batch, .BoundRpc] {
+        let too_large = try submit_subscription(mut c, shape, full_subscription())
+        check_subscription_refusal(move too_large, .Wire(.Limit("notification header exceeds first packet")))
+        let malformed = try submit_subscription(mut c, shape, .{ user_data: "id", options: "a\0b" })
+        check_subscription_refusal(move malformed, .Wire(.Value("NUL in notification field")))
+        let cancelled = scope {
+            std.tasks.scope_token().cancel()
+            try submit_subscription(mut c, shape, subscription(shape))
+        }
+        check_subscription_refusal(move cancelled, .Cancelled)
+    }
+    let invalid_sql = try c.query_with_notification("a\0b", subscription(.Batch))
+    check_subscription_refusal(move invalid_sql, .Wire(.Value("NUL in SQL statement")))
+    let timeout = try c.query_with_notification(STREAM_BATCH, .{
+        user_data: "id", options: "service=Q", timeout_seconds: .Some(0),
+    })
+    check_subscription_refusal(move timeout, .Wire(.Value("notification timeout")))
+    let bad_text = try c.query_with_notification(STREAM_RPC, subscription(.BoundRpc), .Some([.Text("🙂")]))
+    check_subscription_refusal(move bad_text, .Wire(.Value("character outside column code page")))
+}
+
+@tag("fault")
+test "invalid subscriptions and preflight cancellation preserve the active descriptor without socket I/O" {
+    provide { SimulatedNetwork, tls.Unaudited, std.tasks.Tasks.Deterministic } {
+        let config = simulated_pair_config()?
+        defer close_pair_config(move config)
+        with_ready_pair(config, |mut c, mut peer| {
+            expect_active_begin(mut c, mut peer)?
+            c.session.packet_size = SUBSCRIPTION_PACKET_SIZE - 1
+            c.session.send_string_parameters_as_unicode = false
+            c.session.collation = .Some([9, 4, 0xd0, 0, 0x34])
+            let calls = std.sync.Shared.new_mutex<u64>(0)
+            defer std.sync.Shared.release_mutex<u64>(move calls)
+            provide { ObserveSubscriptionIo(calls) } {
+                reject_subscriptions(mut c)
+            }
+            assert std.sync.Shared.with_mutex<u64, u64>(calls, |mut count: u64| { count }) == 0
+            assert queued_ciphertext(peer)? == 0 && observe_call_boundary(c)? == .Active(PEER_DESCRIPTOR)
+            check_successor(mut c, mut peer, .Active(PEER_DESCRIPTOR))?
+            finish_active(mut c, mut peer, true)?
+        })?
+    }
+}
+
+// The header needs 514 bytes, more than the default simulated session's
+// 512. Transaction or retirement refusal must win before encoding.
+priv fn check_subscription_blocked(mut c: Conn, state: CallBoundary)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts }
+{
+    for shape in [SubscriptionShape.Batch, .BoundRpc] {
+        let blocked = try submit_subscription(mut c, shape, full_subscription())
+        let kind: ErrorKind = if state == .Retired { .Closed } else { .Transaction("rollback required") }
+        check_subscription_refusal(move blocked, move kind)
+    }
+}
+
+priv fn subscription_at_barrier(
+    mut c: Conn, sent: std.sync.WaitFlag, cancelled: std.sync.WaitFlag,
+) -> Result<tds.QueryResult, Error> from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    provide { WriteBarrier(sent, cancelled, 1) } {
+        try submit_subscription(mut c, .BoundRpc, subscription(.BoundRpc))
+    }
+}
+
+@tag("fault")
+test "interrupted subscription RPC validates status and attention before transaction rollback" {
+    provide { tls.Unaudited } {
+        let config = replay_config()?
+        defer close_pair_config(move config)
+        for example in [RpcRace.Completed, .MissingStatus, .MissingAck] {
+            provide { SimulatedNetwork, std.tasks.PoolTasks } {
+                with_ready_pair(config, |mut c, mut peer| {
+                    expect_active_begin(mut c, mut peer)?
+                    let schedule = queue_replies(c, mut peer, ["", racing_rpc_response(example)])?
+                    let cancel = example == .Completed
+                    let attempt = provide { ScriptedDelivery(move schedule) } {
+                        if cancel {
+                            cancel_on_signal<Result<tds.QueryResult, Error>>(mut c, |mut client, sent, cancelled| {
+                                subscription_at_barrier(mut client, sent, cancelled)
+                            })
+                        } else {
+                            try submit_subscription(mut c, .BoundRpc, subscription(.BoundRpc))
+                        }
+                    }
+                    let assert .Err(error) = attempt
+                    check_rpc_interruption(error, example, cancel)
+                    let packet = subscription_packet(.Active(PEER_DESCRIPTOR), .BoundRpc)
+                    assert read_call_wire(mut peer)? == "${packet}0601000800000100"
+                    let state: CallBoundary = if example == .Completed {
+                        .RollbackOnly(PEER_DESCRIPTOR)
+                    } else { .Retired }
+                    assert observe_call_boundary(c)? == state
+                    check_subscription_blocked(mut c, state)
+                    check_successor(mut c, mut peer, state)?
+                })?
+            }
+        }
+    }
+}

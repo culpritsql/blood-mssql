@@ -1,0 +1,69 @@
+namespace mssql
+
+test "raw completion requires EndSet unless the visitor explicitly drained" {
+    for phase in [RawPhase.Awaiting, .Reading, .Complete, .Invalid] {
+        for drained in [false, true] {
+            for size in [0u64, tds.MAX_STREAM_BYTES] {
+                let observed = try finish_raw(.{ progress: phase, bytes: size }, drained)
+                match phase {
+                    .Complete if !drained => assert observed == .Ok(size),
+                    .Reading if drained => assert observed == .Ok(size),
+                    _ => {
+                        let assert .Err(error) = observed
+                        assert error.kind is .Shape(_) && error.stage == .Result && error.outcome == .Completed
+                    },
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum RawTail { Valid, Error, Truncated }
+
+priv fn raw_tail(tail: RawTail) -> str {
+    match tail {
+        .Valid => RAW_END,
+        .Error => DUPLICATE,
+        .Truncated => "d10200",
+    }
+}
+
+@tag("fault")
+test "raw drain returns only the accepted prefix and checks every later byte" {
+    for tail in [RawTail.Valid, .Error, .Truncated] {
+        provide { SimulatedNetwork, tls.Unaudited } {
+            let (transport, peer) = connected_pair()?
+            let c = ready_connection(move transport)
+            errdefer c.close()
+            errdefer close_peer(move peer)
+            let sizes = queue_replies(c, mut peer, ["$RAW_DECLARATION$RAW_PAIR${raw_tail(tail)}"])?
+            let seen = Vec.new<Vec<u8>>()
+            let result: Result<u64, Error> = provide { ScriptedDelivery(move sizes) } {
+                try c.stream_raw(.Batch(RAW_QUERY), |move bytes: Vec<u8>| -> StreamAction {
+                    seen.push(move bytes)
+                    .Drain
+                })
+            }
+            assert seen == [[0x3d, 0xd8]]
+            expect_batch(mut peer, RAW_QUERY, 0)?
+            match tail {
+                .Valid => assert result == .Ok(2),
+                .Error => {
+                    let assert .Err(e) = result
+                    assert e.kind == .Server && e.outcome == .Completed
+                    assert e.server is .Some(message) && message.number == 2627
+                },
+                .Truncated => {
+                    let assert .Err(e) = result
+                    assert e.kind is .Wire(.Protocol(_)) && e.outcome == .Unknown
+                },
+            }
+            if tail == .Truncated { check_retired(mut c) }
+            else { drive_exchange(mut c, mut peer, .Batch, true, 0)? }
+            c.close()
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}

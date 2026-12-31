@@ -1,0 +1,161 @@
+/// S01–S03. Each fixture owns a real TLS handshake over a simulated
+/// socket pair. A silent probe leaves the peer's request queue untouched.
+namespace mssql
+
+priv const PING_ROW: str = "81010000000000000038016900d101000000fd100000000100000000000000"
+
+@tag("fault")
+test "idle inspection and cancellation issue no batch and preserve the next ping" {
+    provide { SimulatedNetwork, tls.Unaudited, std.tasks.Tasks.Deterministic } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        assert c.check_idle()? == .Quiet && c.check_idle()? == .Quiet
+        scope {
+            std.tasks.scope_token().cancel()
+            let assert .Err(idle) = try c.check_idle()
+            let assert .Err(ping) = try c.ping()
+            assert idle.kind == .Cancelled && idle.outcome == .NotSent
+            assert ping.kind == .Cancelled && ping.outcome == .NotSent
+        }
+        assert !c.is_closed() && queued_ciphertext(peer)? == 0
+        let replies = queue_replies(c, mut peer, [PING_ROW])?
+        provide { ScriptedDelivery(move replies) } { c.ping()? }
+        expect_batch(mut peer, "SELECT 1 AS i", 0)?
+        assert c.check_idle()? == .Quiet && queued_ciphertext(peer)? == 0
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "a clean close, truncation or unsolicited bytes retire an idle connection without a request" {
+    provide { tls.Unaudited } {
+        let config = replay_config()?
+        defer close_pair_config(move config)
+        for reason in [IdleFault.Close, .Truncated, .Stale] {
+            provide { SimulatedNetwork } {
+                let (transport, peer) = start_pair(config)?
+                let c = ready_connection(move transport)
+                errdefer c.close()
+                let observation = observe_idle_fault(mut c, move peer, reason)?
+                assert observation.stage == .Receive && observation.outcome == .NotSent
+                match reason {
+                    .Close => assert observation.kind == .EndOfStream,
+                    .Truncated => assert observation.kind is .Tls(_),
+                    .Stale => assert observation.kind is .Wire(.Protocol(_)),
+                }
+                check_retired(mut c)
+                assert (try c.check_idle()) is .Err(e) && e.kind == .Closed
+                assert (try c.ping()) is .Err(e) && e.kind == .Closed
+                c.close()
+                assert_no_handles()
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum IdleFault { Close, Truncated, Stale }
+
+priv fn observe_idle_fault(mut c: Conn, move peer: Peer, reason: IdleFault) -> Error from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls, std.test.Asserts }
+    fails { PeerError, std.sys.IoError }
+{
+    match reason {
+        .Close => {
+            let Peer { stream, .. } = move peer
+            let wire = stream.close_notify()
+            defer wire.close()
+            assert wire.flush() is .Done
+            let assert .Err(e) = try c.check_idle()
+            move e
+        },
+        .Truncated => {
+            close_peer(move peer)
+            let assert .Err(e) = try c.check_idle()
+            move e
+        },
+        .Stale => {
+            defer close_peer(move peer)
+            respond(mut peer, PING_ROW)?
+            let assert .Err(e) = try c.check_idle()
+            assert queued_ciphertext(peer)? == 0
+            move e
+        },
+    }
+}
+
+@tag("fault")
+test "a scoped ping uses the pinned descriptor and leaves its owner in charge of commit" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let sizes = queue_replies(c, mut peer, [BEGAN, PING_ROW, ENDED])?
+        let observed = provide { ScriptedDelivery(move sizes) } {
+            c.tx<IdleInput>(|tx: Tx| -> IdleInput {
+                let state = tx.check_idle()?
+                tx.ping()?
+                state
+            })?
+        }
+        assert observed == .Quiet && c.tx_status() == .Idle
+        expect_transaction(mut peer, .Begin, 0)?
+        expect_batch(mut peer, "SELECT 1 AS i", PEER_DESCRIPTOR)?
+        expect_transaction(mut peer, .Commit, PEER_DESCRIPTOR)?
+        assert queued_ciphertext(peer)? == 0
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+@timeout(ms: 30000)
+test "ping preserves server errors and timeout recovery and rejects the wrong result shape" {
+    provide { tls.Unaudited } {
+        let config = replay_config()?
+        defer close_pair_config(move config)
+        for step in [ExchangeCase.Shape, .Server, .Late, .Cancel, .Race, .NoAck, .Malformed, .Truncated, .Fatal] {
+            provide { SimulatedNetwork } {
+                with_ready_pair(config, |mut c, mut peer| {
+                    let messages: Vec<str> = if step == .Shape { [SINGLE_ROW] } else { scripted_response(step, false) }
+                    let sizes = queue_replies(c, mut peer, messages)?
+                    let result = provide { ScriptedDelivery(move sizes) } { try c.ping() }
+                    let assert .Err(error) = result
+                    check_exchange_failure(step, error)
+                    expect_batch(mut peer, "SELECT 1 AS i", 0)?
+                    if step is .Cancel | .Race | .NoAck { expect_attention(mut peer)? }
+                    assert c.is_closed() == expected_retirement(step)
+                    if !c.is_closed() {
+                        assert c.check_idle()? == .Quiet
+                        drive_exchange(mut c, mut peer, .Batch, true, 0)?
+                    }
+                })?
+            }
+        }
+    }
+}
+
+@tag("fault")
+test "a ping cannot report a reusable session after a valid answer and a TLS close" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        let wire = close_after_reply(move peer, PING_ROW)?
+        errdefer wire.close()
+        let size = encrypted_bytes(c)?
+        let result = provide { ScriptedDelivery([size]) } { try c.ping() }
+        let assert .Err(error) = result
+        assert error.stage == .Result && error.kind == .EndOfStream && error.outcome == .Completed
+        check_retired(mut c)
+        wire.close()
+        c.close()
+        assert_no_handles()
+    }
+}

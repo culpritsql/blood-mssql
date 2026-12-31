@@ -1,0 +1,89 @@
+// Every combination selects one advertised mechanism or fails locally.
+// Provider creation and cancellation belong to the connection constructor.
+namespace mssql
+
+priv fn auth_setting(syntax: ConnectionSyntax, integrated: u64, mode: u64) -> str {
+    let source = if syntax == .Ado { "Server=db;" } else { "jdbc:sqlserver://db;" }
+    if integrated != 0 {
+        source.push(if syntax == .Ado { "Integrated Security=" } else { "integratedSecurity=" })
+        source.push(if integrated == 1 { "false;" } else { "true;" })
+    }
+    if mode == 1 {
+        source.push(if syntax == .Ado { "Authentication=Sql Password;" } else { "authentication=SqlPassword;" })
+    } else if mode == 2 { source.push("Authentication=ActiveDirectoryIntegrated;") }
+    else if mode == 3 { source.push("Authentication=ActiveDirectoryPassword;") }
+    source
+}
+
+priv fn auth_selection_matches(
+    syntax: ConnectionSyntax, integrated: u64, mode: u64, user: u64, password: u64, inline_token: bool,
+) -> bool {
+    let source = auth_setting(syntax, integrated, mode)
+    if user > 0 { source.push(if user == 1 { "uid=;" } else { "uid=REDACT_ME_USER;" }) }
+    if password > 0 { source.push(if password == 1 { "password=;" } else { "password=REDACT_ME_SECRET;" }) }
+    if inline_token { source.push("accessToken=REDACT_ME_TOKEN;") }
+
+    let provider = integrated == 2 && mode == 0 && user == 0 && password == 0
+    let sql = user == 2 && password == 2 &&
+        ((integrated == 0 && mode <= 1) || (integrated == 1 && mode == 0))
+    if inline_token || (!provider && !sql) { return safely_refused(source, syntax) }
+    let .Ok(config) = try parse_fixture(source, syntax) else { return false }
+    if provider { return config.auth is .Integrated }
+    sql_identity(config, "REDACT_ME_USER", "REDACT_ME_SECRET")
+}
+
+test "all 432 authentication combinations select SQL or integrated explicitly or reject" {
+    let cases = 0u64
+    for syntax in [ConnectionSyntax.Ado, .Jdbc] {
+        for integrated in 0..3 {
+            for mode in 0..4 {
+                for user in 0..3 {
+                    for password in 0..3 {
+                        for inline_token in [false, true] {
+                            assert auth_selection_matches(syntax, integrated, mode, user, password, inline_token)
+                            cases += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert cases == 432
+}
+
+test "no connection string property can disable identity verification or enable unsupported mechanisms" {
+    for unsafe_option in [
+        "Encrypt=false", "Encrypt=Optional", "Encrypt=", "Encrypt=0", "TrustServerCertificate=yes",
+        "TrustServerCertificate=true", "TrustServerCertificate=REDACT_ME", "Persist Security Info=true",
+        "MultipleActiveResultSets=true", "accessToken=REDACT_ME", "Access Token=REDACT_ME",
+        "authenticationScheme=JavaKerberos", "authenticationScheme=NTLM", "domain=REDACT_ME",
+        "TrustServerCertificateCA=REDACT_ME", "AttachDbFileName=REDACT_ME", "certificate=REDACT_ME", "REDACT_ME=value",
+        "Hostname In Certificate=bad hostname", "HostNameInCertificate=bad hostname", "HostNameInCertificate=*.example.org",
+        "applicationIntent=REDACT_ME", "multiSubnetFailover=REDACT_ME", "pooling=true",
+    ] {
+        let ado = "Server=db;UID=test;Pwd=REDACT_ME;$unsafe_option"
+        let jdbc = "jdbc:sqlserver://db;user=test;password=REDACT_ME;$unsafe_option"
+        assert safely_refused(ado, .Ado) && safely_refused(jdbc, .Jdbc)
+    }
+    for encryption in ["true", "Strict"] {
+        let source = "jdbc:sqlserver://db;integratedSecurity=true;encrypt=$encryption;trustServerCertificate=false"
+        let config = parse_fixture(source, .Jdbc)?
+        assert config.auth is .Integrated
+    }
+    for encryption in ["true", "Strict", "Mandatory", "Yes"] {
+        let source = "Server=db;Trusted_Connection=SSPI;Encrypt=$encryption;Trust Server Certificate=No"
+        let config = parse_fixture(source, .Ado)?
+        assert config.auth is .Integrated
+    }
+}
+
+test "the raw input and extracted password remain distinct redacted values" {
+    let input = std.Redacted.new("Server=db;UID=test;Pwd='REDACT_ME;second=''value'''")
+    let config = Config.from_ado(input)?
+    assert std.text.show(input) == "<REDACTED>"
+    assert input.eq_str("Server=db;UID=test;Pwd='REDACT_ME;second=''value'''")
+    assert sql_identity(config, "test", "REDACT_ME;second='value'")
+    let failed = std.Redacted.new("jdbc:sqlserver://db;user=test;password={REDACT_ME;uid=bad")
+    let assert .Err(error) = try Config.from_jdbc(failed)
+    assert std.text.show(failed) == "<REDACTED>" && !std.text.show(error).contains("REDACT_ME")
+}

@@ -1,0 +1,109 @@
+/// Deterministic service failures use virtual time and simulated sockets only.
+namespace mssql
+
+priv layer SimulatedNetwork = {
+    std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore,
+    std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory,
+}
+
+@derive(Copy, Eq, Show)
+priv struct NetworkResources {
+    priv sockets: u64,
+    priv pollers: u64,
+}
+
+priv fn network_resources() -> NetworkResources needs { std.sim.NetCtrl } {
+    .{ sockets: std.sim.NetCtrl.open_socket_count(), pollers: std.sim.NetCtrl.live_pollers().len() }
+}
+
+priv fn assert_no_handles() needs { std.sim.NetCtrl, std.test.Asserts } {
+    assert network_resources() == NetworkResources { sockets: 0, pollers: 0 }
+}
+
+priv layer DelayedDns(ns: u64): std.sys.Dns needs { std.sys.Dns, std.sim.ClockCtrl } {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        std.sim.ClockCtrl.advance(ns)
+        std.sys.Dns.resolve(host)?
+    }
+}
+
+priv fn dial_failure(config: Config, deadline: Deadline)
+    -> Error needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { PeerError }
+{
+    let attempt: Result<std.os.Fd, Error> = try open_socket(config.host, config.port, deadline)
+    match move attempt {
+        .Err(error) => error,
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Assertion("unexpected dial success")
+        },
+    }
+}
+
+@tag("fault")
+test "DNS and dial failures stay distinct, unsent and resource-free" {
+    provide { SimulatedNetwork } {
+        let config = test_config()
+        std.sys.DnsTable.set_error(config.host, .TemporaryFailure { host: config.host.clone() })
+        let dns = dial_failure(config, after_ms(10))?
+        assert dns.stage == .Resolve && dns.outcome == .NotSent
+        assert dns.kind is .Dns(.TemporaryFailure { .. })
+        assert_no_handles()
+        std.sys.DnsTable.set(config.host, ["bad.ip"])
+        let invalid = dial_failure(config, after_ms(10))?
+        assert invalid.stage == .Resolve && invalid.kind == .NoAddress && invalid.outcome == .NotSent
+        assert_no_handles()
+        std.sys.DnsTable.set(config.host, ["::1", "127.0.0.1"])
+        let refused = dial_failure(config, after_ms(10))?
+        assert refused.stage == .Dial && refused.kind is .Io(_) && refused.outcome == .NotSent
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "DNS and all address attempts share one monotonic timeout" {
+    provide { SimulatedNetwork } {
+        let config = test_config()
+        std.sys.DnsTable.set(config.host, ["::1", "127.0.0.1"])
+        std.sim.NetCtrl.set_faults(.{ connect_timeout_one_in: 1 })
+        let deadline = after_ms(11)
+        provide { DelayedDns(4_000_002) } {
+            let error = dial_failure(config, deadline)?
+            assert error.stage == .Dial && error.kind == .Timeout && error.outcome == .NotSent
+        }
+        assert std.sim.ClockCtrl.peek_ns() == 11_000_000
+        assert_no_handles()
+        let next = after_ms(2)
+        provide { DelayedDns(3_000_000) } {
+            let late = dial_failure(config, next)?
+            assert late.kind == .Timeout && late.stage == .Dial
+        }
+        assert std.sim.ClockCtrl.peek_ns() == 14_000_000
+        assert_no_handles()
+    }
+}
+
+priv fn dial_fallback()
+    needs { std.sys.Net, std.sys.Dns, std.sys.DnsTable, std.sys.Clock, std.sim.NetCtrl, std.test.Asserts }
+    fails { std.sys.IoError, Error }
+{
+    let config = test_config()
+    std.sys.DnsTable.set(config.host, ["::1", "127.0.0.1"])
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    config.port = std.sys.Net.local_port(listener)?
+    let fd = open_socket(config.host, config.port, after_ms(10))?
+    defer std.sys.Net.close_quiet(move fd)
+    let server = std.sys.Net.accept_nonblocking(listener)?
+    defer std.sys.Net.close_quiet(move server)
+    assert network_resources() == NetworkResources { sockets: 3, pollers: 0 }
+    assert !std.sim.NetCtrl.is_nonblocking(fd.borrow().raw_fd())
+}
+
+@tag("fault")
+test "refused first address falls through to the reachable listener without leaking descriptors" {
+    provide { SimulatedNetwork } {
+        dial_fallback()?
+        assert_no_handles()
+    }
+}

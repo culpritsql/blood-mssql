@@ -1,0 +1,155 @@
+/// S01, Q04, R03–R07. An independent send and publication oracle for
+/// every ordered pair of short public operations on a single connection.
+namespace mssql
+
+@derive(Copy, Eq, Show)
+priv enum ExchangeCase {
+    Local, Batch, Rpc, Shape, Server, Late, Cancel, Race, NoAck, Malformed, Fatal, Truncated,
+}
+
+priv const EXCHANGE_CASES: [ExchangeCase; 12] = [
+    .Local, .Batch, .Rpc, .Shape, .Server, .Late, .Cancel, .Race, .NoAck, .Malformed, .Fatal, .Truncated,
+]
+
+priv fn expected_retirement(step: ExchangeCase) -> bool {
+    step is .NoAck | .Malformed | .Fatal | .Truncated
+}
+
+priv fn scripted_response(step: ExchangeCase, second: bool) -> Vec<str> {
+    let row = if second { "81010000000000000038016900d12b000000fd100000000100000000000000" } else { SINGLE_ROW }
+    let rpc = if second { "81010000000000000038016900d12b000000ff1100c10001000000000000007900000000fe0000e0000000000000000000" } else { RPC_ROW }
+    match step {
+        .Local => [],
+        .Batch => [row],
+        .Rpc | .Shape => [rpc],
+        .Server => [DUPLICATE],
+        .Late => ["81010000000000000038016900d1fffffffffd110000000100000000000000$DUPLICATE"],
+        .Cancel => ["", ATTN_ACK],
+        .Race => ["", "$row/$ATTN_ACK"],
+        .NoAck => ["", ""],
+        .Malformed => ["00"],
+        .Truncated => ["81010000000000000038016900d12a00"],
+        .Fatal => ["aa0e0050c3000001140000000000000000fd020000000000000000000000"],
+    }
+}
+
+priv fn submit_exchange(mut c: Conn, step: ExchangeCase, ordinal: i32) -> tds.QueryResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+{
+    match step {
+        .Local => c.simple_query("invalid\0query")?,
+        .Rpc => c.query("SELECT @P1 AS i", [.Int(ordinal)])?,
+        .Shape => {
+            let _ = c.exec("SELECT @P1 AS i", [.Int(ordinal)])?
+            tds.QueryResult {}
+        }
+        _ => c.simple_query("SELECT $ordinal AS i")?,
+    }
+}
+
+priv fn check_exchange_failure(step: ExchangeCase, e: Error) needs { std.test.Asserts } {
+    if step != .NoAck { assert e.cleanup == .None }
+    match step {
+        .Local => {
+            assert e.stage == .Bind && e.outcome == .NotSent
+            assert e.kind is .Wire(.Value(_))
+        }
+        .Shape => {
+            assert e.stage == .Result && e.outcome == .Completed
+            assert e.kind is .Shape(_)
+        }
+        .Server | .Late => {
+            assert e.stage == .Receive && e.kind == .Server && e.outcome == .Completed
+            assert e.server is .Some(message) && message.number == 2627
+        }
+        .Cancel | .Race | .NoAck => {
+            assert e.stage == .Receive && e.kind == .Timeout && e.outcome == .Unknown
+            if step == .NoAck { assert e.cleanup == .Some(.Timeout) }
+        }
+        .Malformed | .Truncated => {
+            assert e.stage == .Receive && e.kind is .Wire(_) && e.outcome == .Unknown
+        }
+        .Fatal => {
+            assert e.stage == .Receive && e.kind == .Server && e.outcome == .Unknown
+            assert e.server is .Some(message) && message.number == 50_000
+        }
+        .Batch | .Rpc => assert false,
+    }
+}
+
+priv fn observe_exchange(step: ExchangeCase, ordinal: i32, response: Result<tds.QueryResult, Error>)
+    needs { std.test.Asserts }
+{
+    if !(step is .Batch | .Rpc) {
+        let assert .Err(error) = response
+        check_exchange_failure(step, error)
+        return
+    }
+    let assert .Ok(result) = response
+    assert result.sets.len() == 1 && result.sets[0].rows.len() == 1
+    assert result.sets[0].rows[0] == [tds.Value.Int(ordinal)]
+    assert result.counts == [1u64]
+    assert result.return_status == (if step == .Batch { .None } else { .Some(0) })
+}
+
+priv fn check_transcript(mut peer: Peer, step: ExchangeCase, ordinal: i32, id: u64)
+    needs { std.sys.Net, std.sys.Clock, tls.Tls, std.test.Asserts } fails { PeerError }
+{
+    if step is .Rpc | .Shape {
+        let packet = expect_statement(mut peer, 3, id)?
+        assert packet.len() >= 28 && std.bytes.load_u16_le(packet.view_of(), 24) == 10
+        assert std.bytes.load_u32_le(packet.view_of(), packet.len() - 4) == ordinal.to_u32()
+    } else if step != .Local {
+        expect_batch(mut peer, "SELECT $ordinal AS i", id)?
+    }
+    if step is .Cancel | .Race | .NoAck { expect_attention(mut peer)? }
+    assert peer.inbox.is_empty()
+}
+
+priv fn drive_exchange(mut c: Conn, mut peer: Peer, step: ExchangeCase, second: bool, id: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.sim.ClockCtrl, std.sim.NetCtrl, std.test.Asserts }
+    fails { PeerError, std.sys.IoError }
+{
+    let ordinal = if second { 43i32 } else { 42i32 }
+    let messages = scripted_response(step, second)
+    let schedule = queue_replies(c, mut peer, messages.view_of())?
+    let response = provide { ScriptedDelivery(move schedule) } { try submit_exchange(mut c, step, ordinal) }
+    observe_exchange(step, ordinal, response)
+    check_transcript(mut peer, step, ordinal, id)?
+    assert c.is_closed() == expected_retirement(step)
+    if c.is_closed() {
+        assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+    } else {
+        assert encrypted_bytes(c)? == 0
+        assert network_resources() == NetworkResources { sockets: 2, pollers: 1 }
+    }
+    assert queued_ciphertext(peer)? == 0
+}
+
+@tag("fault")
+@timeout(ms: 60000)
+test "all 144 pairs of public operations preserve ownership and isolate successive replies" {
+    provide { tls.Unaudited } {
+        let config = replay_config()?
+        defer close_pair_config(move config)
+        let checked = 0u64
+        for first in EXCHANGE_CASES {
+            for second in EXCHANGE_CASES {
+                provide { SimulatedNetwork } {
+                    with_ready_pair(config, |mut c, mut peer| {
+                        drive_exchange(mut c, mut peer, first, false, 0)?
+                        if expected_retirement(first) {
+                            let assert .Err(error) = try submit_exchange(mut c, second, 43)
+                            assert error.kind == .Closed && error.outcome == .NotSent
+                            assert queued_ciphertext(peer)? == 0
+                        } else {
+                            drive_exchange(mut c, mut peer, second, true, 0)?
+                        }
+                    })?
+                    checked += 1
+                }
+            }
+        }
+        assert checked == 144
+    }
+}

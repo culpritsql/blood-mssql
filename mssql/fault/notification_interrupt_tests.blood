@@ -1,0 +1,210 @@
+/// Interrupt each phase from BEGIN to the commit reply. Roll back
+/// only the transaction that it started successfully.
+namespace mssql
+
+@derive(Copy, Eq)
+priv enum InboxInterrupt {
+    DuringBegin, DuringReceive, DuringEnd, BeforeCommit, CommitSent, DuringCommit, LostAck, LostRollback,
+}
+
+priv fn interrupted_inbox_script(point: InboxInterrupt) -> Vec<str> from {} {
+    let success = inbox_script(.Payload)
+    let delivery = success[1].clone()
+    match point {
+        .DuringBegin => [BEGAN],
+        .DuringEnd => [BEGAN, move delivery, success[2].clone(), ATTN_ACK, UNDONE],
+        .CommitSent => [BEGAN, move delivery, success[2].clone(), ""],
+        .DuringCommit => move success,
+        .DuringReceive => [BEGAN, move delivery, ATTN_ACK, UNDONE],
+        .BeforeCommit => [BEGAN, move delivery, success[2].clone(), UNDONE],
+        .LostAck => [BEGAN, move delivery, ""],
+        .LostRollback => [BEGAN, move delivery, ATTN_ACK, ""],
+    }
+}
+
+@derive(Copy)
+priv struct InboxReads {
+    priv replies: u64 = 0,
+    priv interrupted: bool = false,
+}
+
+// Each positive read completes one encrypted record, immediately before
+// message decoding. After three replies the next WouldBlock is the idle
+// check preceding COMMIT. The separate write barrier counts sends.
+priv layer InterruptInbox(
+    point: InboxInterrupt, reached: std.sync.WaitFlag, cancelled: std.sync.WaitFlag,
+): std.sys.Net
+    needs { std.sys.Net }
+{
+    let state: std.sync.Shared<std.sync.Mutex<InboxReads>> = std.sync.Shared.new_mutex<InboxReads>(.{})
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let input = try std.sys.Net.recv_upto(fd, mut into, max_bytes)
+        let cancel = std.sync.Shared.with_mutex<InboxReads, bool>(state, |mut reads: InboxReads| {
+            if reads.interrupted { return false }
+            if input is .Ok(bytes) && bytes > 0 { reads.replies += 1 }
+            reads.interrupted = match point {
+                .DuringBegin => reads.replies == 1,
+                .DuringReceive | .LostAck | .LostRollback => reads.replies == 2,
+                .DuringEnd => reads.replies == 3,
+                .BeforeCommit => reads.replies == 3 && input is .Err(error) && error.kind == .WouldBlock,
+                .DuringCommit => reads.replies == 4,
+                .CommitSent => false,
+            }
+            reads.interrupted
+        })
+        if cancel {
+            reached.notify_all()
+            if !cancelled.wait_timeout(2 * NS_PER_SECOND) { fail std.sys.io(.TimedOut, "cancel inbox") }
+        }
+        input?
+    }
+    ..
+}
+
+// Keep the cancellation token in its task scope. The socket layer
+// reports the interruption point and waits for the task to cancel.
+priv fn receive_at_barrier(
+    mut c: Conn, point: InboxInterrupt, reached: std.sync.WaitFlag, cancelled: std.sync.WaitFlag,
+) -> Result<Option<BrokerMessage>, NotificationReadError> from {}
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.test.Asserts }
+{
+    let result = if point == .CommitSent {
+        provide { WriteBarrier(reached, cancelled, 4) } { try c.receive_notification(inbox(), 7) }
+    } else {
+        provide { InterruptInbox(point, reached, cancelled) } { try c.receive_notification(inbox(), 7) }
+    }
+    assert std.tasks.scope_cancelled()
+    move result
+}
+
+priv fn check_interrupted_message(
+    move attempt: Result<Option<BrokerMessage>, NotificationReadError>, point: InboxInterrupt,
+) needs { std.test.Asserts } {
+    let assert .Err(failure) = move attempt
+    let error = if point is .CommitSent | .DuringCommit {
+        let assert .CommitUnconfirmed { cause, provisional: .Some(delivery) } = move failure
+        check_inbox_message(delivery, .Payload)
+        move cause
+    } else {
+        let assert .BeforeCommit(cause) = move failure
+        move cause
+    }
+    if point == .BeforeCommit {
+        assert error == Error { kind: .Cancelled, stage: .Send, outcome: .NotSent }
+    } else {
+        assert error == Error {
+            kind: .Cancelled, stage: .Receive, outcome: .Unknown,
+            cleanup: if point == .LostAck { .Some(.Timeout) } else { .None },
+        }
+    }
+}
+
+priv fn check_interrupted_commands(mut peer: Peer, point: InboxInterrupt)
+    needs { std.sys.Net, std.sys.Clock, tls.Tls }
+    fails { PeerError }
+{
+    if point == .DuringBegin {
+        expect_transaction(mut peer, .Begin, 0)?
+        return
+    }
+    expect_receive_start(mut peer)?
+    if point is .DuringEnd | .BeforeCommit | .CommitSent | .DuringCommit {
+        expect_bound_end(mut peer)?
+    }
+    if point is .CommitSent | .DuringCommit {
+        return expect_transaction(mut peer, .Commit, PEER_DESCRIPTOR)?
+    }
+    if point != .BeforeCommit { expect_attention(mut peer)? }
+    if point != .LostAck { expect_transaction(mut peer, .Rollback, PEER_DESCRIPTOR)? }
+}
+
+priv fn check_receive_settlement(mut c: Conn, mut peer: Peer, point: InboxInterrupt)
+    needs {
+        std.sys.Net, std.sys.Clock, std.sys.Poll, std.sim.ClockCtrl, std.sim.NetCtrl,
+        tls.Tls, std.tasks.Tasks, std.test.Asserts,
+    }
+    fails { PeerError, std.sys.IoError }
+{
+    let replies = queue_replies(c, mut peer, interrupted_inbox_script(point).view_of())?
+    let attempt = provide { ScriptedDelivery(move replies) } {
+        cancel_on_signal<Result<Option<BrokerMessage>, NotificationReadError>>(mut c, |mut client, reached, cancelled| {
+            receive_at_barrier(mut client, point, reached, cancelled)
+        })
+    }
+    check_interrupted_message(move attempt, point)
+    check_interrupted_commands(mut peer, point)?
+    assert peer.inbox.is_empty() && queued_ciphertext(peer)? == 0
+    if point == .LostRollback {
+        assert c.scoped_rollback_error() == .Some(Error { kind: .Timeout, stage: .Receive, outcome: .Unknown })
+    } else {
+        assert c.scoped_rollback_error().is_none()
+    }
+    let retired = point is .DuringBegin | .LostAck | .LostRollback | .CommitSent | .DuringCommit
+    let expected: CallBoundary = if retired { .Retired } else { .Idle }
+    assert observe_call_boundary(c)? == expected
+    check_successor(mut c, mut peer, expected)?
+}
+
+priv fn check_receive_owner(config: PairConfig, point: InboxInterrupt)
+    needs {
+        std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sim.ClockCtrl, std.sim.NetCtrl,
+        tls.Tls, std.tasks.Tasks, std.test.Asserts,
+    }
+    fails { PeerError, std.sys.IoError, ErrorKind }
+{
+    let (transport, peer) = start_pair(config)?
+    let client = transport.stream.borrow_fd().raw_fd()
+    let server = peer.stream.borrow_fd().raw_fd()
+    let log = std.sync.Shared.new_mutex<CallReleases>(.{})
+    defer std.sync.Shared.release_mutex<CallReleases>(move log)
+    provide { CountSocketReleases(log), CountPollReleases(log) } {
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        check_receive_settlement(mut c, mut peer, point)?
+        assert c.close_checked().is_none()
+        assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+        close_peer(move peer)
+        assert_no_handles()
+    }
+    let once = std.sync.Shared.with_mutex<CallReleases, bool>(log, |mut closed: CallReleases| {
+        closed.pollers == 1 && closed.sockets == [client, server]
+    })
+    assert once
+}
+
+priv fn check_foreign_receipt(mut c: Conn, mut peer: Peer, state: CallBoundary)
+    needs {
+        std.sys.Net, std.sys.Clock, std.sys.Poll, std.sim.ClockCtrl, std.sim.NetCtrl,
+        tls.Tls, std.tasks.Tasks, std.test.Asserts,
+    }
+    fails { PeerError, std.sys.IoError, Error }
+{
+    reach_boundary(mut c, mut peer, state)?
+    let assert .Err(.BeforeCommit(refusal)) = try c.receive_notification(inbox(), 7)
+    let reason = if state is .Active(_) { "nested transactions are unsupported" } else { "rollback required" }
+    assert refusal == Error { kind: .Transaction(reason), stage: .Bind, outcome: .NotSent }
+    assert observe_call_boundary(c)? == state && c.scoped_rollback_error().is_none()
+    assert peer.inbox.is_empty() && queued_ciphertext(peer)? == 0 && encrypted_bytes(c)? == 0
+    check_successor(mut c, mut peer, state)?
+    if state is .Active(_) { finish_active(mut c, mut peer, false)? }
+}
+
+@tag("fault")
+test "broker cancellation rolls back only its own transaction and releases the connection once" {
+    provide { tls.Unaudited } {
+        let config = replay_config()?
+        defer close_pair_config(move config)
+        for state in [CallBoundary.Active(PEER_DESCRIPTOR), .RollbackOnly(PEER_DESCRIPTOR)] {
+            provide { SimulatedNetwork, std.tasks.Tasks.Deterministic } {
+                with_ready_pair(config, |mut c, mut peer| { check_foreign_receipt(mut c, mut peer, state)? })?
+            }
+        }
+        for point in [InboxInterrupt.DuringBegin, .DuringReceive, .DuringEnd, .BeforeCommit,
+            .CommitSent, .DuringCommit, .LostAck, .LostRollback] {
+            provide { SimulatedNetwork, std.tasks.PoolTasks } {
+                check_receive_owner(config, point)?
+            }
+        }
+    }
+}

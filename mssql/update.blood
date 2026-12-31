@@ -1,0 +1,76 @@
+/// Build a parameterized UPDATE by pairing each selected column with
+/// one value. A complete update requires assignments and a predicate.
+namespace mssql
+
+@derive(Copy, Eq, Show)
+priv enum UpdateClause { Empty, Assignments, Predicates, Invalid }
+
+@derive(Copy, Eq, Show)
+priv enum UpdateTerm { Assign, Equal }
+
+pub struct Update {
+    priv sql: str,
+    priv params: Vec<tds.Value> = [],
+    priv assigned: Set<str> = Set.new(),
+    priv terms: u64 = 0,
+    priv clause: UpdateClause = .Empty,
+}
+
+/// Supply names without SQL quoting. Dots within a name are literal.
+/// A database qualifier requires a schema. Temporary tables must be unqualified.
+pub fn Update.new(table: str, schema: str = "", database: str = "") -> Update from {} fails { ErrorKind } {
+    let target = table_reference(table, schema, database)?
+    .{ sql: "UPDATE $target SET " }
+}
+
+// Count terms, including IS NULL, to bound the generated SQL as well
+// as its parameter vector. The RPC encoder checks the full byte budget.
+priv fn next_update_clause(current: UpdateClause, terms: u64, term: UpdateTerm) -> UpdateClause fails { ErrorKind } {
+    if current == .Invalid { fail .Configuration("invalid update") }
+    if terms >= tds.MAX_PARAMETERS { fail .Configuration("too many update terms") }
+    match term {
+        .Assign => {
+            if current == .Predicates { fail .Configuration("assignment after update predicate") }
+            .Assignments
+        },
+        .Equal => {
+            if current == .Empty { fail .Configuration("missing update assignments") }
+            .Predicates
+        },
+    }
+}
+
+priv fn append_update_term(mut patch: Update, column: str, move value: tds.Value, term: UpdateTerm) fails { ErrorKind } {
+    // Even a caught failure must not allow a less restrictive update.
+    errdefer { patch.clause = .Invalid }
+    let next = next_update_clause(patch.clause, patch.terms, term)?
+    check_identifier(column, SQL_NAME_UNITS)?
+    if term == .Assign {
+        if !patch.assigned.insert(column.clone()) { fail .Configuration("duplicate update assignment") }
+        if patch.clause == .Assignments { patch.sql.push(",") }
+    } else {
+        patch.sql.push(if patch.clause == .Predicates { " AND " } else { " WHERE " })
+    }
+    patch.sql.push(bracket(column))
+    if term == .Equal && value is .Null(_) {
+        patch.sql.push(" IS NULL")
+    } else {
+        patch.params.push(move value)
+        patch.sql.push("=@P")
+        patch.sql.push_u64(patch.params.len())
+    }
+    patch.terms += 1
+    patch.clause = next
+}
+
+/// Assign a value, including a typed NULL. Duplicate assignment names
+/// are compared byte for byte. Any append failure invalidates this update.
+pub fn Update.set(mut patch: Update, column: str, move value: tds.Value) fails { ErrorKind } {
+    append_update_term(mut patch, column, move value, .Assign)?
+}
+
+/// Add an AND predicate. A typed NULL means IS NULL and consumes no slot.
+/// No further assignments may be appended after the first predicate.
+pub fn Update.where_equal(mut patch: Update, column: str, move value: tds.Value) fails { ErrorKind } {
+    append_update_term(mut patch, column, move value, .Equal)?
+}

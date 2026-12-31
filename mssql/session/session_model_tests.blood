@@ -1,0 +1,380 @@
+/// O05 Q03 Q04 R05 S01 S02. Independent, finite session contract.
+/// A descriptor has two concrete representatives. Equality is the only
+/// transaction operation, so both a correct and a wrong descriptor are offered.
+namespace mssql
+
+@derive(Copy, Eq, Hash)
+priv enum Location { Login, Idle, Writing, Pending, Interrupting, AwaitingAck, Closed }
+
+@derive(Copy, Eq, Hash)
+priv enum Pin { Free, Committable(u64), MustRollback(u64) }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Stimulus {
+    Authenticate, RefuseLogin, Query, Begin, Commit, Rollback, Savepoint, Flush,
+    Done, SqlError, Fatal, Began(u64), Committed(u64), RolledBack(u64),
+    Cancel, Ack, Expire, Disconnect, Pause,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ClientView {
+    priv at: Location,
+    priv pin: Pin = .Free,
+    priv operation: Stimulus = .Query,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Observation {
+    Wait, Connected, Send(u64), Success, Rejected, Attention, Ignored, Cancelled, Release,
+}
+
+@derive(Copy)
+priv struct Expected {
+    priv next: ClientView,
+    priv effect: Observation,
+}
+
+@derive(Copy)
+priv struct ClientContract {}
+
+priv fn closed_view() -> Expected {
+    .{ next: .{ at: .Closed }, effect: .Release }
+}
+
+priv fn idle_view(pin: Pin, effect: Observation) -> Expected {
+    .{ next: .{ at: .Idle, pin }, effect }
+}
+
+priv fn pinned_after_error(pin: Pin) -> Pin {
+    match pin {
+        .Free => .Free,
+        .Committable(id) | .MustRollback(id) => .MustRollback(id),
+    }
+}
+
+priv fn expected_start(s: ClientView, action: Stimulus) -> Option<Expected> {
+    let allowed = match s.pin {
+        .Free => action == .Query || action == .Begin,
+        .Committable(_) => action == .Query || action == .Commit || action == .Rollback || action == .Savepoint,
+        .MustRollback(_) => action == .Rollback,
+    }
+    if !allowed { return .None }
+    let id = match s.pin {
+        .Free => 0u64,
+        .Committable(n) | .MustRollback(n) => n,
+    }
+    .Some(.{ next: .{ at: .Writing, pin: s.pin, operation: action }, effect: .Send(id) })
+}
+
+priv fn expected_reply(s: ClientView, a: Stimulus) -> Expected {
+    if s.at != .Pending {
+        if a == .Ack { return idle_view(pinned_after_error(s.pin), .Cancelled) }
+        if s.at == .Interrupting && (a == .Done || a == .SqlError) {
+            return .{ next: .{ at: .AwaitingAck, pin: s.pin }, effect: .Ignored }
+        }
+        return closed_view()
+    }
+    match (s.operation, a) {
+        (.Begin, .Began(n)) => idle_view(.Committable(n), .Success),
+        (.Commit, .Committed(n)) if s.pin == .Committable(n) => idle_view(.Free, .Success),
+        (.Rollback, .RolledBack(n)) if s.pin == .MustRollback(n) || s.pin == .Committable(n) => idle_view(.Free, .Success),
+        (.Query, .Done) | (.Savepoint, .Done) => idle_view(s.pin, .Success),
+        (.Query, .SqlError) => idle_view(pinned_after_error(s.pin), .Rejected),
+        _ => closed_view(),
+    }
+}
+
+priv fn expect_step(s: ClientView, a: Stimulus) -> Option<Expected> {
+    if a == .Pause { return .Some(.{ next: s, effect: .Wait }) }
+    if s.at == .Closed { return .None }
+    if a == .Disconnect { return .Some(closed_view()) }
+    if s.at == .Idle {
+        if a == .Cancel { return .Some(idle_view(s.pin, .Cancelled)) }
+        return expected_start(s, a)
+    }
+    if a == .Expire || a == .Cancel {
+        if s.at == .Pending && s.operation == .Query {
+            return .Some(.{ next: .{ at: .Interrupting, pin: s.pin }, effect: .Attention })
+        }
+        return .Some(closed_view())
+    }
+    match s.at {
+        .Login => match a {
+            .Authenticate => .Some(idle_view(.Free, .Connected)),
+            .RefuseLogin => .Some(closed_view()),
+            _ => .None,
+        }
+        .Writing if a == .Flush => .Some(.{
+            next: .{ at: .Pending, pin: s.pin, operation: s.operation }, effect: .Wait,
+        }),
+        .Pending | .Interrupting | .AwaitingAck => match a {
+            .Done | .SqlError | .Fatal | .Began(_) | .Committed(_) | .RolledBack(_) | .Ack =>
+                .Some(expected_reply(s, a)),
+            _ => .None,
+        }
+        _ => .None,
+    }
+}
+
+impl verify.Named<Stimulus> for ClientContract {
+    fn action_name(_m: Self, a: Stimulus) -> str { std.text.show(a) }
+}
+
+impl verify.Model<ClientView, Stimulus> for ClientContract {
+    fn init(_m: Self, mut out: Vec<ClientView>) { out.push(.{ at: .Login }) }
+
+    fn actions(_m: Self, _s: ClientView, mut out: Vec<Stimulus>) {
+        let actions: [Stimulus; 22] = [
+            .Authenticate, .RefuseLogin, .Query, .Begin, .Commit, .Rollback, .Savepoint, .Flush,
+            .Done, .SqlError, .Fatal, .Began(1), .Began(std.u64.MAX),
+            .Committed(1), .Committed(std.u64.MAX), .RolledBack(1), .RolledBack(std.u64.MAX),
+            .Cancel, .Ack, .Expire, .Disconnect, .Pause,
+        ]
+        for a in actions { out.push(a) }
+    }
+
+    fn step(_m: Self, s: ClientView, a: Stimulus) -> Option<ClientView> {
+        let .Some(step) = expect_step(s, a) else { return .None }
+        .Some(step.next)
+    }
+
+    fn check(_m: Self, s: ClientView, mut errors: Vec<verify.FailureId>) {
+        if s.at == .Closed && s.pin != .Free {
+            errors.push(verify.FailureId.invariant("terminal", .Custom("retired with descriptor")))
+        }
+        if (s.at == .Writing || s.at == .Pending) && (s.pin is .MustRollback(_)) && s.operation != .Rollback {
+            errors.push(verify.FailureId.invariant("pin", .Custom("command after transaction failure")))
+        }
+        if (s.at == .Interrupting || s.at == .AwaitingAck) && s.operation != .Query {
+            errors.push(verify.FailureId.invariant("cancel", .Custom("recovering transaction control")))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Obligation { Settled, Draining }
+
+@derive(Copy, Eq)
+priv enum Progress { Deadline }
+
+impl verify.Temporal<ClientView, Stimulus, Obligation, Progress> for ClientContract {
+    fn holds(_m: Self, p: Obligation, s: ClientView) -> bool {
+        match p {
+            .Settled => s.at == .Idle || s.at == .Closed,
+            .Draining => s.at == .Interrupting || s.at == .AwaitingAck,
+        }
+    }
+
+    fn law(_m: Self, a: Stimulus) -> Option<Progress> {
+        if a == .Expire { .Some(.Deadline) } else { .None }
+    }
+
+    fn properties(_m: Self, mut goals: Vec<verify.Property<Obligation>>, mut laws: Vec<verify.Fairness<Progress>>) {
+        goals.push(.AlwaysEventually { pred: .Settled })
+        goals.push(.LeadsTo { trigger: .Draining, response: .Settled })
+        laws.push(.Weak { law: .Deadline })
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Defect { None, ReuseOrdinaryDone, ClearWrongPin, DuplicateAttention, LoseDescriptor }
+
+priv struct SessionProbe {
+    priv session: Session = .{ database: "db" },
+    priv command: Command = .Statement,
+    priv observed: Observation = .Wait,
+    priv defect: Defect = .None,
+}
+
+@derive(Copy, Eq)
+priv struct SessionSnapshot {
+    priv phase: Phase,
+    priv tx: Transaction,
+    priv command: Command,
+}
+
+impl verify.Snapshot<SessionSnapshot> for SessionProbe {
+    fn save(p: Self) -> SessionSnapshot {
+        .{ phase: p.session.phase, tx: p.session.transaction, command: p.command }
+    }
+
+    fn restore(mut p: Self, move snap: SessionSnapshot) {
+        p.session = .{ database: "db", phase: snap.phase, transaction: snap.tx }
+        p.command = snap.command
+        p.observed = .Wait
+    }
+}
+
+priv fn command_for(action: Stimulus) -> Command {
+    match action {
+        .Begin => .Begin,
+        .Commit => .Commit,
+        .Rollback => .Rollback,
+        .Savepoint => .Savepoint,
+        _ => .Statement,
+    }
+}
+
+priv fn offered_reply(a: Stimulus) -> tds.Reply {
+    match a {
+        .Began(id) => .{ changes: [.Begin(id)] },
+        .Committed(id) => .{ changes: [.Commit(id)] },
+        .RolledBack(id) => .{ changes: [.Rollback(id)] },
+        .SqlError => .{ failed: true },
+        .Fatal => .{ failed: true, fatal: true },
+        .Ack => .{ attention_ack: true },
+        _ => .{},
+    }
+}
+
+priv fn submit_probe(mut p: SessionProbe, a: Stimulus) fails { verify.Refused } {
+    let command = command_for(a)
+    if (try require_ready(p.session, command)).is_err() { fail verify.Refused {} }
+    if (try transition(mut p.session, .Start)).is_err() { fail verify.Refused {} }
+    p.command = command
+    let id = descriptor(p.session.transaction)
+    p.observed = if p.defect == .LoseDescriptor { .Send(0) } else { .Send(id) }
+}
+
+priv fn close_probe(mut p: SessionProbe) {
+    retire(mut p.session)
+    p.observed = .Release
+}
+
+priv fn offer_interruption(mut p: SessionProbe, a: Stimulus) fails { verify.Refused } {
+    if p.session.phase == .Ready {
+        if a != .Cancel { fail verify.Refused {} }
+        p.observed = .Cancelled
+        return
+    }
+    let cause: ErrorKind = if a == .Expire { .Timeout } else { .Cancelled }
+    if can_interrupt(p.session, p.command, cause) {
+        if (try transition(mut p.session, .Interrupt)).is_err() { fail verify.Refused {} }
+        p.observed = .Attention
+    } else {
+        let repeated = p.session.phase == .Cancelling
+        close_probe(mut p)
+        if repeated && p.defect == .DuplicateAttention { p.observed = .Attention }
+    }
+}
+
+priv fn offer_response(mut p: SessionProbe, a: Stimulus) fails { verify.Refused } {
+    let reply = offered_reply(a)
+    match p.session.phase {
+        .Reading => {
+            if p.defect == .ClearWrongPin && p.command == .Commit && a is .Committed(_) {
+                reply.changes = [.Commit(descriptor(p.session.transaction))]
+            }
+            if (try complete_response(mut p.session, p.command, reply)).is_err() {
+                close_probe(mut p)
+            } else {
+                p.observed = if reply.failed { .Rejected } else { .Success }
+            }
+        }
+        .Cancelling | .Raced => {
+            if p.defect == .ReuseOrdinaryDone && a == .Done { reply.attention_ack = true }
+            if (try discard_response(mut p.session, p.command, reply)).is_err() {
+                close_probe(mut p)
+            } else {
+                p.observed = if p.session.phase == .Ready { .Cancelled } else { .Ignored }
+            }
+        }
+        _ => fail verify.Refused {},
+    }
+}
+
+priv fn view_of_session(p: SessionProbe) -> ClientView {
+    let at: Location = match p.session.phase {
+        .Opening => .Login,
+        .Ready => .Idle,
+        .Sending => .Writing,
+        .Reading => .Pending,
+        .Cancelling => .Interrupting,
+        .Raced => .AwaitingAck,
+        .Retired => .Closed,
+    }
+    let pin: Pin = match p.session.transaction {
+        .Idle => .Free,
+        .Active(id) => .Committable(id),
+        .RollbackOnly(id) => .MustRollback(id),
+    }
+    let operation: Stimulus = if at == .Writing || at == .Pending {
+        match p.command {
+            .Statement => .Query,
+            .Begin => .Begin,
+            .Commit => .Commit,
+            .Rollback => .Rollback,
+            .Savepoint => .Savepoint,
+        }
+    } else { .Query }
+    .{ at, pin, operation }
+}
+
+impl verify.Sut<ClientView, Stimulus> for SessionProbe {
+    fn reset(mut p: Self) { p = .{ defect: p.defect } }
+
+    fn apply(mut p: Self, action: Stimulus) fails { verify.Refused } {
+        if action == .Pause { p.observed = .Wait; return }
+        if p.session.phase == .Retired { fail verify.Refused {} }
+        match action {
+            .Authenticate | .RefuseLogin => {
+                if p.session.phase != .Opening { fail verify.Refused {} }
+                let reply = tds.Reply { login_ack: action == .Authenticate, failed: action == .RefuseLogin }
+                if (try authenticate(mut p.session, reply)).is_err() {
+                    close_probe(mut p)
+                } else { p.observed = .Connected }
+            }
+            .Query | .Begin | .Commit | .Rollback | .Savepoint => submit_probe(mut p, action)?,
+            .Flush => {
+                if (try transition(mut p.session, .Flushed)).is_err() { fail verify.Refused {} }
+                p.observed = .Wait
+            }
+            .Expire | .Cancel => offer_interruption(mut p, action)?,
+            .Disconnect => close_probe(mut p),
+            _ => offer_response(mut p, action)?,
+        }
+    }
+
+    fn observe(p: Self) -> ClientView { view_of_session(p) }
+}
+
+priv fn observed_effect(s: ClientView, a: Stimulus, p: SessionProbe) -> bool {
+    let .Some(step) = expect_step(s, a) else { return false }
+    step.effect == p.observed
+}
+
+test "all reachable session states and offered refusals refine the independent contract" {
+    let spec = verify.spec<ClientContract, ClientView, Stimulus>(ClientContract {})
+    let graph = spec.try_explore(.{ name: "session", deadlock: true })
+    graph.verdict.assert_proved()
+    assert graph.space.is_exhausted()
+    spec.try_liveness(graph.space, .{ name: "finite deadlines" }).assert_proved()
+    let probe = SessionProbe {}
+    spec.try_conform(graph.space, mut probe, .{ name: "session" }).assert_proved()
+    let proof = spec.try_refine_out(
+        graph.space, mut probe, .{ name: "session effects" },
+        { state: ClientView => state }, observed_effect,
+    )
+    proof.assert_proved()
+    assert graph.verdict is .Proved { stats: .Graph { states: 37, edges: 346, depth: 10, .. } }
+    assert proof is .Proved { stats: .Graph { states: 47, edges: 388, depth: 9, .. } }
+    let must_rollback = false
+    let drain_after_race = false
+    for i in 0..graph.space.states_len() {
+        let .Some(s) = graph.space.get_cloned(i) else { continue }
+        if s.at == .Idle && s.pin == .MustRollback(std.u64.MAX) { must_rollback = true }
+        if s.at == .AwaitingAck && s.pin == .Committable(1) { drain_after_race = true }
+    }
+    assert must_rollback && drain_after_race
+    for defect in [Defect.ReuseOrdinaryDone, .ClearWrongPin, .DuplicateAttention, .LoseDescriptor] {
+        probe.defect = defect
+        let mutant = spec.try_refine_out(
+            graph.space, mut probe, .{ name: "session mutant" },
+            { state: ClientView => state }, observed_effect,
+        )
+        let kind: verify.FailureKind = if defect == .ReuseOrdinaryDone || defect == .ClearWrongPin {
+            .ConformDrift
+        } else { .ConformOutput }
+        verify.breaks("session rule", mutant, kind: .Some(kind)).assert_caught()
+    }
+}

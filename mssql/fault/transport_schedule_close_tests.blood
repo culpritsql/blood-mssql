@@ -1,0 +1,207 @@
+// The poller borrows the socket. On a TLS failure ownership can end
+// before the registration is retired. No wait may touch that spent fd.
+namespace mssql
+
+@derive(Copy, Eq, Show)
+priv enum LeaseMark { Attempt(i32), Wait, Selected(i32), Socket(i32), Queue }
+
+priv struct LeaseHistory {
+    priv marks: Vec<LeaseMark> = [],
+}
+
+priv fn record_lease(history: std.sync.Shared<std.sync.Mutex<LeaseHistory>>, mark: LeaseMark) {
+    std.sync.Shared.with_mutex<LeaseHistory, ()>(history, |mut h: LeaseHistory| { h.marks.push(mark) })
+}
+
+priv layer ObserveSocket(history: std.sync.Shared<std.sync.Mutex<LeaseHistory>>): std.sys.Net
+    needs { std.sys.Net }
+{
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        record_lease(history, .Socket(fd.borrow().raw_fd()))
+        std.sys.Net.close(move fd)?
+    }
+    ..
+}
+
+priv layer ObserveQueue(history: std.sync.Shared<std.sync.Mutex<LeaseHistory>>): std.sys.Poll
+    needs { std.sys.Poll }
+{
+    fn wait(
+        mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        record_lease(history, .Wait)
+        std.sys.Poll.wait(mut poller, mut events, timeout)?
+    }
+
+    fn close(mut poller: std.sys.Poller) fails { std.sys.IoError } {
+        record_lease(history, .Queue)
+        std.sys.Poll.close(mut poller)?
+    }
+    ..
+}
+
+priv fn check_releases(
+    history: std.sync.Shared<std.sync.Mutex<LeaseHistory>>, fd: i32, waits: u64, queue_first: bool,
+) needs { std.test.Asserts } {
+    let expected = Vec.filled<LeaseMark>(waits, .Wait)
+    expected.push(if queue_first { .Queue } else { .Socket(fd) })
+    expected.push(if queue_first { .Socket(fd) } else { .Queue })
+    let matches = std.sync.Shared.with_mutex<LeaseHistory, bool>(history, |mut h: LeaseHistory| {
+        h.marks == expected
+    })
+    assert matches
+}
+
+@derive(Copy, Eq)
+priv enum LeaseExit { Register, Constructor, Advance, Pending, Expired, Cancelled }
+
+priv fn handshake_schedule(exit: LeaseExit, now: u64) -> PollSchedule {
+    let plan = PollSchedule { deadline: now + 2 * NS_PER_MS }
+    if exit == .Register || exit == .Constructor { return move plan }
+    for _ in 0..4 {
+        for wake in [Wake.Ready, .Quiet, .Interrupted] { plan.steps.push(.{ wake, delay_ns: 0 }) }
+    }
+    if exit == .Pending {
+        plan.steps.push(.{ wake: .Fault, delay_ns: 0 })
+    } else {
+        let delay_ns = if exit == .Advance { NS_PER_MS } else { 2 * NS_PER_MS }
+        plan.steps.push(.{ wake: .Ready, delay_ns, cancel: exit == .Cancelled })
+    }
+    move plan
+}
+
+priv fn exercise_lease(
+    move fd: std.os.Fd, move name: tls.ServerName, move roots: tls.TrustStore, deadline: Deadline, exit: LeaseExit,
+) -> Error needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, tls.Tls }
+    fails { PeerError }
+{
+    let attempt: Result<Transport, Error> = match exit {
+        .Register => provide { RejectPoll(.Register) } {
+            try secure_socket(move fd, move name, move roots, deadline)
+        },
+        .Constructor => provide { tls.Disabled } {
+            try secure_socket(move fd, move name, move roots, deadline)
+        },
+        _ => try secure_socket(move fd, move name, move roots, deadline),
+    }
+    match move attempt {
+        .Err(reason) => reason,
+        .Ok(open) => {
+            let _ = release_transport(move open, false)
+            fail PeerError.Assertion("handshake fixture unexpectedly succeeded")
+        },
+    }
+}
+
+priv fn verify_lease_failure(exit: LeaseExit, error: Error, close_fault: bool) needs { std.test.Asserts } {
+    assert error.stage == .Handshake && error.outcome == .NotSent
+    match exit {
+        .Register => assert error.kind == .Io(poll_fault(.Register)),
+        .Constructor => assert error.kind == .Tls(.Disabled),
+        .Advance => assert error.kind is .Tls(.Protocol { .. }),
+        .Pending => assert error.kind == .Io(poll_fault(.Wait)),
+        .Expired => assert error.kind == .Timeout,
+        .Cancelled => assert error.kind == .Cancelled,
+    }
+    if close_fault { assert error.cleanup == .Some(.Io(poll_fault(.Close))) }
+    else { assert error.cleanup.is_none() }
+}
+
+priv fn handshake_sockets(exit: LeaseExit) -> (std.os.Fd, std.os.Fd)
+    needs { std.sys.Net, std.sim.NetCtrl } fails { std.sys.IoError }
+{
+    let (client, peer) = std.sim.SimNet.pair()?
+    errdefer std.sys.Net.close_quiet(move peer)
+    errdefer std.sys.Net.close_quiet(move client)
+    if exit == .Advance || exit == .Expired || exit == .Cancelled {
+        // Parsing these bytes would reveal a missed checkpoint. They are
+        // readable on time, at expiry and when expiry coincides with cancellation.
+        std.sim.NetCtrl.set_faults(.{ base_delay_ns: NS_PER_MS })
+        defer std.sim.NetCtrl.set_faults(.{})
+        std.sys.Net.send(peer, [4, 1, 0, 8, 0, 0, 1, 0])?
+    }
+    (client, peer)
+}
+
+priv fn check_lease_exit(
+    cert: TestAuthority, exit: LeaseExit, close_fault: bool, reached: view std.sync.WaitFlag,
+) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, std.sim.NetCtrl,
+    tls.Tls, std.test.Asserts, std.tasks.Tasks,
+} fails { PeerError, tls.CertRejected, std.sys.IoError, ErrorKind } {
+    let name = validate_config(test_config())?
+    let roots = simulated_roots(cert)?
+    let (client, peer) = handshake_sockets(exit)?
+    defer std.sys.Net.close_quiet(move peer)
+    let fd = client.borrow().raw_fd()
+    let script = handshake_schedule(exit, std.sim.ClockCtrl.peek_ns())
+    let deadline = Deadline { end_ns: script.deadline }
+    let waits = script.steps.len()
+    let schedule = std.sync.Shared.new_mutex<PollSchedule>(move script)
+    defer std.sync.Shared.release_mutex<PollSchedule>(move schedule)
+    let history = std.sync.Shared.new_mutex<LeaseHistory>(.{})
+    defer std.sync.Shared.release_mutex<LeaseHistory>(move history)
+    let error = provide { ScheduledPoll(schedule, reached) } {
+        provide { ObserveSocket(history), ObserveQueue(history) } {
+            if exit != .Cancelled {
+                exercise_lease(move client, move name, move roots, deadline, exit)?
+            } else {
+                let result = scope {
+                    let token = std.tasks.scope_token()
+                    let sibling = fork { cancel_pending_poll(reached, token) }
+                    let failure = try exercise_lease(move client, move name, move roots, deadline, exit)
+                    assert sibling.join_ok()
+                    failure
+                }
+                result?
+            }
+        }
+    }
+    verify_lease_failure(exit, error, close_fault)
+    check_poll_count(schedule)
+    check_releases(history, fd, waits, exit == .Register)
+    assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+}
+
+@tag("fault")
+@timeout(ms: 15000)
+test "pending TLS and failed advances spend the descriptor before watch retirement without another wait" {
+    provide { SimulatedNetwork, tls.Unaudited, std.tasks.PoolTasks } {
+        let cert = simulated_certificate()?
+        defer std.mem.volatile_zero(mut cert.signing_key)
+        for exit in [LeaseExit.Register, .Constructor, .Advance, .Pending, .Expired, .Cancelled] {
+            for close_fault in [false, true] {
+                let reached = std.sync.WaitFlag.new()
+                defer reached.close()
+                if close_fault {
+                    provide { ReportClosedSocket, RejectPoll(.Close) } {
+                        check_lease_exit(cert, exit, true, reached)?
+                    }
+                } else { check_lease_exit(cert, exit, false, reached)? }
+                assert_no_handles()
+            }
+        }
+    }
+}
+
+@tag("fault")
+test "both release paths on an authenticated stream retire registration before disposing the socket" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        defer assert_no_handles()
+        for graceful in [false, true] {
+            let (transport, peer) = connected_pair()?
+            defer close_peer(move peer)
+            let fd = transport.stream.borrow_fd().raw_fd()
+            let history = std.sync.Shared.new_mutex<LeaseHistory>(.{})
+            defer std.sync.Shared.release_mutex<LeaseHistory>(move history)
+            let error = provide { ReportClosedSocket, RejectPoll(.Close) } {
+                provide { ObserveSocket(history), ObserveQueue(history) } {
+                    release_transport(move transport, graceful)
+                }
+            }
+            assert error == .Some(.Io(poll_fault(.Close)))
+            check_releases(history, fd, 0, true)
+            assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+        }
+    }
+}

@@ -1,0 +1,118 @@
+/// Exclusive connection ownership. No result retains a view into this handle.
+namespace mssql
+
+pub linear struct Conn {
+    priv channel: Option<Channel>,
+    priv session: Session,
+    priv login: LoginEnvironment,
+    priv request_timeout_ms: u64,
+    priv cleanup_timeout_ms: u64,
+    priv decoding: tds.TextDecoding = .{},
+    // These can be populated only when the connection is retired. A failed
+    // scoped rollback and the poller's own error are two distinct outcomes.
+    priv scoped_rollback_failure: Option<Error> = .None,
+    priv shutdown_failure: Option<ErrorKind> = .None,
+}
+
+/// A failed or retired handle still needs one consuming close.
+pub fn Conn.is_closed(c: Conn) -> bool { c.session.phase == .Retired }
+
+pub fn Conn.tx_status(c: Conn) -> TxStatus { status_of(c.session.transaction) }
+
+/// A failed automatic rollback from Conn.tx or Conn.receive_notification.
+/// The original operation error is preserved. Manual rollback returns errors directly.
+pub fn Conn.scoped_rollback_error(c: Conn) -> Option<Error> from {} {
+    c.scoped_rollback_failure.clone()
+}
+
+/// The last negotiated packet size, including the eight-byte TDS header.
+pub fn Conn.packet_size(c: Conn) -> u16 { c.session.packet_size }
+
+/// Whether the server accepted the requested UTF8_SUPPORT extension.
+pub fn Conn.utf8_enabled(c: Conn) -> bool { c.session.utf8 }
+
+/// Only capabilities acknowledged by this SQL Server session.
+pub fn Conn.native_types(c: Conn) -> tds.NativeTypes { c.session.native }
+
+pub fn Conn.database(c: Conn) -> str from {} { c.session.database.clone() }
+
+/// Release all resources. TLS close_notify is best effort and never waits on the peer.
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let _ = c.close_checked()
+}
+
+/// Preserve a shutdown failure when a caller needs to observe it. The handle is
+/// consumed even if the notification or poller teardown fails. A retired
+/// handle returns the shutdown failure observed during retirement.
+pub fn Conn.close_checked(move c: Conn) -> Option<ErrorKind> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Conn { channel, session, shutdown_failure, .. } = move c
+    if move channel is .Some(ch) {
+        // Defer masks caller cancellation, including for a direct close.
+        // Report the nonblocking release's own I/O result to the owner.
+        defer { shutdown_failure = release_channel(move ch, session.phase == .Ready) }
+    }
+    move shutdown_failure
+}
+
+priv fn discard_channel(
+    mut c: Conn, move channel: Channel,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    c.shutdown_failure = release_channel(move channel, false)
+}
+
+/// Replace a connection's live owner and release the displaced handle, if any.
+/// During an exchange the slot stays empty until the session is synchronized.
+priv fn replace_channel(
+    mut c: Conn, move next: Option<Channel>,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let old = std.mem.replace(mut c.channel, move next)
+    if move old is .Some(ch) { discard_channel(mut c, move ch) }
+}
+
+priv fn abandon(mut c: Conn) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    retire(mut c.session)
+    replace_channel(mut c, .None)
+}
+
+/// Run trusted T-SQL without parameters. The returned row sets own their data.
+pub fn Conn.simple_query(
+    mut c: Conn, text: str,
+) -> tds.QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    run_statement(mut c, .Batch(text))?
+}
+
+/// Bind values by ordinal (@P1, @P2, ...) through sp_executesql.
+pub fn Conn.query(
+    mut c: Conn, text: str, params: [tds.Value],
+) -> tds.QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    run_statement(mut c, .Rpc { text, values: params })?
+}
+
+/// Request one future invalidation at a provisioned broker destination.
+/// A successful query does not guarantee that the server accepted the
+/// subscription. A supplied parameter list, even if empty, uses RPC.
+pub fn Conn.query_with_notification(
+    mut c: Conn, text: str, notification: tds.QueryNotification, params: Option<[tds.Value]> = .None,
+) -> tds.QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let operation: Operation = match params {
+        .None => .NotifyBatch { text, notification },
+        .Some(values) => .NotifyRpc { text, values, notification },
+    }
+    run_statement(mut c, operation)?
+}
+
+/// Return statement counts in server order. A query returning rows still executes,
+/// but the shape error prevents a caller from accidentally ignoring its row sets.
+pub fn Conn.exec(
+    mut c: Conn, text: str, params: [tds.Value],
+) -> Vec<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let result = c.query(text, params)?
+    statement_counts(move result)?
+}
+
+priv fn statement_counts(move result: tds.QueryResult) -> Vec<u64> fails { Error } {
+    if !result.sets.is_empty() {
+        fail Error { kind: .Shape("unexpected row sets"), stage: .Result, outcome: .Completed }
+    }
+    move result.counts
+}

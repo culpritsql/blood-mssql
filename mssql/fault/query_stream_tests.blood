@@ -1,0 +1,204 @@
+/// The stream is the only owner of the unfinished exchange. Check the
+/// ordinary, draining and rejected handoffs against a separate TLS peer.
+namespace mssql
+
+priv fn require_stream(move start: StreamStart) -> QueryStream
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error }
+{
+    match move start {
+        .Opened(stream) => move stream,
+        .Failed { conn, error } => { conn.close(); fail move error },
+    }
+}
+
+// Both the statement and its parameter storage expire before the first read.
+priv fn local_statement(move c: Conn, column_name: str, value: i32) -> QueryStream from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+{
+    let text = "SELECT @P1 AS $column_name"
+    let params: Vec<tds.Value> = [.Int(value)]
+    require_stream(c.query_stream(.Rpc { text, params: params.view_of() }))?
+}
+
+priv fn read_stream(move s: QueryStream, mut events: Vec<tds.ReplyEvent>)
+    -> (Conn, Result<tds.QueryResult, Error>) from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    while s.next() is .Some(event) { events.push(move event) }
+    s.finish()
+}
+
+@derive(Copy)
+priv enum QuerySession { Idle, InTransaction }
+
+priv fn query_peer(tokens: [str], session: QuerySession = .Idle) -> (Conn, Peer, Vec<u64>) from {}
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, std.sim.NetCtrl,
+        tls.Tls, std.test.Asserts,
+    }
+    fails { Error, PeerError, std.sys.IoError, ErrorKind, tls.CertRejected }
+{
+    let (transport, peer) = connected_pair()?
+    let c = ready_connection(move transport)
+    errdefer c.close()
+    errdefer close_peer(move peer)
+    if session is .InTransaction { expect_active_begin(mut c, mut peer)? }
+    let sizes = queue_replies(c, mut peer, tokens)?
+    (move c, move peer, move sizes)
+}
+
+@tag("fault")
+test "a pulled RPC outlives its arguments and its events outlive the connection" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (c, peer, sizes) = query_peer([RPC_ROW])?
+        errdefer close_peer(move peer)
+        let events = Vec.new<tds.ReplyEvent>()
+        let (conn, result) = provide { ScriptedDelivery(move sizes) } {
+            let stream = local_statement(move c, "i", 42)?
+            assert stream.request.framed.is_empty() && stream.request.framed.cap() == 0
+            assert stream.conn.channel.is_none()
+            assert network_resources() == NetworkResources { sockets: 2, pollers: 1 }
+            read_stream(move stream, mut events)
+        }
+        errdefer conn.close()
+        let assert .Ok(summary) = result
+        assert summary.sets.is_empty() && summary.return_status == .Some(0)
+        expect_rpc_text(mut peer, STREAM_RPC, 0)?
+        drive_exchange(mut conn, mut peer, .Batch, true, 0)?
+        conn.close()
+        close_peer(move peer)
+        assert_no_handles()
+        assert events.len() == 3
+        assert events[0] is .Metadata(columns) && columns.len() == 1 && columns[0].name == "i"
+        assert events[1] == .Row([.Int(42)])
+        assert events[2] == .EndSet(.Some(1))
+    }
+}
+
+@tag("fault")
+test "early finish validates the remaining rows server errors and malformed tails" {
+    for suffix in ["fd100000000100000000000000", DUPLICATE, "00"] {
+        provide { SimulatedNetwork, tls.Unaudited } {
+            let (c, peer, sizes) = query_peer(["$STREAM_PREFIX$suffix"])?
+            errdefer close_peer(move peer)
+            let (conn, result) = provide { ScriptedDelivery(move sizes) } {
+                let stream = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+                assert stream.next() is .Some(.Metadata(_))
+                stream.finish()
+            }
+            errdefer conn.close()
+            expect_batch(mut peer, STREAM_BATCH, 0)?
+            if suffix == "00" {
+                assert result is .Err(error) && error.kind is .Wire(_) && error.outcome == .Unknown
+                check_retired(mut conn)
+            } else {
+                if suffix == DUPLICATE {
+                    let assert .Err(error) = result
+                    assert error.kind == .Server && error.outcome == .Completed
+                    assert error.server is .Some(message) && message.number == 2627
+                } else {
+                    assert result is .Ok(summary) && summary.sets.is_empty() && summary.counts == [1]
+                }
+                drive_exchange(mut conn, mut peer, .Batch, true, 0)?
+            }
+            conn.close()
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}
+
+priv fn require_rejection(move start: StreamStart) -> (Conn, Error)
+    needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { PeerError }
+{
+    match move start {
+        .Failed { conn, error } => (move conn, move error),
+        .Opened(stream) => {
+            let _ = stream.close_checked()
+            fail PeerError.Assertion("rejected query unexpectedly opened a stream")
+        },
+    }
+}
+
+@tag("fault")
+test "unsent stream rejection preserves one reusable connection and failed writes retire it" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        errdefer close_peer(move peer)
+        let c = ready_connection(move transport)
+        let (recovered, bind) = require_rejection(c.query_stream(.Batch("SELECT\0")))?
+        assert bind.stage == .Bind && bind.outcome == .NotSent && bind.kind is .Wire(_)
+        assert !recovered.is_closed()
+        try {
+            assert queued_ciphertext(peer)? == 0
+            drive_exchange(mut recovered, mut peer, .Batch, true, 0)?
+        } catch { failure => { recovered.close(); fail failure } }
+        let (retired, send) = provide { NoWriteProgress } {
+            require_rejection(recovered.query_stream(.Batch(STREAM_BATCH)))?
+        }
+        assert send.stage == .Send && send.outcome == .Unknown && send.kind is .Io(_)
+        check_retired(mut retired)
+        retired.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+priv const MORE_ROWS_DONE: str = "fd110000000100000000000000"
+
+@tag("fault")
+test "an EndSet is still provisional when a later pulled set fails" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (c, peer, sizes) = query_peer(["$STREAM_PREFIX$MORE_ROWS_DONE$DUPLICATE"])?
+        errdefer close_peer(move peer)
+        let events = Vec.new<tds.ReplyEvent>()
+        let (conn, result) = provide { ScriptedDelivery(move sizes) } {
+            let stream = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+            read_stream(move stream, mut events)
+        }
+        errdefer conn.close()
+        assert events.len() == 3 && events[0] is .Metadata(_)
+        assert events[1] == .Row([.Int(42)]) && events[2] == .EndSet(.Some(1))
+        let assert .Err(error) = result
+        check_exchange_failure(.Late, error)
+        expect_batch(mut peer, STREAM_BATCH, 0)?
+        drive_exchange(mut conn, mut peer, .Batch, true, 0)?
+        conn.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+// One NVARCHAR and one VARBINARY value exceed the inline representation.
+// The second set contains metadata but no rows.
+priv fn heap_row_and_empty_set() -> str {
+    let columns = "810200000000000000e740000904d00034017400000000000000a52000016200"
+    let text = std.text.repeat("bb03", 32)
+    let binary = std.text.repeat("ab", 32)
+    let empty = "81010000000000000038016900fd100000000000000000000000"
+    "${columns}d14000${text}2000$binary$MORE_ROWS_DONE$empty"
+}
+
+@tag("fault")
+test "pulled storage survives drain across an empty set and subsequent channel release" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (c, peer, sizes) = query_peer([heap_row_and_empty_set()])?
+        errdefer close_peer(move peer)
+        let (conn, result, first) = provide { ScriptedDelivery(move sizes) } {
+            let stream = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+            let assert .Some(header) = stream.next()
+            assert header is .Metadata(columns) && columns.len() == 2 && columns[0].name == "t" && columns[1].name == "b"
+            let assert .Some(row) = stream.next()
+            let (recovered, summary) = stream.finish()
+            (move recovered, move summary, move row)
+        }
+        errdefer conn.close()
+        assert result is .Ok(summary) && summary.sets.is_empty() && summary.counts == [1, 0]
+        expect_batch(mut peer, STREAM_BATCH, 0)?
+        drive_exchange(mut conn, mut peer, .Batch, true, 0)?
+        conn.close()
+        close_peer(move peer)
+        assert_no_handles()
+        assert first == .Row([.Text(std.text.repeat("λ", 32)), .Binary(Vec.filled<u8>(32, 0xab))])
+    }
+}

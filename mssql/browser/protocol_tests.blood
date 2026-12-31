@@ -1,0 +1,112 @@
+// Independent [MC-SQLR] response framing. The server name is deliberately
+// unrelated to the configured connection target.
+namespace mssql
+
+priv const BROWSER_FIELDS: str = "ServerName;ignored.invalid;InstanceName;DEV;IsClustered;No;Version;17.0;"
+
+priv fn browser_fixture(record: str) -> std.bytes.Bytes from {} {
+    let packet = std.bytes.Bytes.new()
+    packet.push_byte(5)
+    packet.push_u16_le(record.len().to_u16())
+    packet.push_str(record)
+    packet
+}
+
+priv fn fixture_port(record: str) -> Result<u16, ErrorKind> from {} {
+    let bytes = browser_fixture(record)
+    try browser_reply(bytes.view_of(), "dEv")
+}
+
+test "a SQL Browser exchange names one instance and consumes one whole record" {
+    let request = browser_request("Dev")?
+    assert std.enc.hex_str(request.view_of()) == "0444657600"
+    assert (try browser_request("")) is .Err(.Configuration(_))
+    assert (try browser_request("d;tcp")) is .Err(.Configuration(_))
+    assert (try browser_request("abcdefghijklmnopq")) is .Err(.Configuration(_))
+
+    let record = "${BROWSER_FIELDS}tcp;57137;;"
+    let bytes = browser_fixture(record)
+    assert (try browser_reply(bytes.view_of(), "dev")) == .Ok(57137)
+    assert (try browser_reply(bytes.view_of(), "DEVX")) is .Err(.Io(_))
+    for end in 0..bytes.len() {
+        assert (try browser_reply(bytes.view_of()[0..end], "DEV")).is_err()
+    }
+    for end in 0..record.len() {
+        assert fixture_port(record[0..end]).is_err()
+    }
+    bytes.set(0, 4)
+    assert (try browser_reply(bytes.view_of(), "DEV")).is_err()
+    bytes.set(0, 5)
+    bytes.put_u16_be(1, record.len().to_u16())
+    assert (try browser_reply(bytes.view_of(), "DEV")).is_err()
+    bytes.put_u16_le(1, record.len().to_u16())
+    bytes.push_byte(0)
+    assert (try browser_reply(bytes.view_of(), "DEV")).is_err()
+    assert fixture_port("$record$record").is_err()
+    assert fixture_port("${record}x").is_err()
+}
+
+test "mandatory fields are ordered, bounded and compared without ASCII case distinctions" {
+    let record = "sERverName;node;INSTANCENAME;dev;isclustered;yEs;VERSION;17.00.0123;TcP;01433;;"
+    assert fixture_port(record) == .Ok(1433)
+    for invalid in [
+        record.replace("node", ""), record.replace("node", "n\0de"), record.replace("node", "n\x7fde"),
+        record.replace("node", std.text.repeat("A", 256)), record.replace("dev", "DÉV"),
+        record.replace("yEs", "true"), record.replace("yEs", ""), record.replace("VERSION", "Product"),
+        record.replace("17.00.0123", ""), record.replace("17.00.0123", "17.0a"), record.replace("17.00.0123", std.text.repeat("2", 17)),
+        record.replace("node;INSTANCENAME", "node;ServerName"), record.replace("TcP", "tcpX"),
+        record.replace("dev", "dev;tcp;1234"), record.replace("node", "node;tcp;1433"),
+    ] {
+        assert fixture_port(invalid) is .Err(.Io(_))
+    }
+    let loose_name = std.bytes.Bytes.new()
+    loose_name.push_str("ServerName;")
+    loose_name.push_byte(0x80)
+    loose_name.push_str(";InstanceName;Dev;IsClustered;No;Version;17;tcp;1;;")
+    let packet = std.bytes.Bytes.new()
+    packet.push_byte(5)
+    packet.push_u16_le(loose_name.len().to_u16())
+    packet.push_bytes(loose_name.view_of())
+    assert browser_reply(packet.view_of(), "DEV")? == 1
+}
+
+test "any transport order yields one TCP port and no repeated or unknown protocol is accepted" {
+    let blocks = [
+        "np;pipe", "Tcp;60000", "via;server,1:12,2:33", "rpc;tcp",
+        "spx;advertised", "adsp;obj", "bv;item;group;tcp;1433;org",
+    ]
+    for offset in 0..blocks.len() {
+        let record = BROWSER_FIELDS.clone()
+        for i in 0..blocks.len() {
+            record.push(blocks[(offset + i) % blocks.len()])
+            record.push(";")
+        }
+        assert fixture_port("$record;") == .Ok(60000)
+        let duplicate = blocks[offset]
+        assert fixture_port("$record$duplicate;;") is .Err(.Io(_))
+    }
+    assert fixture_port("${BROWSER_FIELDS}np;tcp;;") == .Err(.NoAddress)
+    assert fixture_port("${BROWSER_FIELDS}bv;item;group;TCP;65535;org;;") == .Err(.NoAddress)
+    for block in [
+        "TCP;1433", "unknown;1433", "tcp;", "via;host", "via;host,:1", "via;host,1:",
+        "via;host,1:2,2:a", "via;abcdefghijklmnop,1:2", "np;", "bv;a;b;c;d",
+    ] {
+        assert fixture_port("${BROWSER_FIELDS}tcp;1433;$block;;") is .Err(.Io(_))
+    }
+}
+
+test "the datagram and cumulative transport limits apply even to skipped metadata" {
+    let max_field = std.text.repeat("x", 255)
+    let fields = BROWSER_FIELDS.replace("ignored.invalid", max_field)
+    let prefix = "${fields}np;$max_field;rpc;$max_field;tcp;65535;spx;"
+    let fill = std.text.repeat("x", 1024 - prefix.len() - 2)
+    assert fixture_port("$prefix$fill;;") == .Ok(65535)
+    assert fixture_port("$prefix${fill}x;;").is_err()
+    let via = std.text.repeat("0", 119)
+    assert fixture_port("${BROWSER_FIELDS}via;A,1:$via;tcp;1;;") == .Ok(1)
+    assert fixture_port("${BROWSER_FIELDS}via;A,1:${via}0;tcp;1;;").is_err()
+    let item = std.text.repeat("x", 251)
+    assert fixture_port("${BROWSER_FIELDS}bv;i;g;$item;g;o;tcp;1;;") == .Ok(1)
+    assert fixture_port("${BROWSER_FIELDS}bv;i;g;${item}x;g;o;tcp;1;;").is_err()
+    assert fixture_port("${BROWSER_FIELDS}np;${max_field}x;tcp;1;;").is_err()
+}

@@ -1,0 +1,220 @@
+// Every result uses the public integrated constructor with real TDS and
+// TLS over an isolated simulated network. No routing answer authorizes
+// a second resolution, another connection or another credential send.
+namespace mssql
+
+@derive(Copy)
+priv enum RouteReply { Valid, BadName, MissingProof }
+
+priv struct RouteTrace {
+    priv names: Vec<str> = [],
+    priv serial: u64 = 0,
+    priv starts: Vec<std.sys.SocketAddr> = [],
+    priv registered: Vec<i32> = [],
+    priv tokens: Vec<u64> = [],
+    priv finished: Vec<i32> = [],
+    priv deregistered: Vec<i32> = [],
+    priv closed: Vec<i32> = [],
+    priv pollers_closed: u64 = 0,
+}
+
+priv layer RouteDns(trace: std.sync.Mutex<RouteTrace>): std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        trace.with(|mut t: RouteTrace| { t.names.push(host.clone()) })
+        if host != BROWSER_ALIAS { return [] }
+        // Both identical strings and distinct spellings of the same
+        // address must collapse before launch. The first occurrence wins.
+        ["127.0.0.2", "::1", "127.0.0.2", "127.0.0.3", "0:0:0:0:0:0:0:1", "127.0.0.1"]
+    }
+}
+
+priv layer RouteNet(trace: std.sync.Mutex<RouteTrace>, port: u16): std.sys.Net needs { std.sys.Net } {
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        trace.with(|mut t: RouteTrace| { t.serial += 1 })
+        fail std.sys.io(.Denied, "unexpected serial dial")
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        trace.with(|mut t: RouteTrace| { t.starts.push(addr) })
+        if addr != std.sys.SocketAddr.localhost_v6(port) && addr != std.sys.SocketAddr.localhost(port) {
+            fail std.sys.io_of(std.os.ENETUNREACH, "no route")
+        }
+        std.sys.Net.connect_start(addr)?
+    }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
+        let id = fd.borrow().raw_fd()
+        trace.with(|mut t: RouteTrace| { t.finished.push(id) })
+        std.sys.Net.connect_finish(fd)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let id = fd.borrow().raw_fd()
+        trace.with(|mut t: RouteTrace| { t.closed.push(id) })
+        std.sys.Net.close(move fd)?
+    }
+    ..
+}
+
+priv fn route_login(
+    move state: OpeningPeer, listener: std.os.Fd, reply: RouteReply,
+) -> OpeningPeer needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, tls.Tls } fails { PeerError } {
+    match move state {
+        .Options(peer) => {
+            errdefer close_peer(move peer)
+            let login = expect_message(mut peer, 0x10, 4096)?
+            defer login.zeroize()
+            expect_auth_fields(login, .Immediate)?
+            if !login_matches(login, 52, BROWSER_ALIAS) { fail .Payload }
+            // A routing ENVCHANGE to "db" or the invalid TLS name "d ".
+            let name = if reply is .BadName { "64002000" } else { "64006200" }
+            respond(mut peer, "${AUTH_OK}e30e001409000099050200${name}0000$FINAL_DONE")?
+            .LoggedIn(move peer)
+        }
+        other => serve_named_login(move other, listener)?,
+    }
+}
+
+priv layer RoutePoll(
+    trace: std.sync.Mutex<RouteTrace>, listener: std.os.Fd, state: std.sync.Mutex<OpeningPeer>, reply: RouteReply,
+): std.sys.Poll needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, tls.Tls } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        trace.with(|mut t: RouteTrace| {
+            if t.pollers_closed == 0 { t.registered.push(fd); t.tokens.push(token.raw) }
+        })
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        trace.with(|mut t: RouteTrace| {
+            if t.pollers_closed == 0 { t.deregistered.push(fd) }
+        })
+        std.sys.Poll.deregister(mut p, fd)?
+    }
+    fn wait(
+        mut p: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        let racing = trace.with(|mut t: RouteTrace| t.pollers_closed == 0)
+        if racing {
+            let count = std.sys.Poll.wait(mut p, mut events, timeout)?
+            if count > 0 {
+                let duplicate = events[0]
+                events.push(duplicate)
+                events.push(scheduled_event(64))
+            }
+            return events.len()
+        }
+        let previous = state.with(|mut current: OpeningPeer| { std.mem.replace(mut current, .Empty) })
+        let next = try { route_login(move previous, listener, reply)? } catch { e => OpeningPeer.Fault(move e) }
+        let failed = next is .Fault(_)
+        state.with(|mut current: OpeningPeer| { std.mem.swap(mut current, mut next) })
+        close_opening_peer(move next)
+        if failed { fail std.sys.io(.Invalid, "routing fixture") }
+        std.sys.Poll.wait(mut p, mut events, timeout)?
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        trace.with(|mut t: RouteTrace| { t.pollers_closed += 1 })
+        std.sys.Poll.close(mut p)?
+    }
+    ..
+}
+
+priv fn check_route_attempts(t: RouteTrace, port: u16) needs { std.test.Asserts } fails { std.Malformed } {
+    assert t.names.len() == 1 && t.names[0] == BROWSER_ALIAS
+    assert t.serial == 0 && t.starts.len() == 4
+    assert t.starts[0] == std.sys.SocketAddr.parse_ip("127.0.0.2", port)?
+    assert t.starts[1] == std.sys.SocketAddr.localhost_v6(port)
+    assert t.starts[2] == std.sys.SocketAddr.parse_ip("127.0.0.3", port)?
+    assert t.starts[3] == std.sys.SocketAddr.localhost(port)
+    // Only launches 1 and 3 acquired sockets. Their dense tokens are
+    // 0 and 1. Neither a duplicate nor an out-of-range event can win.
+    assert t.registered.len() == 2 && t.registered[0] != t.registered[1]
+    assert t.tokens.len() == 2 && t.tokens[0] == 0 && t.tokens[1] == 1
+    assert t.finished == t.registered
+    assert t.deregistered.len() == 1 && t.deregistered[0] == t.registered[0]
+    assert t.pollers_closed == 2 && t.closed == t.registered
+}
+
+priv fn check_route_peer(move state: OpeningPeer)
+    needs { std.sys.Net, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls, std.test.Asserts }
+    fails { PeerError, std.sys.IoError }
+{
+    match move state {
+        .LoggedIn(peer) => {
+            defer close_peer(move peer)
+            assert queued_ciphertext(peer)? == 0
+            await_abandon(mut peer)?
+        },
+        .Fault(e) => fail e,
+        other => { close_opening_peer(move other); fail PeerError.Assertion("missing routing response") },
+    }
+}
+
+priv fn route_result(
+    config: Config, move roots: tls.TrustStore, listener: std.os.Fd, reply: RouteReply,
+    trace: view std.sync.Mutex<RouteTrace>, state: view std.sync.Mutex<OpeningPeer>,
+) -> Result<(), Error> from {} needs {
+    std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Poll, tls.Tls, std.sim.ClockCtrl, std.sim.NetCtrl,
+    IntegratedSecurity,
+} {
+    let result = provide {
+        CheckSecurityEndpoint(config.port), RouteDns(trace), DialDelays(1, 2),
+        RouteNet(trace, config.port), RoutePoll(trace, listener, state, reply),
+    } { try connect_integrated_with_roots(config, move roots) }
+    match move result {
+        .Err(reason) => .Err(move reason),
+        .Ok(c) => { c.close(); .Ok(()) },
+    }
+}
+
+priv fn check_route(
+    reply: RouteReply, expected: ErrorKind,
+) needs {
+    std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Poll, tls.Tls, std.sim.ClockCtrl, std.sim.NetCtrl, std.test.Asserts,
+} fails { PeerError, std.sys.IoError, ErrorKind, tls.CertRejected, std.Malformed } {
+    std.sim.ClockCtrl.set_wall_base(SIMULATED_WALL_NS)
+    let cert = issue_test_certificate("sql.example.test")?
+    defer std.mem.volatile_zero(mut cert.signing_key)
+    let roots = simulated_roots(cert)?
+    let listener = open_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let text = "jdbc:sqlserver://$BROWSER_ALIAS\\DEV:$port;integratedSecurity=true;multiSubnetFailover=true"
+    let config = parse_fixture(text, .Jdbc)?
+    let flow = if reply is .MissingProof { SecurityCase.MissingProof } else { SecurityCase.Immediate }
+    security_config(mut config, flow)
+    config.connect_timeout_ms = OPENING_LIMIT_MS
+    let identity = test_listener_identity(cert, [TDS_ALPN])?
+    let state = std.sync.Mutex.new<OpeningPeer>(.Listening(move identity))
+    let trace = std.sync.Mutex.new<RouteTrace>(.{})
+    let log = std.sync.Shared.new_mutex<SecurityLog>(.{})
+    defer std.sync.Shared.release_mutex<SecurityLog>(move log)
+    let result = provide { TestSecurity(flow, log) } {
+        route_result(config, move roots, listener, reply, trace, state)
+    }
+    let entries = std.sync.Mutex.into_inner(move trace)
+    check_route_peer(std.sync.Mutex.into_inner(move state))?
+    check_route_attempts(entries, port)?
+    let counts = std.sync.Shared.with_mutex<SecurityLog, SecurityLog>(log, |mut value: SecurityLog| value)
+    assert counts.starts == 1 && counts.advances == 0 && counts.releases == 1
+    assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+    match move result {
+        .Ok(_) => fail PeerError.Assertion("redirect published a session"),
+        .Err(error) => {
+            assert error.stage == .Login && error.kind == expected && error.outcome == .NotSent
+            assert error.cleanup.is_none() && error.server.is_none()
+        },
+    }
+}
+
+@tag("fault")
+@timeout(ms: 15000)
+test "parallel DNS failures and stale completions cannot authorize an automatic encrypted redirect" {
+    for reply in [RouteReply.Valid, .BadName, .MissingProof] {
+        let expected = match reply {
+            .Valid => ErrorKind.Routed(tds.Route { host: "db", port: 1433 }),
+            .BadName => ErrorKind.Wire(.Protocol("invalid routing host")),
+            .MissingProof => ErrorKind.Authentication,
+        }
+        provide { SimulatedNetwork, tls.Unaudited, std.sys.TlsRoots.Test } {
+            defer assert_no_handles()
+            check_route(reply, expected)?
+        }
+    }
+}

@@ -1,0 +1,73 @@
+namespace mssql
+
+@derive(Copy, Eq, Show)
+priv enum OpenCase {
+    NoAlpn, WrongName, Untrusted, NoTls, NoOptions, BadOptions, NoLoginReply, Denied, NoLoginAck, MissingDone,
+}
+
+priv fn rejects_identity(scenario: Scenario) -> bool {
+    scenario == .Open(.WrongName) || scenario == .Open(.Untrusted)
+}
+
+priv fn exchange_login(
+    mut peer: Peer, scenario: Scenario,
+) -> bool needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    let prelogin_bytes = expect_message(mut peer, 0x12, 4096)?
+    if prelogin_bytes.len() < 12 || prelogin_bytes[0] != 0 { fail .Payload }
+    if scenario == .Open(.NoOptions) { return false }
+    if scenario == .Open(.BadOptions) {
+        respond(mut peer, "ff")?
+        return false
+    }
+    respond(mut peer, SERVER_OPTIONS)?
+    let credentials = expect_message(mut peer, 0x10, 4096)?
+    defer credentials.zeroize()
+    if credentials.len() < 94 || std.bytes.load_u32_le(credentials.view_of(), 0).to_u64() != credentials.len() {
+        fail .Payload
+    }
+    match scenario {
+        .Open(.NoLoginReply) => return false,
+        .Open(.Denied) => respond(mut peer, DUPLICATE)?,
+        .Open(.NoLoginAck) => respond(mut peer, FINAL_DONE)?,
+        .Open(.MissingDone) => respond(mut peer, "ad0c00017400000401530011000001")?,
+        _ => { respond(mut peer, LOGIN_OK)?; return true }
+    }
+    false
+}
+
+priv fn check_open_error(e: Error, expected: OpenCase) needs { std.test.Asserts } {
+    assert e.outcome == .NotSent
+    match expected {
+        .NoAlpn => assert false,
+        .NoTls => assert e.stage == .Handshake,
+        .WrongName => assert e.stage == .Handshake && e.kind is .Tls(.Cert { fault: .NameMismatch, .. }),
+        .Untrusted => assert e.stage == .Handshake && e.kind is .Tls(.Cert { .. }),
+        .NoOptions => assert e.stage == .Prelogin,
+        .BadOptions => assert e.stage == .Prelogin && e.kind is .Wire(.Protocol(_)),
+        .NoLoginReply => assert e.stage == .Login,
+        .Denied => {
+            assert e.stage == .Login && e.kind == .Server
+            let assert .Some(message) = e.server
+            assert message.number == 2627
+        }
+        .NoLoginAck | .MissingDone => assert e.stage == .Login && e.kind is .Wire(.Protocol(_)),
+    }
+}
+
+@tag("peer")
+@timeout(ms: 30000)
+test "strict TLS permits omitted ALPN and rejects a different identity or trust root before TDS" {
+    provide { PeerHost } {
+        for fixture in [OpenCase.NoAlpn, .WrongName, .Untrusted] { run_peer(.Open(fixture))? }
+    }
+}
+
+@tag("peer")
+@timeout(ms: 60000)
+test "premature close, invalid options and incomplete or rejected logins cannot publish a connection" {
+    provide { PeerHost } {
+        for fixture in [
+            OpenCase.NoTls, .NoOptions, .BadOptions, .NoLoginReply, .Denied, .NoLoginAck, .MissingDone,
+        ] { run_peer(.Open(fixture))? }
+    }
+}

@@ -1,0 +1,93 @@
+/// Retain owned data beyond the exchange that delivered it.
+namespace mssql
+
+// Start with a non-final packet. Only ATTENTION unlocks the second.
+priv fn suspended_query_peer(first: str, after_attention: str) -> (Conn, Peer, Vec<u64>) from {}
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, std.sim.NetCtrl,
+        tls.Tls,
+    }
+    fails { PeerError, std.sys.IoError, ErrorKind, tls.CertRejected }
+{
+    let (transport, peer) = connected_pair()?
+    errdefer close_peer(move peer)
+    let c = ready_connection(move transport)
+    errdefer c.close()
+    let packet = response_packet(first)?
+    packet[1] = 0
+    peer_write(mut peer, packet.view_of())?
+    let size = encrypted_bytes(c)?
+    respond(mut peer, after_attention)?
+    let total = encrypted_bytes(c)?
+    if size == 0 || total <= size { fail PeerError.Assertion("missing encrypted reply packet") }
+    (move c, move peer, [size, total - size])
+}
+
+@tag("fault")
+test "pulled heap metadata and row survive ATTENTION, reuse and checked close" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        // NVARCHAR(32), a 32-unit alias and a 64-byte row value.
+        let name = std.text.repeat("7800", 32)
+        let text = std.text.repeat("bb03", 32)
+        let body = "810100000000000000e740000904d0003420${name}d14000$text"
+        let (c, peer, sizes) = suspended_query_peer(body, ATTN_ACK)?
+        errdefer close_peer(move peer)
+        let (conn, error, header, row) = provide { ScriptedDelivery(move sizes) } {
+            let stream = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+            let assert .Some(header) = stream.next()
+            let assert .Some(row) = stream.next()
+            let (owner, failure) = stream.cancel()
+            (move owner, move failure, move header, move row)
+        }
+        errdefer conn.close()
+        assert error.kind == .Cancelled && error.stage == .Receive && error.outcome == .Unknown
+        assert error.server.is_none() && error.cleanup.is_none()
+        expect_batch(mut peer, STREAM_BATCH, 0)?
+        expect_attention(mut peer)?
+        drive_exchange(mut conn, mut peer, .Batch, true, 0)?
+        assert conn.close_checked().is_none()
+        close_peer(move peer)
+        assert_no_handles()
+        assert header == .Metadata([tds.Column {
+            name: std.text.repeat("x", 32), sql_type: .Text, nullable: false,
+            descriptor: .{ tag: 0xe7, max_bytes: 64, collation: .Some([9, 4, 208, 0, 52]) },
+        }])
+        assert row == .Row([.Text(std.text.repeat("λ", 32))])
+    }
+}
+
+@tag("fault")
+test "a saved read failure owns its heap diagnostic through failing recovery and shutdown" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        // ERROR with 14 fixed bytes and three independently owned UTF-16 fields.
+        let text = std.text.repeat("a903", 32)
+        let server = std.text.repeat("5300", 32)
+        let procedure = std.text.repeat("5000", 32)
+        let first = "aace002a00000003102000${text}20${server}20${procedure}78563412"
+        let expected = tds.ServerMessage {
+            number: 42, state: 3, severity: 16, line: 0x12345678,
+            message: std.text.repeat("Ω", 32), server: std.text.repeat("S", 32), procedure: std.text.repeat("P", 32),
+        }
+        // A later ERROR and a malformed tail must not replace the first message.
+        let (c, peer, sizes) = suspended_query_peer(first, "${DUPLICATE}00")?
+        errdefer close_peer(move peer)
+        let (conn, error) = provide { ScriptedDelivery(move sizes), ExpireOutputWait } {
+            let stream = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+            assert stream.next().is_none()
+            assert stream.progress is .Failed(saved) && saved.server is .Some(first_error) && first_error == expected
+            assert stream.next().is_none()
+            provide { RejectPoll(.Close) } { stream.cancel() }
+        }
+        errdefer conn.close()
+        expect_batch(mut peer, STREAM_BATCH, 0)?
+        expect_attention(mut peer)?
+        assert queued_ciphertext(peer)? == 0
+        check_retired(mut conn)
+        assert conn.close_checked() == .Some(.Io(poll_fault(.Close)))
+        close_peer(move peer)
+        assert_no_handles()
+        assert error.kind == .Timeout && error.stage == .Receive && error.outcome == .Unknown
+        assert error.cleanup is .Some(.Wire(.Protocol(_)))
+        assert error.server == .Some(move expected)
+    }
+}

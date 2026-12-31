@@ -1,0 +1,107 @@
+namespace mssql
+
+/// Parse a strict SQL Server ADO.NET connection string. Aliases cannot
+/// repeat a setting. Inline access tokens and TLS downgrades are rejected.
+pub fn Config.from_ado(input: std.Redacted<str>) -> Config from {} fails { ErrorKind } {
+    let settings = read_properties(input.expose(), .Ado)?
+    finish_config(mut settings)?
+}
+
+/// Parse a strict jdbc:sqlserver:// URL. Use brace quoting and double
+/// a closing brace inside a value. Integrated security needs a provider.
+pub fn Config.from_jdbc(input: std.Redacted<str>) -> Config from {} fails { ErrorKind } {
+    let settings = read_properties(input.expose(), .Jdbc)?
+    finish_config(mut settings)?
+}
+
+priv fn setting_number(value: str, maximum: u32) -> u64 fails { ErrorKind } {
+    try { positive_decimal(value, maximum)? } catch {
+        DecimalIssue.Syntax => fail .Configuration("invalid connection number"),
+        DecimalIssue.Range => fail .Configuration("connection number out of range"),
+    }
+}
+
+priv fn timeout_setting(value: str) -> u64 fails { ErrorKind } {
+    let seconds = setting_number(value, std.i32.MAX.to_u32())?
+    seconds * (NS_PER_SECOND / NS_PER_MS)
+}
+
+priv fn setting_boolean(syntax: ConnectionSyntax, value: str) -> bool fails { ErrorKind } {
+    if std.text.eq_ignore_ascii_case(value, "true") { return true }
+    if std.text.eq_ignore_ascii_case(value, "false") { return false }
+    if syntax == .Ado {
+        if std.text.eq_ignore_ascii_case(value, "yes") { return true }
+        if std.text.eq_ignore_ascii_case(value, "no") { return false }
+    }
+    fail .Configuration("invalid connection boolean")
+}
+
+priv fn check_connection_policy(mut p: ConnectionProperties) fails { ErrorKind } {
+    if take_setting(mut p, .Encrypt) is .Some(value) {
+        let strict = std.text.eq_ignore_ascii_case(value, "strict")
+        let mandatory = p.syntax == .Ado && std.text.eq_ignore_ascii_case(value, "mandatory")
+        if !strict && !mandatory && !setting_boolean(p.syntax, value)? {
+            fail .Configuration("verified TLS is required")
+        }
+    }
+    for key in [ConnectionProperty.TrustServerCertificate, .PersistSecurity, .Mars] {
+        if take_setting(mut p, key) is .Some(value) && setting_boolean(p.syntax, value)? {
+            fail .Configuration("unsupported security or session setting")
+        }
+    }
+}
+
+priv fn connection_auth(mut p: ConnectionProperties) -> Authentication fails { ErrorKind } {
+    if take_setting(mut p, .Integrated) is .Some(value) {
+        if p.fields.contains(.Authentication) { fail .Configuration("conflicting authentication settings") }
+        let sspi = p.syntax == .Ado && std.text.eq_ignore_ascii_case(value, "SSPI")
+        if sspi || setting_boolean(p.syntax, value)? {
+            if p.fields.contains(.User) || p.fields.contains(.Password) {
+                fail .Configuration("integrated security conflicts with SQL credentials")
+            }
+            return .Integrated
+        }
+    }
+    if take_setting(mut p, .Authentication) is .Some(value) {
+        let sql = if p.syntax == .Ado { "Sql Password" } else { "SqlPassword" }
+        if !std.text.eq_ignore_ascii_case(value, sql) { fail .Configuration("unsupported authentication mode") }
+    }
+    let .Some(user) = take_setting(mut p, .User) else { fail .Configuration("missing SQL login name") }
+    let .Some(password) = p.fields.remove(.Password) else { fail .Configuration("missing SQL password") }
+    .Sql { user, password }
+}
+
+priv fn apply_session(mut p: ConnectionProperties, mut config: Config)
+    fails { ErrorKind }
+{
+    if take_setting(mut p, .Database) is .Some(value) { config.database = value.clone() }
+    if take_setting(mut p, .Application) is .Some(value) { config.application_name = value.clone() }
+    if take_setting(mut p, .Workstation) is .Some(value) { config.client_name = value.clone() }
+    if take_setting(mut p, .PacketSize) is .Some(value) { config.packet_size = setting_number(value, std.u16.MAX.to_u32())?.to_u16() }
+    if take_setting(mut p, .StringParametersAsUnicode) is .Some(value) {
+        config.send_string_parameters_as_unicode = setting_boolean(p.syntax, value)?
+    }
+    if take_setting(mut p, .Intent) is .Some(value) {
+        if std.text.eq_ignore_ascii_case(value, "ReadOnly") { config.read_only = true }
+        else if !std.text.eq_ignore_ascii_case(value, "ReadWrite") { fail .Configuration("invalid application intent") }
+    }
+}
+
+priv fn apply_timeouts(mut p: ConnectionProperties, mut config: Config) fails { ErrorKind } {
+    if take_setting(mut p, .ConnectTimeout) is .Some(value) { config.connect_timeout_ms = timeout_setting(value)? }
+    if take_setting(mut p, .RequestTimeout) is .Some(value) { config.request_timeout_ms = timeout_setting(value)? }
+    if take_setting(mut p, .CleanupTimeout) is .Some(value) { config.cleanup_timeout_ms = timeout_setting(value)? }
+}
+
+priv fn finish_config(mut p: ConnectionProperties) -> Config from {} fails { ErrorKind } {
+    check_connection_policy(mut p)?
+    let host = connection_host(mut p)?
+    let auth = connection_auth(mut p)?
+    let config = Config { host, auth }
+    apply_endpoint(mut p, mut config)?
+    apply_session(mut p, mut config)?
+    apply_timeouts(mut p, mut config)?
+    if p.fields.len() != 0 { fail .Configuration("unused connection property") }
+    if (try validate_config(config)).is_err() { fail .Configuration("invalid SQL Server configuration") }
+    move config
+}

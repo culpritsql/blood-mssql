@@ -1,0 +1,130 @@
+/// O06–O08. Synthetic mechanism tokens cross a real, privately trusted
+/// TLS stream. No fixture contacts an identity provider or contains a key.
+namespace mssql
+
+@derive(Copy, Eq, Show)
+priv enum SecurityCase {
+    Required, Optional, Unsupported, MissingAck, Denied, Routing, InvalidRoute,
+    Immediate, Continue, FinalToken, MissingProof, ProviderFailure, StartFailure, RoundLimit,
+}
+
+priv fn token_case(flow: SecurityCase) -> bool {
+    flow is .Required | .Optional | .Unsupported | .MissingAck | .Denied
+}
+
+priv fn security_config(mut cfg: Config, flow: SecurityCase) {
+    cfg.certificate_name = .Some("sql.example.test")
+    cfg.client_name = "client"
+    cfg.packet_size = 8192
+    cfg.read_only = true
+    if token_case(flow) {
+        cfg.auth = .AccessToken(std.Redacted.new<str>("mock"))
+    } else if !(flow is .Routing | .InvalidRoute) {
+        cfg.auth = .Integrated
+    }
+}
+
+priv const AUTH_OK: str = "ad0c00017400000401530011000001"
+priv const ENCODING_OK: str = "ae0a0100000001ff"
+priv const TOKEN_OK: str = "ae02000000000a0100000001ff"
+priv const TEST_CHALLENGE: str = "ed0200a6b7"
+
+priv fn expect_auth_fields(body: [u8], flow: SecurityCase) fails { PeerError } {
+    if body.len() < 94 || std.bytes.load_u32_le(body, 8) != 8192 || !login_matches(body, 36, "client") ||
+        body[26] != 0x20 || body[27] != 0x10 || body[24] != 0xe0 { fail .Payload }
+    if flow is .Routing | .InvalidRoute { return }
+    if std.bytes.load_u64_le(body, 40) != 0 { fail .Payload }
+    if token_case(flow) {
+        let pointer = std.bytes.load_u16_le(body, 56).to_u64()
+        if body[25] != 3 || pointer + 4 > body.len() { fail .Payload }
+        let offset = std.bytes.load_u32_le(body, pointer).to_u64()
+        let echo = if flow == .Optional { "02" } else { "03" }
+        let features = bytes_of("020d000000${echo}080000006d006f0063006b000a0100000001ff")?
+        if offset > body.len() || !std.bytes.eq(body[offset..], features.view_of()) { fail .Payload }
+    } else {
+        let offset = std.bytes.load_u16_le(body, 78).to_u64()
+        if body[25] != 0x83 || std.bytes.load_u16_le(body, 80) != 2 || offset + 2 > body.len() ||
+            !std.bytes.eq(body[offset..offset + 2], [0xa1, 0xb2]) { fail .Payload }
+    }
+}
+
+priv fn require_continuation(mut peer: Peer) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    respond(mut peer, TEST_CHALLENGE)?
+    let token = expect_message(mut peer, 0x11, 4096)?
+    defer token.zeroize()
+    if !std.bytes.eq(token.view_of(), [0xc3, 0xd4]) { fail .Payload }
+}
+
+priv fn serve_security(mut peer: Peer, flow: SecurityCase)
+    needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError }
+{
+    let options = expect_message(mut peer, 0x12, 4096)?
+    if token_case(flow) {
+        if options.len() != 45 || options[25] != 6 || options[44] != 1 { fail .Payload }
+        if flow == .Unsupported {
+            respond(mut peer, SERVER_OPTIONS)?
+            await_abandon(mut peer)?
+            return
+        }
+        let required = if flow == .Optional { "00" } else { "01" }
+        respond(mut peer, "00000b00060600110001ff110000010000$required")?
+    } else { respond(mut peer, SERVER_OPTIONS)? }
+    if flow == .StartFailure {
+        await_abandon(mut peer)?
+        return
+    }
+    let login = expect_message(mut peer, 0x10, 4096)?
+    defer login.zeroize()
+    expect_auth_fields(login, flow)?
+    let done = "$AUTH_OK$ENCODING_OK$FINAL_DONE"
+    match flow {
+        .Required | .Optional => respond(mut peer, "$AUTH_OK$TOKEN_OK$FINAL_DONE")?,
+        .MissingAck | .MissingProof => { respond(mut peer, done)?; return }
+        .Denied => { respond(mut peer, DUPLICATE)?; return }
+        .Routing => { respond(mut peer, "${AUTH_OK}e30e001409000099050200640062000000$FINAL_DONE")?; return }
+        .InvalidRoute => { respond(mut peer, "${AUTH_OK}e30e001409000099050200640020000000$FINAL_DONE")?; return }
+        .Immediate => respond(mut peer, done)?,
+        .Continue => { require_continuation(mut peer)?; respond(mut peer, done)? }
+        .FinalToken => respond(mut peer, "$TEST_CHALLENGE$done")?,
+        .ProviderFailure => { respond(mut peer, TEST_CHALLENGE)?; return }
+        .RoundLimit => {
+            for _ in 0..16 { require_continuation(mut peer)? }
+            respond(mut peer, TEST_CHALLENGE)?
+            return
+        }
+        .StartFailure | .Unsupported => fail .Payload,
+    }
+    let _ = expect_statement(mut peer, 1, 0)?
+    respond(mut peer, SINGLE_ROW)?
+}
+
+@tag("peer")
+@timeout(ms: 60000)
+test "encrypted token exchange checks server support, echo, acknowledgment and sign-in denial" {
+    provide { PeerHost } {
+        for flow in [SecurityCase.Required, .Optional, .Unsupported, .MissingAck, .Denied] {
+            run_peer(.Security(flow))?
+        }
+    }
+}
+
+@tag("peer")
+@timeout(ms: 60000)
+test "routing returns only a valid TCP destination after LOGINACK without forwarding credentials" {
+    provide { PeerHost } {
+        run_peer(.Security(.Routing))?
+        run_peer(.Security(.InvalidRoute))?
+    }
+}
+
+@tag("peer")
+@timeout(ms: 60000)
+test "integrated login verifies both peers and releases each successfully opened context once" {
+    provide { PeerHost } {
+        for flow in [
+            SecurityCase.Immediate, .Continue, .FinalToken, .MissingProof, .ProviderFailure, .StartFailure, .RoundLimit,
+        ] {
+            run_peer(.Security(flow))?
+        }
+    }
+}

@@ -1,0 +1,58 @@
+/// A connection observation concerns this point in time only. Neither
+/// probe leases the socket or guarantees success of a subsequent write.
+namespace mssql
+
+/// A blocked TLS read with no application bytes. An incomplete record
+/// may hold a post-handshake message, a close alert or unsolicited data.
+@derive(Copy, Eq, Show)
+pub enum IdleInput { Quiet, PartialRecord }
+
+/// Inspect available input without polling or sending a TDS request.
+/// A TLS control record can still require a transport-level response.
+pub fn Conn.check_idle(
+    mut c: Conn,
+) -> IdleInput needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    try { require_ready(c.session, .Statement)? } catch { e => fail rejected(.Bind, move e) }
+    if std.tasks.scope_cancelled() { fail rejected(.Bind, .Cancelled) }
+    let .Some(ch) = c.channel.take() else { fail rejected(.Receive, .Closed) }
+    defer release_exchange(mut c, move ch)
+    try { inspect_idle(mut ch)? } catch { e => {
+        retire(mut c.session)
+        fail rejected(.Receive, move e)
+    } }
+}
+
+pub fn Tx.check_idle(
+    tx: Tx,
+) -> IdleInput needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
+    with_pinned<IdleInput>(.Transaction(tx), |mut c| { c.check_idle()? })?
+}
+
+priv fn ping_reply(sets: [tds.RowSet]) -> bool {
+    if sets.len() != 1 { return false }
+    let set = sets[0]
+    set.columns.len() == 1 && set.columns[0].sql_type is .Int &&
+        set.rows.len() == 1 && set.rows[0].len() == 1 && set.rows[0][0] is .Int(1)
+}
+
+/// Use the ordinary transaction descriptor, request deadline and
+/// interruption policy. A shape mismatch follows a completed exchange.
+pub fn Conn.ping(
+    mut c: Conn,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let result = c.simple_query("SELECT 1 AS i")?
+    // A peer may close immediately after a complete response. The
+    // batch completed, but this owner already knows reuse is impossible.
+    if c.is_closed() {
+        fail Error { kind: .EndOfStream, stage: .Result, outcome: .Completed }
+    }
+    if !ping_reply(result.sets) {
+        fail Error { kind: .Shape("unexpected ping reply"), stage: .Result, outcome: .Completed }
+    }
+}
+
+pub fn Tx.ping(
+    tx: Tx,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    with_pinned<()>(.Transaction(tx), |mut c| { c.ping()? })?
+}

@@ -1,0 +1,210 @@
+/// Exhaustion stops delivery. It leaves terminal validation and transport
+/// handoff to the caller's consuming operation.
+namespace mssql
+
+@derive(Copy)
+priv enum PullSettlement { Finish, Cancel }
+
+// Always consume the poller. Make a missing release shield produce a
+// different diagnostic from the injected shutdown fault.
+priv layer FailTerminalRelease: std.sys.Poll needs { std.sys.Poll } {
+    fn close(mut poller: std.sys.Poller) fails { std.sys.IoError } {
+        let cancelled = std.tasks.scope_cancelled()
+        std.sys.Poll.close(mut poller)?
+        if cancelled { fail std.sys.io(.Invalid, "unmasked query release") }
+        fail poll_fault(.Close)
+    }
+    ..
+}
+
+// Read the actual request before sending any reply. Every case uses a
+// separate connection and shares only the immutable TLS configuration.
+priv fn submitted_pull(
+    config: PairConfig, session: QuerySession = .Idle,
+) -> (QueryStream, Peer) from {}
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl,
+        std.sim.NetCtrl, tls.Tls, std.test.Asserts,
+    }
+    fails { Error, PeerError, std.sys.IoError, ErrorKind }
+{
+    let (transport, peer) = start_pair(config)?
+    errdefer close_peer(move peer)
+    let c = ready_connection(move transport)
+    let id = if session is .InTransaction {
+        errdefer c.close()
+        expect_active_begin(mut c, mut peer)?
+        PEER_DESCRIPTOR
+    } else { 0 }
+    let stream = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+    errdefer { let _ = stream.close_checked() }
+    expect_batch(mut peer, STREAM_BATCH, id)?
+    (move stream, move peer)
+}
+
+priv fn settle_pulled_statement(
+    move stream: QueryStream, action: PullSettlement,
+) -> (Conn, Result<tds.QueryResult, Error>) from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    if action is .Finish { return stream.finish() }
+    let (conn, cause) = stream.cancel()
+    (move conn, .Err(move cause))
+}
+
+priv fn check_pull_retirement(
+    move stream: QueryStream, action: PullSettlement,
+) -> Result<tds.QueryResult, Error> from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, tls.Tls, std.test.Asserts }
+{
+    let client = stream.channel.transport.stream.borrow_fd().raw_fd()
+    let log = std.sync.Shared.new_mutex<CallReleases>(.{})
+    defer std.sync.Shared.release_mutex<CallReleases>(move log)
+    let result = provide { CountSocketReleases(log), CountPollReleases(log) } {
+        let (conn, status) = provide { FailTerminalRelease } { settle_pulled_statement(move stream, action) }
+        assert conn.channel.is_none() && conn.tx_status() == .Idle
+        assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+        check_retired(mut conn)
+        assert conn.close_checked() == .Some(.Io(poll_fault(.Close)))
+        move status
+    }
+    let once = std.sync.Shared.with_mutex<CallReleases, bool>(log, |mut closed: CallReleases| {
+        closed.sockets == [client] && closed.pollers == 1
+    })
+    assert once
+    move result
+}
+
+@tag("fault")
+test "pull exhaustion still requires a final DONE and shielded release" {
+    provide { SimulatedNetwork, tls.Unaudited, std.tasks.Tasks.Deterministic } {
+        let config = simulated_pair_config()?
+        defer close_pair_config(move config)
+        for action in [PullSettlement.Finish, .Cancel] {
+            // The decoder only discovers the missing DONE after next returns None.
+            let (stream, peer) = submitted_pull(config)?
+            errdefer close_peer(move peer)
+            let result = {
+                errdefer { let _ = stream.close_checked() }
+                respond(mut peer, STREAM_PREFIX)?
+                assert stream.next() is .Some(.Metadata(_))
+                assert stream.next() == .Some(.Row([.Int(42)]))
+                assert stream.next().is_none() && stream.progress is .End && stream.cursor.eom
+                scope {
+                    std.tasks.scope_token().cancel()
+                    assert std.tasks.scope_cancelled()
+                    let outcome = check_pull_retirement(move stream, action)
+                    assert std.tasks.scope_cancelled()
+                    move outcome
+                }
+            }
+            assert queued_ciphertext(peer)? == 0
+            close_peer(move peer)
+            assert_no_handles()
+            let assert .Err(error) = result
+            let missing = ErrorKind.Wire(.Protocol("missing final DONE"))
+            let expected: Error = match action {
+                .Finish => .{ kind: move missing, stage: .Receive, outcome: .Unknown },
+                .Cancel => .{ kind: .Cancelled, stage: .Receive, outcome: .Unknown, cleanup: .Some(move missing) },
+            }
+            assert error == expected
+        }
+    }
+}
+
+@tag("fault")
+test "a pulled server error completes only with its matching rollback descriptor" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let config = simulated_pair_config()?
+        defer close_pair_config(move config)
+        for action in [PullSettlement.Finish, .Cancel] {
+            for matches in [true, false] {
+                let (stream, peer) = submitted_pull(config, .InTransaction)?
+                errdefer close_peer(move peer)
+                let result = {
+                    errdefer { let _ = stream.close_checked() }
+                    respond(mut peer, aborted_statement(matches))?
+                    assert stream.next().is_none() && stream.progress is .End && stream.cursor.eom
+                    check_pull_retirement(move stream, action)
+                }
+                assert queued_ciphertext(peer)? == 0
+                close_peer(move peer)
+                assert_no_handles()
+                let assert .Err(error) = result
+                let cause: ErrorKind = if matches { .Server } else { .Transaction("unexpected transaction rollback") }
+                let expected: Error = match action {
+                    .Finish => .{
+                        kind: move cause, stage: .Receive, outcome: if matches { .Completed } else { .Unknown },
+                    },
+                    .Cancel => .{ kind: .Cancelled, stage: .Receive, outcome: .Unknown, cleanup: .Some(move cause) },
+                }
+                expected.server = .Some(expected_duplicate_key())
+                assert error == expected
+            }
+        }
+    }
+}
+
+@tag("fault")
+test "a clean TLS close retires the pulled owner and preserves a confirmed statement" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let config = simulated_pair_config()?
+        defer close_pair_config(move config)
+        for action in [PullSettlement.Finish, .Cancel] {
+            let (stream, peer) = submitted_pull(config)?
+            let wire = {
+                errdefer { let _ = stream.close_checked() }
+                close_after_reply(move peer, SINGLE_ROW)?
+            }
+            errdefer wire.close()
+            assert stream.next() is .Some(.Metadata(_)) && stream.cursor.eom
+            let result = check_pull_retirement(move stream, action)
+            assert wire.readable()? == 0
+            wire.close()
+            assert_no_handles()
+            match action {
+                .Finish => {
+                    let assert .Ok(summary) = result
+                    assert summary == tds.QueryResult { sets: [], counts: [1] }
+                },
+                .Cancel => {
+                    let assert .Err(error) = result
+                    assert error == Error { kind: .Cancelled, stage: .Receive, outcome: .Completed }
+                },
+            }
+        }
+    }
+}
+
+@tag("fault")
+test "a late cleanup timeout keeps the statement completion observed during cancellation" {
+    provide { SimulatedNetwork, tls.Unaudited, std.tasks.Tasks.Deterministic } {
+        let config = simulated_pair_config()?
+        defer close_pair_config(move config)
+        for action in [PullSettlement.Finish, .Cancel] {
+            let (stream, peer) = submitted_pull(config, .InTransaction)?
+            errdefer close_peer(move peer)
+            let result = {
+                errdefer { let _ = stream.close_checked() }
+                respond(mut peer, SINGLE_ROW)?
+                reach_pull(mut stream, .Complete, .SetEnd)
+                assert stream.progress is .Reading && stream.cursor.eom
+                scope {
+                    std.tasks.scope_token().cancel()
+                    // After starting a fresh 5 ms cleanup budget, the final
+                    // read checks pass at +2 and +4. Settlement checks at +6.
+                    std.sim.ClockCtrl.set_step(2 * NS_PER_MS)
+                    defer std.sim.ClockCtrl.set_step(0)
+                    check_pull_retirement(move stream, action)
+                }
+            }
+            assert queued_ciphertext(peer)? == 0
+            close_peer(move peer)
+            assert_no_handles()
+            let assert .Err(error) = result
+            assert error == Error {
+                kind: .Cancelled, stage: .Receive, outcome: .Completed, cleanup: .Some(.Timeout),
+            }
+        }
+    }
+}

@@ -1,0 +1,220 @@
+/// O01–O05. Count the client-owned descriptors before disposing fixture
+/// resources, then check the independent peer's last observed request.
+namespace mssql
+
+@derive(Copy, Eq)
+priv enum OpeningRoots { Supplied, System }
+
+priv fn expected_open_stage(path: OpenPath) -> Stage {
+    match path {
+        .Ready => .Receive,
+        .OptionsTimeout | .Mars | .EarlyLogin => .Prelogin,
+        _ => .Login,
+    }
+}
+
+priv fn check_open_refusal(path: OpenPath, error: Error) needs { std.test.Asserts } {
+    assert error.stage == expected_open_stage(path) && error.outcome == .NotSent
+    assert !std.text.show(error).contains("private-test-password")
+    if path != .Denied { assert error.server.is_none() }
+    match path {
+        .Ready => assert false,
+        .OptionsTimeout | .LoginTimeout | .Expires => assert error.kind == .Timeout,
+        .Cancelled => assert error.kind == .Cancelled,
+        .CleanClose => assert error.kind == .EndOfStream,
+        .Mars => assert error.kind == .Wire(.Unsupported("MARS")),
+        .EarlyLogin | .Transaction | .Trailing => assert error.kind is .Wire(.Protocol(_)),
+        .Denied => {
+            assert error.kind == .Server
+            assert error.server is .Some(message) && message.number == 2627
+        },
+    }
+}
+
+priv fn observe_handoff(
+    move opened: Result<Conn, Error>, path: OpenPath,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls, std.test.Asserts }
+    fails { Error }
+{
+    let elapsed = std.sim.ClockCtrl.peek_ns()
+    std.sim.ClockCtrl.set_step(0)
+    match move opened {
+        .Err(error) => {
+            check_open_refusal(path, error)
+            match path {
+                .OptionsTimeout | .LoginTimeout => assert elapsed == OPENING_LIMIT_MS * NS_PER_MS,
+                .Expires => assert elapsed >= OPENING_LIMIT_MS * NS_PER_MS,
+                .Mars | .EarlyLogin | .CleanClose => assert elapsed == OPENING_OPTIONS_NS,
+                _ => assert elapsed == OPENING_LOGIN_NS,
+            }
+        },
+        .Ok(conn) => {
+            errdefer conn.close()
+            assert path == .Ready
+            assert elapsed == OPENING_LOGIN_NS
+            assert network_resources() == NetworkResources { sockets: 3, pollers: 1 }
+            assert (try observe_call_boundary(conn)) == .Ok(.Idle)
+            assert conn.packet_size() == 512
+            assert conn.database() == "d" && conn.session.language == "e"
+            assert conn.session.collation == .Some([9, 4, 208, 0, 52])
+            assert conn.request_timeout_ms == 41 && conn.cleanup_timeout_ms == 17
+            check_single_row(conn.simple_query(open_statement())?)
+            assert std.sim.ClockCtrl.peek_ns() == OPENING_LOGIN_NS + 20 * NS_PER_MS
+            assert conn.close_checked().is_none()
+        },
+    }
+    assert network_resources() == NetworkResources { sockets: 2, pollers: 0 }
+}
+
+priv fn inspect_open_peer(
+    move last: OpeningPeer, path: OpenPath,
+) needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl, std.sim.ClockCtrl, tls.Tls, std.test.Asserts }
+    fails { PeerError, std.sys.IoError }
+{
+    match move last {
+        .Finished(peer, stage) => {
+            defer close_peer(move peer)
+            assert stage == expected_open_stage(path)
+            assert peer.inbox.is_empty() && peer.stream.buffered_read() == 0
+            if path == .Ready {
+                assert (try peer_fill(mut peer, 1)) == .Err(.End)
+            } else {
+                assert queued_ciphertext(peer)? == 0
+                await_abandon(mut peer)?
+            }
+        },
+        .Closed(wire) => {
+            defer wire.close()
+            assert path == .CleanClose && wire.readable()? == 0
+        },
+        .Fault(e) => fail e,
+        other => { close_opening_peer(move other); fail PeerError.Assertion("opening did not finish") },
+    }
+}
+
+priv fn run_constructor(
+    config: Config, move supplied: Option<tls.TrustStore>,
+    listener: std.os.Fd, script: OpeningScript, reached: view std.sync.WaitFlag, expected_cleanup: Option<ErrorKind>,
+) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Poll, std.sys.Clock,
+    std.sys.TlsRoots, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls, std.test.Asserts,
+} fails { Error } {
+    provide {
+        DelayedDns(5 * NS_PER_MS), OpeningInput(script.gate),
+        OpeningPoll(listener, script.state, script.path, script.gate, reached),
+    } {
+        let opened = match move supplied {
+            .Some(roots) => try connect_with_roots(config, move roots),
+            .None => try connect(config),
+        }
+        if opened is .Err(error) { assert error.cleanup == expected_cleanup }
+        observe_handoff(move opened, script.path)?
+    }
+}
+
+priv fn opening_config(listener: std.os.Fd) -> Config
+    needs { std.sys.Net, std.sys.DnsTable } fails { std.sys.IoError }
+{
+    let config = test_config()
+    config.port = std.sys.Net.local_port(listener)?
+    config.database = "s"
+    config.application_name = "probe 🧪"
+    config.connect_timeout_ms = OPENING_LIMIT_MS
+    config.request_timeout_ms = 41
+    config.cleanup_timeout_ms = 17
+    std.sys.DnsTable.set(config.host, ["127.0.0.1"])
+    config
+}
+
+priv fn replay_open(
+    path: OpenPath, source: OpeningRoots, reached: view std.sync.WaitFlag, expected_cleanup: Option<ErrorKind> = .None,
+) needs {
+    std.sys.Net, std.sys.Dns, std.sys.DnsTable, std.sys.Random, std.sys.Poll, std.sys.Clock,
+    std.sys.TlsRoots, std.sys.TlsRoots.TestControl, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls, std.test.Asserts,
+} fails { PeerError, tls.CertRejected, std.sys.IoError, Error } {
+    let cert = simulated_certificate()?
+    defer std.mem.volatile_zero(mut cert.signing_key)
+    let supplied: Option<tls.TrustStore> = if source == .System {
+        std.sys.TlsRoots.Test.set_der([cert.root.clone()])
+        .None
+    } else {
+        std.sys.TlsRoots.Test.set_error(.Denied, "unexpected trust lookup")
+        .Some(simulated_roots(cert)?)
+    }
+    let listener = open_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let config = opening_config(listener)?
+    let identity = test_listener_identity(cert, ["tds/8.0"])?
+    let script = OpeningScript {
+        path, state: std.sync.Mutex.new<OpeningPeer>(.Listening(move identity)),
+        gate: std.sync.Mutex.new<NextRead>(.All),
+    }
+    let log = std.sync.Shared.new_mutex<CallReleases>(.{})
+    defer std.sync.Shared.release_mutex<CallReleases>(move log)
+    let result = provide { CountSocketReleases(log), CountPollReleases(log) } {
+        try run_constructor(config, move supplied, listener, script, reached, expected_cleanup)
+    }
+    // Both fixture descriptors are still live. Count calls as well as handles.
+    assert std.sync.Shared.with_mutex<CallReleases, bool>(log, |mut counts: CallReleases| {
+        counts.pollers == 1 && counts.sockets.len() == 1
+    })
+    let OpeningScript { state, gate, .. } = move script
+    assert std.sync.Mutex.into_inner(move gate) is .All
+    inspect_open_peer(std.sync.Mutex.into_inner(move state), path)?
+    result?
+}
+
+@tag("fault")
+@timeout(ms: 15000)
+test "supplied roots lead to a usable negotiated session or immediate release on failure" {
+    for path in [
+        OpenPath.Ready, .OptionsTimeout, .Mars, .EarlyLogin, .LoginTimeout, .Denied,
+        .Transaction, .Trailing, .CleanClose, .Expires,
+    ] {
+        provide { SimulatedNetwork, tls.Unaudited, std.sys.TlsRoots.Test } {
+            let reached = std.sync.WaitFlag.new()
+            defer reached.close()
+            replay_open(path, .Supplied, reached)?
+            assert_no_handles()
+        }
+    }
+}
+
+@tag("fault")
+@timeout(ms: 15000)
+test "system roots establish an independent session and preserve a denial through cleanup failure" {
+    for path in [OpenPath.Ready, .Denied] {
+        provide { SimulatedNetwork, tls.Unaudited, std.sys.TlsRoots.Test } {
+            let reached = std.sync.WaitFlag.new()
+            defer reached.close()
+            if path == .Denied {
+                provide { RejectPoll(.Close) } {
+                    replay_open(path, .System, reached, .Some(.Io(poll_fault(.Close))))?
+                }
+            } else { replay_open(path, .System, reached)? }
+            assert_no_handles()
+        }
+    }
+}
+
+@tag("fault")
+@timeout(ms: 15000)
+test "cancellation at the LOGIN7 poll prevents transfer even when success is readable" {
+    provide { SimulatedNetwork, tls.Unaudited, std.sys.TlsRoots.Test, std.tasks.PoolTasks } {
+        let reached = std.sync.WaitFlag.new()
+        defer reached.close()
+        scope {
+            let token = std.tasks.scope_token()
+            let cancel = fork {
+                let ready = reached.wait_timeout(RENDEZVOUS_NS)
+                if ready { token.cancel() }
+                ready
+            }
+            try { replay_open(.Cancelled, .Supplied, reached)? } catch {
+                e => { let _ = cancel.join_ok(); fail e },
+            }
+            assert cancel.join_ok()
+        }
+        assert_no_handles()
+    }
+}

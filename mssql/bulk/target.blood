@@ -1,0 +1,88 @@
+/// A projection of a local or database-qualified table. All names are
+/// unquoted identifiers. A dot in a component is part of that component.
+namespace mssql
+
+pub struct BulkTarget {
+    pub table: str,
+    pub schema: str = "",
+    pub database: str = "",
+    /// Empty selects writable columns in table order.
+    pub columns: Vec<str> = [],
+}
+
+@derive(Copy, Eq, Show)
+pub enum BulkDirection { Ascending, Descending }
+
+pub struct BulkOrder {
+    pub column: str,
+    pub direction: BulkDirection = .Ascending,
+}
+
+pub struct BulkOptions {
+    pub check_constraints: bool = false,
+    pub table_lock: bool = false,
+    pub keep_nulls: bool = false,
+    pub fire_triggers: bool = false,
+    pub keep_identity: bool = false,
+    pub order: Vec<BulkOrder> = [],
+}
+
+/// Counts from a trigger or NOCOUNT need not equal the number of submitted rows.
+pub struct BulkResult {
+    pub submitted: u64,
+    pub result: tds.QueryResult,
+}
+
+priv const BULK_COLUMNS: u64 = 1024
+
+priv struct TableAddress {
+    priv sql: str,
+    priv object_name: str,
+    priv catalog: str,
+}
+
+priv fn table_address(target: BulkTarget) -> TableAddress from {} fails { ErrorKind } {
+    let sql = table_reference(target.table, target.schema, target.database)?
+    if target.table.starts_with("#") {
+        let object_name = "tempdb..$sql"
+        return .{ sql: move sql, object_name, catalog: "tempdb.sys.columns" }
+    }
+    let catalog = if target.database.is_empty() { "sys.columns" } else { "${bracket(target.database)}.sys.columns" }
+    .{ sql: sql.clone(), object_name: move sql, catalog }
+}
+
+priv fn append_identifier(mut names: Vec<str>, name: str) fails { ErrorKind } {
+    check_identifier(name, SQL_NAME_UNITS)?
+    if names.contains(name) { fail .Configuration("duplicate bulk identifier") }
+    names.push(name.clone())
+}
+
+priv fn bulk_projection(target: BulkTarget, options: BulkOptions) -> str from {} fails { ErrorKind } {
+    if target.columns.len() > BULK_COLUMNS || options.order.len() > BULK_COLUMNS {
+        fail .Configuration("too many bulk columns")
+    }
+    let names = Vec.new<str>()
+    for hint in options.order { append_identifier(mut names, hint.column)? }
+    if target.columns.is_empty() { return "*" }
+    let projection = Vec.new<str>()
+    let requested = Vec.new<str>()
+    for name in target.columns {
+        append_identifier(mut requested, name)?
+        projection.push(bracket(name))
+    }
+    std.text.join(projection, ", ")
+}
+
+priv fn projected_query(address: TableAddress, projection: str) -> str from {} {
+    "SELECT TOP (0) $projection FROM ${address.sql}"
+}
+
+// Only the bracketed projection, table and catalog enter SQL. OBJECT_ID
+// receives the complete qualified name as an RPC value.
+priv fn metadata_query(address: TableAddress, projection: str) -> str from {} {
+    let query = projected_query(address, projection)
+    query.push("; SELECT name, collation_name, is_identity, is_computed, ")
+    query.push("CONVERT(int,system_type_id), CONVERT(int,generated_always_type), is_hidden ")
+    query.push("FROM ${address.catalog} WHERE object_id=OBJECT_ID(@P1)")
+    move query
+}

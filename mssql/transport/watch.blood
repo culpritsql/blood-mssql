@@ -1,0 +1,60 @@
+/// One poll registration, borrowed from the socket. Only the TLS owner can close the socket.
+namespace mssql
+
+priv linear struct Watch {
+    priv poller: std.sys.Poller,
+    priv interest: std.sys.Interest,
+    priv events: Vec<std.sys.PollEvent> = [],
+}
+
+priv fn socket_token() -> std.sys.Token { .{ raw: 1 } }
+
+priv fn watch_socket(fd: std.os.BorrowedFd) -> Watch needs { std.sys.Poll } fails { Error } {
+    let interest = std.sys.Interest.of(.Readable).with(.Writable)
+    let poller = try { std.sys.Poll.open()? } catch { e => fail rejected(.Handshake, io_failure(move e)) }
+    let watch = Watch { poller, interest }
+    try {
+        std.sys.Poll.register_fd(mut watch.poller, fd, socket_token(), interest)?
+    } catch { e => fail handshake_failure(io_failure(move e), move watch) }
+    move watch
+}
+
+priv fn handshake_failure(move kind: ErrorKind, move watch: Watch) -> Error needs { std.sys.Poll } {
+    Error { stage: .Handshake, kind, cleanup: release_watch(move watch) }
+}
+
+priv fn release_watch(move watch: Watch) -> Option<ErrorKind> needs { std.sys.Poll } {
+    let Watch { poller, .. } = move watch
+    try {
+        std.sys.Poll.close(mut poller)?
+        .None
+    } catch { e => .Some(.Io(move e)) }
+}
+
+priv fn set_interest(
+    mut watch: Watch, fd: std.os.BorrowedFd, interest: std.sys.Interest,
+) needs { std.sys.Poll } fails { ErrorKind } {
+    if watch.interest == interest { return }
+    try {
+        std.sys.Poll.modify_fd(mut watch.poller, fd, socket_token(), interest)?
+    } catch { e => fail io_failure(move e) }
+    watch.interest = interest
+}
+
+priv fn wait_ready(
+    mut watch: Watch,
+    fd: std.os.BorrowedFd,
+    interest: std.sys.Interest,
+    deadline: Deadline,
+) needs { std.sys.Poll, std.sys.Clock } fails { ErrorKind } {
+    set_interest(mut watch, fd, interest)?
+    while true {
+        let remaining = time_left(deadline)?
+        let wait_ns = if remaining < POLL_INTERVAL_NS { remaining } else { POLL_INTERVAL_NS }
+        watch.events.clear()
+        let count = try {
+            std.sys.Poll.wait(mut watch.poller, mut watch.events, .Some(wait_ns))?
+        } catch { e => if e.is_interrupted() { 0u64 } else { fail io_failure(move e) } }
+        if count > 0 { return }
+    }
+}

@@ -1,0 +1,111 @@
+namespace mssql
+
+priv const RAW_DECLARATION: str = "810100000000000100e710000904d00034016a00"
+priv const RAW_QUERY: str = "SELECT N'raw' AS j"
+priv const RAW_PAIR: str = "d102003dd8d200020000de"
+priv const RAW_END: str = "fd100000000200000000000000"
+
+@tag("fault")
+test "a raw sink sees unchanged surrogate halves and a following request stays aligned" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let sizes = queue_replies(c, mut peer, ["$RAW_DECLARATION$RAW_PAIR$RAW_END"])?
+        let rows: Vec<Vec<u8>> = []
+        let bytes = provide { ScriptedDelivery(move sizes) } {
+            c.stream_raw(.Batch(RAW_QUERY), |move fragment: Vec<u8>| -> StreamAction {
+                rows.push(move fragment)
+                .Continue
+            })?
+        }
+        assert bytes == 4 && rows == [[0x3d, 0xd8], [0, 0xde]]
+        expect_batch(mut peer, RAW_QUERY, 0)?
+        drive_exchange(mut c, mut peer, .Batch, true, 0)?
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "a sink error survives a malformed suffix and consumes the unfinished channel" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let sizes = queue_replies(c, mut peer, ["${RAW_DECLARATION}d102003dd8fe"])?
+        let refused = provide { ScriptedDelivery(move sizes) } {
+            try {
+                let _ = c.stream_raw(.Batch(RAW_QUERY), |move data: Vec<u8>| -> StreamAction {
+                    if data.len() == 2 { fail ConsumerFailure.Application }
+                    .Continue
+                })?
+                false
+            } catch {
+                ConsumerFailure.Application => true,
+                error => fail error,
+            }
+        }
+        assert refused && c.is_closed()
+        expect_batch(mut peer, RAW_QUERY, 0)?
+        check_retired(mut c)
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+priv fn drain_pinned_prefix(tx: Tx, mut calls: u64) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts }
+    fails { Error }
+{
+    tx.stream_raw(.Batch(RAW_QUERY), |move chunk: Vec<u8>| -> StreamAction {
+        try_reentry(tx)
+        calls += 1
+        assert chunk == [0x3d, 0xd8]
+        .Drain
+    })?
+}
+
+@tag("fault")
+@timeout(ms: 15000)
+test "a raw transaction sink holds its pin through drain and observes any later server error before commit" {
+    for late_error in [false, true] {
+        provide { SimulatedNetwork, tls.Unaudited } {
+            let (transport, peer) = connected_pair()?
+            let c = ready_connection(move transport)
+            errdefer c.close()
+            errdefer close_peer(move peer)
+            let suffix = if late_error { DUPLICATE } else { RAW_END }
+            let final = if late_error { UNDONE } else { ENDED }
+            let sizes = queue_replies(c, mut peer, [BEGAN, "$RAW_DECLARATION$RAW_PAIR$suffix", final])?
+            let calls = 0u64
+            let result: Result<u64, Error> = provide { ScriptedDelivery(move sizes) } {
+                try c.tx<u64>(|tx: Tx| -> u64 {
+                    drain_pinned_prefix(tx, mut calls)?
+                })
+            }
+            assert calls == 1
+            if late_error {
+                let assert .Err(e) = result
+                assert e.kind == .Server && e.outcome == .Completed
+                assert e.server is .Some(message) && message.number == 2627
+            } else {
+                assert result is .Ok(2)
+            }
+            expect_transaction(mut peer, .Begin, 0)?
+            expect_batch(mut peer, RAW_QUERY, PEER_DESCRIPTOR)?
+            let exit: Command = if late_error { .Rollback } else { .Commit }
+            expect_transaction(mut peer, exit, PEER_DESCRIPTOR)?
+            assert observe_call_boundary(c)? == .Idle && queued_ciphertext(peer)? == 0
+            assert c.scoped_rollback_error().is_none()
+            drive_exchange(mut c, mut peer, .Batch, true, 0)?
+            c.close()
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}

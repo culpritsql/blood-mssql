@@ -1,0 +1,46 @@
+namespace mssql
+
+// RESETCONNECTION does not restore the isolation level. SET adds no
+// result set and cannot carry SQL supplied by a previous borrower.
+priv const RESET_BATCH: str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"
+
+priv fn prepare_reset(c: Conn) -> Request from {} needs { std.sys.Clock } fails { Error } {
+    try { require_reset(c.session)? } catch { e => fail rejected(.Bind, move e) }
+    let deadline = after_ms(c.request_timeout_ms)
+    try { checkpoint(deadline)? } catch { e => fail rejected(.Bind, move e) }
+    try {
+        let payload = tds.encode_batch(RESET_BATCH, 0)?
+        let framed = tds.frame_reset_batch(payload.view_of(), c.session.packet_size)?
+        Request { command: .Statement, response: .Query, framed, deadline, plan: .{} }
+    } catch { e => fail rejected(.Bind, wire_error(move e)) }
+}
+
+priv fn read_reset(
+    mut ch: Channel, packet_size: u16, deadline: Deadline,
+) -> tds.Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let bytes = try {
+        read_message(mut ch, packet_size, deadline)?
+    } catch { e => fail uncertain(.Receive, move e) }
+    try { tds.decode_reset(bytes.view_of())? } catch { failure => fail decoding_error(.Query, move failure) }
+}
+
+/// Return an idle connection to its login environment and READ COMMITTED.
+/// Only success authorizes reuse by another borrower. A failed reset must
+/// never be retried on behalf of the next borrower.
+pub fn Conn.reset(
+    mut c: Conn,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let request = prepare_reset(c)?
+    let .Some(ch) = c.channel.take() else { fail rejected(.Send, .Closed) }
+    defer release_exchange(mut c, move ch)
+    send_request(mut ch, mut c.session, request)?
+    // Until publication the owner is still Reading. Any early return
+    // releases the channel as retired, including a late deadline or EOF.
+    let reply = read_reset(mut ch, c.session.packet_size, request.deadline)?
+    let candidate = reset_candidate(c.session, c.login)
+    let _ = finish_response(mut ch, mut candidate, request, move reply)?
+    if candidate.phase != .Ready {
+        fail Error { kind: .EndOfStream, stage: .Result, outcome: .Completed }
+    }
+    c.session = move candidate
+}

@@ -1,0 +1,81 @@
+namespace mssql
+
+test "field selection pairs assignments with typed values and omits NULL predicates from parameter numbering" {
+    let patch = Update.new("Account", "dbo")?
+    patch.set("DisplayName", .Text("Marta"))?
+    patch.set("PreviousName", .Null(.Text))?
+    patch.where_equal("Id", .Int(42))?
+    patch.where_equal("ArchivedAt", .Null(.Date))?
+    assert patch.sql == "UPDATE [dbo].[Account] SET [DisplayName]=@P1,[PreviousName]=@P2 WHERE [Id]=@P3 AND [ArchivedAt] IS NULL"
+    assert patch.params.len() == 3 && patch.params[0] == .Text("Marta")
+    assert patch.params[1] == .Null(.Text) && patch.params[2] == .Int(42)
+    patch.where_equal("DisplayName", .Text("X\0'; DROP TABLE [Account] --"))?
+    assert patch.sql.ends_with("[ArchivedAt] IS NULL AND [DisplayName]=@P4")
+    assert !patch.sql.contains("DROP") && !patch.sql.contains("Marta")
+    assert patch.params.len() == 4 && patch.params[3] == .Text("X\0'; DROP TABLE [Account] --")
+}
+
+test "updates quote components individually and reject invalid names before appending" {
+    let patch = Update.new("a].b", "s]x", "db.name")?
+    patch.set("];UPDATE x SET [v", .Int(1))?
+    patch.where_equal(" @P7-- ", .Null(.Int))?
+    assert patch.sql == "UPDATE [db.name].[s]]x].[a]].b] SET []];UPDATE x SET [v]=@P1 WHERE [ @P7-- ] IS NULL"
+    assert patch.params.len() == 1
+    assert (try Update.new("x", "", "db")) is .Err(.Configuration(_))
+    assert (try Update.new("#x", "s")) is .Err(.Configuration(_))
+    assert (try Update.new("##x", "s", "db")) is .Err(.Configuration(_))
+    assert Update.new("##x")?.sql == "UPDATE [##x] SET "
+    let longest = std.text.repeat("😀", 64)
+    let local = "#${std.text.repeat("x", 115)}"
+    let _ = Update.new(local)?
+    assert (try Update.new("${local}x")) is .Err(.Configuration(_))
+    let maximum = Update.new(longest, longest, longest)?
+    maximum.set(longest, .Int(-1))?
+    maximum.where_equal(longest, .Int(0))?
+    for name in ["", "  \t ", "\0x", "x\0", "${longest}x"] {
+        assert (try Update.new(name)) is .Err(.Configuration(_))
+        assert (try Update.new("t", name, "d")) is .Err(.Configuration(_))
+        let candidate = Update.new("t")?
+        assert (try candidate.set(name, .Int(7))) is .Err(.Configuration(_))
+        assert candidate.clause == .Invalid && candidate.params.is_empty()
+    }
+}
+
+test "duplicate assignments and invalid transitions cannot leave an executable partial filter" {
+    let duplicate = Update.new("t")?
+    duplicate.set("A", .Int(1))?
+    duplicate.set("a", .Int(2))?
+    assert (try duplicate.set("A", .Int(3))) is .Err(.Configuration(_))
+    assert duplicate.clause == .Invalid && duplicate.params.len() == 2
+    assert (try duplicate.where_equal("id", .Int(1))) is .Err(.Configuration(_))
+    let early = Update.new("t")?
+    assert (try early.where_equal("id", .Int(1))) is .Err(.Configuration(_))
+    assert (try early.set("a", .Int(1))) is .Err(.Configuration(_))
+    let bad = Update.new("t")?
+    bad.set("a", .Int(3))?
+    bad.where_equal("id", .Int(4))?
+    assert (try bad.where_equal("", .Int(5))) is .Err(.Configuration(_))
+    assert bad.clause == .Invalid && bad.params.len() == 2
+    let late = Update.new("t")?
+    late.set("a", .Int(3))?
+    late.where_equal("a", .Int(2))?
+    assert (try late.set("b", .Text("late"))) is .Err(.Configuration(_))
+    assert late.clause == .Invalid && late.params.len() == 2
+}
+
+test "update term limit bounds unbound null predicates and reaches but never exceeds the last RPC slot" {
+    for nulls in [false, true] {
+        let patch = Update.new("t")?
+        patch.set("a", .Int(1))?
+        for i in 1u64..tds.MAX_PARAMETERS {
+            if nulls { patch.where_equal("p", .Null(.Text))? }
+            else { patch.where_equal("p", .Int(i.to_i32()))? }
+        }
+        let expected = if nulls { 1u64 } else { tds.MAX_PARAMETERS }
+        assert patch.params.len() == expected && patch.terms == tds.MAX_PARAMETERS
+        assert patch.sql.ends_with(if nulls { "[p] IS NULL" } else { "[p]=@P2098" })
+        let length = patch.sql.len()
+        assert (try patch.where_equal("p", .Null(.Text))) is .Err(.Configuration(_))
+        assert patch.clause == .Invalid && patch.sql.len() == length && patch.params.len() == expected
+    }
+}

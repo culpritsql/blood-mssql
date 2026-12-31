@@ -1,0 +1,158 @@
+// Every acquired descriptor belongs either to the client or to the
+// fixture. Compare actual release calls with both populations still known.
+namespace mssql
+
+priv const DIAL_BUDGET_MS: u64 = 30
+
+priv layer FailLaterRegister: std.sys.Poll needs { std.sys.Poll } {
+    fn register(
+        mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest,
+    ) fails { std.sys.IoError } {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+        if token.raw == 1 { fail poll_fault(.Register) }
+    }
+    ..
+}
+
+priv layer FailDeregistration: std.sys.Poll needs { std.sys.Poll } {
+    fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "deregister")
+    }
+    ..
+}
+
+priv fn check_dial_releases(
+    log: std.sync.Shared<std.sync.Mutex<CallReleases>>, pollers: u64, sockets: u64,
+) needs { std.test.Asserts } {
+    let matches = std.sync.Shared.with_mutex<CallReleases, bool>(log, |mut counts: CallReleases| {
+        if counts.pollers != pollers || counts.sockets.len() != sockets { return false }
+        let unique = Set.new<i32>()
+        for fd in counts.sockets {
+            if !unique.insert(fd) { return false }
+        }
+        true
+    })
+    assert matches
+}
+
+priv fn count_dial_failure(port: u16, pollers: u64, sockets: u64) -> Error
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.test.Asserts }
+    fails { PeerError }
+{
+    let log = std.sync.Shared.new_mutex<CallReleases>(.{})
+    defer std.sync.Shared.release_mutex<CallReleases>(move log)
+    let error = provide { CountSocketReleases(log), CountPollReleases(log) } {
+        failed_parallel_dial(port, after_ms(DIAL_BUDGET_MS))?
+    }
+    assert error.stage == .Dial && error.outcome == .NotSent
+    check_dial_releases(log, pollers, sockets)
+    move error
+}
+
+@tag("fault")
+test "poll open, first and last registration and wait faults drain every socket once" {
+    provide { SimulatedNetwork, DialDelays(5, 6) } {
+        std.sys.DnsTable.set(RACE_HOST, ["::1", "127.0.0.1"])
+        for point in [PollFailure.Open, .Register, .Wait] {
+            let acquired = if point == .Open { 0u64 } else if point == .Register { 1u64 } else { 2u64 }
+            let pollers = if point == .Open { 0u64 } else { 1u64 }
+            let fault = provide { RejectPoll(point) } { count_dial_failure(1433, pollers, acquired)? }
+            assert fault.kind == .Io(poll_fault(point)) && fault.cleanup.is_none()
+            assert_no_handles()
+        }
+        provide { FailLaterRegister } {
+            let fault = count_dial_failure(1433, 1, 2)?
+            assert fault.kind == .Io(poll_fault(.Register)) && fault.cleanup.is_none()
+            assert_no_handles()
+        }
+    }
+}
+
+@tag("fault")
+test "a deregistration error preserves the original asynchronous connect failure" {
+    provide { SimulatedNetwork, DialDelays(5, 6), FailDeregistration } {
+        std.sys.DnsTable.set(RACE_HOST, ["::1", "127.0.0.1"])
+        let fault = count_dial_failure(1433, 1, 2)?
+        assert fault.kind == .Io(std.sys.io_of(std.os.ECONNREFUSED, ""))
+        assert fault.cleanup == .Some(.Io(std.sys.io(.Denied, "deregister")))
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "a lost race preserves the primary failure and first release failure" {
+    provide { SimulatedNetwork, DialDelays(5, 6) } {
+        std.sys.DnsTable.set(RACE_HOST, ["::1", "127.0.0.1"])
+        provide { RejectPoll(.Wait), RejectPoll(.Close), ReportClosedSocket } {
+            let fault = count_dial_failure(1433, 1, 2)?
+            assert fault.kind == .Io(poll_fault(.Wait))
+            assert fault.cleanup == .Some(.Io(poll_fault(.Close)))
+        }
+        assert_no_handles()
+    }
+}
+
+priv fn check_closed_winner(fail_poller: bool)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.DnsTable, std.sys.Clock, std.sim.NetCtrl,
+        std.test.Asserts,
+    }
+    fails { std.sys.IoError, PeerError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    std.sys.DnsTable.set(RACE_HOST, ["::1", "127.0.0.1"])
+    let fault = provide { DialDelays(40, 4), ReportClosedSocket } {
+        if fail_poller {
+            provide { RejectPoll(.Close) } { count_dial_failure(port, 1, 2)? }
+        } else { count_dial_failure(port, 1, 2)? }
+    }
+    let release = std.sys.io(.Denied, "socket was released")
+    if fail_poller { assert fault.kind == .Io(poll_fault(.Close)) }
+    else { assert fault.kind == .Io(release.clone()) }
+    assert fault.cleanup == .Some(.Io(move release))
+    let peer = std.sys.Net.accept_nonblocking(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    assert std.sys.Net.readable(peer)? == 0
+    assert network_resources() == NetworkResources { sockets: 2, pollers: 0 }
+}
+
+@tag("fault")
+test "failure closing either the poller or the losing socket prevents transfer of a TCP winner" {
+    for fail_poller in [true, false] {
+        provide { SimulatedNetwork } {
+            check_closed_winner(fail_poller)?
+            assert_no_handles()
+        }
+    }
+}
+
+priv layer SlowDialRelease(delay_ms: u64): std.sys.Poll needs { std.sys.Poll, std.sim.ClockCtrl } {
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        std.sys.Poll.close(mut p)?
+        std.sim.ClockCtrl.advance(delay_ms * NS_PER_MS)
+    }
+    ..
+}
+
+@tag("fault")
+test "expiry at readiness or while closing the poller admits no TCP handoff" {
+    for close_ms in [0u64, 1u64] {
+        provide { SimulatedNetwork } {
+            defer assert_no_handles()
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 1 })?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            std.sys.DnsTable.set(RACE_HOST, ["::1", "127.0.0.1"])
+            let error = provide { DialDelays(40, DIAL_BUDGET_MS - close_ms), SlowDialRelease(close_ms) } {
+                count_dial_failure(port, 1, 2)?
+            }
+            assert error.kind == .Timeout && error.cleanup.is_none()
+            assert std.sim.ClockCtrl.peek_ns() == DIAL_BUDGET_MS * NS_PER_MS
+            let server = std.sys.Net.accept_nonblocking(listener)?
+            defer std.sys.Net.close_quiet(move server)
+            assert std.sys.Net.readable(server)? == 0
+        }
+    }
+}

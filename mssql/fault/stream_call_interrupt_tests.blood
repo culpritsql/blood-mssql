@@ -1,0 +1,206 @@
+/// Exercise all three interruption points. Before rows the driver can
+/// send ATTENTION immediately. A partial RETURNVALUE keeps its cursor.
+/// Once EOM is in hand the remaining bytes must be validated locally.
+namespace mssql
+
+priv fn streamed_call_at_write(
+    mut c: Conn, args: [tds.ProcedureParam], sent: std.sync.WaitFlag, cancelled: std.sync.WaitFlag,
+) -> Result<tds.ProcedureResult, Error> from {} needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts,
+} {
+    provide { WriteBarrier(sent, cancelled, 1) } {
+        try c.stream_call("p", args, |move _event: tds.ReplyEvent| -> StreamAction {
+            assert false
+            .Continue
+        })
+    }
+}
+
+priv fn cancelled_stream_call(
+    mut c: Conn, args: [tds.ProcedureParam],
+) -> Result<tds.ProcedureResult, Error> from {} needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.tasks.Tasks, std.test.Asserts,
+} {
+    cancel_on_signal<Result<tds.ProcedureResult, Error>>(mut c, |mut client, sent, cancelled| {
+        streamed_call_at_write(mut client, args, sent, cancelled)
+    })
+}
+
+@tag("fault")
+@timeout(ms: 30000)
+test "cancelling a streamed procedure after flush checks the raced outputs and the separate acknowledgment" {
+    provide { tls.Unaudited } {
+        let config = replay_config()?
+        defer close_pair_config(move config)
+        for fault in PROCEDURE_RACES {
+            for active in [false, true] {
+                provide { SimulatedNetwork, std.tasks.PoolTasks } {
+                    with_ready_pair(config, |mut c, mut peer| {
+                        if active { expect_active_begin(mut c, mut peer)? }
+                        let schedule = queue_replies(c, mut peer, ["", procedure_race(fault)])?
+                        let args = procedure_arguments()
+                        let result = provide { ScriptedDelivery(move schedule) } {
+                            cancelled_stream_call(mut c, args)
+                        }
+                        observe_procedure_race(mut c, mut peer, fault, active, true, result)?
+                    })?
+                }
+            }
+        }
+    }
+}
+
+// The first encrypted packet has been exhausted and the stream parser is
+// waiting for the next one. Its earliest availability is the deadline.
+priv layer ExpireOutputWait: std.sys.Poll needs { std.sys.Poll, std.sim.ClockCtrl } {
+    fn wait(
+        mut p: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        let .Some(remaining) = timeout else { fail std.sys.io(.Invalid, "missing driver deadline") }
+        std.sim.ClockCtrl.advance(remaining)
+        std.sys.Poll.wait(mut p, mut events, .Some(0))?
+    }
+    ..
+}
+
+priv fn split_output(
+    c: Conn, mut peer: Peer, cut: u64, raced: bool,
+) -> Vec<u64> from {} needs { std.sys.Net, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls }
+    fails { PeerError }
+{
+    let output = bytes_of(CALL_BINARY)?
+    let prefix = std.enc.hex_str(output.view_of()[0..cut])
+    let suffix = std.enc.hex_str(output.view_of()[cut..])
+    let opening = response_packet("$CALL_ROW$CALL_INTEGER$prefix")?
+    opening[1] = 0
+    peer_write(mut peer, opening.view_of())?
+    let first = encrypted_bytes(c)?
+    if raced {
+        respond(mut peer, "$suffix$CALL_END")?
+        respond(mut peer, ATTN_ACK)?
+    } else { respond(mut peer, "$suffix$ATTN_ACK")? }
+    [first, encrypted_bytes(c)? - first]
+}
+
+@tag("fault")
+@timeout(ms: 120000)
+test "every split of a streamed PLP output survives timeout through direct or racing ATTENTION" {
+    provide { tls.Unaudited } {
+        let config = replay_config()?
+        defer close_pair_config(move config)
+        let output = bytes_of(CALL_BINARY)?
+        let checked = 0u64
+        for cut in 0..=output.len() {
+            for raced in [false, true] {
+                for drain in [false, true] {
+                    provide { SimulatedNetwork } {
+                        with_ready_pair(config, |mut c, mut peer| {
+                            let schedule = split_output(c, mut peer, cut, raced)?
+                            let events = Vec.new<tds.ReplyEvent>()
+                            let start = std.sim.ClockCtrl.peek_ns()
+                            let result = provide { ScriptedDelivery(move schedule), ExpireOutputWait } {
+                                try c.stream_call("p", procedure_arguments(), |move event: tds.ReplyEvent| -> StreamAction {
+                                    events.push(move event)
+                                    if drain { .Drain } else { .Continue }
+                                })
+                            }
+                            assert std.sim.ClockCtrl.peek_ns() == start + 10 * NS_PER_MS
+                            if drain {
+                                assert events.len() == 1 && events[0] is .Metadata(_)
+                            } else {
+                                assert events.len() == 3 && events[1] == .Row([.Int(42)]) && events[2] == .EndSet(.Some(1))
+                            }
+                            let race: ProcedureRace = if raced { .Completed } else { .Ack }
+                            observe_procedure_race(mut c, mut peer, race, false, false, result)?
+                        })?
+                        checked += 1
+                    }
+                }
+            }
+        }
+        assert checked == 148
+    }
+}
+
+@tag("fault")
+test "cancellation after a streamed EndSet validates local output bytes before rollback or retirement" {
+    for malformed in [false, true] {
+        provide { SimulatedNetwork, tls.Unaudited } {
+            let (transport, peer) = connected_pair()?
+            let c = ready_connection(move transport)
+            errdefer c.close()
+            errdefer close_peer(move peer)
+            let call = if malformed { failed_procedure(.AfterDiagnostic) } else { successful_call() }
+            let replies: Vec<str> = if malformed { [BEGAN, move call] } else { [BEGAN, move call, UNDONE] }
+            let sizes = queue_replies(c, mut peer, replies)?
+            let result = provide { ScriptedDelivery(move sizes) } {
+                try c.tx<tds.ProcedureResult>(|tx: Tx| -> tds.ProcedureResult {
+                    tx.stream_call("p", procedure_arguments(), |move event: tds.ReplyEvent| -> StreamAction {
+                        if event is .EndSet(_) { .Cancel } else { .Continue }
+                    })?
+                })
+            }
+            let assert .Err(error) = result
+            assert error.stage == .Receive && error.kind == .Cancelled
+            expect_transaction(mut peer, .Begin, 0)?
+            expect_procedure(mut peer, PEER_DESCRIPTOR)?
+            if malformed {
+                assert error.outcome == .Unknown && error.cleanup is .Some(.Wire(.Protocol(_)))
+                assert error.server is .Some(message) && message.number == 2627
+                check_retired(mut c)
+            } else {
+                assert error.outcome == .Completed && error.cleanup.is_none() && error.server.is_none()
+                expect_transaction(mut peer, .Rollback, PEER_DESCRIPTOR)?
+                assert observe_call_boundary(c)? == .Idle && c.scoped_rollback_error().is_none()
+                drive_exchange(mut c, mut peer, .Batch, true, 0)?
+            }
+            assert queued_ciphertext(peer)? == 0 && peer.inbox.is_empty()
+            c.close()
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}
+
+@tag("fault")
+test "a cancelled procedure visitor leaves no output authorization for a second attention message" {
+    for duplicate in [false, true] {
+        provide { SimulatedNetwork, tls.Unaudited } {
+            let (transport, peer) = connected_pair()?
+            let c = ready_connection(move transport)
+            errdefer c.close()
+            errdefer close_peer(move peer)
+            let first = response_packet(CALL_ROW)?
+            first[1] = 0
+            peer_write(mut peer, first.view_of())?
+            let prefix = encrypted_bytes(c)?
+            respond(mut peer, "$CALL_INTEGER$CALL_BINARY$CALL_END")?
+            if duplicate {
+                respond(mut peer, "7900000000$CALL_INTEGER$ATTN_ACK")?
+            } else { respond(mut peer, ATTN_ACK)? }
+            let rest = encrypted_bytes(c)? - prefix
+            let rows = 0u64
+            let result = provide { ScriptedDelivery([prefix, rest]) } {
+                try c.stream_call("p", procedure_arguments(), |move event: tds.ReplyEvent| -> StreamAction {
+                    if event is .Row(_) { rows += 1; return .Cancel }
+                    .Continue
+                })
+            }
+            let assert .Err(error) = result
+            assert rows == 1 && error.kind == .Cancelled && error.outcome == .Unknown
+            expect_procedure(mut peer, 0)?
+            expect_attention(mut peer)?
+            assert queued_ciphertext(peer)? == 0 && peer.inbox.is_empty()
+            if duplicate {
+                assert error.cleanup is .Some(.Wire(.Unsupported(_)))
+                check_retired(mut c)
+            } else {
+                assert error.cleanup.is_none()
+                drive_exchange(mut c, mut peer, .Batch, true, 0)?
+            }
+            c.close()
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}

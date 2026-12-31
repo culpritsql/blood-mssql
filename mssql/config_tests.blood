@@ -1,0 +1,132 @@
+namespace mssql
+
+priv fn test_config() -> Config {
+    Config {
+        host: "db.example.test", auth: .Sql { user: "test_driver", password: std.Redacted.new<str>("private-test-password") },
+    }
+}
+
+priv fn invalid_config(cfg: Config) -> bool {
+    try { let _ = validate_config(cfg)?; false } catch {
+        e => e is .Configuration(_) || e is .Wire(_),
+    }
+}
+
+test "configuration validation refuses malformed fields and unbounded deadlines" {
+    let c = test_config()
+    let _ = validate_config(c)?
+    assert c.port == 1433 && c.database == "master"
+    c.port = 0
+    assert invalid_config(c)
+    c = test_config()
+    c.auth = .Sql { user: "", password: std.Redacted.new<str>("fake") }
+    assert invalid_config(c)
+    c = test_config()
+    c.auth = .Sql { user: "u", password: std.Redacted.new<str>("") }
+    assert invalid_config(c)
+    c = test_config()
+    c.database = ""
+    assert invalid_config(c)
+    c = test_config()
+    for name in ["", "db\0.example.test", "contains a space", "https://db.example.test"] {
+        c.host = name.clone()
+        assert invalid_config(c)
+    }
+    c = test_config()
+    c.application_name = "bad\0app"
+    assert invalid_config(c)
+    c = test_config()
+    c.connect_timeout_ms = 0
+    assert invalid_config(c)
+    c = test_config()
+    c.request_timeout_ms = std.u64.MAX
+    assert invalid_config(c)
+    c = test_config()
+    c.cleanup_timeout_ms = 0
+    assert invalid_config(c)
+}
+
+test "server errors retain structured details but show only non-sensitive fields" {
+    let diagnostic = tds.ServerMessage {
+        number: 2627, severity: 14, state: 1, line: 42, procedure: "private procedure",
+        server: "private server", message: "private value from a unique index",
+    }
+    let failure = Error { kind: .Server, stage: .Receive, server: .Some(move diagnostic), outcome: .Completed }
+    let text = std.text.show(failure)
+    assert !text.contains("private") && text.contains("2627") && text.contains("Completed")
+    let assert .Some(message) = failure.server
+    assert message.line == 42 && message.procedure == "private procedure"
+    let path_error = rejected(.Dial, .Io(std.sys.io(.Invalid, "private/path")))
+    assert !std.text.show(path_error).contains("private")
+    let name_error = rejected(.Resolve, .Dns(.NotFound { host: "private name" }))
+    assert !std.text.show(name_error).contains("private")
+}
+
+test "deadline expiration includes equality and cancellation wins at a tie" {
+    let d = Deadline { end_ns: std.u64.MAX }
+    assert remaining_ns(d, std.u64.MAX - 1, false)? == 1
+    assert (try { let _ = remaining_ns(d, std.u64.MAX, false)?; false } catch { e => e == .Timeout })
+    assert (try { let _ = remaining_ns(d, std.u64.MAX, true)?; false } catch { e => e == .Cancelled })
+    assert (try { let _ = remaining_ns(Deadline { end_ns: 2 }, 3, false)?; false } catch { e => e == .Timeout })
+    validate_timeout(std.u64.MAX / NS_PER_MS)?
+    assert (try { validate_timeout(std.u64.MAX / NS_PER_MS + 1)?; false } catch { e => e is .Configuration(_) })
+}
+
+@tag("fuzz")
+test "socket durations preserve every nanosecond without narrowing" (seed: u64, mut tape: std.Tape) {
+    let duration = tape.pick_any()
+    let timeout = socket_timeout(duration)
+    assert timeout.sec >= 0 && timeout.nsec >= 0 && timeout.nsec < 1_000_000_000
+    assert timeout.sec.to_u64() * NS_PER_SECOND + timeout.nsec.to_u64() == duration
+}
+
+test "strict TLS accepts only omitted ALPN or tds/8.0" {
+    check_selection(.None)?
+    check_selection(.Some("tds/8.0"))?
+    for protocol in ["", "tds/7.4", "TDS/8.0", "h2", "tds/8.0\0"] {
+        assert (try { check_selection(.Some(protocol.clone()))?; false } catch { e => e == .Alpn })
+    }
+}
+
+@tag("host")
+test "resolution preserves IPv4 and IPv6 and never resolves literals via DNS" {
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("db.example.test", ["::1", "127.0.0.1"])
+        let addresses = resolve_endpoint("db.example.test", 1433)?
+        assert addresses.len() == 2
+        assert addresses[0] == std.sys.SocketAddr.parse_ip("::1", 1433)?
+        assert addresses[1] == std.sys.SocketAddr.parse_ip("127.0.0.1", 1433)?
+        for literal in ["::1", "127.0.0.1"] {
+            let actual = resolve_endpoint(literal, 1444)?
+            assert actual == [std.sys.SocketAddr.parse_ip(literal, 1444)?]
+        }
+        assert (try { let _ = resolve_endpoint("missing.example.test", 1433)?; false } catch { e => e is .Dns(_) })
+    }
+}
+
+@tag("host")
+test "missing trust and bad configuration fail without opening sockets" {
+    provide { tls.Disabled, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+            let config = test_config()
+            let explicit: Result<Conn, Error> = try connect_with_roots(config, tls.TrustStore.new())
+            match move explicit {
+                .Ok(c) => { c.close(); assert false }
+                .Err(e) => assert e.stage == .Trust && e.outcome == .NotSent,
+            }
+            let system: Result<Conn, Error> = try connect(config)
+            match move system {
+                .Ok(c) => { c.close(); assert false }
+                .Err(e) => assert e.stage == .Trust && e.outcome == .NotSent,
+            }
+            config.port = 0
+            let invalid: Result<Conn, Error> = try connect(config)
+            match move invalid {
+                .Ok(c) => { c.close(); assert false }
+                .Err(e) => assert e.stage == .Configure && e.outcome == .NotSent,
+            }
+            assert std.sim.NetCtrl.open_socket_count() == 0
+            assert std.sim.NetCtrl.live_pollers().len() == 0
+        }
+    }
+}

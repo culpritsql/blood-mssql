@@ -1,0 +1,131 @@
+/// Single writer for synchronization and negotiated session state. No socket access.
+namespace mssql
+
+@derive(Copy, Eq, Show)
+priv enum Phase { Opening, Ready, Sending, Reading, Cancelling, Raced, Retired }
+
+@derive(Copy, Eq, Show)
+priv enum Event { Authenticated, Start, Flushed, Complete, Interrupt, RacingDone, AttentionAck }
+
+priv struct Session {
+    priv phase: Phase = .Opening,
+    priv transaction: Transaction = .Idle,
+    priv packet_size: u16 = tds.DEFAULT_PACKET_SIZE,
+    priv database: str,
+    priv language: str = "",
+    priv utf8: bool = false,
+    priv native: tds.NativeTypes = .{},
+    priv send_string_parameters_as_unicode: bool = true,
+    priv collation: Option<[u8; 5]> = .None,
+}
+
+priv fn next_phase(phase: Phase, event: Event) -> Option<Phase> {
+    match (phase, event) {
+        (.Opening, .Authenticated) => .Some(.Ready),
+        (.Ready, .Start) => .Some(.Sending),
+        (.Sending, .Flushed) => .Some(.Reading),
+        (.Reading, .Complete) => .Some(.Ready),
+        (.Reading, .Interrupt) => .Some(.Cancelling),
+        (.Cancelling, .RacingDone) => .Some(.Raced),
+        (.Cancelling, .AttentionAck) | (.Raced, .AttentionAck) => .Some(.Ready),
+        _ => .None,
+    }
+}
+
+priv fn transition(mut session: Session, event: Event) fails { ErrorKind } {
+    let .Some(next) = next_phase(session.phase, event) else {
+        fail .Wire(.Protocol("out-of-order session event"))
+    }
+    session.phase = next
+}
+
+priv fn retire(mut session: Session) {
+    session.phase = .Retired
+    session.transaction = .Idle
+}
+
+priv fn require_ready(session: Session, command: Command) fails { ErrorKind } {
+    if session.phase == .Retired { fail .Closed }
+    if session.phase != .Ready { fail .Wire(.Protocol("request in progress")) }
+    allow_command(session.transaction, command)?
+}
+
+// Any error here retires the entire session. A partially applied change list
+// can never become visible on a reusable connection.
+priv fn apply_changes(
+    mut session: Session, command: Command, changes: [tds.Change],
+) fails { ErrorKind } {
+    for change in changes {
+        match change {
+            .PacketSize(size) => {
+                if session.phase != .Opening || size < tds.MIN_PACKET_SIZE || size > tds.MAX_PACKET_SIZE {
+                    fail .Wire(.Protocol("invalid packet negotiation"))
+                }
+                session.packet_size = size
+            }
+            .Database(name) => session.database = name.clone(),
+            .Language(name) => session.language = name.clone(),
+            .Collation(bytes) => session.collation = .Some(bytes),
+            _ => session.transaction = transaction_change(session.transaction, command, change)?,
+        }
+    }
+}
+
+priv fn authenticate(mut session: Session, reply: tds.Reply) fails { ErrorKind } {
+    if reply.failed || reply.fatal { fail .Server }
+    if !reply.login_ack || reply.attention_ack { fail .Wire(.Protocol("missing login acknowledgement")) }
+    apply_changes(mut session, .Statement, reply.changes.view_of())?
+    transition(mut session, .Authenticated)?
+}
+
+priv fn complete_response(
+    mut session: Session, command: Command, reply: tds.Reply,
+) fails { ErrorKind } {
+    if reply.login_ack || reply.attention_ack { fail .Wire(.Protocol("unexpected acknowledgement")) }
+    if reply.fatal { fail .Server }
+    if reply.failed {
+        // Deadlocks and XACT_ABORT can end the pinned transaction. Validate
+        // the descriptor and keep the SQL diagnostic primary if it matches.
+        let pinned = session.transaction != .Idle
+        let expected = if pinned && command == .Statement { Command.Rollback } else { command }
+        apply_changes(mut session, expected, reply.changes.view_of())?
+        if command != .Statement || (pinned && session.transaction == .Idle) { fail .Server }
+        mark_rollback_only(mut session.transaction)
+    } else {
+        apply_changes(mut session, command, reply.changes.view_of())?
+        check_completion(session.transaction, command)?
+    }
+    transition(mut session, .Complete)?
+}
+
+// Completion is known, but a caller that never saw BEGIN cannot own its pin.
+// Losing a statement result inside a transaction forces an explicit rollback.
+priv fn withhold_result(mut session: Session, command: Command) {
+    match command {
+        .Begin => retire(mut session),
+        .Statement | .Savepoint => mark_rollback_only(mut session.transaction),
+        .Commit | .Rollback => (),
+    }
+}
+
+// A regular DONE might win the race with ATTENTION. Only DONE_ATTN can
+// discharge the outstanding cancellation and authorize a fresh command.
+priv fn discard_response(
+    mut session: Session, command: Command, reply: tds.Reply,
+) fails { ErrorKind } {
+    if reply.fatal { fail .Server }
+    apply_changes(mut session, command, reply.changes.view_of())?
+    if !reply.attention_ack {
+        transition(mut session, .RacingDone)?
+        return
+    }
+    if command != .Statement { fail .Transaction("interrupted transaction control") }
+    mark_rollback_only(mut session.transaction)
+    transition(mut session, .AttentionAck)?
+}
+
+// An interrupted control operation has an uncertain outcome. A partial write
+// cannot be followed by ATTENTION without corrupting the current TDS packet.
+priv fn can_interrupt(s: Session, command: Command, cause: ErrorKind) -> bool {
+    s.phase == .Reading && command == .Statement && (cause is .Cancelled || cause is .Timeout)
+}

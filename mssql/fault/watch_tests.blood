@@ -1,0 +1,129 @@
+/// The watch borrows the socket throughout registration, retries and release.
+namespace mssql
+
+@derive(Copy, Eq, Show)
+priv enum PollFailure { Open, Register, Modify, Wait, Close }
+
+priv fn poll_fault(point: PollFailure) -> std.sys.IoError {
+    std.sys.io(.Denied, std.text.show(point))
+}
+
+priv layer RejectPoll(point: PollFailure): std.sys.Poll needs { std.sys.Poll } {
+    fn open() -> std.sys.Poller fails { std.sys.IoError } {
+        if point is .Open { fail poll_fault(point) }
+        std.sys.Poll.open()?
+    }
+
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        if point is .Register { fail poll_fault(point) }
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    }
+
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        if point is .Modify { fail poll_fault(point) }
+        std.sys.Poll.modify(mut p, fd, token, interest)?
+    }
+
+    fn wait(mut p: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout: Option<u64>) -> u64 fails { std.sys.IoError } {
+        if point is .Wait {
+            events.clear()
+            fail poll_fault(point)
+        }
+        std.sys.Poll.wait(mut p, mut events, timeout)?
+    }
+
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        // Even a failing close consumes the queue.
+        std.sys.Poll.close(mut p)?
+        if point is .Close { fail poll_fault(point) }
+    }
+    ..
+}
+
+priv layer InterruptPollUntil(resume_ns: u64): std.sys.Poll needs { std.sys.Poll, std.sim.ClockCtrl } {
+    fn wait(
+        mut p: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        if std.sim.ClockCtrl.peek_ns() < resume_ns {
+            events.clear()
+            std.sim.ClockCtrl.advance(NS_PER_MS)
+            fail std.sys.io_of(std.os.EINTR, "interrupted wait")
+        }
+        std.sys.Poll.wait(mut p, mut events, timeout)?
+    }
+    ..
+}
+
+priv fn check_watch_updates(fd: std.os.BorrowedFd)
+    needs { std.sys.Poll, std.sim.NetCtrl, std.test.Asserts } fails { ErrorKind, Error }
+{
+    let watch = watch_socket(fd)?
+    errdefer { let _ = release_watch(move watch) }
+    let ids = std.sim.NetCtrl.live_pollers()
+    assert ids.len() == 1
+    assert std.sim.NetCtrl.has_poll_reg(ids[0], fd.raw_fd())
+    let reading = std.sys.Interest.of(.Readable)
+    let both = reading.with(.Writable)
+    provide { RejectPoll(.Modify) } {
+        set_interest(mut watch, fd, both)?
+        let result: Result<(), ErrorKind> = try set_interest(mut watch, fd, reading)
+        assert result == .Err(.Io(poll_fault(.Modify)))
+        assert watch.interest == both
+    }
+    set_interest(mut watch, fd, reading)?
+    assert watch.interest == reading
+    provide { RejectPoll(.Close) } {
+        let closed = release_watch(move watch)
+        assert closed == .Some(.Io(poll_fault(.Close)))
+    }
+    assert !std.sim.NetCtrl.has_poll_reg(ids[0], fd.raw_fd())
+}
+
+@tag("fault")
+test "failed interest changes leave the watch retryable and poll close consumes only the registration" {
+    provide { SimulatedNetwork } {
+        defer assert_no_handles()
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        check_watch_updates(client.borrow())?
+        assert network_resources() == NetworkResources { sockets: 2, pollers: 0 }
+        std.sys.Net.send(client, [0x42])?
+        assert std.sys.Net.readable(server)? == 1
+    }
+}
+
+priv fn check_interrupted_reads(client: std.os.Fd, server: std.os.Fd)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.sim.ClockCtrl, std.test.Asserts,
+    }
+    fails { std.sys.IoError, ErrorKind, Error }
+{
+    let watch = watch_socket(client.borrow())?
+    defer { let _ = release_watch(move watch) }
+    let reading = std.sys.Interest.of(.Readable)
+    provide { InterruptPollUntil(10 * NS_PER_MS) } {
+        let timed_out: Result<(), ErrorKind> = try wait_ready(mut watch, client.borrow(), reading, after_ms(3))
+        assert timed_out == .Err(.Timeout)
+        assert std.sim.ClockCtrl.peek_ns() == 3 * NS_PER_MS
+        assert watch.events.is_empty()
+        std.sim.NetCtrl.set_faults(.{ base_delay_ns: 8 * NS_PER_MS })
+        std.sys.Net.send(server, [0x2a])?
+        wait_ready(mut watch, client.borrow(), reading, after_ms(12))?
+        assert std.sim.ClockCtrl.peek_ns() == 11 * NS_PER_MS
+        assert watch.events.len() == 1
+        assert watch.events[0].token == socket_token()
+    }
+}
+
+@tag("fault")
+test "interrupted waits respect the original deadline and resume when bytes become readable" {
+    provide { SimulatedNetwork } {
+        defer assert_no_handles()
+        let (client, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move server)
+        check_interrupted_reads(client, server)?
+        assert network_resources() == NetworkResources { sockets: 2, pollers: 0 }
+    }
+}

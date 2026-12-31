@@ -1,0 +1,70 @@
+// Optional [MC-SQLR] 2.2.5 transport blocks may occur in any order,
+// each at most once. Only TCP is used to establish a connection.
+namespace mssql
+
+@derive(Copy, Eq, Hash)
+priv enum BrowserProtocol { Pipe, Tcp, Via, Rpc, Spx, Adsp, Bv }
+
+priv fn browser_protocol(name: [u8]) -> BrowserProtocol fails { ErrorKind } {
+    if browser_matches(name, "np") { return .Pipe }
+    if browser_matches(name, "tcp") { return .Tcp }
+    if browser_matches(name, "via") { return .Via }
+    if browser_matches(name, "rpc") { return .Rpc }
+    if browser_matches(name, "spx") { return .Spx }
+    if browser_matches(name, "adsp") { return .Adsp }
+    if browser_matches(name, "bv") { return .Bv }
+    fail invalid_browser_reply()
+}
+
+priv fn browser_tcp_port(value: [u8]) -> u16 fails { ErrorKind } {
+    let port = try { positive_decimal(value, std.u16.MAX.to_u32())? } catch {
+        _ => fail invalid_browser_reply(),
+    }
+    port.to_u16()
+}
+
+priv fn check_via(value: [u8]) fails { ErrorKind } {
+    // Include the five-byte ";via;" prefix in the 128-byte bound.
+    if value.len() > 128 - 5 { fail invalid_browser_reply() }
+    let at = std.bytes.find_byte(value, 0, value.len(), ',')
+    if at == 0 || at > 15 || at == value.len() { fail invalid_browser_reply() }
+    while at < value.len() {
+        let start = at + 1
+        let end = std.bytes.find_byte(value, start, value.len(), ',')
+        let colon = std.bytes.find_byte(value, start, end, ':')
+        if colon == start || colon == end || colon + 1 == end { fail invalid_browser_reply() }
+        for i in colon + 1..end {
+            if !std.text.is_ascii_digit(value[i]) { fail invalid_browser_reply() }
+        }
+        at = end
+    }
+}
+
+// Banyan VINES has five fields after its tag. Consume each by position
+// so an item or group called "tcp" cannot introduce a transport.
+priv fn skip_banyan_vines(data: [u8], mut at: u64) fails { ErrorKind } {
+    let _ = browser_field(data, mut at)? // Group after the first item
+    let start = at
+    for _ in 0..3 { let _ = browser_field(data, mut at)? }
+    if at - start - 1 > BROWSER_MAX_FIELD { fail invalid_browser_reply() }
+}
+
+priv fn browser_transports(data: [u8], start: u64) -> u16 fails { ErrorKind } {
+    let at = start
+    let seen = Set.new<BrowserProtocol>()
+    let port: Option<u16> = .None
+    while at < data.len() {
+        let tag = browser_field(data, mut at)?
+        let protocol = browser_protocol(tag)?
+        if !seen.insert(protocol) { fail invalid_browser_reply() }
+        let value = browser_field(data, mut at)?
+        match protocol {
+            .Tcp => port = .Some(browser_tcp_port(value)?),
+            .Via => check_via(value)?,
+            .Bv => skip_banyan_vines(data, mut at)?,
+            .Pipe | .Rpc | .Spx | .Adsp => (),
+        }
+    }
+    let .Some(selected) = port else { fail .NoAddress }
+    selected
+}

@@ -1,0 +1,75 @@
+// [MC-SQLR] 2.2.3 and 2.2.5. Only a single named instance and its
+// TCP port cross this boundary. The advertised server name is untrusted.
+namespace mssql
+
+priv const BROWSER_HEADER: u64 = 3
+priv const BROWSER_MAX_DATA: u64 = 1_024
+priv const BROWSER_MAX_PACKET: u64 = BROWSER_HEADER + BROWSER_MAX_DATA
+priv const BROWSER_MAX_FIELD: u64 = 255
+
+priv fn browser_request(instance: str) -> std.bytes.Bytes fails { ErrorKind } {
+    // At most 16 ASCII bytes, inside the protocol's 32-byte MBCS limit.
+    if !portable_instance(instance) { fail .Configuration("SQL Browser requires a named instance") }
+    let bytes = std.bytes.Bytes.with_capacity(instance.len() + 2)
+    bytes.push_byte(0x04)
+    bytes.push_str(instance)
+    bytes.push_byte(0)
+    bytes
+}
+
+priv fn invalid_browser_reply() -> ErrorKind {
+    .Io(std.sys.io(.Invalid, "malformed SQL Browser reply"))
+}
+
+priv fn browser_envelope(bytes: [u8]) -> bool {
+    if bytes.len() < BROWSER_HEADER || bytes.len() > BROWSER_MAX_PACKET { return false }
+    bytes[0] == 0x05 && std.bytes.load_u16_le(bytes, 1).to_u64() == bytes.len() - BROWSER_HEADER
+}
+
+// Values use the server's code page. Keep them as bytes and compare only
+// the portable ASCII grammar and instance, without locale conversion.
+priv fn browser_field(data: [u8], mut at: u64) -> [u8] from { data } fails { ErrorKind } {
+    if at >= data.len() { fail invalid_browser_reply() }
+    let start = at
+    let end = std.bytes.find_byte(data, start, data.len(), ';')
+    if end == data.len() || end == start || end - start > BROWSER_MAX_FIELD { fail invalid_browser_reply() }
+    for i in start..end {
+        if data[i] < 0x20 || data[i] == 0x7f { fail invalid_browser_reply() }
+    }
+    at = end + 1
+    data[start..end]
+}
+
+priv fn browser_matches(value: [u8], expected: str) -> bool {
+    std.bytes.eq_ignore_ascii_case(value, 0, value.len(), expected)
+}
+
+priv fn browser_value(data: [u8], mut at: u64, key: str) -> [u8] from { data } fails { ErrorKind } {
+    let name = browser_field(data, mut at)?
+    if !browser_matches(name, key) { fail invalid_browser_reply() }
+    browser_field(data, mut at)?
+}
+
+priv fn browser_identity(data: [u8], mut at: u64, instance: str) fails { ErrorKind } {
+    let _ = browser_value(data, mut at, "ServerName")?
+    let reported = browser_value(data, mut at, "InstanceName")?
+    if !browser_matches(reported, instance) { fail invalid_browser_reply() }
+    let cluster = browser_value(data, mut at, "IsClustered")?
+    if !browser_matches(cluster, "Yes") && !browser_matches(cluster, "No") { fail invalid_browser_reply() }
+    let version = browser_value(data, mut at, "Version")?
+    if version.len() > 16 { fail invalid_browser_reply() }
+    for b in version {
+        if b != '.' && !std.text.is_ascii_digit(b) { fail invalid_browser_reply() }
+    }
+}
+
+priv fn browser_reply(bytes: [u8], instance: str) -> u16 fails { ErrorKind } {
+    if !browser_envelope(bytes) || bytes.len() == BROWSER_HEADER || bytes[bytes.len() - 1] != ';' {
+        fail invalid_browser_reply()
+    }
+    // Remove the record terminator. Each field still requires its own ';'.
+    let data = bytes[BROWSER_HEADER..bytes.len() - 1]
+    let at = 0u64
+    browser_identity(data, mut at, instance)?
+    browser_transports(data, at)?
+}

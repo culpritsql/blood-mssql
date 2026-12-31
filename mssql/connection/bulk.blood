@@ -1,0 +1,94 @@
+namespace mssql
+
+/// Read projected metadata without starting a bulk load. Includes identity
+/// and computed columns so callers can inspect the complete physical shape.
+pub fn Conn.column_metadata(
+    mut c: Conn, target: BulkTarget,
+) -> Vec<tds.Column> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let query = try {
+        projected_query(table_address(target)?, bulk_projection(target, .{})?)
+    } catch { e => fail rejected(.Bind, move e) }
+    let metadata = c.simple_query(query)?
+    if metadata.sets.len() != 1 || !metadata.sets[0].rows.is_empty() {
+        fail Error { kind: .Shape("expected table metadata"), stage: .Result, outcome: .Completed }
+    }
+    let .Some(set) = metadata.sets.try_pop() else {
+        fail Error { kind: .Shape("missing table metadata"), stage: .Result, outcome: .Completed }
+    }
+    move set.columns
+}
+
+priv fn prepare_bulk(
+    mut c: Conn, target: BulkTarget, options: BulkOptions, deadline: Deadline,
+) -> BulkPlan from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let address = try { table_address(target)? } catch { e => fail rejected(.Bind, move e) }
+    let columns = try { bulk_projection(target, options)? } catch { e => fail rejected(.Bind, move e) }
+    let sql = metadata_query(address, columns)
+    let request = prepare_request(c, .Rpc { text: sql, values: [.Text(address.object_name.clone())] }, deadline)?
+    let metadata = execute_request(mut c, move request)?
+    try { plan_bulk(target, options, address, metadata.result, c.session.native)? } catch { e => fail rejected(.Bind, move e) }
+}
+
+priv fn enter_bulk(
+    mut ch: Channel, mut session: Session, request: Request, cleanup_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    send_request(mut ch, mut session, request)?
+    let setup = try {
+        receive_response(mut ch, mut session, request, cleanup_ms)?
+    } catch { e => {
+        // Only a synchronized rejection establishes the server is not
+        // waiting for 0x07. No other request may fill that slot.
+        if e.kind != .Server || e.outcome != .Completed { retire(mut session) }
+        fail e
+    } }
+    if !setup.result.sets.is_empty() || session.phase != .Ready {
+        retire(mut session)
+        fail uncertain(.Receive, .Wire(.Protocol("unexpected bulk setup reply")))
+    }
+    try { transition(mut session, .Start)? } catch { e => {
+        retire(mut session)
+        fail uncertain(.Send, move e)
+    } }
+}
+
+priv fn finish_bulk(
+    mut ch: Channel, mut session: Session, request: Request, cleanup_ms: u64, move tail: BulkTail,
+) -> BulkResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let BulkTail { packet, submitted } = move tail
+    let sent = try send_bulk_packet(mut ch, packet.view_of(), request.deadline)
+    packet.release()
+    try {
+        sent?
+        transition(mut session, .Flushed)?
+    } catch { e => fail uncertain(.Send, move e) }
+    let received = receive_response(mut ch, mut session, request, cleanup_ms)?
+    .{ submitted, result: move received.result }
+}
+
+/// Pull owned rows in projected column order. None ends the bulk message.
+/// The caller controls transaction boundaries. A failure during production
+/// discards the connection, since a partially written message cannot be reused.
+@inline
+pub fn Conn.bulk_copy(
+    mut c: Conn, target: BulkTarget, produce: |[tds.Column]| -> Option<Vec<tds.Value>> from {} fails E,
+    options: BulkOptions = .{},
+) -> BulkResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error, E } {
+    let deadline = after_ms(c.request_timeout_ms)
+    let plan = prepare_bulk(mut c, target, options, deadline)?
+    let request = prepare_request(c, .Batch(plan.statement), deadline)?
+    defer request.framed.zeroize()
+    let .Some(ch) = c.channel.take() else { fail rejected(.Send, .Closed) }
+    defer release_exchange(mut c, move ch)
+    enter_bulk(mut ch, mut c.session, request, c.cleanup_timeout_ms)?
+    let tail = write_bulk_rows(mut ch, plan, c.session.packet_size, deadline, produce)?
+    finish_bulk(mut ch, mut c.session, request, c.cleanup_timeout_ms, move tail)?
+}
+
+/// Transfer ownership of a materialized batch, preserving the original order
+/// without copying row data. Use bulk_copy to supply rows incrementally.
+pub fn Conn.bulk_insert(
+    mut c: Conn, target: BulkTarget, move rows: Vec<Vec<tds.Value>>, options: BulkOptions = .{},
+) -> BulkResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    rows.reverse()
+    c.bulk_copy(target, |_columns: [tds.Column]| -> Option<Vec<tds.Value>> { rows.try_pop() }, options)?
+}

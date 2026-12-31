@@ -1,0 +1,141 @@
+/// Independent caller and peer expectations for fixed, single-packet
+/// commands. Compare whole results. Error strings are deliberately excluded.
+namespace mssql
+
+@derive(Copy, Eq)
+priv enum CallFault {
+    Closed, Transaction, InvalidInput, Unsupported, Protocol, Server, Shape,
+    Timeout, Cancelled, EndOfStream, Other,
+}
+
+@derive(Eq)
+priv struct CallFailure {
+    priv kind: CallFault,
+    priv stage: Stage = .Receive,
+    priv outcome: Outcome = .Unknown,
+    priv cleanup: Option<CallFault> = .None,
+    priv server: Option<tds.ServerMessage> = .None,
+}
+
+@derive(Eq)
+priv enum CallEffect { Control, Rows(tds.QueryResult), Counts(Vec<u64>), Failed(CallFailure) }
+
+priv fn expected_int_column() -> tds.Column {
+    .{ name: "i", sql_type: .Int, nullable: false, descriptor: .{ tag: 0x38, max_bytes: 4 } }
+}
+
+priv fn expected_duplicate_key() -> tds.ServerMessage {
+    .{ number: 2627, state: 1, severity: 14, message: "dup", server: "s", procedure: "p", line: 0x12345678 }
+}
+
+priv fn expected_row(rpc: bool) -> CallEffect {
+    .Rows(tds.QueryResult {
+        sets: [.{
+            columns: [expected_int_column()],
+            rows: [[.Int(42)]], row_count: .Some(1),
+        }],
+        counts: [1], return_status: if rpc { .Some(0) } else { .None },
+    })
+}
+
+priv fn local_rejection(kind: CallFault) -> CallEffect {
+    .Failed(.{ kind, stage: .Bind, outcome: .NotSent })
+}
+
+priv fn expected_statement(step: ExchangeCase) -> CallEffect {
+    match step {
+        .Local => local_rejection(.InvalidInput),
+        .Batch => expected_row(false),
+        .Rpc => expected_row(true),
+        .Shape => .Failed(.{ kind: .Shape, stage: .Result, outcome: .Completed }),
+        .Server | .Late => .Failed(.{
+            kind: .Server, outcome: .Completed,
+            server: .Some(expected_duplicate_key()),
+        }),
+        .Fatal => .Failed(.{
+            kind: .Server, server: .Some(.{
+                number: 50000, state: 1, severity: 20, message: "", server: "", procedure: "", line: 0,
+            }),
+        }),
+        .Cancel | .Race => .Failed(.{ kind: .Timeout }),
+        .NoAck => .Failed(.{ kind: .Timeout, cleanup: .Some(.Timeout) }),
+        .Malformed => .Failed(.{ kind: .Unsupported }),
+        .Truncated => .Failed(.{ kind: .Protocol }),
+    }
+}
+
+priv fn expected_call(s: CallBoundary, a: PublicCall) -> CallEffect {
+    if s == .Retired { return local_rejection(.Closed) }
+    if !admitted(s, a) { return local_rejection(.Transaction) }
+    match a {
+        .Query(step) => expected_statement(step),
+        .Count => .Counts([1]),
+        .CancelBeforeSend => local_rejection(.Cancelled),
+        .CancelRpc => .Failed(.{ kind: .Cancelled }),
+        .BrokenRace => .Failed(.{ kind: .Timeout, cleanup: .Some(.Protocol) }),
+        .LateAck => .Failed(.{ kind: .Timeout, cleanup: .Some(.Timeout) }),
+        .CloseBatch => expected_row(false),
+        .CloseBegin => .Failed(.{ kind: .EndOfStream }),
+        .RpcRace | .Commit(.Silent) | .Rollback(.Silent) => .Failed(.{ kind: .Timeout }),
+        .MissingBegin | .Commit(.Wrong) | .Rollback(.Wrong) => .Failed(.{ kind: .Transaction }),
+        .LateBatch | .LateBegin | .Commit(.Late) | .Rollback(.Late) =>
+            .Failed(.{ kind: .Timeout, stage: .Result, outcome: .Completed }),
+        .Begin(_) | .Commit(.Granted) | .Rollback(.Granted) | .Commit(.Closed) | .Rollback(.Closed) => .Control,
+    }
+}
+
+// Hex witnesses for ALL_HEADERS. Pin B differs from A only at bit 63.
+priv fn expected_call_headers(s: CallBoundary) -> str {
+    match call_descriptor(s) {
+        0 => "16000000120000000200000000000000000001000000",
+        PEER_DESCRIPTOR => "16000000120000000200010203040506070801000000",
+        _ => "16000000120000000200010203040506078801000000",
+    }
+}
+
+// Fixed UTF-16LE SQL and positional NVARCHAR parameters, including the
+// declaration of @P1 and its separate INTN value. All lengths include
+// the TDS header only at the packet level.
+priv fn expected_call_packet(s: CallBoundary, a: PublicCall) -> str {
+    if !admitted(s, a) || a is .Query(.Local) | .CancelBeforeSend { return "" }
+    let h = expected_call_headers(s)
+    let request = match a {
+        .Begin(_) | .MissingBegin | .LateBegin | .CloseBegin =>
+            "0e01002200000100${h}05000000",
+        .Commit(_) =>
+            "0e01002200000100${h}07000000",
+        .Rollback(_) =>
+            "0e01002200000100${h}08000000",
+        .Query(.Rpc) | .Query(.Shape) | .RpcRace | .BrokenRace | .CancelRpc | .Count => {
+            let rpc = if a == .Count {
+                "0301008b00000100"
+            } else { "0301007700000100" }
+            let sql = if a == .Count {
+                "3200440045004c004500540045002000460052004f004d0020007400200057004800450052004500200069003d00400050003100"
+            } else {
+                "1e00530045004c00450043005400200040005000310020004100530020006900"
+            }
+            let declaration = "0000e7401f00000000000e00400050003100200069006e007400"
+            let argument = "03400050003100002604042a000000"
+            "${rpc}${h}ffff0a0000000000e7401f0000000000${sql}${declaration}${argument}"
+        },
+        _ => "0101003a00000100${h}530045004c0045004300540020003400320020004100530020006900",
+    }
+    if a is .Query(.Cancel) | .Query(.Race) | .Query(.NoAck) | .CancelRpc | .RpcRace | .BrokenRace | .LateAck {
+        request.push("0601000800000100")
+    }
+    move request
+}
+
+// ScriptedDelivery advances the simulated clock by 20 ms per silent
+// write window. ExpireDuringDecode spans two more virtual clock reads.
+priv fn call_duration(s: CallBoundary, a: PublicCall) -> u64 {
+    if !admitted(s, a) { return 0 }
+    let ticks = match a {
+        .LateAck => 3u64,
+        .LateBegin | .LateBatch | .Commit(.Late) | .Rollback(.Late) | .Query(.NoAck) => 2u64,
+        .Query(.Cancel) | .Query(.Race) | .BrokenRace | .RpcRace | .Commit(.Silent) | .Rollback(.Silent) => 1u64,
+        _ => 0u64,
+    }
+    ticks * 20 * NS_PER_MS
+}

@@ -1,0 +1,199 @@
+/// Exercise constructor handoffs through connect_with_roots. The simulated
+/// listener accepts TCP while withholding a TLS reply.
+namespace mssql
+
+// 2026-12-31 00:00 UTC. Certificate issuance and validation use the same virtual clock.
+priv const SIMULATED_WALL_NS: i64 = 1_798_675_200_000_000_000
+priv const SIMULATED_CONNECT_MS: u64 = 123
+
+priv fn simulated_certificate()
+    -> TestAuthority needs { std.sim.ClockCtrl, std.sys.Clock, std.sys.Random } fails { PeerError }
+{
+    std.sim.ClockCtrl.set_wall_base(SIMULATED_WALL_NS)
+    issue_test_certificate(test_config().host)?
+}
+
+priv fn simulated_roots(cert: TestAuthority) -> tls.TrustStore from {} fails { tls.CertRejected } {
+    let roots = tls.TrustStore.new()
+    roots.insert_der(cert.root.view_of())?
+    roots
+}
+
+priv layer RefuseNonblocking: std.sys.Net needs { std.sys.Net } {
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "set_nonblocking")
+    }
+    ..
+}
+
+priv layer ReportClosedSocket: std.sys.Net needs { std.sys.Net } {
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.close(move fd)?
+        fail std.sys.io(.Denied, "socket was released")
+    }
+    ..
+}
+
+priv layer RejectRandom: std.sys.Random {
+    fn bytes(_size: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: std.os.EIO } }
+}
+
+priv layer WrongRandomSize(size: u64): std.sys.Random {
+    fn bytes(_size: u64) -> Vec<u8> { Vec.filled<u8>(size, 0x55) }
+}
+
+priv fn failed_open(cert: TestAuthority) -> Error
+    needs { std.sys.Net, std.sys.Dns, std.sys.DnsTable, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { PeerError, tls.CertRejected, std.sys.IoError }
+{
+    let config = test_config()
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    config.port = std.sys.Net.local_port(listener)?
+    config.connect_timeout_ms = SIMULATED_CONNECT_MS
+    std.sys.DnsTable.set(config.host, ["127.0.0.1"])
+    let roots = simulated_roots(cert)?
+    let result: Result<Conn, Error> = try connect_with_roots(config, move roots)
+    match move result {
+        .Err(error) => error,
+        .Ok(conn) => {
+            conn.close()
+            fail .Assertion("a silent listener established TLS")
+        },
+    }
+}
+
+priv fn check_failed_open(cert: TestAuthority, expected: ErrorKind, cleanup: Option<ErrorKind> = .None)
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.DnsTable, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        tls.Tls, std.sim.NetCtrl, std.test.Asserts,
+    }
+    fails { PeerError, tls.CertRejected, std.sys.IoError }
+{
+    let baseline = network_resources()
+    let error = failed_open(cert)?
+    assert error.stage == .Handshake && error.outcome == .NotSent
+    assert error.kind == expected && error.cleanup == cleanup
+    assert network_resources() == baseline
+}
+
+@tag("fault")
+test "the first teardown error survives failed socket preparation and failed poll registration" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let cert = simulated_certificate()?
+        defer std.mem.volatile_zero(mut cert.signing_key)
+        provide { ReportClosedSocket } {
+            provide { RejectRandom } {
+                check_failed_open(cert, .Random, .Some(.Io(std.sys.io(.Denied, "socket was released"))))?
+            }
+            provide { RejectPoll(.Close) } {
+                provide { RejectPoll(.Register) } {
+                    check_failed_open(cert, .Io(poll_fault(.Register)), .Some(.Io(poll_fault(.Close))))?
+                }
+            }
+        }
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "constructor returns every acquired resource after nonblocking, entropy and TLS provider failures" {
+    provide { SimulatedNetwork, tls.Disabled } {
+        let cert = simulated_certificate()?
+        defer std.mem.volatile_zero(mut cert.signing_key)
+        provide { RefuseNonblocking } {
+            check_failed_open(cert, .Io(std.sys.io(.Denied, "set_nonblocking")))?
+        }
+        provide { RejectRandom } { check_failed_open(cert, .Random)? }
+        for size in [0u64, 31u64, 33u64] {
+            provide { WrongRandomSize(size) } { check_failed_open(cert, .Random)? }
+        }
+        check_failed_open(cert, .Tls(.Disabled))?
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "poll open, registration, modification and wait failures retire the pending TLS handshake" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let cert = simulated_certificate()?
+        defer std.mem.volatile_zero(mut cert.signing_key)
+        for point in [PollFailure.Open, .Register, .Modify, .Wait] {
+            provide { RejectPoll(point) } { check_failed_open(cert, .Io(poll_fault(point)))? }
+        }
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "a quiet handshake reaches its exact deadline even if poll close also reports failure" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let cert = simulated_certificate()?
+        defer std.mem.volatile_zero(mut cert.signing_key)
+        check_failed_open(cert, .Timeout)?
+        assert std.sim.ClockCtrl.peek_ns() == SIMULATED_CONNECT_MS * NS_PER_MS
+        provide { RejectPoll(.Close) } { check_failed_open(cert, .Timeout, .Some(.Io(poll_fault(.Close))))? }
+        assert std.sim.ClockCtrl.peek_ns() == 2 * SIMULATED_CONNECT_MS * NS_PER_MS
+        assert_no_handles()
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum BeforeServerHello { Expired, Plaintext, Truncated, Reset }
+
+priv fn before_server_hello(
+    fixture: BeforeServerHello,
+) -> (std.os.Fd, std.os.Fd, Deadline) needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl } fails { std.sys.IoError } {
+    let deadline = after_ms(SIMULATED_CONNECT_MS)
+    let (client, server) = std.sim.SimNet.pair()?
+    errdefer std.sys.Net.close_quiet(move server)
+    errdefer std.sys.Net.close_quiet(move client)
+    match fixture {
+        .Expired => deadline.end_ns = std.sys.Clock.now(),
+        .Plaintext => std.sys.Net.send(server, [4, 1, 0, 8, 0, 0, 1, 0])?,
+        .Truncated => {
+            std.sys.Net.send(server, [22, 3, 3, 0, 12, 2])?
+            std.sys.Net.shutdown_write(server)?
+        }
+        .Reset => std.sim.NetCtrl.set_faults(.{ reset_one_in: 1 }),
+    }
+    (client, server, deadline)
+}
+
+priv fn initial_handshake_error(cert: TestAuthority, fixture: BeforeServerHello) -> ErrorKind
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sim.NetCtrl, tls.Tls }
+    fails { PeerError, tls.CertRejected, std.sys.IoError, ErrorKind }
+{
+    let name = validate_config(test_config())?
+    let roots = simulated_roots(cert)?
+    let (client, server, deadline) = before_server_hello(fixture)?
+    defer std.sys.Net.close_quiet(move server)
+    let result: Result<Transport, Error> = try secure_socket(move client, move name, move roots, deadline)
+    std.sim.NetCtrl.set_faults(.{})
+    match move result {
+        .Err(reason) => move reason.kind,
+        .Ok(open) => {
+            let _ = release_transport(move open, false)
+            fail PeerError.Assertion("unauthenticated peer accepted")
+        },
+    }
+}
+
+@tag("fault")
+test "expired, plaintext, truncated and reset handshakes all release the socket and poller" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let cert = simulated_certificate()?
+        defer std.mem.volatile_zero(mut cert.signing_key)
+        for fixture in [BeforeServerHello.Expired, .Plaintext, .Truncated, .Reset] {
+            let reason = initial_handshake_error(cert, fixture)?
+            match fixture {
+                .Expired => assert reason == .Timeout,
+                .Plaintext => assert reason is .Tls(.Protocol { .. }),
+                .Truncated => assert reason == .Tls(.Truncated { at: .ServerHello }),
+                .Reset => assert reason == .Io(std.sys.io_of(std.os.ECONNRESET, "")),
+            }
+            assert std.sim.ClockCtrl.peek_ns() == 0
+            assert_no_handles()
+        }
+    }
+}

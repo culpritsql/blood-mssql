@@ -1,0 +1,119 @@
+namespace mssql
+
+/// Batch runs trusted T-SQL. Rpc binds @P1, @P2, ... through sp_executesql.
+@derive(Copy)
+pub enum StreamQuery {
+    Batch(view str),
+    Rpc { text: view str, params: [tds.Value] },
+}
+
+/// Drain stops delivery but checks all later rows and errors. Cancel
+/// interrupts the statement and returns a Cancelled error.
+@derive(Copy, Eq, Show)
+pub enum StreamAction { Continue, Drain, Cancel }
+
+priv fn prepare_stream(
+    c: Conn, query: StreamQuery,
+) -> Request from {} needs { std.sys.Clock } fails { Error } {
+    let operation: Operation = match query {
+        .Batch(text) => .Batch(text),
+        .Rpc { text, params } => .Rpc { text, values: params },
+    }
+    prepare_statement(c, operation)?
+}
+
+/// Deliver owned events under backpressure. Every event is provisional until
+/// this call succeeds. A callback error retires the unfinished connection and
+/// propagates unchanged. A successful result contains no materialized sets.
+@inline
+pub fn Conn.stream(
+    mut c: Conn, query: StreamQuery, visit: |move tds.ReplyEvent| -> StreamAction from { visit } fails E,
+) -> tds.QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error, E } {
+    let request = prepare_stream(c, query)?
+    let completed = stream_request(mut c, move request, .Typed, visit)?
+    move completed.result
+}
+
+// Only a visitor can request Drain. A missing EndSet is never enough to
+// infer that the user deliberately accepted a prefix.
+priv struct CompletedDelivery {
+    priv reply: tds.ProcedureResult,
+    priv drained: bool,
+}
+
+// An in-flight stream owns the output contract through every interruption.
+// The visitor gets only complete, owned events and never sees final outputs.
+@inline
+priv fn stream_request(
+    mut c: Conn, move request: Request, mode: StreamMode,
+    visit: |move tds.ReplyEvent| -> StreamAction from { visit } fails E,
+) -> tds.ProcedureResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error, E } {
+    let completed = stream_delivery<tds.ReplyEvent>(mut c, move request, mode, pull_reply, visit)?
+    move completed.reply
+}
+
+// Bind the output decoder before taking the channel. The request keeps
+// its reply plan and deadline after the write, never its frame allocation.
+priv fn start_delivery(
+    mut c: Conn, mut request: Request, mode: StreamMode,
+) -> (Channel, StreamCursor)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+{
+    defer {
+        request.framed.zeroize()
+        request.framed = std.bytes.Bytes.new()
+    }
+    let cursor = open_cursor(
+        request.response, request.plan.outputs.take(), request.plan.decoding, mode, request.plan.native,
+    )?
+    let .Some(ch) = c.channel.take() else { fail rejected(.Send, .Closed) }
+    errdefer release_exchange(mut c, move ch)
+    send_request(mut ch, mut c.session, request)?
+    (move ch, move cursor)
+}
+
+priv fn stop_delivery(
+    mut c: Conn, mut ch: Channel, request: Request, move cursor: StreamCursor, move failure: Error,
+) -> Error from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if can_interrupt(c.session, request.command, failure.kind) {
+        recover_interruption(mut ch, mut c.session, request, c.cleanup_timeout_ms, .Some(move cursor), mut failure)
+    }
+    move failure
+}
+
+priv fn finish_delivery(
+    mut c: Conn, mut ch: Channel, request: Request, move cursor: StreamCursor,
+) -> tds.ProcedureResult from {} needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { Error } {
+    let received = finish_cursor(move cursor)?
+    let result = finish_response(mut ch, mut c.session, request, move received.reply)?
+    .{ result, outputs: move received.outputs }
+}
+
+@inline
+priv fn stream_delivery<T: std.Storable>(
+    mut c: Conn, move request: Request, mode: StreamMode,
+    pull: |mut tds.ReplyStream| -> Result<Option<T>, tds.ReplyFailure> from {},
+    visit: |move T| -> StreamAction from { visit } fails E,
+) -> CompletedDelivery needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error, E } {
+    let (ch, cursor) = start_delivery(mut c, mut request, mode)?
+    defer release_exchange(mut c, move ch)
+    let action = StreamAction.Continue
+    loop {
+        let next = try {
+            if action == .Cancel { fail cursor_error(cursor, .Cancelled) }
+            next_item<T>(mut ch, mut cursor, c.session.packet_size, request.deadline, pull)?
+        } catch { failure => fail stop_delivery(mut c, mut ch, request, move cursor, move failure) }
+        let .Some(event) = move next else { break }
+        action = visit(move event)?
+        if action == .Drain { cursor.decoder.discard_events() }
+    }
+    let reply = finish_delivery(mut c, mut ch, request, move cursor)?
+    .{ reply, drained: action == .Drain }
+}
+
+@inline
+pub fn Tx.stream(
+    tx: Tx, query: StreamQuery, visit: |move tds.ReplyEvent| -> StreamAction from { visit } fails E,
+) -> tds.QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error, E } {
+    with_pinned<tds.QueryResult>(.Transaction(tx), |mut c| { c.stream(query, visit)? })?
+}

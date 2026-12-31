@@ -1,0 +1,187 @@
+/// Independent server transcripts for the ordered visitor and transaction pin.
+namespace mssql
+
+priv const ORDERED_SQL: str = "PRINT N'A'; SELECT 1/0; SELECT 42 AS i"
+priv const ORDERED_PRINT: str = "ab100000000000010001004100000001000000"
+priv const ORDERED_DONE: str = "fd1100c3000000000000000000"
+priv const ORDERED_ERROR: str = "aa0e00c61f000001100000000002000000"
+priv const ORDERED_MORE: str = "fd0300c100ffffffffffffffff"
+priv const ORDERED_SECOND: str = "aa0e0050c3000001100000000003000000"
+
+priv fn batch_prefix() -> str {
+    "$ORDERED_PRINT$ORDERED_DONE$ORDERED_ERROR$ORDERED_MORE$ORDERED_SECOND"
+}
+
+priv fn check_ordered_errors(events: [tds.BatchEvent]) needs { std.test.Asserts } {
+    assert events.len() == 8
+    assert events[0] is .Info(print) && print.message == "A" && print.line == 1
+    assert events[1] is .Done(first) && first.rows == .Some(0) && first.more() && !first.failed() && !first.closes_set
+    assert events[2] is .Error(error) && error.number == 8134 && error.line == 2
+    assert events[3] is .Done(bad) && bad.rows.is_none() && bad.more() && bad.failed() && !bad.closes_set
+    assert events[4] is .Error(second) && second.number == 50000 && second.line == 3
+    assert events[5] is .Metadata(columns) && columns.len() == 1 && columns[0].name == "i"
+    assert events[6] == .Row([.Int(42)])
+    assert events[7] is .Done(last) && last.rows == .Some(1) && !last.more() && !last.failed() && last.closes_set
+}
+
+@tag("fault")
+test "ordered batch offers every error and the next row before reporting the original failure" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let sizes = queue_replies(c, mut peer, ["${batch_prefix()}$SINGLE_ROW"])?
+        let events = Vec.new<tds.BatchEvent>()
+        let result: Result<tds.QueryResult, Error> = provide { ScriptedDelivery(move sizes) } {
+            try c.simple_batch(ORDERED_SQL, |move event: tds.BatchEvent| -> StreamAction {
+                events.push(move event)
+                .Continue
+            })
+        }
+        let assert .Err(error) = result
+        assert error.kind == .Server && error.outcome == .Completed && error.stage == .Receive
+        assert error.server is .Some(first) && first.number == 8134 && first.line == 2
+        expect_batch(mut peer, ORDERED_SQL, 0)?
+        drive_exchange(mut c, mut peer, .Batch, true, 0)?
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+        check_ordered_errors(events)
+    }
+}
+
+priv fn drain_ordered(tx: Tx, mut calls: u64) -> tds.QueryResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts }
+    fails { Error }
+{
+    tx.simple_batch(ORDERED_SQL, |move _event: tds.BatchEvent| -> StreamAction {
+        try_reentry(tx)
+        calls += 1
+        .Drain
+    })?
+}
+
+@tag("fault")
+test "ordered batch drains a scoped failure under its transaction pin then rolls back once" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let sizes = queue_replies(c, mut peer, [BEGAN, "${batch_prefix()}$SINGLE_ROW", UNDONE])?
+        let calls = 0u64
+        let result: Result<tds.QueryResult, Error> = provide { ScriptedDelivery(move sizes) } {
+            try c.tx<tds.QueryResult>(|tx: Tx| -> tds.QueryResult {
+                drain_ordered(tx, mut calls)?
+            })
+        }
+        let assert .Err(error) = result
+        assert calls == 1 && error.kind == .Server && error.server is .Some(first) && first.number == 8134
+        assert c.tx_status() == .Idle && c.scoped_rollback_error().is_none()
+        expect_transaction(mut peer, .Begin, 0)?
+        expect_batch(mut peer, ORDERED_SQL, PEER_DESCRIPTOR)?
+        expect_transaction(mut peer, .Rollback, PEER_DESCRIPTOR)?
+        drive_exchange(mut c, mut peer, .Batch, true, 0)?
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "ordered batch interruption at an error drains the split next token before acknowledgment" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let prefix = response_packet("$ORDERED_ERROR${ORDERED_MORE}81")?
+        prefix[1] = 0
+        peer_write(mut peer, prefix.view_of())?
+        let first = encrypted_bytes(c)?
+        respond(mut peer, "010000000000000038016900d12a000000fd100000000100000000000000")?
+        respond(mut peer, ATTN_ACK)?
+        let rest = encrypted_bytes(c)? - first
+        let seen = Vec.new<tds.BatchEvent>()
+        let result: Result<tds.QueryResult, Error> = provide { ScriptedDelivery([first, rest]) } {
+            try c.simple_batch(ORDERED_SQL, |move event: tds.BatchEvent| -> StreamAction {
+                seen.push(move event)
+                .Cancel
+            })
+        }
+        let assert .Err(error) = result
+        assert seen.len() == 1 && seen[0] is .Error(_)
+        assert error.kind == .Cancelled && error.outcome == .Unknown && error.cleanup.is_none()
+        assert error.server is .Some(diagnostic) && diagnostic.number == 8134
+        expect_batch(mut peer, ORDERED_SQL, 0)?
+        expect_attention(mut peer)?
+        drive_exchange(mut c, mut peer, .Batch, true, 0)?
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "ordered batch success returns counts and diagnostics without retaining sets" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let sizes = queue_replies(c, mut peer, ["$ORDERED_PRINT$ORDERED_DONE$SINGLE_ROW"])?
+        let events = Vec.new<tds.BatchEvent>()
+        let result = provide { ScriptedDelivery(move sizes) } {
+            c.simple_batch(STREAM_BATCH, |move event: tds.BatchEvent| -> StreamAction {
+                events.push(move event)
+                .Continue
+            })?
+        }
+        assert result.sets.is_empty() && result.counts == [0, 1]
+        assert result.messages.len() == 1 && result.messages[0].message == "A"
+        assert events.len() == 5 && events[0] == .Info(result.messages[0].clone())
+        assert events[1] is .Done(first) && first.rows == .Some(0) && !first.closes_set
+        assert events[2] is .Metadata(_) && events[3] == .Row([.Int(42)])
+        assert events[4] is .Done(last) && last.closes_set && !last.more()
+        expect_batch(mut peer, STREAM_BATCH, 0)?
+        drive_exchange(mut c, mut peer, .Batch, true, 0)?
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "ordered batch visitor failure after provisional errors consumes the unfinished channel" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let sizes = queue_replies(c, mut peer, ["${batch_prefix()}${STREAM_PREFIX}ff"])?
+        let seen = Vec.new<tds.BatchEvent>()
+        let refused = provide { ScriptedDelivery(move sizes) } {
+            try {
+                let _ = c.simple_batch(ORDERED_SQL, |move event: tds.BatchEvent| -> StreamAction {
+                    if event is .Row(_) { fail ConsumerFailure.Application }
+                    seen.push(move event)
+                    .Continue
+                })?
+                false
+            } catch {
+                ConsumerFailure.Application => true,
+                error => fail error,
+            }
+        }
+        assert refused && seen.len() == 6 && seen[0] is .Info(_)
+        assert seen[2] is .Error(first) && first.number == 8134
+        assert seen[4] is .Error(second) && second.number == 50000
+        assert seen[5] is .Metadata(_)
+        expect_batch(mut peer, ORDERED_SQL, 0)?
+        check_retired(mut c)
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}

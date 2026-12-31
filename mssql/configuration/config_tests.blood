@@ -1,0 +1,67 @@
+// Connection strings are synthetic, local inputs. Parsing never connects.
+namespace mssql
+
+priv fn parse_fixture(source: str, syntax: ConnectionSyntax) -> Config from {} fails { ErrorKind } {
+    let hidden = std.Redacted.new(source.clone())
+    match syntax {
+        .Ado => Config.from_ado(hidden)?,
+        .Jdbc => Config.from_jdbc(hidden)?,
+    }
+}
+
+priv fn sql_identity(config: Config, name: str, secret: str) -> bool {
+    let .Sql { user, password } = config.auth else { return false }
+    user == name && password.eq_str(secret) && std.text.show(password) == "<REDACTED>"
+}
+
+test "ADO.NET preserves quoted properties, SQL credentials and a named TCP endpoint" {
+    let source = " Data Source = TcP:db.example.test\\DATA,65535; Initial Catalog=' db;Ω ';"
+    source.push("uId=u;Pwd=\" ;p\"\"ass=🙂 \";Application Name='Bob''s app';Workstation ID=client;")
+    source.push("Packet Size=32767;ApplicationIntent=ReadOnly;MultiSubnetFailover=Yes;")
+    source.push("HostNameInCertificate=sql.example.test;Connection Timeout=9;Command Timeout=30;")
+    source.push("Encrypt=Strict;TrustServerCertificate=False;Persist Security Info=No;MultipleActiveResultSets=false")
+    let config = parse_fixture(source, .Ado)?
+    assert config.host == "db.example.test" && config.port == 65535 && config.instance == "DATA"
+    assert config.database == " db;Ω " && sql_identity(config, "u", " ;p\"ass=🙂 ")
+    assert config.application_name == "Bob's app" && config.client_name == "client"
+    assert config.packet_size == 32767 && config.read_only && config.multi_subnet_failover
+    assert config.certificate_name == .Some("sql.example.test")
+    assert config.connect_timeout_ms == 9000 && config.request_timeout_ms == 30000
+    assert config.cleanup_timeout_ms == 5000 && config.utf8
+}
+
+test "JDBC keeps doubled closing braces, named instance and finite timeouts" {
+    let source = "jdbc:sqlserver://[2001:db8::1]\\DATA:512;userName=dev;password={pass\";{}}word};"
+    source.push("DatabaseName={  R&D;🙂 };applicationName=client;workstationID=ws;")
+    source.push("applicationIntent=ReadOnly;multiSubnetFailover=true;packetSize=512;")
+    source.push("loginTimeout=7;queryTimeout=11;cancelQueryTimeout=3;encrypt=true;trustServerCertificate=false")
+    let config = parse_fixture(source, .Jdbc)?
+    assert config.host == "2001:db8::1" && config.instance == "DATA" && config.port == 512
+    assert config.database == "  R&D;🙂 " && sql_identity(config, "dev", "pass\";{}word")
+    assert config.application_name == "client" && config.client_name == "ws"
+    assert config.read_only && config.multi_subnet_failover && config.packet_size == 512
+    assert config.connect_timeout_ms == 7000 && config.request_timeout_ms == 11000
+    assert config.cleanup_timeout_ms == 3000 && config.utf8
+}
+
+test "integrated connections use an explicit security provider and no default SQL credentials" {
+    let config = Config.from_ado(std.Redacted.new("Server=tcp:[::1],1433;Integrated Security=sspi"))?
+    assert config.host == "::1" && config.auth is .Integrated
+    let jdbc = "JDBC:SQLSERVER://;serverName=::1;instanceName=DEV;portNumber=2345;trusted_connection=true"
+    let from_url = parse_fixture(jdbc, .Jdbc)?
+    assert from_url.host == "::1" && from_url.auth is .Integrated
+    assert from_url.port == 2345 && from_url.instance == "DEV"
+}
+
+test "both dialects retain defaults and parse literal equals within unquoted values" {
+    let ado = parse_fixture(";; Data Source = db ;User ID = u ;Password = a=b=c ; Authentication=Sql Password", .Ado)?
+    let jdbc = parse_fixture("jdbc:sqlserver://db;user=u;password=a=b=c;Authentication=SqlPassword", .Jdbc)?
+    for config in [move ado, move jdbc] {
+        assert sql_identity(config, "u", "a=b=c")
+        assert config.host == "db" && config.port == 1433 && config.instance.is_empty()
+        assert config.application_name == "blood-mssql" && config.database == "master"
+        assert config.client_name.is_empty() && config.certificate_name.is_none()
+        assert config.packet_size == tds.DEFAULT_PACKET_SIZE && !config.read_only && !config.multi_subnet_failover
+        assert config.connect_timeout_ms == 15000 && config.request_timeout_ms == 30000
+    }
+}

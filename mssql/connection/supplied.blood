@@ -1,0 +1,82 @@
+/// A connected TCP socket changes only how the endpoint is reached.
+/// The TLS handshake, certificate verification and SQL login are shared.
+namespace mssql
+
+/// Consume an already connected TCP socket and use system trust roots.
+/// Supply a fresh blocking or nonblocking socket from the active Net layer,
+/// with no pending bytes, other owners or poll registrations. The driver
+/// enables nonblocking I/O before TLS. It consumes the descriptor even on
+/// configuration or trust failure. The connect timeout
+/// starts here. The caller handles dialing and multi-subnet failover.
+/// Use the intended server identity and a positive port in config.
+pub fn connect_with_stream(
+    config: Config, move socket: std.os.Fd,
+) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
+    let deadline = after_ms(config.connect_timeout_ms)
+    let (fd, name) = supplied_target(config, move socket, deadline, false)?
+    let opened = open_supplied(config, move fd, move name, try system_roots(), deadline)?
+    establish(config, move opened, deadline)?
+}
+
+/// As connect_with_stream, using only the supplied trust anchors.
+pub fn connect_with_stream_roots(
+    config: Config, move socket: std.os.Fd, move roots: tls.TrustStore,
+) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    let deadline = after_ms(config.connect_timeout_ms)
+    let (fd, name) = supplied_target(config, move socket, deadline, false)?
+    let opened = open_supplied(config, move fd, move name, .Ok(move roots), deadline)?
+    establish(config, move opened, deadline)?
+}
+
+/// Consume a connected TCP socket as in connect_with_stream. The provider
+/// receives the verified server identity and the configured service port.
+pub fn connect_integrated_with_stream(
+    config: Config, move socket: std.os.Fd,
+) -> Conn needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls, IntegratedSecurity,
+} fails { Error } {
+    let deadline = after_ms(config.connect_timeout_ms)
+    let (fd, name) = supplied_target(config, move socket, deadline, true)?
+    let opened = open_supplied(config, move fd, move name, try system_roots(), deadline)?
+    establish_integrated(config, move opened, deadline)?
+}
+
+/// As connect_integrated_with_stream, using only the supplied trust anchors.
+pub fn connect_integrated_with_stream_roots(
+    config: Config, move socket: std.os.Fd, move roots: tls.TrustStore,
+) -> Conn needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, IntegratedSecurity,
+} fails { Error } {
+    let deadline = after_ms(config.connect_timeout_ms)
+    let (fd, name) = supplied_target(config, move socket, deadline, true)?
+    let opened = open_supplied(config, move fd, move name, .Ok(move roots), deadline)?
+    establish_integrated(config, move opened, deadline)?
+}
+
+// Validate before consulting a host trust service. This socket already
+// targets one service, so there is no SQL Browser step to supply a port.
+priv fn supplied_target(
+    config: Config, move socket: std.os.Fd, deadline: Deadline, integrated: bool,
+) -> (std.os.Fd, tls.ServerName) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let name = try {
+        if config.port == DISCOVER_INSTANCE_PORT {
+            fail rejected(.Configure, .Configuration("a supplied socket requires a TCP port"))
+        }
+        prepare_endpoint(config, deadline, integrated)?
+    } catch { e => { close_failed_socket(move socket, mut e); fail e } }
+    (socket, name)
+}
+
+// Pass the result of the trust lookup so a failed lookup still reaches the
+// owner of the socket. Only validated inputs cross the TLS handoff.
+priv fn open_supplied(
+    config: Config, move socket: std.os.Fd, move name: tls.ServerName,
+    move trust: Result<tls.TrustStore, Error>, deadline: Deadline,
+) -> OpenedEndpoint needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    let roots = try {
+        let roots = trust?
+        require_roots(roots)?
+        move roots
+    } catch { e => { close_failed_socket(move socket, mut e); fail e } }
+    secure_endpoint(config, move socket, config.port, move name, move roots, deadline)?
+}

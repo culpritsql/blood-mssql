@@ -1,0 +1,120 @@
+/// Streamed named RPCs use the same independently checked TVP and two
+/// output declarations as the buffered procedure peer.
+namespace mssql
+
+priv fn check_completed_stream(
+    result: tds.ProcedureResult, events: [tds.ReplyEvent], drain: bool,
+) needs { std.test.Asserts } {
+    assert result.result.sets.is_empty() && result.result.counts == [1, 1]
+    assert result.result.return_status == .Some(-1) && result.outputs.len() == 2
+    assert result.outputs[0].ordinal == 1 && result.outputs[0].column.name == "@b"
+    assert result.outputs[0].value == .Binary([0xfd, 0xac])
+    assert result.outputs[1].ordinal == 2 && result.outputs[1].column.name == "@i"
+    assert result.outputs[1].value == .Int(-2)
+    assert events.len() == (if drain { 1u64 } else { 6u64 })
+    assert events[0] is .Metadata(columns) && columns.len() == 1 && columns[0].name == "i"
+    if !drain {
+        assert events[1] == .Row([.Int(42)]) && events[2] == .EndSet(.Some(1))
+        assert events[3] == events[0] && events[4] == events[1] && events[5] == events[2]
+    }
+}
+
+@tag("fault")
+test "Tx.stream_call commits after both sets and the outer status and returns owned outputs even when drained" {
+    let inner = "${STREAM_PREFIX}ff1100c10001000000000000007903000000fe0100e0000000000000000000"
+    let body = "$inner${successful_call()}"
+    for drain in [false, true] {
+        provide { SimulatedNetwork, tls.Unaudited } {
+            let (transport, peer) = connected_pair()?
+            let c = ready_connection(move transport)
+            errdefer c.close()
+            errdefer close_peer(move peer)
+            let args = procedure_arguments()
+            let assert .Err(early) = try c.stream_call("", args, |move _event: tds.ReplyEvent| -> StreamAction { .Continue })
+            assert early.stage == .Bind && early.outcome == .NotSent && early.kind is .Wire(.Value(_))
+            assert queued_ciphertext(peer)? == 0
+            let schedule = queue_replies(c, mut peer, [BEGAN, body.clone(), ENDED])?
+            let events = Vec.new<tds.ReplyEvent>()
+            let result = provide { ScriptedDelivery(move schedule) } {
+                c.tx<tds.ProcedureResult>(|tx: Tx| -> tds.ProcedureResult {
+                    tx.stream_call("p", args, |move event: tds.ReplyEvent| -> StreamAction {
+                        events.push(move event)
+                        if drain { .Drain } else { .Continue }
+                    })?
+                })?
+            }
+            expect_transaction(mut peer, .Begin, 0)?
+            expect_procedure(mut peer, PEER_DESCRIPTOR)?
+            expect_transaction(mut peer, .Commit, PEER_DESCRIPTOR)?
+            assert observe_call_boundary(c)? == .Idle && queued_ciphertext(peer)? == 0
+            drive_exchange(mut c, mut peer, .Batch, true, 0)?
+            c.close()
+            close_peer(move peer)
+            assert_no_handles()
+            check_completed_stream(result, events, drain)
+        }
+    }
+}
+
+@tag("fault")
+test "draining a streamed procedure still checks all outputs and keeps the first server failure" {
+    for fault in [
+        ProcedureFault.WrongSlot, .WrongType, .Missing, .AfterDiagnostic, .Rejected,
+    ] {
+        provide { SimulatedNetwork, tls.Unaudited } {
+            let (transport, peer) = connected_pair()?
+            let c = ready_connection(move transport)
+            errdefer c.close()
+            errdefer close_peer(move peer)
+            let schedule = queue_replies(c, mut peer, [failed_procedure(fault)])?
+            let visits = 0u64
+            let observed = provide { ScriptedDelivery(move schedule) } {
+                try c.stream_call("p", procedure_arguments(), |move event: tds.ReplyEvent| -> StreamAction {
+                    if event is .Metadata(_) { visits += 1 } else { visits += 2 }
+                    .Drain
+                })
+            }
+            let assert .Err(error) = observed
+            assert visits == 1
+            check_failed_procedure(error, fault)
+            expect_procedure(mut peer, 0)?
+            assert peer.inbox.is_empty() && queued_ciphertext(peer)? == 0
+            if fault == .Rejected {
+                drive_exchange(mut c, mut peer, .Batch, true, 0)?
+            } else { check_retired(mut c) }
+            c.close()
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}
+
+@tag("fault")
+test "a procedure visitor error owns the failure and retires the unverified reply" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let sizes = queue_replies(c, mut peer, [failed_procedure(.WrongSlot)])?
+        let aborted = provide { ScriptedDelivery(move sizes) } {
+            try {
+                let _ = c.stream_call("p", procedure_arguments(), |move event: tds.ReplyEvent| -> StreamAction {
+                    if event is .Row(_) { fail ConsumerFailure.Application }
+                    .Continue
+                })?
+                false
+            } catch {
+                ConsumerFailure.Application => true,
+                error => fail error,
+            }
+        }
+        assert aborted && c.is_closed()
+        expect_procedure(mut peer, 0)?
+        assert queued_ciphertext(peer)? == 0
+        check_retired(mut c)
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}

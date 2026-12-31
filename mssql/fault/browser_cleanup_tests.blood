@@ -1,0 +1,122 @@
+// Every injected fault uses a fresh client descriptor or fails before
+// acquiring one. Queue teardown always precedes socket teardown.
+namespace mssql
+
+@derive(Copy, Eq)
+priv enum BrowserFault { Socket, Configure, Bind, Send, ShortSend, Receive, ShortReceive }
+
+priv fn browser_fault() -> std.sys.IoError { std.sys.io(.Denied, "instance lookup") }
+
+priv layer FailBrowser(at: BrowserFault): std.sys.Net needs { std.sys.Net } {
+    fn socket(family: std.sys.IpFamily, kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } {
+        if at == .Socket { fail browser_fault() }
+        std.sys.Net.socket(family, kind)?
+    }
+    fn set_nonblocking(fd: std.os.Fd, on: bool) fails { std.sys.IoError } {
+        if at == .Configure { fail browser_fault() }
+        std.sys.Net.set_nonblocking(fd, on)?
+    }
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        if at == .Bind { fail browser_fault() }
+        std.sys.Net.bind(fd, addr)?
+    }
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if at == .Send { fail browser_fault() }
+        if at == .ShortSend { return 1 }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        if at == .Receive { fail browser_fault() }
+        if at == .ShortReceive { return .{ addr: local_browser(false), len: 1 } }
+        std.sys.Net.recv_from(fd, mut into, max)?
+    }
+    ..
+}
+
+priv fn count_browser_failure(pollers: u64, sockets: u64) -> Error
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.test.Asserts }
+    fails { PeerError }
+{
+    let log = std.sync.Shared.new_mutex<CallReleases>(.{})
+    defer std.sync.Shared.release_mutex<CallReleases>(move log)
+    let error = provide { CountPollReleases(log), CountSocketReleases(log) } {
+        failed_named_dial("127.0.0.1", after_ms(50))?
+    }
+    assert error.stage == .Resolve && error.outcome == .NotSent
+    check_dial_releases(log, pollers, sockets)
+    move error
+}
+
+@tag("fault")
+test "socket acquisition, datagram and poll failures close only acquired browser resources" {
+    provide { SimulatedNetwork } {
+        for at in [BrowserFault.Socket, .Configure, .Bind, .Send, .ShortSend, .Receive, .ShortReceive] {
+            let pollers = if at is .Socket | .Configure | .Bind { 0u64 } else { 1u64 }
+            let sockets = if at == .Socket { 0u64 } else { 1u64 }
+            let error = provide { FailBrowser(at) } { count_browser_failure(pollers, sockets)? }
+            if at is .ShortSend | .ShortReceive { assert error.kind == .NoProgress }
+            else { assert error.kind == .Io(browser_fault()) }
+            assert error.cleanup.is_none()
+            assert_no_handles()
+        }
+        for at in [PollFailure.Open, .Register, .Modify, .Wait] {
+            let pollers = if at == .Open { 0u64 } else { 1u64 }
+            let error = provide { RejectPoll(at) } { count_browser_failure(pollers, 1)? }
+            assert error.kind == .Io(poll_fault(at)) && error.cleanup.is_none()
+            assert_no_handles()
+        }
+    }
+}
+
+@tag("fault")
+test "a browser cleanup error never loses the initiating failure or permits a TCP transfer" {
+    provide { SimulatedNetwork } {
+        defer assert_no_handles()
+        let socket = std.sys.io(.Denied, "socket was released")
+        provide { ReportClosedSocket, RejectPoll(.Close) } {
+            let failed = count_browser_failure(1, 1)?
+            assert failed.kind == .Timeout && failed.cleanup == .Some(.Io(poll_fault(.Close)))
+        }
+        let browser = std.sys.bind_udp(local_browser(false))?
+        defer std.sys.Net.close_quiet(move browser)
+        let answer = BrowserAnswer { endpoint: local_browser(false), record: "${BROWSER_FIELDS}tcp;1234;;" }
+        provide { BrowserDatagrams(browser, answer), ReportClosedSocket } {
+            let failed = count_browser_failure(1, 1)?
+            assert failed.kind == .Io(socket.clone()) && failed.cleanup.is_none()
+            provide { RejectPoll(.Close) } {
+                let both = count_browser_failure(1, 1)?
+                assert both.kind == .Io(poll_fault(.Close)) && both.cleanup == .Some(.Io(socket.clone()))
+            }
+        }
+        assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+    }
+}
+
+priv fn interrupt_browser(reached: view std.sync.WaitFlag) -> Result<Error, PeerError> from {}
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, std.test.Asserts }
+{
+    provide { CancelOnWait(reached) } { try count_browser_failure(1, 1) }
+}
+
+@tag("fault")
+@timeout(ms: 15000)
+test "cancelling the SQL Browser wait retires the UDP descriptor and poller" {
+    provide { SimulatedNetwork, std.tasks.PoolTasks } {
+        let reached = std.sync.WaitFlag.new()
+        defer reached.close()
+        let result: Result<Error, PeerError> = scope {
+            let token = std.tasks.scope_token()
+            let cancel = fork {
+                let ready = reached.wait_timeout(RENDEZVOUS_NS)
+                if ready { token.cancel() }
+                ready
+            }
+            let sample = interrupt_browser(reached)
+            assert cancel.join_ok()
+            sample
+        }
+        let assert .Ok(error) = move result
+        assert error.kind == .Cancelled && error.cleanup.is_none()
+        assert_no_handles()
+    }
+}

@@ -1,0 +1,128 @@
+// Every datagram passes through the simulated network. Only a client
+// request received at our local unicast endpoint can trigger a reply.
+namespace mssql
+
+priv const BROWSER_ALIAS: str = "cluster.example.test"
+
+priv struct BrowserAnswer {
+    priv endpoint: std.sys.SocketAddr,
+    priv record: str,
+    priv delay_ms: u64 = 0,
+    priv inject_foreign: bool = false,
+}
+
+priv fn local_browser(v6: bool) -> std.sys.SocketAddr {
+    if v6 { std.sys.SocketAddr.localhost_v6(1434) } else { std.sys.SocketAddr.localhost(1434) }
+}
+
+priv fn foreign_browser_reply(peer: std.sys.SocketAddr, client: std.sys.SocketAddr)
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let source = std.sys.bind_udp(peer)?
+    defer std.sys.Net.close_quiet(move source)
+    let fake = browser_fixture("${BROWSER_FIELDS}tcp;1;;")
+    let _ = std.sys.Net.send_to(source, client, fake.view_of())?
+}
+
+priv layer BrowserDatagrams(server: std.os.Fd, answer: BrowserAnswer): std.sys.Net
+    needs { std.sys.Net, std.sim.NetCtrl }
+{
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.send_to(fd, addr, bytes)?
+        if addr != answer.endpoint { return n }
+        let request = std.bytes.Bytes.new()
+        let from = std.sys.Net.recv_from(server, mut request, 34)?
+        if std.enc.hex_str(request.view_of()) != "0444455600" || !std.sim.NetCtrl.is_nonblocking(fd.borrow().raw_fd()) {
+            fail std.sys.io(.Invalid, "unexpected instance request")
+        }
+        if answer.inject_foreign {
+            foreign_browser_reply(std.sys.SocketAddr.localhost(0), from.addr)?
+            let other = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000002), 1434)
+            foreign_browser_reply(other, from.addr)?
+        }
+        let packet = browser_fixture(answer.record)
+        let saved = std.sim.NetCtrl.faults()
+        defer std.sim.NetCtrl.set_faults(saved)
+        std.sim.NetCtrl.set_faults(.{ base_delay_ns: answer.delay_ms * NS_PER_MS })
+        let sent = std.sys.Net.send_to(server, from.addr, packet.view_of())?
+        if sent != packet.len() { fail std.sys.io(.Invalid, "failed to send fixture") }
+        n
+    }
+    ..
+}
+
+priv layer SingleResolution: std.sys.Dns needs { std.sys.Dns, std.sys.DnsTable } {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        let ips = std.sys.Dns.resolve(host)?
+        std.sys.DnsTable.set_error(host, .TemporaryFailure { host: host.clone() })
+        move ips
+    }
+}
+
+priv fn failed_named_dial(host: str, deadline: Deadline)
+    -> Error needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock } fails { PeerError }
+{
+    match try open_named_socket(host, "DEV", deadline) {
+        .Err(error) => move error,
+        .Ok(pair) => {
+            let (fd, _) = move pair
+            std.sys.Net.close_quiet(move fd)
+            fail .Assertion("unexpected named connection")
+        },
+    }
+}
+
+priv fn check_named_socket(v6: bool)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.DnsTable, std.sys.Clock, std.sim.NetCtrl,
+        std.sim.ClockCtrl, std.test.Asserts,
+    }
+    fails { std.sys.IoError, Error }
+{
+    let endpoint = local_browser(v6)
+    let browser = std.sys.bind_udp(endpoint)?
+    defer std.sys.Net.close_quiet(move browser)
+    let listener = std.sys.Net.listen(endpoint.with_port(0), .{ backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let answer = BrowserAnswer { endpoint, record: "${BROWSER_FIELDS}tcp;$port;;", delay_ms: 7, inject_foreign: !v6 }
+    if v6 { std.sys.DnsTable.set(BROWSER_ALIAS, ["::1"]) }
+    else { std.sys.DnsTable.set(BROWSER_ALIAS, ["127.0.0.1"]) }
+    let (client, selected) = provide { BrowserDatagrams(browser, answer), SingleResolution } {
+        open_named_socket(BROWSER_ALIAS, "DEV", after_ms(10))?
+    }
+    defer std.sys.Net.close_quiet(move client)
+    let peer = std.sys.Net.accept_nonblocking(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    assert selected == port && std.sim.ClockCtrl.peek_ns() == 7 * NS_PER_MS
+    assert network_resources() == NetworkResources { sockets: 4, pollers: 0 }
+    std.sys.Net.send(client, [0x2a])?
+    assert std.sys.Net.readable(peer)? == 1
+}
+
+@tag("fault")
+test "only SQL Browser at the selected IP and port can supply the TCP port" {
+    for v6 in [false, true] {
+        provide { SimulatedNetwork } {
+            check_named_socket(v6)?
+            assert_no_handles()
+        }
+    }
+}
+
+@tag("fault")
+test "a multicast, unspecified or limited broadcast address creates no browser socket" {
+    provide { SimulatedNetwork, RejectPoll(.Open) } {
+        for host in [
+            "0.0.0.0", "0.1.2.3", "224.0.0.1", "239.255.255.255", "255.255.255.255", "::",
+            "ff02::1", "ff0e::ff", "::ffff:224.0.0.1", "::ffff:255.255.255.255", "::ffff:0.0.0.0",
+        ] {
+            let error = failed_named_dial(host, after_ms(2))?
+            assert error.stage == .Resolve && error.kind == .NoAddress && error.outcome == .NotSent
+            assert_no_handles()
+        }
+        std.sys.DnsTable.set(BROWSER_ALIAS, ["127.0.0.1", "ff02::1"])
+        assert failed_named_dial(BROWSER_ALIAS, after_ms(2))?.kind == .NoAddress
+        assert_no_handles()
+    }
+}

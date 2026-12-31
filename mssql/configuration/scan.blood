@@ -1,0 +1,96 @@
+// Delimiters are ASCII. All slices start and end at UTF-8 boundaries.
+// Only an escaped delimiter can prevent a closing quote or brace.
+namespace mssql
+
+priv const CONNECTION_STRING_BYTES: u64 = 65_536
+priv const JDBC_PREFIX: str = "jdbc:sqlserver://"
+
+@derive(Copy)
+priv struct PropertyReader {
+    priv input: view str,
+    priv pos: u64 = 0,
+}
+
+priv fn PropertyReader.spaces(mut r: PropertyReader) {
+    while r.pos < r.input.len() && r.input.byte(r.pos) == ' ' { r.pos += 1 }
+}
+
+priv fn PropertyReader.end_value(mut r: PropertyReader) {
+    while r.pos < r.input.len() && r.input.byte(r.pos) != ';' { r.pos += 1 }
+}
+
+priv fn PropertyReader.read_key(mut r: PropertyReader, syntax: ConnectionSyntax)
+    -> ConnectionProperty fails { ErrorKind }
+{
+    let start = r.pos
+    while r.pos < r.input.len() && r.input.byte(r.pos) != '=' {
+        if r.input.byte(r.pos) == ';' { break }
+        r.pos += 1
+    }
+    if r.pos == r.input.len() || r.input.byte(r.pos) != '=' {
+        fail .Configuration("expected connection property assignment")
+    }
+    let key = fold_property_name(r.input[start..r.pos])
+    r.pos += 1
+    connection_property(syntax, key)?
+}
+
+priv fn PropertyReader.read_value(mut r: PropertyReader, syntax: ConnectionSyntax)
+    -> str fails { ErrorKind }
+{
+    r.spaces()
+    if r.pos == r.input.len() { return "" }
+    let first = r.input.byte(r.pos)
+    if syntax == .Ado && (first == 0x27 || first == '"') { return read_quoted_property(mut r, first)? }
+    if syntax == .Jdbc && first == '{' { return read_quoted_property(mut r, '}')? }
+
+    let start = r.pos
+    r.end_value()
+    let raw: view str = r.input[start..r.pos]
+    let value = raw.trim_end_view()
+    if syntax == .Ado && (value.ends_with("'") || value.ends_with("\"")) {
+        fail .Configuration("unmatched ADO.NET quote")
+    }
+    value.to_owned()
+}
+
+priv fn PropertyReader.jdbc_authority(mut r: PropertyReader, mut settings: ConnectionProperties)
+    fails { ErrorKind }
+{
+    if r.input.len() < JDBC_PREFIX.len() ||
+        !std.bytes.eq_ignore_ascii_case(r.input, 0, JDBC_PREFIX.len(), JDBC_PREFIX) {
+        fail .Configuration("expected JDBC SQL Server URL")
+    }
+    r.pos = JDBC_PREFIX.len()
+    r.end_value()
+    if r.pos > JDBC_PREFIX.len() {
+        read_endpoint(mut settings, r.input[JDBC_PREFIX.len()..r.pos])?
+    }
+}
+
+priv fn read_properties(input: view str, syntax: ConnectionSyntax) -> ConnectionProperties from {} fails { ErrorKind } {
+    if input.len() > CONNECTION_STRING_BYTES { fail .Configuration("connection string too long") }
+    for i in 0..input.len() {
+        let byte = input.byte(i)
+        if byte < 32 || byte == 127 { fail .Configuration("control character in connection string") }
+    }
+
+    let reader = PropertyReader { input }
+    let settings = ConnectionProperties { syntax, fields: Map.new() }
+    if syntax == .Jdbc { reader.jdbc_authority(mut settings)? }
+    while reader.pos < input.len() {
+        if input.byte(reader.pos) == ';' || input.byte(reader.pos) == ' ' {
+            reader.pos += 1
+            continue
+        }
+        let key = reader.read_key(syntax)?
+        let value = reader.read_value(syntax)?
+        reader.spaces()
+        if reader.pos < input.len() && input.byte(reader.pos) != ';' {
+            fail .Configuration("unexpected text after connection property")
+        }
+        if syntax == .Ado && key == .Host { read_endpoint(mut settings, value)? }
+        else { add_setting(mut settings, key, move value)? }
+    }
+    move settings
+}

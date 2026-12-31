@@ -1,0 +1,109 @@
+/// The caller's connected socket has transferred even if trust setup or
+/// validation fails. A second failure during its release must be observable.
+namespace mssql
+
+@derive(Copy, Eq)
+priv enum SuppliedFault { Invalid, Discovery, ProviderMissing, WrongProvider, Denied, Empty, Nonblocking, Expired, Cancelled }
+
+priv layer FailSuppliedClose: std.sys.Net needs { std.sys.Net } {
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.close(move fd)?
+        if std.tasks.scope_cancelled() { fail std.sys.io(.Invalid, "unmasked release") }
+        fail std.sys.io(.Denied, "released supplied socket")
+    }
+    ..
+}
+
+priv layer SlowSystemRoots(ns: u64): std.sys.TlsRoots needs { std.sys.TlsRoots, std.sim.ClockCtrl } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        std.sim.ClockCtrl.advance(ns)
+        std.sys.TlsRoots.system_roots()?
+    }
+}
+
+priv fn refuse_supplied(
+    move fd: std.os.Fd, fault: SuppliedFault,
+) -> Result<Conn, Error> from {} needs {
+    std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.sim.ClockCtrl,
+    tls.Tls, IntegratedSecurity, std.tasks.Tasks,
+} {
+    let cfg = test_config()
+    match fault {
+        .Invalid => cfg.database = "",
+        .Discovery => { cfg.port = DISCOVER_INSTANCE_PORT; cfg.instance = "DEV" },
+        .ProviderMissing => cfg.auth = .Integrated,
+        .WrongProvider => return try connect_integrated_with_stream_roots(cfg, move fd, tls.TrustStore.new()),
+        .Empty => return try connect_with_stream_roots(cfg, move fd, tls.TrustStore.new()),
+        .Denied => (),
+        .Nonblocking => return provide { RefuseNonblocking } { try connect_with_stream(cfg, move fd) },
+        .Expired => {
+            cfg.connect_timeout_ms = 9
+            return provide { SlowSystemRoots(9 * NS_PER_MS) } { try connect_with_stream(cfg, move fd) }
+        },
+        .Cancelled => return scope {
+            std.tasks.scope_token().cancel()
+            try connect_with_stream(cfg, move fd)
+        },
+    }
+    try connect_with_stream(cfg, move fd)
+}
+
+priv fn check_supplied_refusal(e: Error, fault: SuppliedFault) needs { std.test.Asserts } {
+    assert e.outcome == .NotSent && e.server.is_none()
+    assert e.cleanup == .Some(.Io(std.sys.io(.Denied, "released supplied socket")))
+    assert !std.text.show(e).contains("private-test-password") && !std.text.show(e).contains("released supplied socket")
+    match fault {
+        .Invalid | .Discovery | .ProviderMissing | .WrongProvider =>
+            assert e.stage == .Configure && e.kind is .Configuration(_),
+        .Denied => assert e.stage == .Trust && e.kind is .Tls(.Io { fault: reason }) && reason.kind == .Denied,
+        .Nonblocking => assert e.stage == .Handshake && e.kind == .Io(std.sys.io(.Denied, "set_nonblocking")),
+        .Empty => assert e.stage == .Trust && e.kind is .Configuration(_),
+        .Expired => assert e.stage == .Handshake && e.kind == .Timeout,
+        .Cancelled => assert e.stage == .Configure && e.kind == .Cancelled,
+    }
+}
+
+priv fn reject_before_tls(fault: SuppliedFault) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.sys.TlsRoots.TestControl,
+    std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls, std.tasks.Tasks, std.test.Asserts,
+} fails { PeerError, std.sys.IoError } {
+    if fault is .Expired | .Nonblocking {
+        let cert = simulated_certificate()?
+        defer std.mem.volatile_zero(mut cert.signing_key)
+        std.sys.TlsRoots.Test.set_der([cert.root.clone()])
+    } else { std.sys.TlsRoots.Test.set_error(.Denied, "trust lookup") }
+    let log = std.sync.Shared.new_mutex<CallReleases>(.{})
+    defer std.sync.Shared.release_mutex<CallReleases>(move log)
+    let auth = std.sync.Shared.new_mutex<SecurityLog>(.{})
+    defer std.sync.Shared.release_mutex<SecurityLog>(move auth)
+    let (client, server) = std.sim.SimNet.pair()?
+    defer std.sys.Net.close_quiet(move server)
+    let id = client.borrow().raw_fd()
+    let result = provide { CountPollReleases(log), CountSocketReleases(log), TestSecurity(.Immediate, auth) } {
+        provide { FailSuppliedClose } { refuse_supplied(move client, fault) }
+    }
+    match move result {
+        .Err(e) => check_supplied_refusal(e, fault),
+        .Ok(c) => { c.close(); assert false },
+    }
+    assert std.sync.Shared.with_mutex<CallReleases, bool>(log, |mut counts: CallReleases| {
+        counts.pollers == 0 && counts.sockets == [id]
+    })
+    assert std.sync.Shared.with_mutex<SecurityLog, bool>(auth, |mut counts: SecurityLog| { counts.starts == 0 })
+    assert std.sys.Net.readable(server)? == 0
+    assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+    let elapsed = if fault == .Expired { 9 * NS_PER_MS } else { 0u64 }
+    assert std.sim.ClockCtrl.peek_ns() == elapsed
+}
+
+@tag("fault")
+test "supplied sockets transfer before validation and preserve cancellation and close failures separately" {
+    for fault in [
+        SuppliedFault.Invalid, .Discovery, .ProviderMissing, .WrongProvider, .Denied, .Empty, .Nonblocking, .Expired, .Cancelled,
+    ] {
+        provide { SimulatedNetwork, tls.Unaudited, std.sys.TlsRoots.Test, std.tasks.Tasks.Deterministic } {
+            reject_before_tls(fault)?
+            assert_no_handles()
+        }
+    }
+}

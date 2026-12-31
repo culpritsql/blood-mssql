@@ -1,0 +1,160 @@
+/// O01 W03 S03. One TLS owner, one application byte, up to two independently chosen
+/// backpressure events. The test owner must then flush or consume the channel.
+/// Quiescence follows from this finite workload, without scheduler assumptions.
+namespace mssql
+
+priv const MAX_WRITE_RETRIES: u64 = 2
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Ownership {
+    Absent, Connected, Partial { sent: u64, attempts: u64 }, Delivered, Released,
+}
+
+@derive(Copy, Eq, Show)
+priv enum OpeningFault { Nonblocking, Entropy, Poll(PollFailure), TlsDisabled, Cancel, Silent }
+
+@derive(Copy, Eq, Show)
+priv enum TransportEvent {
+    Fail(OpeningFault), Connect, Stall, CancelWrite, CancelRead, NoAck,
+    Queue, Advance, Block, Cancel, Expire, Flush,
+    Abort, Close, CloseFault, Rest,
+}
+
+@derive(Copy)
+priv struct OwnershipContract {}
+
+impl verify.Named<TransportEvent> for OwnershipContract {
+    fn action_name(_m: Self, event: TransportEvent) -> str { std.text.show(event) }
+}
+
+impl verify.Model<Ownership, TransportEvent> for OwnershipContract {
+    fn init(_m: Self, mut out: Vec<Ownership>) { out.push(.Absent) }
+
+    fn actions(_m: Self, state: Ownership, mut out: Vec<TransportEvent>) {
+        if state == .Absent {
+            for fault in [
+                OpeningFault.Nonblocking, .Entropy, .Poll(.Open), .Poll(.Register),
+                .Poll(.Modify), .Poll(.Wait), .TlsDisabled, .Cancel, .Silent,
+            ] { out.push(.Fail(fault)) }
+            out.push(.Connect)
+            out.push(.Queue)
+            return
+        }
+        out.push(.Connect)
+        if state == .Released { out.push(.Rest); return }
+        out.push(.Abort)
+        out.push(.Close)
+        out.push(.CloseFault)
+        if state == .Connected {
+            out.push(.Stall)
+            out.push(.CancelWrite)
+            out.push(.CancelRead)
+            out.push(.NoAck)
+            out.push(.Queue)
+        }
+        if state is .Partial { attempts, .. } {
+            out.push(.Flush)
+            if attempts < MAX_WRITE_RETRIES {
+                out.push(.Advance)
+                out.push(.Block)
+                out.push(.Cancel)
+                out.push(.Expire)
+            }
+        }
+    }
+
+    fn step(_m: Self, state: Ownership, event: TransportEvent) -> Option<Ownership> {
+        match (state, event) {
+            (.Absent, .Connect) => .Some(.Connected),
+            (.Absent, .Fail(_)) | (.Released, .Rest) => .Some(.Released),
+            (.Connected, .Queue) => .Some(.Partial { sent: 1, attempts: 0 }),
+            (.Connected, .Stall | .CancelWrite | .CancelRead | .NoAck) => .Some(.Released),
+            (.Partial { .. }, .Flush) => .Some(.Delivered),
+            (.Partial { sent, attempts }, .Advance | .Block | .Cancel | .Expire) if attempts < MAX_WRITE_RETRIES =>
+                .Some(.Partial { sent: if event == .Advance { sent + 1 } else { sent }, attempts: attempts + 1 }),
+            (.Connected | .Partial { .. } | .Delivered, .Abort | .Close | .CloseFault) => .Some(.Released),
+            _ => .None,
+        }
+    }
+
+    fn check(_m: Self, state: Ownership, mut errors: Vec<verify.FailureId>) {
+        if state is .Partial { sent, attempts } {
+            if attempts > MAX_WRITE_RETRIES || sent == 0 || sent > attempts + 1 {
+                errors.push(verify.FailureId.invariant("write", .Custom("invalid ciphertext prefix")))
+            }
+        }
+    }
+}
+
+impl verify.Temporal<Ownership, TransportEvent, bool, bool> for OwnershipContract {
+    fn holds(_m: Self, _p: bool, state: Ownership) -> bool { state == .Released }
+    fn law(_m: Self, _a: TransportEvent) -> Option<bool> { .None }
+    fn properties(_m: Self, mut goals: Vec<verify.Property<bool>>, mut _laws: Vec<verify.Fairness<bool>>) {
+        goals.push(.EventuallyAlways { pred: true })
+    }
+}
+
+priv fn expected_open_error(fault: OpeningFault) -> ErrorKind {
+    match fault {
+        .Nonblocking => .Io(std.sys.io(.Denied, "set_nonblocking")),
+        .Entropy => .Random,
+        .Poll(point) => .Io(poll_fault(point)),
+        .TlsDisabled => .Tls(.Disabled),
+        .Cancel => .Cancelled,
+        .Silent => .Timeout,
+    }
+}
+
+priv fn expected_transport_effect(before: Ownership, event: TransportEvent) -> TransportEffect {
+    match event {
+        .Connect => .Connected,
+        .Fail(fault) => .Failed(.{ stage: .Handshake, kind: expected_open_error(fault) }),
+        .Stall => .Failed(.{ stage: .Send, kind: .Timeout, outcome: .Unknown }),
+        .CancelWrite => .Failed(.{ stage: .Send, kind: .Cancelled, outcome: .Unknown }),
+        .CancelRead => .Failed(.{ stage: .Receive, kind: .Cancelled, outcome: .Unknown, cleanup: .Some(.Timeout) }),
+        .NoAck => .Failed(.{ stage: .Receive, kind: .Timeout, outcome: .Unknown, cleanup: .Some(.Timeout) }),
+        .Queue => .Write(.Some(1)),
+        .Advance | .Block => .Write(.None),
+        .Cancel => .Interrupted(.Cancelled),
+        .Expire => .Interrupted(.Timeout),
+        .Flush => .Write(.Some(0)),
+        .Close | .CloseFault | .Abort => {
+            let clean = event != .Abort
+            let delivered = before == .Delivered || (clean && before is .Partial { .. })
+            .Shutdown {
+                error: if event == .CloseFault { .Some(.Io(poll_fault(.Close))) } else { .None },
+                ending: if clean { .Err(.End) } else { .Err(.Tls(.Truncated { at: .Connected })) },
+                plaintext: if delivered { b"A".to_vec() } else { [] },
+            }
+        }
+        .Rest => .Idle,
+    }
+}
+
+priv fn expected_time(event: TransportEvent, elapsed: u64) -> bool {
+    match event {
+        .Fail(.Silent) => elapsed == SIMULATED_CONNECT_MS * NS_PER_MS,
+        .Stall => elapsed >= 10 * NS_PER_MS && elapsed < 11 * NS_PER_MS,
+        .CancelRead => elapsed == 5 * NS_PER_MS,
+        .NoAck => elapsed == 15 * NS_PER_MS,
+        _ => elapsed == 0,
+    }
+}
+
+priv fn matches_transport(before: Ownership, event: TransportEvent, p: TransportProbe) -> bool {
+    let report = p.records[p.latest].sample
+    let empty = NetworkResources { sockets: 0, pollers: 0 }
+    let sockets = match event {
+        .Fail(_) | .Rest => 0u64,
+        .Abort | .Close | .CloseFault | .Stall | .CancelWrite | .CancelRead | .NoAck => 1u64,
+        _ => 2u64,
+    }
+    let live = NetworkResources { sockets, pollers: if sockets == 2 { 1 } else { 0 } }
+    let queued: Option<u64> = match event {
+        .Stall | .CancelWrite => .Some(3),
+        .CancelRead | .NoAck | .Connect | .Flush => .Some(0),
+        _ => if report.state is .Partial { sent, .. } { .Some(sent) } else { .None },
+    }
+    report.effect == expected_transport_effect(before, event) && report.after == empty && report.live == live &&
+        report.registered == (sockets == 2) && report.queued == queued && expected_time(event, report.elapsed_ns)
+}

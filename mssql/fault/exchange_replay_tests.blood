@@ -1,0 +1,161 @@
+/// Each prefix starts from a real in-memory TLS pair and a post-login
+/// connection. Every operation below enters through the public Conn API.
+namespace mssql
+
+priv struct CallSample {
+    priv state: CallBoundary,
+    priv effect: CallEffect,
+    priv wire: str,
+    priv elapsed_ns: u64,
+    priv live: NetworkResources,
+    priv after_close: Option<NetworkResources> = .None,
+    priv after_peer: Option<NetworkResources> = .None,
+}
+
+priv fn classify_call_error(kind: ErrorKind) -> CallFault {
+    match kind {
+        .Closed => .Closed,
+        .Transaction(_) => .Transaction,
+        .Wire(.Value(_)) => .InvalidInput,
+        .Wire(.Unsupported(_)) => .Unsupported,
+        .Wire(.Protocol(_)) => .Protocol,
+        .Server => .Server,
+        .Shape(_) => .Shape,
+        .Timeout => .Timeout,
+        .Cancelled => .Cancelled,
+        .EndOfStream => .EndOfStream,
+        _ => .Other,
+    }
+}
+
+priv fn failed_call(move e: Error) -> CallEffect {
+    let cleanup: Option<CallFault> = match e.cleanup {
+        .Some(cause) => .Some(classify_call_error(cause)),
+        .None => .None,
+    }
+    .Failed(.{
+        kind: classify_call_error(e.kind), stage: e.stage, outcome: e.outcome, cleanup, server: move e.server,
+    })
+}
+
+priv fn perform_call(mut c: Conn, a: PublicCall) -> CallEffect from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.tasks.Tasks, std.test.Asserts }
+    fails { Error }
+{
+    match a {
+        .Query(step) => .Rows(submit_exchange(mut c, step, 42)?),
+        .Count => .Counts(c.exec("DELETE FROM t WHERE i=@P1", [.Int(42)])?),
+        .CancelBeforeSend => scope {
+            std.tasks.scope_token().cancel()
+            .Rows(c.simple_query("SELECT 42 AS i")?)
+        },
+        .CancelRpc if !c.is_closed() && c.tx_status() != .RollbackOnly =>
+            .Rows(cancel_rpc_after_flush(mut c)?),
+        .CancelRpc | .RpcRace | .BrokenRace => .Rows(c.query("SELECT @P1 AS i", [.Int(42)])?),
+        .LateAck | .LateBatch | .CloseBatch => .Rows(c.simple_query("SELECT 42 AS i")?),
+        .Begin(_) | .MissingBegin | .LateBegin | .CloseBegin => { c.begin()?; .Control },
+        .Commit(_) => { c.commit()?; .Control },
+        .Rollback(_) => { c.rollback()?; .Control },
+    }
+}
+
+priv fn ending_tokens(s: CallBoundary, a: PublicCall, ending: Ending) -> str {
+    if ending == .Silent { return "" }
+    let use_first = (call_descriptor(s) == PEER_DESCRIPTOR) != (ending == .Wrong)
+    if a is .Commit(_) {
+        if use_first { ENDED } else { "e30b000900080102030405060788$FINAL_DONE" }
+    } else {
+        if use_first { UNDONE } else { "e30b000a00080102030405060788$FINAL_DONE" }
+    }
+}
+
+// A refused request gets no reply. ScriptedDelivery still forwards an
+// unexpected write to the peer, so a false refusal remains observable.
+priv fn peer_tokens(s: CallBoundary, a: PublicCall) -> Vec<str> {
+    if !admitted(s, a) { return [] }
+    match a {
+        .Query(step) => scripted_response(step, false),
+        .Count => [RPC_CHANGED],
+        .CancelBeforeSend => [],
+        .CancelRpc | .LateAck => ["", ATTN_ACK],
+        .RpcRace => ["", racing_rpc_response(.Completed)],
+        .BrokenRace => ["", racing_rpc_response(.StaleStatus)],
+        .LateBatch | .CloseBatch => [SINGLE_ROW],
+        .Begin(id) if id == ALTERNATE_DESCRIPTOR => ["e30b000808010203040506078800$FINAL_DONE"],
+        .Begin(_) | .LateBegin | .CloseBegin => [BEGAN],
+        .MissingBegin => [FINAL_DONE],
+        .Commit(ending) | .Rollback(ending) => [ending_tokens(s, a, ending)],
+    }
+}
+
+priv fn scheduled_call(mut c: Conn, a: PublicCall, move sizes: Vec<u64>) -> CallEffect from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, tls.Tls, std.tasks.Tasks, std.test.Asserts }
+{
+    let result = provide { ScriptedDelivery(move sizes) } {
+        if a is .LateAck | .LateBatch | .LateBegin | .Commit(.Late) | .Rollback(.Late) {
+            provide { ExpireDuringDecode } { try perform_call(mut c, a) }
+        } else { try perform_call(mut c, a) }
+    }
+    std.sim.ClockCtrl.set_step(0)
+    match move result {
+        .Ok(value) => value,
+        .Err(error) => failed_call(move error),
+    }
+}
+
+// Observe the public state and inspect the private descriptor separately.
+// A retained owner must also have one live registration and no stale input.
+priv fn observe_call_boundary(c: Conn) -> CallBoundary
+    needs { std.sim.NetCtrl, std.sim.ClockCtrl } fails { PeerError }
+{
+    if c.is_closed() {
+        if c.channel.is_some() || c.tx_status() != .Idle || c.session.transaction != .Idle {
+            fail .Assertion("retired owner retained a channel or descriptor")
+        }
+        return .Retired
+    }
+    let .Some(ch) = c.channel else { fail PeerError.End }
+    if c.session.phase != .Ready || !registered_stream(ch.transport) ||
+        !ch.messages.is_idle() || encrypted_bytes(c)? != 0 ||
+        ch.transport.stream.buffered_read() != 0 || ch.transport.stream.wants_write() {
+        fail .Assertion("live connection has unfinished traffic or no registration")
+    }
+    match (c.tx_status(), c.session.transaction) {
+        (.Idle, .Idle) => .Idle,
+        (.Active, .Active(id)) => .Active(id),
+        (.RollbackOnly, .RollbackOnly(id)) => .RollbackOnly(id),
+        _ => fail PeerError.Assertion("public status disagrees with descriptor"),
+    }
+}
+
+priv fn read_call_wire(mut peer: Peer) -> str from {}
+    needs { std.sys.Net, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls }
+    fails { PeerError, std.sys.IoError }
+{
+    while peer.stream.buffered_read() != 0 || queued_ciphertext(peer)? != 0 {
+        let minimum = peer.inbox.len() + 1
+        if minimum > 512 { fail PeerError.Assertion("unexpected request sequence") }
+        peer_fill(mut peer, minimum)?
+    }
+    let text = std.enc.hex_str(peer.inbox.view_of())
+    peer.inbox.clear()
+    text
+}
+
+priv fn sample_open_call(mut c: Conn, mut peer: Peer, s: CallBoundary, a: PublicCall) -> CallSample from {}
+    needs {
+        std.sys.Net, std.sys.Clock, std.sys.Poll, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls,
+        std.tasks.Tasks, std.test.Asserts,
+    }
+    fails { PeerError, std.sys.IoError }
+{
+    let messages = peer_tokens(s, a)
+    let sizes = if c.is_closed() { Vec.new<u64>() } else { queue_replies(c, mut peer, messages.view_of())? }
+    let before = std.sim.ClockCtrl.peek_ns()
+    let effect = scheduled_call(mut c, a, move sizes)
+    let elapsed_ns = std.sim.ClockCtrl.peek_ns() - before
+    let state = observe_call_boundary(c)?
+    let live = network_resources()
+    let wire = read_call_wire(mut peer)?
+    .{ state, effect, wire, elapsed_ns, live }
+}

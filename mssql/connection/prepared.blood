@@ -1,0 +1,107 @@
+/// Lexical ownership ties an opaque server statement to the exact
+/// connection that prepared it. The caller only borrows this owner.
+namespace mssql
+
+pub linear struct Prepared {
+    priv lease: ConnectionPin,
+    priv statement: tds.PreparedStatement,
+}
+
+priv fn prepare_on_server(
+    mut c: Conn, text: str, types: [tds.SqlType],
+) -> tds.PreparedStatement from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let deadline = after_ms(c.request_timeout_ms)
+    try {
+        require_ready(c.session, .Statement)?
+        checkpoint(deadline)?
+    } catch { e => fail rejected(.Bind, move e) }
+    let signature = try { tds.prepared_signature(types, request_options(c.session))? } catch {
+        e => fail rejected(.Bind, wire_error(move e))
+    }
+    let request = prepare_request(c, .Prepare { text, signature }, deadline)?
+    let received = try { execute_request(mut c, move request)? } catch { e => {
+        // After sending, even a synchronized cancellation may have lost
+        // the only reply that identifies a live server-side allocation.
+        if e.outcome != .NotSent { abandon(mut c) }
+        fail e
+    } }
+    if c.is_closed() { fail Error { kind: .EndOfStream, stage: .Result, outcome: .Completed } }
+    try { tds.accept_prepared(move signature, received)? } catch { e => {
+        abandon(mut c)
+        fail Error { kind: wire_error(move e), stage: .Result, outcome: .Completed }
+    } }
+}
+
+priv fn release_statement(
+    mut c: Conn, move prepared: Prepared,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let Prepared { lease, statement } = move prepared
+    release_pin(mut c, move lease)
+    // Retirement already released this session's server resources.
+    if c.is_closed() { return }
+    // A blocked cleanup (including rollback-only) cannot leave a
+    // reusable connection holding an unreachable statement.
+    errdefer { abandon(mut c) }
+    let request = prepare_request(c, .Unprepare(statement), after_ms(c.cleanup_timeout_ms))?
+    let received = execute_request(mut c, move request)?
+    if received.result.return_status != .Some(0) || !received.result.sets.is_empty() {
+        fail Error { kind: .Wire(.Protocol("invalid unprepare completion")), stage: .Result, outcome: .Completed }
+    }
+}
+
+/// Compile a parameterized statement on this connection. The callback
+/// can execute it repeatedly. Cleanup preserves an earlier callback error.
+@inline
+pub fn Conn.prepare<T>(
+    mut c: Conn, text: str, types: [tds.SqlType], body: |Prepared| -> T from { body } fails E,
+) -> T needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error, E } {
+    let statement = prepare_on_server(mut c, text, types)?
+    let prepared = Prepared { lease: pin_connection(mut c), statement: move statement }
+    let value = {
+        errdefer { let _ = try release_statement(mut c, move prepared) }
+        body(prepared)?
+    }
+    release_statement(mut c, move prepared)?
+    value
+}
+
+/// Prepare and release inside this transaction, preserving its descriptor.
+@inline
+pub fn Tx.prepare<T>(
+    tx: Tx, text: str, types: [tds.SqlType], body: |Prepared| -> T from { body } fails E,
+) -> T needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error, E } {
+    let c = take_transaction(tx)?
+    defer return_pinned(tx.lease, move c)
+    c.prepare<T>(text, types, body)?
+}
+
+/// Execute once, binding each value to its prepared ordinal.
+pub fn Prepared.query(
+    p: Prepared, params: [tds.Value],
+) -> tds.QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    with_pinned<tds.QueryResult>(.Statement(p), |mut c| {
+        let request = prepare_statement(c, .Execute { statement: p.statement, values: params })?
+        let received = execute_request(mut c, move request)?
+        move received.result
+    })?
+}
+
+/// Return statement counts and reject unexpected row sets.
+pub fn Prepared.exec(
+    p: Prepared, params: [tds.Value],
+) -> Vec<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let result = p.query(params)?
+    statement_counts(move result)?
+}
+
+/// Stream one execution under the same visitor and cancellation rules as Conn.stream.
+@inline
+pub fn Prepared.stream(
+    p: Prepared, params: [tds.Value], visit: |move tds.ReplyEvent| -> StreamAction from { visit } fails E,
+) -> tds.QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error, E } {
+    with_pinned<tds.QueryResult>(.Statement(p), |mut c| {
+        let request = prepare_statement(c, .Execute { statement: p.statement, values: params })?
+        let received = stream_request(mut c, move request, .Typed, visit)?
+        move received.result
+    })?
+}

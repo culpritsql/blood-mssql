@@ -1,0 +1,192 @@
+// Every callback error and every incomplete prepare/release leaves either
+// a verified reusable session or no live connection. Inspect the encrypted
+// wire as well as the method result and public owner state.
+namespace mssql
+
+priv const INVALID_RELEASE: str = "7901000000fe0000e0000000000000000000"
+priv const SAMPLE_RELEASE: str = "ffff0f000000000026040401000000"
+priv const SAMPLE_EXECUTE: str = "ffff0c00000000002604040100000000002604042a000000"
+
+// SQL Server 17 errors 102 and 8180. The source server name is replaced by "s".
+priv fn invalid_sql_reply() -> str {
+    let reply = "aa4a0066000000010f1d0049006e0063006f00720072006500630074002000730079006e0074006100780020006e0065006100720020002700460052004f004d0027002e000173000001000000"
+    reply.push("aa5600f41f000001102300530074006100740065006d0065006e007400280073002900200063006f0075006c00640020006e006f0074002000620065002000700072006500700061007200650064002e000173000001000000")
+    reply.push("79f41f0000ac00000001000000000000260400fe0200e0000000000000000000")
+    reply
+}
+
+priv fn fail_statement_body(mut c: Conn) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Abort, Error }
+{
+    c.prepare<u64>(SAMPLE_STATEMENT, [.Int], |_p: Prepared| -> u64 { fail Abort.Application })?
+}
+
+priv fn unused_statement(mut c: Conn) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+{
+    c.prepare<u64>(SAMPLE_STATEMENT, [.Int], |_p: Prepared| -> u64 { 7 })?
+}
+
+@tag("fault")
+test "statement callbacks retain their first error when unprepare fails or needs ATTENTION" {
+    for abort in [false, true] {
+        for final in [UNPREPARED, INVALID_RELEASE, ""] {
+            provide { SimulatedNetwork, tls.Unaudited } {
+                let (transport, peer) = connected_pair()?
+                let c = ready_connection(move transport)
+                errdefer c.close()
+                errdefer close_peer(move peer)
+                let tokens: Vec<str> = [PREPARED_SAMPLE, final.clone()]
+                if final.is_empty() { tokens.push(ATTN_ACK.clone()) }
+                let replies = queue_replies(c, mut peer, tokens)?
+                provide { ScriptedDelivery(move replies) } {
+                    if abort {
+                        let preserved = try {
+                            let _ = fail_statement_body(mut c)?
+                            false
+                        } catch { Abort.Application => true, error => fail error }
+                        assert preserved
+                    } else if final == UNPREPARED {
+                        assert unused_statement(mut c)? == 7
+                    } else {
+                        let assert .Err(error) = try unused_statement(mut c)
+                        if final.is_empty() {
+                            assert error.kind == .Timeout && error.outcome == .Unknown
+                        } else {
+                            assert error.kind is .Wire(.Protocol(_)) && error.outcome == .Completed
+                        }
+                    }
+                }
+                expect_prepare(mut peer, 0, false)?
+                expect_statement_rpc(mut peer, 0, SAMPLE_RELEASE)?
+                if final.is_empty() { expect_attention(mut peer)? }
+                assert peer.inbox.is_empty() && queued_ciphertext(peer)? == 0
+                if final == UNPREPARED { drive_exchange(mut c, mut peer, .Batch, true, 0)? }
+                else { check_retired(mut c) }
+                c.close()
+                close_peer(move peer)
+                assert_no_handles()
+            }
+        }
+    }
+}
+
+@tag("fault")
+test "an invalid or missing prepare result cannot enter the callback or reuse the session" {
+    let null_handle = "7900000000ac00000001000000000000260400fe0000e0000000000000000000"
+    for tokens in [invalid_sql_reply(), null_handle, UNPREPARED, INVALID_RELEASE] {
+        provide { SimulatedNetwork, tls.Unaudited } {
+            let (transport, peer) = connected_pair()?
+            let c = ready_connection(move transport)
+            errdefer c.close()
+            errdefer close_peer(move peer)
+            let replies = queue_replies(c, mut peer, [tokens.clone()])?
+            let visited = false
+            let attempt = provide { ScriptedDelivery(move replies) } {
+                try c.prepare<u64>(SAMPLE_STATEMENT, [.Int], |_p: Prepared| -> u64 {
+                    visited = true
+                    1
+                })
+            }
+            let assert .Err(error) = attempt
+            if tokens == invalid_sql_reply() {
+                assert error.kind == .Server && error.server is .Some(message) && message.number == 102
+            } else {
+                assert error.kind is .Wire(.Protocol(_))
+            }
+            assert !visited
+            expect_prepare(mut peer, 0, false)?
+            assert peer.inbox.is_empty() && queued_ciphertext(peer)? == 0
+            check_retired(mut c)
+            c.close()
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}
+
+priv fn prepared_once(mut c: Conn) -> tds.QueryResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+{
+    c.prepare<tds.QueryResult>(SAMPLE_STATEMENT, [.Int], |p: Prepared| -> tds.QueryResult {
+        p.query([.Int(42)])?
+    })?
+}
+
+priv fn prepared_at_barrier(mut c: Conn, sent: std.sync.WaitFlag, cancelled: std.sync.WaitFlag, ordinal: u64)
+    -> Result<tds.QueryResult, Error> from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    provide { WriteBarrier(sent, cancelled, ordinal) } { try prepared_once(mut c) }
+}
+
+priv fn cancel_prepared_after_write(mut c: Conn, ordinal: u64) -> Result<tds.QueryResult, Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.tasks.Tasks, std.test.Asserts }
+{
+    cancel_on_signal<Result<tds.QueryResult, Error>>(mut c, |mut client, sent, cancelled| {
+        prepared_at_barrier(mut client, sent, cancelled, ordinal)
+    })
+}
+
+@tag("fault")
+@timeout(ms: 30000)
+test "cancellation after each prepared RPC observes the exact scope of the outstanding reply" {
+    for ordinal in 1..4 {
+        provide { SimulatedNetwork, tls.Unaudited, std.tasks.PoolTasks } {
+            let (transport, peer) = connected_pair()?
+            let c = ready_connection(move transport)
+            errdefer c.close()
+            errdefer close_peer(move peer)
+            let tokens: Vec<str> = match ordinal {
+                1 => ["", "$PREPARED_SAMPLE/$ATTN_ACK"],
+                2 => [PREPARED_SAMPLE, "", "$SAMPLE_ROWS/$ATTN_ACK"],
+                _ => [PREPARED_SAMPLE, SAMPLE_ROWS, "", "$UNPREPARED/$ATTN_ACK"],
+            }
+            let replies = queue_replies(c, mut peer, tokens)?
+            let attempt = provide { ScriptedDelivery(move replies) } { cancel_prepared_after_write(mut c, ordinal) }
+            let assert .Err(error) = attempt
+            assert error.kind == .Cancelled && error.outcome == .Unknown && error.cleanup.is_none()
+            expect_prepare(mut peer, 0, false)?
+            if ordinal >= 2 { expect_statement_rpc(mut peer, 0, SAMPLE_EXECUTE)? }
+            if ordinal == 3 { expect_statement_rpc(mut peer, 0, SAMPLE_RELEASE)? }
+            expect_attention(mut peer)?
+            assert peer.inbox.is_empty() && queued_ciphertext(peer)? == 0
+            check_retired(mut c)
+            c.close()
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}
+
+@tag("fault")
+test "recovered execution timeouts release the handle unless rollback-only blocks unprepare" {
+    for active in [true, false] {
+        provide { SimulatedNetwork, tls.Unaudited } {
+            let (transport, peer) = connected_pair()?
+            let c = ready_connection(move transport)
+            errdefer c.close()
+            errdefer close_peer(move peer)
+            if active { expect_active_begin(mut c, mut peer)? }
+            let tokens: Vec<str> = [PREPARED_SAMPLE, "", ATTN_ACK]
+            if !active { tokens.push(UNPREPARED.clone()) }
+            let schedule = queue_replies(c, mut peer, tokens)?
+            let attempt = provide { ScriptedDelivery(move schedule) } { try prepared_once(mut c) }
+            let assert .Err(error) = attempt
+            assert error.kind == .Timeout && error.outcome == .Unknown && error.cleanup.is_none()
+            let id = if active { PEER_DESCRIPTOR } else { 0 }
+            expect_prepare(mut peer, id, false)?
+            expect_statement_rpc(mut peer, id, SAMPLE_EXECUTE)?
+            expect_attention(mut peer)?
+            if active {
+                check_retired(mut c)
+            } else {
+                expect_statement_rpc(mut peer, id, SAMPLE_RELEASE)?
+                drive_exchange(mut c, mut peer, .Batch, true, 0)?
+            }
+            assert peer.inbox.is_empty() && queued_ciphertext(peer)? == 0
+            c.close()
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}

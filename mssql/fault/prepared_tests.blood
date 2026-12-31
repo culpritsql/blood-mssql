@@ -1,0 +1,114 @@
+// Captured SQL Server 17 completion for an INT parameter and an empty
+// declaration. No credentials, host, dynamic SQL, timestamps or peer IDs.
+namespace mssql
+
+priv const PREPARED_SAMPLE: str = "810100000000002100260406730061006d0070006c006500ff1100c10000000000000000007900000000ac0000000100000000000026040401000000fe0000e0000000000000000000"
+priv const SAMPLE_ROWS: str = "810100000000002100260406730061006d0070006c006500d1042a000000ff1100c10001000000000000007900000000fe0000e0000000000000000000"
+priv const PREPARED_EMPTY: str = "810100000000002000380661006e00630068006f007200ff1100c10000000000000000007900000000ac0000000100000000000026040402000000fe0000e0000000000000000000"
+priv const ANCHOR_ROWS: str = "810100000000002000380661006e00630068006f007200d120000000ff1100c10001000000000000007900000000fe0000e0000000000000000000"
+priv const UNPREPARED: str = "7900000000fe0000e0000000000000000000"
+priv const SAMPLE_STATEMENT: str = "SELECT @P1 AS sample"
+priv const EMPTY_STATEMENT: str = "SELECT 32 AS anchor"
+
+priv fn expect_statement_rpc(mut peer: Peer, transaction: u64, expected: str)
+    needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError }
+{
+    let packet = expect_statement(mut peer, 3, transaction)?
+    if !std.bytes.eq(packet.view_of()[22..], bytes_of(expected)?) { fail .Payload }
+}
+
+priv fn expect_prepare(mut peer: Peer, transaction: u64, empty: bool)
+    needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError }
+{
+    let expected = "ffff0b00000000012604000000e7401f0000000000"
+    if empty {
+        expected.push("00000000e7401f00000000002600530045004c00450043005400200033003200200041005300200061006e00630068006f007200")
+    } else {
+        expected.push("0e00400050003100200069006e007400")
+        expected.push("0000e7401f00000000002800530045004c0045004300540020004000500031002000410053002000730061006d0070006c006500")
+    }
+    expect_statement_rpc(mut peer, transaction, expected)?
+}
+
+priv fn exercise_repeated_statement(p: Prepared) -> tds.QueryResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts } fails { Error }
+{
+    let assert .Err(arity) = try p.query([])
+    assert arity.stage == .Bind && arity.outcome == .NotSent
+    let assert .Err(mismatch) = try p.query([.Null(.BigInt)])
+    assert mismatch.stage == .Bind && mismatch.outcome == .NotSent
+    let result = p.query([.Int(42)])?
+    let visits = 0u64
+    let _ = p.stream([.Int(7)], |move _event: tds.ReplyEvent| -> StreamAction {
+        let assert .Err(busy) = try p.query([.Int(900)])
+        assert busy.outcome == .NotSent && busy.kind == .StatementBusy && busy.stage == .Bind
+        visits += 1
+        .Continue
+    })?
+    assert visits == 3
+    assert p.exec([.Null(.Int)])? == [5u64]
+    move result
+}
+
+@tag("fault")
+test "one server prepare supports repeated execution and local bind failures before exactly one release" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let count = "ff1100c10005000000000000007900000000fe0000e0000000000000000000"
+        let replies = queue_replies(c, mut peer, [PREPARED_SAMPLE, SAMPLE_ROWS, RPC_ROW, count, UNPREPARED])?
+        let result = provide { ScriptedDelivery(move replies) } {
+            c.prepare<tds.QueryResult>(SAMPLE_STATEMENT, [.Int], |p: Prepared| -> tds.QueryResult {
+                exercise_repeated_statement(p)?
+            })?
+        }
+        expect_prepare(mut peer, 0, false)?
+        expect_statement_rpc(mut peer, 0, "ffff0c00000000002604040100000000002604042a000000")?
+        expect_statement_rpc(mut peer, 0, "ffff0c000000000026040401000000000026040407000000")?
+        expect_statement_rpc(mut peer, 0, "ffff0c0000000000260404010000000000260400")?
+        expect_statement_rpc(mut peer, 0, "ffff0f000000000026040401000000")?
+        assert observe_call_boundary(c)? == .Idle && queued_ciphertext(peer)? == 0
+        drive_exchange(mut c, mut peer, .Batch, true, 0)?
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+        assert result.sets[0].columns[0].name == "sample" && result.sets[0].rows[0][0] == .Int(42)
+    }
+}
+
+priv fn prepare_in_transaction(tx: Tx) -> tds.QueryResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts } fails { Error }
+{
+    tx.prepare<tds.QueryResult>(EMPTY_STATEMENT, [], |p: Prepared| -> tds.QueryResult {
+        try_reentry(tx)
+        p.query([])?
+    })?
+}
+
+@tag("fault")
+test "transaction-scoped prepare rejects outer reentry and releases on the live descriptor before commit" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let replies = queue_replies(c, mut peer, [BEGAN, PREPARED_EMPTY, ANCHOR_ROWS, UNPREPARED, ENDED])?
+        let result = provide { ScriptedDelivery(move replies) } {
+            c.tx<tds.QueryResult>(|tx: Tx| -> tds.QueryResult {
+                prepare_in_transaction(tx)?
+            })?
+        }
+        expect_transaction(mut peer, .Begin, 0)?
+        expect_prepare(mut peer, PEER_DESCRIPTOR, true)?
+        expect_statement_rpc(mut peer, PEER_DESCRIPTOR, "ffff0c000000000026040402000000")?
+        expect_statement_rpc(mut peer, PEER_DESCRIPTOR, "ffff0f000000000026040402000000")?
+        expect_transaction(mut peer, .Commit, PEER_DESCRIPTOR)?
+        assert observe_call_boundary(c)? == .Idle && queued_ciphertext(peer)? == 0
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+        assert result.sets[0].columns[0].name == "anchor" && result.sets[0].rows[0][0] == .Int(32)
+    }
+}

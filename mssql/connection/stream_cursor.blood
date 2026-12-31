@@ -1,0 +1,97 @@
+/// One incremental decoder owns all partial-token state. Abandoning it
+/// before terminal validation also abandons the channel.
+namespace mssql
+
+@derive(Copy, Eq)
+priv enum StreamMode { Typed, Raw }
+
+priv struct StreamCursor {
+    priv decoder: tds.ReplyStream,
+    priv kind: tds.ReplyKind,
+    priv eom: bool = false,
+}
+
+priv fn open_cursor(
+    kind: tds.ReplyKind, move outputs: Option<tds.ProcedureOutputs>, decoding: tds.TextDecoding, mode: StreamMode,
+    native: tds.IncomingTypes,
+) -> StreamCursor fails { Error } {
+    if move outputs is .Some(expected) {
+        if kind != .Rpc || mode != .Typed { fail rejected(.Bind, .Wire(.Protocol("expected a procedure RPC"))) }
+        return .{ decoder: tds.ReplyStream.for_procedure(move expected, decoding, native), kind }
+    }
+    let decoder = try {
+        match mode {
+            .Typed => tds.ReplyStream.new(kind, decoding, native)?,
+            .Raw => tds.ReplyStream.raw(kind, decoding, native)?,
+        }
+    } catch { failure => {
+        fail rejected(.Bind, wire_error(move failure.cause))
+    } }
+    .{ decoder, kind }
+}
+
+priv fn cursor_error(cursor: StreamCursor, move cause: ErrorKind) -> Error from {} {
+    let error = reply_error(cursor.kind, move cause)
+    error.server = cursor.decoder.server_error()
+    move error
+}
+
+priv fn check_cursor(cursor: StreamCursor, deadline: Deadline)
+    needs { std.sys.Clock } fails { Error }
+{
+    try { checkpoint(deadline)? } catch { e => fail cursor_error(cursor, move e) }
+}
+
+// Both ordinary delivery and recovery use the exact same event parser.
+priv fn pull_reply(mut decoder: tds.ReplyStream) -> Result<Option<tds.ReplyEvent>, tds.ReplyFailure> from {} {
+    try decoder.next()
+}
+
+// Never touch the socket while a complete event is already available.
+// An EOM packet may contain many more events after the current one.
+priv fn next_event(
+    mut ch: Channel, mut cursor: StreamCursor, size: u16, deadline: Deadline,
+) -> Option<tds.ReplyEvent> from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    next_item<tds.ReplyEvent>(mut ch, mut cursor, size, deadline, pull_reply)?
+}
+
+@inline
+priv fn next_item<T: std.Storable>(
+    mut ch: Channel, mut cursor: StreamCursor, size: u16, deadline: Deadline,
+    pull: |mut tds.ReplyStream| -> Result<Option<T>, tds.ReplyFailure> from {},
+) -> Option<T> from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    loop {
+        check_cursor(cursor, deadline)?
+        let event = match move pull(mut cursor.decoder) {
+            .Ok(event) => move event,
+            .Err(e) => fail decoding_error(cursor.kind, move e),
+        }
+        if event.is_some() || cursor.eom {
+            check_cursor(cursor, deadline)?
+            return move event
+        }
+        let packet = try { read_packet(mut ch, size, deadline)? } catch { e => fail cursor_error(cursor, move e) }
+        try { cursor.decoder.push(packet.payload.view_of())? } catch { e => fail decoding_error(cursor.kind, move e) }
+        cursor.eom = packet.eom
+    }
+}
+
+priv fn finish_cursor(move cursor: StreamCursor) -> tds.ProcedureReply from {} fails { Error } {
+    if !cursor.eom { fail cursor_error(cursor, .Wire(.Protocol("missing stream EOM"))) }
+    try { cursor.decoder.finish_with_outputs()? } catch { e => fail decoding_error(cursor.kind, move e) }
+}
+
+// No user code runs during recovery. If the last packet was already in hand
+// an ordinary completion is required. Otherwise only ATTENTION can restore
+// the channel, including when a partial token straddles the interruption.
+priv fn drain_cursor(
+    mut ch: Channel, move cursor: StreamCursor, size: u16, kind: tds.ReplyKind, deadline: Deadline,
+) -> tds.Reply from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    if !cursor.eom {
+        cursor.kind = kind
+        try { cursor.decoder.interrupt()? } catch { e => fail decoding_error(kind, move e) }
+    }
+    while next_event(mut ch, mut cursor, size, deadline)?.is_some() {}
+    let completed = finish_cursor(move cursor)?
+    move completed.reply
+}

@@ -1,0 +1,96 @@
+/// The peer prepares complete encrypted replies on the simulated network.
+/// Each fully accepted client write unlocks exactly one scripted response.
+/// A zero-length window advances virtual time to test a real driver deadline.
+namespace mssql
+
+@derive(Copy)
+priv struct DeliveryWindow {
+    priv writes: u64 = 0,
+    priv remaining: u64 = 0,
+    priv expire: bool = false,
+}
+
+priv fn open_window(mut w: DeliveryWindow, sizes: [u64]) -> bool {
+    if w.remaining != 0 || w.writes >= sizes.len() { return false }
+    w.remaining = sizes[w.writes]
+    w.expire = w.remaining == 0
+    w.writes += 1
+    true
+}
+
+priv layer ScriptedDelivery(move sizes: Vec<u64>): std.sys.Net needs { std.sys.Net, std.sim.ClockCtrl } {
+    let gate: std.sync.Shared<std.sync.Mutex<DeliveryWindow>> = std.sync.Shared.new_mutex<DeliveryWindow>(.{})
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.send_from(fd, tx, from)?
+        if n > 0 && n == tx.len() - from {
+            let ok = std.sync.Shared.with_mutex<DeliveryWindow, bool>(gate, |mut w: DeliveryWindow| {
+                open_window(mut w, sizes.view_of())
+            })
+            if !ok { fail std.sys.io(.Invalid, "unexpected client write") }
+        }
+        n
+    }
+
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let (limit, expire) = std.sync.Shared.with_mutex<DeliveryWindow, (u64, bool)>(gate, |mut w: DeliveryWindow| {
+            (std.num.min(max_bytes, w.remaining), w.expire)
+        })
+        if limit == 0 {
+            if expire { std.sim.ClockCtrl.advance(20 * NS_PER_MS) }
+            fail std.sys.io(.WouldBlock, "reply pending")
+        }
+        let n = std.sys.Net.recv_upto(fd, mut into, limit)?
+        std.sync.Shared.with_mutex<DeliveryWindow, ()>(gate, |mut w: DeliveryWindow| { w.remaining -= n })
+        n
+    }
+    ..
+}
+
+priv fn encrypted_bytes(c: Conn) -> u64 needs { std.sim.NetCtrl, std.sim.ClockCtrl } fails { PeerError } {
+    let .Some(ch) = c.channel else { fail .End }
+    let raw = ch.transport.stream.borrow_fd().raw_fd()
+    try { std.sim.NetCtrl.readable(raw, std.sim.ClockCtrl.peek_ns())? } catch { e => fail PeerError.Io(move e) }
+}
+
+priv fn queue_replies(c: Conn, mut peer: Peer, tokens: [str]) -> Vec<u64> from {}
+    needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl, std.sim.ClockCtrl, tls.Tls } fails { PeerError }
+{
+    let sizes: Vec<u64> = []
+    let before = encrypted_bytes(c)?
+    if before != 0 { fail .Assertion("pending reply before scheduling") }
+    for message in tokens {
+        if message.is_empty() { sizes.push(0); continue }
+        for part in message.split("/") { respond(mut peer, part)? }
+        let after = encrypted_bytes(c)?
+        if after <= before { fail .Assertion("peer did not produce TLS ciphertext") }
+        sizes.push(after - before)
+        before = after
+    }
+    sizes
+}
+
+@tag("fault")
+test "a scheduled peer withholds later replies until the associated real TLS write" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let sizes = queue_replies(c, mut peer, [SINGLE_ROW, "", "$FINAL_DONE/$ATTN_ACK", SINGLE_ROW])?
+        provide { ScriptedDelivery(move sizes) } {
+            check_sentinel(mut c)?
+            let result: Result<tds.QueryResult, Error> = try c.simple_query("WAITFOR")
+            let assert .Err(error) = result
+            assert error.kind == .Timeout && error.cleanup == .None
+            check_sentinel(mut c)?
+        }
+        expect_batch(mut peer, "SELECT 42 AS i", 0)?
+        expect_batch(mut peer, "WAITFOR", 0)?
+        expect_attention(mut peer)?
+        expect_batch(mut peer, "SELECT 42 AS i", 0)?
+        assert encrypted_bytes(c)? == 0 && queued_ciphertext(peer)? == 0 && peer.inbox.is_empty()
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}

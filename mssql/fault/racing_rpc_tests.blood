@@ -1,0 +1,104 @@
+/// MS-TDS 3.2.5.9. Only a structurally valid reply can be discarded
+/// before DONE_ATTN. The encrypted peer sees one RPC and one ATTENTION.
+namespace mssql
+
+@derive(Copy, Eq)
+priv enum RpcRace { Direct, MidProcedure, Completed, Failed, MissingStatus, StaleStatus, MissingAck }
+
+priv fn racing_rpc_response(example: RpcRace) -> str {
+    match example {
+        .Direct => ATTN_ACK,
+        .MidProcedure => "81010000000000000038016900d12a000000ff1100c1000100000000000000$ATTN_ACK",
+        .Completed => "$RPC_ROW/$ATTN_ACK",
+        .Failed => "$DUPLICATE/$ATTN_ACK",
+        .MissingStatus => "$SINGLE_ROW/$ATTN_ACK",
+        .StaleStatus => "7907000000fe0100e0000000000000000000$SINGLE_ROW/$ATTN_ACK",
+        .MissingAck => RPC_ROW,
+    }
+}
+
+priv fn rpc_at_barrier(
+    mut client: Conn, sent: std.sync.WaitFlag, cancelled: std.sync.WaitFlag,
+) -> Result<tds.QueryResult, Error> from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    provide { WriteBarrier(sent, cancelled, 1) } { try submit_exchange(mut client, .Rpc, 42) }
+}
+
+priv fn cancel_rpc_after_flush(mut c: Conn) -> Result<tds.QueryResult, Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.tasks.Tasks, std.test.Asserts }
+{
+    cancel_on_signal<Result<tds.QueryResult, Error>>(mut c, |mut client, sent, cancelled| {
+        rpc_at_barrier(mut client, sent, cancelled)
+    })
+}
+
+priv fn check_rpc_interruption(e: Error, example: RpcRace, cancelled: bool) needs { std.test.Asserts } {
+    assert e.kind == (if cancelled { ErrorKind.Cancelled } else { ErrorKind.Timeout })
+    assert e.stage == .Receive && e.outcome == .Unknown
+    if example == .Failed {
+        assert e.server is .Some(message) && message.number == 2627
+    } else {
+        assert e.server.is_none()
+    }
+    match example {
+        .MissingStatus | .StaleStatus => assert e.cleanup is .Some(.Wire(.Protocol(_))),
+        .MissingAck => assert e.cleanup == .Some(.Timeout),
+        _ => assert e.cleanup.is_none(),
+    }
+}
+
+priv fn exercise_rpc_race(mut c: Conn, mut peer: Peer, example: RpcRace, active: bool, cancelled: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl,
+        tls.Tls, std.tasks.Tasks, std.test.Asserts }
+    fails { Error, PeerError, std.sys.IoError }
+{
+    if active { expect_active_begin(mut c, mut peer)? }
+    let schedule = queue_replies(c, mut peer, ["", racing_rpc_response(example)])?
+    let attempt = provide { ScriptedDelivery(move schedule) } {
+        if cancelled {
+            cancel_rpc_after_flush(mut c)
+        } else {
+            try submit_exchange(mut c, .Rpc, 42)
+        }
+    }
+    let assert .Err(error) = attempt
+    check_rpc_interruption(error, example, cancelled)
+    check_transcript(mut peer, .Rpc, 42, if active { PEER_DESCRIPTOR } else { 0 })?
+    expect_attention(mut peer)?
+    assert peer.inbox.is_empty() && queued_ciphertext(peer)? == 0
+    if example is .MissingStatus | .StaleStatus | .MissingAck {
+        check_retired(mut c)
+        return
+    }
+    assert !c.is_closed() && encrypted_bytes(c)? == 0
+    if active {
+        check_poisoned_transaction(mut c, peer)?
+        finish_active(mut c, mut peer, false)?
+    }
+    drive_exchange(mut c, mut peer, .Batch, true, 0)?
+}
+
+@tag("fault")
+@timeout(ms: 30000)
+test "RPC cancellation and timeout validate the racing outer status before allowing reuse or rollback" {
+    let checked = 0u64
+    for example in [
+        RpcRace.Direct, .MidProcedure, .Completed, .Failed, .MissingStatus, .StaleStatus, .MissingAck,
+    ] {
+        for active in [false, true] {
+            for cancelled in [false, true] {
+                provide { SimulatedNetwork, tls.Unaudited, std.tasks.PoolTasks } {
+                    let (transport, peer) = connected_pair()?
+                    let c = ready_connection(move transport)
+                    errdefer c.close()
+                    errdefer close_peer(move peer)
+                    exercise_rpc_race(mut c, mut peer, example, active, cancelled)?
+                    c.close()
+                    close_peer(move peer)
+                    assert_no_handles()
+                    checked += 1
+                }
+            }
+        }
+    }
+    assert checked == 28
+}

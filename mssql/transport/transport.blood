@@ -1,0 +1,86 @@
+/// A linear, nonblocking TLS connection. No operation here interprets TDS.
+namespace mssql
+
+priv struct Transport {
+    priv stream: tls.io.Stream,
+    priv watch: Watch,
+}
+
+priv fn release_transport(
+    move transport: Transport, graceful: bool,
+) -> Option<ErrorKind> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Transport { stream, watch } = move transport
+    let poll_error = release_watch(move watch)
+    if graceful {
+        // Dispose the closing handle even if the notification would block.
+        let result = stream.shutdown_write().close()
+        if move result is .Failed { error } { return .Some(tls_failure(move error)) }
+    } else {
+        stream.close()
+    }
+    poll_error
+}
+
+priv const RECORD_BYTES: u64 = 16_384
+
+@derive(Copy)
+priv enum InputSource { Socket, Buffered }
+
+@derive(Copy)
+priv enum ReadProgress { Bytes, Waiting, Closed }
+
+// A consuming TLS call returns ownership even on failure. Restore it first.
+priv fn try_receive(
+    mut t: Transport, mut bytes: std.bytes.Bytes, source: InputSource,
+) -> ReadProgress needs { std.sys.Net, tls.Tls } fails { ErrorKind } {
+    let before = bytes.len()
+    let current: tls.io.Stream = move t.stream
+    let (stream, flow) = match source {
+        .Socket => current.read(mut bytes),
+        .Buffered => current.read_buffered(mut bytes),
+    }
+    t.stream = stream
+    match move flow {
+        .Moved { n } => {
+            if n == 0 || bytes.len() < before || n != bytes.len() - before { fail .NoProgress }
+            .Bytes
+        }
+        .Blocked => .Waiting,
+        .Ended => .Closed,
+        .Failed { error } => fail tls_failure(move error),
+    }
+}
+
+priv fn try_send(
+    mut t: Transport, data: [u8],
+) -> Option<u64> needs { std.sys.Net, tls.Tls } fails { ErrorKind } {
+    if data.is_empty() {
+        return match t.stream.flush() {
+            .Done => .Some(0),
+            .Pending => .None,
+            .Failed { error } => fail tls_failure(move error),
+        }
+    }
+    let size = std.num.min<u64>(data.len(), RECORD_BYTES)
+    let current: tls.io.Stream = move t.stream
+    let (stream, flow) = current.write(data[0..size])
+    t.stream = stream
+    match move flow {
+        .Moved { n } => if n > 0 && n <= size { .Some(n) } else { fail ErrorKind.NoProgress },
+        .Blocked => .None,
+        .Ended => fail ErrorKind.EndOfStream,
+        .Failed { error } => fail tls_failure(move error),
+    }
+}
+
+priv fn has_buffered_input(t: Transport) -> bool { t.stream.buffered_read() > 0 }
+
+priv fn has_pending_output(t: Transport) -> bool { t.stream.wants_write() }
+
+priv fn wait_for_stream(
+    mut t: Transport, deadline: Deadline,
+) needs { std.sys.Clock, std.sys.Poll } fails { ErrorKind } {
+    let interest = std.sys.Interest.of(.Readable)
+    if has_pending_output(t) { interest = interest.with(.Writable) }
+    wait_ready(mut t.watch, t.stream.borrow_fd(), interest, deadline)?
+}

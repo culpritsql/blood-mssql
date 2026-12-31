@@ -1,0 +1,203 @@
+namespace mssql
+
+@derive(Copy, Eq, Show)
+priv enum CancelCase {
+    Ack, Task, BeforeSend, Race, Partial, WithinTx, ScopedTask, BeforeCommit,
+    NoAck, Malformed, ExtraRace, Broken, Missing,
+}
+
+priv const ATTN_ACK: str = "fd200000000000000000000000"
+
+priv fn expect_attention(mut peer: Peer) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    let interrupt = expect_message(mut peer, 6, 512)?
+    if !interrupt.is_empty() { fail .Assertion("non-empty ATTENTION") }
+}
+
+priv fn race_reply(
+    mut peer: Peer, example: CancelCase,
+) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    let first = response_packet(SINGLE_ROW)?
+    let cut = if example == .Partial { 5u64 } else { 0u64 }
+    if cut > 0 { peer_write(mut peer, first[0..cut])? }
+    expect_attention(mut peer)?
+    let bytes = first[cut..].to_vec()
+    if example == .ExtraRace { bytes.push_bytes(response_packet(FINAL_DONE)?.view_of()) }
+    bytes.push_bytes(response_packet(ATTN_ACK)?.view_of())
+    peer_write(mut peer, bytes.view_of())?
+}
+
+priv fn await_abandon(
+    mut peer: Peer,
+) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    // No bytes or second ATTENTION may follow during a silent cleanup.
+    let wait: Result<(), PeerError> = try peer_fill(mut peer, 1)
+    match move wait {
+        .Err(.End) | .Err(.Tls(_)) => (),
+        .Err(e) => fail e,
+        .Ok(_) => fail PeerError.Assertion("duplicate ATTENTION or replay"),
+    }
+}
+
+priv fn serve_cancellation(
+    mut peer: Peer, example: CancelCase, started: std.sync.WaitFlag,
+) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    if example == .BeforeSend { serve_sentinel(mut peer)?; return }
+    let tx = example == .WithinTx || example == .ScopedTask || example == .BeforeCommit
+    if tx { serve_begin(mut peer)? }
+    if example == .BeforeCommit { serve_rollback(mut peer)?; serve_sentinel(mut peer)?; return }
+    let _ = expect_statement(mut peer, 1, if tx { PEER_DESCRIPTOR } else { 0 })?
+    started.notify_all()
+    match example {
+        .Partial | .Race | .ExtraRace => {
+            race_reply(mut peer, example)?
+            if example == .ExtraRace { return }
+        }
+        _ => {
+            expect_attention(mut peer)?
+            match example {
+                .Broken => return,
+                .NoAck => { respond(mut peer, FINAL_DONE)?; await_abandon(mut peer)?; return }
+                .Missing => { await_abandon(mut peer)?; return }
+                .Malformed => { respond(mut peer, "fd21")?; return }
+                _ => respond(mut peer, ATTN_ACK)?,
+            }
+        }
+    }
+    if tx { serve_rollback(mut peer)? }
+    serve_sentinel(mut peer)?
+}
+
+priv fn cancel_via_scope(
+    mut c: Conn, started: std.sync.WaitFlag,
+) -> Result<tds.QueryResult, Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.tasks.Tasks, std.test.Asserts } {
+    scope {
+        let token = std.tasks.scope_token()
+        let cancel = fork {
+            let ready = started.wait_timeout(2_000_000_000)
+            if ready { token.cancel() }
+            ready
+        }
+        let outcome: Result<tds.QueryResult, Error> = try c.simple_query("WAITFOR DELAY '00:01:00'")
+        assert cancel.join_ok()
+        outcome
+    }
+}
+
+priv fn check_cancellation(
+    mut c: Conn, example: CancelCase, started: std.sync.WaitFlag,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.tasks.Tasks, std.test.Asserts } fails { Error } {
+    if example == .ScopedTask || example == .BeforeCommit {
+        check_scoped_cancellation(mut c, example, started)?
+        return
+    }
+    if example == .WithinTx { c.begin()? }
+    let began = std.sys.Clock.now()
+    let result: Result<tds.QueryResult, Error> = match example {
+        .Task => cancel_via_scope(mut c, started),
+        .BeforeSend => scope {
+            std.tasks.scope_token().cancel()
+            try c.simple_query("NEVER SENT")
+        },
+        _ => try c.simple_query("WAITFOR DELAY '00:01:00'"),
+    }
+    let elapsed = std.sys.Clock.now() - began
+    let assert .Err(error) = result
+    assert elapsed < 3_000_000_000
+    if example == .BeforeSend {
+        assert error.kind == .Cancelled && error.outcome == .NotSent
+        check_sentinel(mut c)?
+        return
+    }
+    assert error.outcome == .Unknown && error.stage == .Receive
+    if example == .Task { assert error.kind == .Cancelled } else {
+        assert error.kind == .Timeout && elapsed >= 200_000_000
+    }
+    match example {
+        .NoAck | .Missing | .Malformed | .ExtraRace | .Broken => {
+            assert error.cleanup is .Some(_)
+            if example == .NoAck || example == .Missing {
+                assert error.cleanup == .Some(.Timeout)
+                assert elapsed >= 700_000_000
+            }
+            check_retired(mut c)
+        }
+        _ => {
+            assert error.cleanup is .None
+            if example == .WithinTx {
+                assert c.tx_status() == .RollbackOnly
+                c.rollback()?
+            }
+            check_sentinel(mut c)?
+        }
+    }
+}
+
+priv fn cancel_pinned_query(
+    tx: Tx, started: std.sync.WaitFlag, token: std.tasks.CancelToken,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.tasks.Tasks, std.test.Asserts } fails { Error } {
+    scope {
+        let interrupt = fork {
+            let ready = started.wait_timeout(2_000_000_000)
+            if ready { token.cancel() }
+            ready
+        }
+        let response: Result<tds.QueryResult, Error> = try tx.simple_query("WAITFOR DELAY '00:01:00'")
+        assert interrupt.join_ok()
+        if move response is .Err(e) { fail e }
+    }
+}
+
+priv fn check_scoped_cancellation(
+    mut c: Conn, example: CancelCase, started: std.sync.WaitFlag,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.tasks.Tasks, std.test.Asserts } fails { Error } {
+    let result: Result<(), Error> = scope {
+        let token = std.tasks.scope_token()
+        try c.tx<()>(|tx: Tx| {
+            if example == .BeforeCommit {
+                token.cancel()
+            } else {
+                cancel_pinned_query(tx, started, token)?
+            }
+        })
+    }
+    let assert .Err(error) = result
+    assert error.kind == .Cancelled && error.cleanup.is_none()
+    if example == .BeforeCommit { assert error.outcome == .NotSent } else { assert error.outcome == .Unknown }
+    check_sentinel(mut c)?
+}
+
+@tag("peer")
+@timeout(ms: 30000)
+test "cancelling a pinned query or a pending commit rolls back before reuse" {
+    provide { PeerHost } {
+        run_peer(.Cancel(.ScopedTask))?
+        run_peer(.Cancel(.BeforeCommit))?
+    }
+}
+
+@tag("peer")
+@timeout(ms: 30000)
+test "task cancellation before send and while reading respects ownership and acknowledgment" {
+    provide { PeerHost } {
+        run_peer(.Cancel(.BeforeSend))?
+        run_peer(.Cancel(.Task))?
+    }
+}
+
+@tag("peer")
+@timeout(ms: 45000)
+test "deadline sends one ATTENTION and drains through racing complete and partial replies" {
+    provide { PeerHost } {
+        for fixture in [CancelCase.Ack, .Race, .Partial, .WithinTx] { run_peer(.Cancel(fixture))? }
+    }
+}
+
+@tag("peer")
+@timeout(ms: 55000)
+test "ordinary DONE, silent peer, bad acknowledgments and extra replies cannot discharge cancellation" {
+    provide { PeerHost } {
+        for fixture in [CancelCase.NoAck, .Missing, .Malformed, .Broken, .ExtraRace] {
+            run_peer(.Cancel(fixture))?
+        }
+    }
+}

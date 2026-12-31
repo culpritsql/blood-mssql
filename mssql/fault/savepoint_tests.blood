@@ -1,0 +1,111 @@
+/// Q05. Assert the exact binary requests at the far end of an encrypted
+/// channel. Use the same marker for save and restore so lengths differ by
+/// exactly the trailing transaction flags.
+namespace mssql
+
+priv fn expect_marker(
+    mut peer: Peer, restore: bool,
+) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    let packet = expect_statement(mut peer, 0x0e, PEER_DESCRIPTOR)?
+    let bytes = packet.view_of()[22..]
+    if restore {
+        if !std.bytes.eq(bytes, [8, 0, 6, 65, 0, 61, 216, 66, 222, 0]) { fail .Payload }
+    } else if !std.bytes.eq(bytes, [9, 0, 6, 65, 0, 61, 216, 66, 222]) { fail .Payload }
+}
+
+@tag("fault")
+test "scoped savepoints preserve the descriptor and only the owner commits" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let assert .Err(early) = try c.save("test")
+        let assert .Err(absent) = try c.rollback_to("test")
+        assert early.kind is .Transaction(_) && absent.kind is .Transaction(_)
+        assert queued_ciphertext(peer)? == 0
+        let replies = queue_replies(c, mut peer, [BEGAN, FINAL_DONE, FINAL_DONE, SINGLE_ROW, ENDED])?
+        let result = provide { ScriptedDelivery(move replies) } {
+            c.tx<tds.QueryResult>(|tx: Tx| -> tds.QueryResult {
+                tx.save("A🙂")?
+                tx.rollback_to("A🙂")?
+                tx.simple_query("SELECT 42 AS i")?
+            }, .Serializable)?
+        }
+        check_single_row(result)
+        let packet = expect_statement(mut peer, 0x0e, 0)?
+        assert std.bytes.eq(packet.view_of()[22..], [5, 0, 4, 0])
+        expect_marker(mut peer, false)?
+        expect_marker(mut peer, true)?
+        expect_batch(mut peer, "SELECT 42 AS i", PEER_DESCRIPTOR)?
+        expect_transaction(mut peer, .Commit, PEER_DESCRIPTOR)?
+        assert !c.is_closed() && c.tx_status() == .Idle && queued_ciphertext(peer)? == 0
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "invalid savepoint names stay local and a late savepoint outcome demands rollback" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        expect_active_begin(mut c, mut peer)?
+        let assert .Err(name) = try c.rollback_to("")
+        assert name.kind is .Wire(.Value(_)) && name.outcome == .NotSent
+        assert queued_ciphertext(peer)? == 0 && c.tx_status() == .Active
+        let reply = queue_replies(c, mut peer, [FINAL_DONE])?
+        let attempt: Result<(), Error> = provide { ScriptedDelivery(move reply), ExpireDuringDecode } {
+            try c.save("A🙂")
+        }
+        std.sim.ClockCtrl.set_step(0)
+        let assert .Err(late) = attempt
+        check_completed_timeout(late)
+        expect_marker(mut peer, false)?
+        check_poisoned_transaction(mut c, peer)?
+        let assert .Err(redo) = try c.rollback_to("A🙂")
+        assert redo.kind is .Transaction(_) && redo.outcome == .NotSent
+        finish_active(mut c, mut peer, false)?
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+@timeout(ms: 30000)
+test "lost or inconsistent savepoint responses never permit a follow-up command" {
+    for restore in [false, true] {
+        for tokens in ["", BEGAN, ENDED, UNDONE, DUPLICATE] {
+            provide { SimulatedNetwork, tls.Unaudited } {
+                let (transport, peer) = connected_pair()?
+                let c = ready_connection(move transport)
+                errdefer c.close()
+                errdefer close_peer(move peer)
+                expect_active_begin(mut c, mut peer)?
+                let reply = queue_replies(c, mut peer, [tokens.clone()])?
+                let attempt: Result<(), Error> = provide { ScriptedDelivery(move reply) } {
+                    try { if restore { c.rollback_to("A🙂")? } else { c.save("A🙂")? } }
+                }
+                let assert .Err(e) = attempt
+                assert e.outcome == .Unknown && e.cleanup.is_none()
+                if tokens.is_empty() {
+                    assert e.kind == .Timeout
+                } else if tokens == DUPLICATE {
+                    assert e.kind == .Server && e.server is .Some(message) && message.number == 2627
+                } else {
+                    assert e.kind is .Transaction(_)
+                }
+                expect_marker(mut peer, restore)?
+                check_retired(mut c)
+                assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+                c.close()
+                close_peer(move peer)
+                assert_no_handles()
+            }
+        }
+    }
+}

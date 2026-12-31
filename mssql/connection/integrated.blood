@@ -1,0 +1,136 @@
+/// The platform identity provider owns the credentials and mechanism state.
+/// The driver owns the challenge dialogue and its output buffers.
+namespace mssql
+
+/// A provider may finish locally while producing a final outbound message.
+pub struct SecurityStep {
+    pub bytes: std.bytes.Bytes,
+    pub complete: bool,
+}
+
+/// A successful start transfers responsibility for one release to the driver.
+pub struct SecurityStart {
+    pub context: u64,
+    pub first: SecurityStep,
+}
+
+@derive(Copy)
+pub struct SecurityFailure {}
+
+/// Supply a mechanism such as SSPI or GSSAPI in an application layer. The
+/// provider authenticates the verified target, isolates concurrent contexts
+/// and releases partial state itself if start fails. Deadlines are absolute
+/// readings of the same monotonic clock as std.sys.Clock.now().
+pub service IntegratedSecurity {
+    fn start(host: str, port: u16, deadline_ns: u64) -> SecurityStart from {} fails { SecurityFailure }
+    fn advance(context: u64, challenge: [u8], deadline_ns: u64) -> SecurityStep from {} fails { SecurityFailure }
+    fn release(context: u64)
+}
+
+priv const MAX_CHALLENGES: u64 = 16
+priv const MAX_CONTINUATION_BYTES: u64 = 131_071
+
+/// Authenticated TLS with system roots and an explicit integrated provider.
+pub fn connect_integrated(config: Config) -> Conn needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots,
+    tls.Tls, IntegratedSecurity,
+} fails { Error } {
+    let deadline = after_ms(config.connect_timeout_ms)
+    let name = prepare_endpoint(config, deadline, true)?
+    let opened = open_endpoint(config, move name, system_roots()?, deadline)?
+    establish_integrated(config, move opened, deadline)?
+}
+
+pub fn connect_integrated_with_roots(config: Config, move roots: tls.TrustStore) -> Conn needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, IntegratedSecurity,
+} fails { Error } {
+    let deadline = after_ms(config.connect_timeout_ms)
+    let name = prepare_endpoint(config, deadline, true)?
+    let opened = open_endpoint(config, move name, move roots, deadline)?
+    establish_integrated(config, move opened, deadline)?
+}
+
+priv fn establish_integrated(
+    config: Config, move opened: OpenedEndpoint, deadline: Deadline,
+) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, IntegratedSecurity } fails { Error } {
+    let OpenedEndpoint { channel, port, .. } = move opened
+    let result: Result<Session, Error> = try integrated_login(mut channel, config, port, deadline)
+    finish_open(config, move channel, move result, deadline)?
+}
+
+priv fn send_initial(
+    mut ch: Channel, config: Config, move first: SecurityStep, deadline: Deadline,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    defer first.bytes.zeroize()
+    check_login_budget(deadline)?
+    send_login(mut ch, login_fields(config, first.bytes.view_of(), false), deadline)?
+    first.complete
+}
+
+// A challenge spends one provider round, even if advancement fails.
+// Never invoke the provider after it has already reported completion.
+priv fn next_challenge(complete: bool, rounds: u64) -> u64 fails { Error } {
+    if complete || rounds >= MAX_CHALLENGES { fail rejected(.Login, .Authentication) }
+    rounds + 1
+}
+
+// A coalesced login response leaves no opportunity to send another
+// proof. A standalone challenge needs one nonempty continuation.
+priv fn continuation_required(challenge: tds.Challenge, step: SecurityStep) -> bool fails { Error } {
+    let count = step.bytes.len()
+    if !challenge.remaining.is_empty() {
+        if !step.complete || count != 0 { fail rejected(.Login, .Authentication) }
+        return false
+    }
+    if count == 0 || count > MAX_CONTINUATION_BYTES { fail rejected(.Login, .Authentication) }
+    true
+}
+
+priv fn process_challenge(
+    mut ch: Channel, context: u64, challenge: tds.Challenge, deadline: Deadline,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, IntegratedSecurity } fails { Error } {
+    check_login_budget(deadline)?
+    let step = try {
+        IntegratedSecurity.advance(context, challenge.token, deadline.end_ns)?
+    } catch { _ => fail rejected(.Login, .Authentication) }
+    defer step.bytes.zeroize()
+    check_login_budget(deadline)?
+    if continuation_required(challenge, step)? {
+        try {
+            wait_until_idle(mut ch, deadline)?
+            send_secret(mut ch, .Sspi, step.bytes.view_of(), deadline)?
+        } catch { e => fail rejected(.Login, move e) }
+    }
+    step.complete
+}
+
+priv fn integrated_login(
+    mut ch: Channel, config: Config, port: u16, deadline: Deadline,
+) -> Session needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, IntegratedSecurity } fails { Error } {
+    check_login_budget(deadline)?
+    let target: str = verified_host(config).to_owned()
+    let start = try {
+        IntegratedSecurity.start(target, port, deadline.end_ns)?
+    } catch { _ => fail rejected(.Login, .Authentication) }
+    let SecurityStart { context, first } = move start
+    defer IntegratedSecurity.release(context)
+    let complete = send_initial(mut ch, config, move first, deadline)?
+    let rounds = 0u64
+    loop {
+        let message = login_message(mut ch, deadline)?
+        defer message.zeroize()
+        let challenge = try {
+            tds.parse_challenge(message.view_of())?
+        } catch { e => fail rejected(.Login, wire_error(move e)) }
+        if challenge is .Some(next) {
+            rounds = next_challenge(complete, rounds)?
+            complete = process_challenge(mut ch, context, next, deadline)?
+            if next.remaining.is_empty() { continue }
+            let response = decode_opening(next.remaining, config)?
+            return accept_opening(mut ch, config, move response)?
+        }
+        let response = decode_opening(message.view_of(), config)?
+        if !complete && !response.reply.failed { fail rejected(.Login, .Authentication) }
+        return accept_opening(mut ch, config, move response)?
+    }
+}

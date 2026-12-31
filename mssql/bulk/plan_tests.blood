@@ -1,0 +1,107 @@
+namespace mssql
+
+priv fn catalog_row(name: str, move collation: tds.Value) -> Vec<tds.Value> from {} {
+    [.Text(name.clone()), move collation, .Bit(false), .Bit(false), .Int(56), .Int(0), .Bit(false)]
+}
+
+priv fn fixture_projection() -> tds.QueryResult {
+    let n = tds.Column { name: "n", sql_type: .Int, nullable: false, descriptor: .{ tag: 0x38, max_bytes: 4 } }
+    let text = tds.Column {
+        name: "a]b", sql_type: .Text, nullable: true,
+        descriptor: .{ tag: 0xe7, max_bytes: 40, collation: .Some([9, 4, 0xd0, 0, 0x34]) },
+    }
+    let fields = Vec.filled<tds.Column>(7, n.clone())
+    .{ sets: [
+        .{ columns: [move n, move text] },
+        .{ columns: move fields, rows: [
+            catalog_row("a]b", .Text("Latin1_General_100_CI_AS_SC")),
+            catalog_row("n", .Null(.Text)),
+        ] },
+    ] }
+}
+
+test "Q07 each identifier is independently quoted, Unicode length is measured in UTF16 units" {
+    let target = BulkTarget {
+        database: "db.name", schema: "d]bo", table: "x]; SELECT 'y'--", columns: ["n", "a]b"],
+    }
+    let address = table_address(target)?
+    assert address.sql == "[db.name].[d]]bo].[x]]; SELECT 'y'--]"
+    assert address.object_name == address.sql && address.catalog == "[db.name].sys.columns"
+    let projection = bulk_projection(target, .{})?
+    assert projection == "[n], [a]]b]"
+    let sql = metadata_query(address, projection)
+    assert sql.contains("FROM [db.name].sys.columns WHERE object_id=OBJECT_ID(@P1)")
+    let temporary = table_address(.{ table: "#n" })?
+    assert temporary.sql == "[#n]" && temporary.object_name == "tempdb..[#n]"
+    assert temporary.catalog == "tempdb.sys.columns"
+    let name = ""
+    for i in 1u64..66 {
+        name.push("😀")
+        assert (try check_identifier(name, 128)).is_ok() == (i <= 64)
+    }
+    for bad in ["", " ", "a\x00b"] { assert (try check_identifier(bad, 128)).is_err() }
+    assert (try table_address(.{ table: "n", database: "db" })).is_err()
+    assert (try table_address(.{ table: "#n", schema: "dbo" })).is_err()
+    assert (try bulk_projection(.{ table: "n", columns: ["c", "c"] }, .{})).is_err()
+    assert (try bulk_projection(target, .{ order: [.{ column: "n" }, .{ column: "n" }] })).is_err()
+}
+
+test "Q07 ordered SQL generation matches names and uses only checked options and collation tokens" {
+    let metadata = fixture_projection()
+    let target = BulkTarget { table: "t]x", columns: ["n", "a]b"] }
+    let options = BulkOptions {
+        keep_identity: true, check_constraints: true, table_lock: true, keep_nulls: true, fire_triggers: true,
+        order: [.{ column: "n" }, .{ column: "a]b", direction: .Descending }],
+    }
+    let plan = plan_bulk(target, options, table_address(target)?, metadata)?
+    assert plan.statement == "INSERT BULK [t]]x] ([n] int, [a]]b] nvarchar(20) COLLATE Latin1_General_100_CI_AS_SC) WITH (CHECK_CONSTRAINTS, TABLOCK, KEEP_NULLS, FIRE_TRIGGERS, ORDER([n] ASC, [a]]b] DESC))"
+    assert plan.columns.len() == 2 && plan.columns[0].name == "n" && plan.columns[1].name == "a]b"
+    assert (try order_sql([.{ column: "other" }], plan.columns.view_of())).is_err()
+    for name in ["", "0invalid", "X]; SELECT", "a.b", "é", "a b", "a--b", "A\x00B"] {
+        assert (try catalog_collation(.Text(name.clone()))) is .Err(.Shape(_))
+    }
+    assert (try catalog_collation(.Null(.Int))) is .Err(.Shape(_))
+}
+
+test "Q07 every catalog slot is checked and every generated class is excluded" {
+    let target = BulkTarget { table: "t" }
+    for slot in 0u64..7 {
+        let metadata = fixture_projection()
+        metadata.sets[1].rows[1][slot] = .Float(0.0)
+        assert (try project_table(metadata, target, .{})).is_err()
+    }
+    for slot in 2u64..7 {
+        let metadata = fixture_projection()
+        metadata.sets[1].rows[1][slot] = match slot {
+            4 => .Int(189), 5 => .Int(1), _ => .Bit(true),
+        }
+        let plan = project_table(metadata, target, .{})?
+        assert plan.columns.len() == 1 && plan.columns[0].name == "a]b"
+        let explicit = BulkTarget { table: "t", columns: ["n", "a]b"] }
+        assert (try project_table(metadata, explicit, .{})) is .Err(.Configuration(_))
+        let all = project_table(metadata, target, .{ keep_identity: true })?
+        assert all.columns.len() == (if slot == 2 { 2u64 } else { 1u64 })
+    }
+    let metadata = fixture_projection()
+    metadata.sets[1].rows[1][0] = .Text("a]b")
+    assert (try project_table(metadata, target, .{})) is .Err(.Shape(_))
+    metadata.sets[1].rows[1][0] = .Text("other")
+    assert (try project_table(metadata, target, .{})) is .Err(.Shape(_))
+}
+
+test "Q07 legacy character destinations keep their own type and require a catalog collation" {
+    let target = BulkTarget { table: "legacy" }
+    for kind in [tds.SqlType.LegacyText, tds.SqlType.NText] {
+        let metadata = fixture_projection()
+        let unicode = kind == .NText
+        metadata.sets[0].columns[1].sql_type = kind
+        metadata.sets[0].columns[1].descriptor.tag = if unicode { 0x63 } else { 0x23 }
+        metadata.sets[0].columns[1].descriptor.max_bytes = 0x7fff_ffff
+        let projected = project_table(metadata, target, .{})?
+        let storage = if unicode { "nvarchar(max)" } else { "varchar(max)" }
+        assert projected.declarations[1] == "[a]]b] $storage COLLATE Latin1_General_100_CI_AS_SC"
+        assert projected.columns[1].sql_type == kind
+        metadata.sets[1].rows[0][1] = .Null(.Text)
+        assert (try project_table(metadata, target, .{})) is .Err(.Shape(_))
+    }
+}

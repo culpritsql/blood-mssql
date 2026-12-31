@@ -1,0 +1,179 @@
+/// The verifier sees plain evidence. Every measured edge owns a separate
+/// TLS pair from setup through teardown. No snapshot contains a live handle.
+namespace mssql
+
+priv struct CallEdge {
+    priv before: CallBoundary,
+    priv action: PublicCall,
+    priv sample: CallSample,
+}
+
+priv struct CallProbe {
+    priv records: Vec<CallEdge> = [],
+    priv cursor: CallBoundary = .Idle,
+    priv latest: u64 = 0,
+}
+
+priv fn lookup_edge(p: CallProbe, s: CallBoundary, a: PublicCall) -> Option<u64> {
+    for i in 0..p.records.len() {
+        if p.records[i].before == s && p.records[i].action == a { return .Some(i) }
+    }
+    .None
+}
+
+priv fn measure_calls(
+    mut p: CallProbe, model: CallContract, state: CallBoundary, config: PairConfig,
+)
+    needs { std.tasks.Tasks, std.test.Asserts, tls.Tls } fails { PeerError, std.sys.IoError, ErrorKind }
+{
+    let actions: Vec<PublicCall> = []
+    verify.Model.actions(model, state, mut actions)
+    assert actions.len() == 35
+    for action in actions {
+        assert lookup_edge(p, state, action).is_none()
+        let sample = provide { SimulatedNetwork } {
+            let log = std.sync.Shared.new_mutex<CallReleases>(.{})
+            defer std.sync.Shared.release_mutex<CallReleases>(move log)
+            let actual = count_releases(config, state, action, log)?
+            actual.after_peer = .Some(network_resources())
+            actual
+        }
+        p.records.push(.{ before: state, action, sample })
+    }
+}
+
+impl verify.Snapshot<CallBoundary> for CallProbe {
+    fn save(p: Self) -> CallBoundary { p.cursor }
+    fn restore(mut p: Self, move position: CallBoundary) { p.cursor = position; p.latest = 0 }
+}
+
+impl verify.Sut<CallBoundary, PublicCall> for CallProbe {
+    fn reset(mut p: Self) { p.cursor = .Idle; p.latest = 0 }
+
+    fn apply(mut p: Self, a: PublicCall) fails { verify.Refused } {
+        let .Some(index) = lookup_edge(p, p.cursor, a) else { fail verify.Refused {} }
+        p.latest = index
+        p.cursor = p.records[index].sample.state
+    }
+
+    fn observe(p: Self) -> CallBoundary { p.cursor }
+}
+
+priv fn matches_call_output(s: CallBoundary, a: PublicCall, p: CallProbe) -> bool {
+    let edge = p.records[p.latest]
+    edge.before == s && edge.action == a && matches_edge(s, a, edge.sample) &&
+        edge.sample.after_close == .Some(NetworkResources { sockets: 1, pollers: 0 }) &&
+        edge.sample.after_peer == .Some(NetworkResources { sockets: 0, pollers: 0 })
+}
+
+priv fn check_call_counts(p: CallProbe) needs { std.test.Asserts } {
+    let success = 0u64
+    let completed = 0u64
+    let unknown = 0u64
+    let rejected = 0u64
+    let denied = 0u64
+    let closed = 0u64
+    let cleanup = 0u64
+    let sent = 0u64
+    let attentions = 0u64
+    let retired = 0u64
+    let poisoned = 0u64
+    for row in p.records {
+        if row.sample.state == .Retired { retired += 1 }
+        if row.sample.state is .RollbackOnly(_) { poisoned += 1 }
+        if !row.sample.wire.is_empty() { sent += 1 }
+        if row.sample.wire.ends_with("0601000800000100") { attentions += 1 }
+        let .Failed(error) = row.sample.effect else { success += 1; continue }
+        if error.cleanup.is_some() { cleanup += 1 }
+        match error.outcome {
+            .Completed => completed += 1,
+            .Unknown => unknown += 1,
+            .NotSent => {
+                rejected += 1
+                if error.kind == .Transaction { denied += 1 }
+                if error.kind == .Closed { closed += 1 }
+            }
+        }
+    }
+    assert p.records.len() == 210 && sent == 89 && attentions == 21 && cleanup == 9
+    assert success == 26 && completed == 19 && unknown == 44
+    assert rejected == 121 && denied == 80 && closed == 35
+    assert retired == 77 && poisoned == 74
+}
+
+// Substitute a single bad observation and restore the original after the
+// verifier has diagnosed it. The model receives no mutation flag.
+@derive(Copy)
+priv struct CallMutation {
+    priv source: CallBoundary,
+    priv action: PublicCall,
+}
+
+priv fn corrupt_call(mut sample: CallSample, action: PublicCall) {
+    match action {
+        .Commit(.Silent) => sample.state = .Idle,
+        .Query(.Rpc) => sample.wire = expected_call_packet(.Active(PEER_DESCRIPTOR), action),
+        .Query(.Batch) => sample.wire = expected_call_packet(.Idle, action),
+        .Count => sample.effect = .Counts([0]),
+        .CloseBatch => sample.after_close = .Some(.{ sockets: 1, pollers: 1 }),
+        .LateAck | .Query(.Late) => {
+            if sample.effect is .Failed(error) {
+                let changed = error.clone()
+                if action == .LateAck { changed.cleanup = .None } else { changed.server = .None }
+                sample.effect = .Failed(move changed)
+            }
+        }
+        _ => (),
+    }
+}
+
+@tag("fault")
+@timeout(ms: 60000)
+test "every public call boundary refines the encrypted transcript result cleanup and next admissible operation" {
+    let model = CallContract {}
+    let spec = verify.spec<CallContract, CallBoundary, PublicCall>(model)
+    let graph = spec.try_explore(.{ name: "public calls", deadlock: true })
+    graph.verdict.assert_proved()
+    let probe = CallProbe {}
+    provide { std.tasks.PoolTasks, tls.Unaudited } {
+        let config = replay_config()?
+        defer close_pair_config(move config)
+        for i in 0..graph.space.states_len() {
+            let .Some(state) = graph.space.get_cloned(i) else { fail PeerError.Setup }
+            measure_calls(mut probe, model, state, config)?
+        }
+    }
+    spec.try_conform(graph.space, mut probe, .{ name: "measured call states" }).assert_proved()
+    let proof = spec.try_refine_out(
+        graph.space, mut probe, .{ name: "measured calls" },
+        { state: CallBoundary => state }, matches_call_output,
+    )
+    proof.assert_proved()
+    assert proof is .Proved { stats: .Graph { states: 6, edges: 210, depth: 2, .. } }
+    check_call_counts(probe)
+    let defects: [CallMutation; 7] = [
+        .{ source: .Active(PEER_DESCRIPTOR), action: .Commit(.Silent) },
+        .{ source: .Active(ALTERNATE_DESCRIPTOR), action: .Query(.Rpc) },
+        .{ source: .RollbackOnly(PEER_DESCRIPTOR), action: .Query(.Batch) },
+        .{ source: .Idle, action: .Count },
+        .{ source: .Idle, action: .CloseBatch },
+        .{ source: .Idle, action: .LateAck },
+        .{ source: .Idle, action: .Query(.Late) },
+    ]
+    for defect in defects {
+        let .Some(i) = lookup_edge(probe, defect.source, defect.action) else { fail PeerError.Setup }
+        let original = probe.records[i].sample.clone()
+        corrupt_call(mut probe.records[i].sample, defect.action)
+        if defect.action == .Commit(.Silent) {
+            let drift = spec.try_conform(graph.space, mut probe, .{ name: "lost commit" })
+            verify.breaks("commit uncertainty", drift, kind: .Some(.ConformDrift)).assert_caught()
+        } else {
+            let mismatch = spec.try_refine_out(
+                graph.space, mut probe, .{ name: "call mutant" },
+                { state: CallBoundary => state }, matches_call_output,
+            )
+            verify.breaks("public call output", mismatch, kind: .Some(.ConformOutput)).assert_caught()
+        }
+        probe.records[i].sample = original
+    }
+}

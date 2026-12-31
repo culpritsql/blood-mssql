@@ -1,0 +1,133 @@
+/// Replay one edge with private sockets. No live object enters the state graph.
+namespace mssql
+
+priv struct PullSample {
+    priv after: PullPosition,
+    priv output: PullOutput,
+    priv wire: str,
+}
+
+priv fn pull_packets(body: PullBody, before: PullPosition, action: PullAction) -> Vec<str> {
+    let reply: str = match body {
+        .Complete => SINGLE_ROW,
+        .LateError => "$STREAM_PREFIX$MORE_ROWS_DONE$DUPLICATE",
+        .Malformed => "${STREAM_PREFIX}00",
+    }
+    // Withhold both replies until the ATTENTION write. The ordinary
+    // response can arrive first without satisfying the acknowledgment.
+    if before == .Sent && action == .Cancel { return ["", "$reply/$ATTN_ACK"] }
+    [move reply]
+}
+
+priv fn observed_read(mut stream: QueryStream) -> (PullPosition, PullOutput) from {}
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl,
+        tls.Tls, std.test.Asserts,
+    }
+{
+    let item = stream.next()
+    assert stream.conn.channel.is_none() && registered_stream(stream.channel.transport)
+    assert network_resources() == NetworkResources { sockets: 2, pollers: 1 }
+    assert item.is_some() == (stream.progress is .Reading)
+    let observed: PullPosition = match item {
+        .Some(.Metadata(_)) => .Metadata,
+        .Some(.Row(_)) => .Row,
+        .Some(.EndSet(_)) => .SetEnd,
+        .None => if stream.progress is .End { .Exhausted } else { .Failed },
+    }
+    (observed, .Item(move item))
+}
+
+priv fn reach_pull(mut stream: QueryStream, body: PullBody, target: PullPosition)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl,
+        tls.Tls, std.test.Asserts,
+    }
+{
+    // At most the metadata, row, set boundary and one terminal read.
+    let position = PullPosition.Sent
+    for _ in 0u64..4 {
+        if position == target { return }
+        let (after, observed) = observed_read(mut stream)
+        assert observed == expected_pull_output(body, position, .Next)
+        position = after
+    }
+    assert position == target
+}
+
+priv fn return_pull(move stream: QueryStream, cancel: bool) -> (Conn, PullOutput)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    if cancel {
+        let (conn, failure) = stream.cancel()
+        return (move conn, .Result(failed_call(move failure)))
+    }
+    let (conn, finished) = stream.finish()
+    let effect: CallEffect = match move finished {
+        .Ok(result) => .Rows(move result),
+        .Err(error) => failed_call(move error),
+    }
+    (move conn, .Result(move effect))
+}
+
+priv fn sample_pull(
+    move stream: QueryStream, action: PullAction,
+) -> (Option<Conn>, PullPosition, PullOutput)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl,
+        tls.Tls, std.test.Asserts,
+    } fails { PeerError }
+{
+    if action == .Next {
+        let (after, output) = observed_read(mut stream)
+        assert stream.close_checked().is_none()
+        return (.None, after, move output)
+    }
+    if action == .Close {
+        assert stream.close_checked().is_none()
+        return (.None, .Closed, .Closed)
+    }
+    let (conn, output) = return_pull(move stream, action == .Cancel)
+    errdefer conn.close()
+    let boundary = observe_call_boundary(conn)?
+    assert boundary is .Idle | .Retired
+    let after: PullPosition = if boundary == .Idle { .Returned } else { .Retired }
+    (.Some(move conn), after, move output)
+}
+
+priv fn replay_pull(
+    config: PairConfig, body: PullBody, before: PullPosition, action: PullAction,
+) -> PullSample from {}
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl,
+        std.sim.NetCtrl, tls.Tls, std.tasks.Tasks, std.test.Asserts,
+    }
+    fails { PeerError, std.sys.IoError, ErrorKind, Error }
+{
+    let (transport, peer) = start_pair(config)?
+    errdefer close_peer(move peer)
+    let c = ready_connection(move transport)
+    let sizes = {
+        errdefer c.close()
+        queue_replies(c, mut peer, pull_packets(body, before, action))?
+    }
+    let (owner, after, output) = provide { ScriptedDelivery(move sizes) } {
+        let stream = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+        reach_pull(mut stream, body, before)
+        sample_pull(move stream, action)?
+    }
+    let wire = match move owner {
+        .None => read_call_wire(mut peer)?,
+        .Some(conn) => {
+            defer conn.close()
+            let observed = read_call_wire(mut peer)?
+            let state: CallBoundary = if after == .Returned { .Idle } else { .Retired }
+            check_successor(mut conn, mut peer, state)?
+            move observed
+        },
+    }
+    assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+    close_peer(move peer)
+    assert_no_handles()
+    .{ after, output: move output, wire: move wire }
+}

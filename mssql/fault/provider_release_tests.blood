@@ -1,0 +1,130 @@
+// Stop the caller during the last provider operation, after a valid TLS
+// handshake and LOGINACK. The provider has already consumed its context.
+namespace mssql
+
+@derive(Copy, Eq)
+priv enum ReleaseEvent { Expire, Cancel, Both, MissingProof }
+
+priv layer DelaySecurityRelease(
+    event: ReleaseEvent, reached: std.sync.WaitFlag, delivered: std.sync.WaitFlag,
+): IntegratedSecurity needs { IntegratedSecurity, std.sim.ClockCtrl } {
+    fn release(context: u64) {
+        IntegratedSecurity.release(context)
+        if event != .Cancel { std.sim.ClockCtrl.advance(OPENING_LIMIT_MS * NS_PER_MS) }
+        if event != .Expire {
+            // A defer may mask cancellation. Confirm delivery independently.
+            reached.notify_all()
+            let _ = delivered.wait_timeout(RENDEZVOUS_NS)
+        }
+    }
+    ..
+}
+
+priv fn attempt_late_login(
+    config: Config, move roots: tls.TrustStore, listener: std.os.Fd, state: view std.sync.Mutex<OpeningPeer>,
+    event: ReleaseEvent, reached: view std.sync.WaitFlag, delivered: view std.sync.WaitFlag,
+) -> Result<(), Error> from {} needs {
+    std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll,
+    tls.Tls, IntegratedSecurity, std.sim.ClockCtrl,
+} {
+    let outcome = provide { NamedOpeningPoll(listener, state), DelaySecurityRelease(event, reached, delivered) } {
+        try connect_integrated_with_roots(config, move roots)
+    }
+    match move outcome {
+        .Err(reason) => .Err(move reason),
+        .Ok(c) => { c.close(); .Ok(()) },
+    }
+}
+
+priv fn interrupt_release(
+    config: Config, move roots: tls.TrustStore, listener: std.os.Fd, state: view std.sync.Mutex<OpeningPeer>,
+    event: ReleaseEvent,
+) -> Result<(), Error> from {} needs {
+    std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, tls.Tls, IntegratedSecurity,
+    std.sim.ClockCtrl, std.tasks.Tasks, std.test.Asserts,
+} {
+    let reached = std.sync.WaitFlag.new()
+    defer reached.close()
+    let delivered = std.sync.WaitFlag.new()
+    defer delivered.close()
+    if event == .Expire { return attempt_late_login(config, move roots, listener, state, event, reached, delivered) }
+    scope {
+        let token = std.tasks.scope_token()
+        let cancel = fork {
+            let ready = reached.wait_timeout(RENDEZVOUS_NS)
+            if ready { token.cancel() }
+            delivered.notify_all()
+            ready
+        }
+        let result = attempt_late_login(config, move roots, listener, state, event, reached, delivered)
+        assert cancel.join_ok()
+        result
+    }
+}
+
+priv fn check_late_login(
+    event: ReleaseEvent, expected: ErrorKind, cleanup: Option<ErrorKind> = .None,
+) needs {
+    std.sys.Net, std.sys.Dns, std.sys.DnsTable, std.sys.Random, std.sys.Clock, std.sys.Poll, tls.Tls,
+    std.sim.ClockCtrl, std.sim.NetCtrl, std.tasks.Tasks, std.test.Asserts,
+} fails { PeerError, std.sys.IoError, ErrorKind, tls.CertRejected } {
+    std.sim.ClockCtrl.set_wall_base(SIMULATED_WALL_NS)
+    let cert = issue_test_certificate("sql.example.test")?
+    defer std.mem.volatile_zero(mut cert.signing_key)
+    let roots = simulated_roots(cert)?
+    let listener = open_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let config = parse_fixture("jdbc:sqlserver://$BROWSER_ALIAS\\DEV:$port;integratedSecurity=true", .Jdbc)?
+    let flow = if event == .MissingProof { SecurityCase.MissingProof } else { SecurityCase.Immediate }
+    security_config(mut config, flow)
+    config.connect_timeout_ms = OPENING_LIMIT_MS
+    std.sys.DnsTable.set(BROWSER_ALIAS, ["127.0.0.1"])
+    let identity = test_listener_identity(cert, [TDS_ALPN])?
+    let state = std.sync.Mutex.new<OpeningPeer>(.Listening(move identity))
+    let log = std.sync.Shared.new_mutex<SecurityLog>(.{})
+    defer std.sync.Shared.release_mutex<SecurityLog>(move log)
+    let result = provide { TestSecurity(flow, log) } {
+        interrupt_release(config, move roots, listener, state, event)
+    }
+    let counts = std.sync.Shared.with_mutex<SecurityLog, SecurityLog>(log, |mut value: SecurityLog| value)
+    assert counts.starts == 1 && counts.advances == 0 && counts.releases == 1
+    assert (std.sim.ClockCtrl.peek_ns() >= counts.deadline) == (event != .Cancel)
+    assert network_resources() == NetworkResources { sockets: 2, pollers: 0 }
+    assert result.is_err()
+    let assert .Err(error) = move result
+    assert error.stage == .Login && error.kind == expected && error.outcome == .NotSent
+    assert error.cleanup == cleanup
+    match std.sync.Mutex.into_inner(move state) {
+        .LoggedIn(peer) => {
+            defer close_peer(move peer)
+            assert queued_ciphertext(peer)? == 0
+            await_abandon(mut peer)?
+        },
+        .Fault(e) => fail e,
+        other => { close_opening_peer(move other); fail PeerError.Assertion("missing LOGINACK") },
+    }
+}
+
+@tag("fault")
+test "provider release reaching the deadline revokes a valid integrated session" {
+    provide { SimulatedNetwork, tls.Unaudited, std.tasks.PoolTasks } {
+        check_late_login(.Expire, .Timeout)?
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+@timeout(ms: 15000)
+test "cancellation in provider release wins a deadline tie and preserves an earlier refusal" {
+    for event in [ReleaseEvent.Cancel, .Both, .MissingProof] {
+        provide { SimulatedNetwork, tls.Unaudited, std.tasks.PoolTasks } {
+            if event == .MissingProof {
+                provide { RejectPoll(.Close) } {
+                    check_late_login(event, .Authentication, .Some(.Io(poll_fault(.Close))))?
+                }
+            } else { check_late_login(event, .Cancelled)? }
+            assert_no_handles()
+        }
+    }
+}

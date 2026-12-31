@@ -1,0 +1,120 @@
+/// Public call boundaries. A rejected request is an observable NotSent
+/// self-loop, so the verifier must exercise it on the concrete connection.
+namespace mssql
+
+priv const ALTERNATE_DESCRIPTOR: u64 = 0x8807_0605_0403_0201
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CallBoundary { Idle, Active(u64), RollbackOnly(u64), Retired }
+
+@derive(Copy, Eq, Show)
+priv enum Ending { Granted, Wrong, Silent, Late, Closed }
+
+@derive(Copy, Eq, Show)
+priv enum PublicCall {
+    Query(ExchangeCase), Count, CancelBeforeSend, CancelRpc, RpcRace, BrokenRace, LateAck, LateBatch, CloseBatch,
+    Begin(u64), MissingBegin, LateBegin, CloseBegin, Commit(Ending), Rollback(Ending),
+}
+
+@derive(Copy)
+priv struct CallContract { priv lose_rollback: bool = false }
+
+priv fn call_descriptor(s: CallBoundary) -> u64 {
+    match s {
+        .Active(id) | .RollbackOnly(id) => id,
+        .Idle | .Retired => 0,
+    }
+}
+
+priv fn admitted(s: CallBoundary, a: PublicCall) -> bool {
+    match s {
+        .Idle => !(a is .Commit(_) | .Rollback(_)),
+        .Active(_) => !(a is .Begin(_) | .MissingBegin | .LateBegin | .CloseBegin),
+        .RollbackOnly(_) => a is .Rollback(_),
+        .Retired => false,
+    }
+}
+
+priv fn after_call(s: CallBoundary, a: PublicCall) -> CallBoundary {
+    if !admitted(s, a) { return s }
+    match a {
+        .Begin(id) => .Active(id),
+        .Commit(.Granted) | .Rollback(.Granted) | .Commit(.Late) | .Rollback(.Late) => .Idle,
+        .Query(.Local) | .Query(.Batch) | .Query(.Rpc) | .Query(.Shape) | .Count | .CancelBeforeSend => s,
+        .Query(.Server) | .Query(.Late) | .Query(.Cancel) | .Query(.Race) |
+        .CancelRpc | .RpcRace | .LateBatch => if s is .Active(id) { .RollbackOnly(id) } else { .Idle },
+        .Query(.Fatal) | .Query(.Malformed) | .Query(.Truncated) | .Query(.NoAck) |
+        .MissingBegin | .CloseBegin | .LateBegin | .Commit(_) | .Rollback(_) |
+        .BrokenRace | .LateAck | .CloseBatch => .Retired,
+    }
+}
+
+impl verify.Named<PublicCall> for CallContract {
+    fn action_name(_m: Self, a: PublicCall) -> str { std.text.show(a) }
+}
+
+impl verify.Model<CallBoundary, PublicCall> for CallContract {
+    fn init(_m: Self, mut out: Vec<CallBoundary>) { out.push(.Idle) }
+
+    fn actions(_m: Self, _s: CallBoundary, mut out: Vec<PublicCall>) {
+        for step in EXCHANGE_CASES { out.push(.Query(step)) }
+        for call in [
+            PublicCall.Count, .CancelBeforeSend, .CancelRpc, .RpcRace, .BrokenRace, .LateAck, .LateBatch,
+            .CloseBatch, .Begin(PEER_DESCRIPTOR), .Begin(ALTERNATE_DESCRIPTOR), .MissingBegin, .LateBegin, .CloseBegin,
+        ] { out.push(call) }
+        for ending in [Ending.Granted, .Wrong, .Silent, .Late, .Closed] {
+            out.push(.Commit(ending))
+            out.push(.Rollback(ending))
+        }
+    }
+
+    fn step(m: Self, s: CallBoundary, a: PublicCall) -> Option<CallBoundary> {
+        if m.lose_rollback && a == .Rollback(.Granted) { return .Some(s) }
+        .Some(after_call(s, a))
+    }
+
+    fn check(_m: Self, s: CallBoundary, mut broken: Vec<verify.FailureId>) {
+        if s is .Active(id) | .RollbackOnly(id) {
+            if id != PEER_DESCRIPTOR && id != ALTERNATE_DESCRIPTOR {
+                broken.push(verify.FailureId.invariant("descriptor", .Custom("not-issued")))
+            }
+        }
+    }
+}
+
+// This is a caller progress assumption. A caller that keeps a transaction
+// open indefinitely cannot be forced to request a successful rollback.
+@derive(Copy, Eq)
+priv enum CallPredicate { Pinned, Free }
+
+@derive(Copy, Eq)
+priv enum CallFairness { FinishRollback }
+
+impl verify.Temporal<CallBoundary, PublicCall, CallPredicate, CallFairness> for CallContract {
+    fn law(_m: Self, a: PublicCall) -> Option<CallFairness> {
+        if a == .Rollback(.Granted) { .Some(.FinishRollback) } else { .None }
+    }
+    fn holds(_m: Self, p: CallPredicate, s: CallBoundary) -> bool {
+        let pinned = s is .Active(_) | .RollbackOnly(_)
+        if p == .Pinned { pinned } else { !pinned }
+    }
+    fn properties(_m: Self, mut goals: Vec<verify.Property<CallPredicate>>, mut laws: Vec<verify.Fairness<CallFairness>>) {
+        goals.push(.LeadsTo { trigger: .Pinned, response: .Free })
+        laws.push(.Weak { law: .FinishRollback })
+    }
+}
+
+test "call boundaries settle each pin under fair rollback and expose a lost release" {
+    let contract = verify.spec<CallContract, CallBoundary, PublicCall>(CallContract {})
+    let graph = contract.try_explore(.{ name: "public calls", deadlock: true })
+    graph.verdict.assert_proved()
+    assert graph.space.is_exhausted()
+    assert graph.verdict is .Proved { stats: .Graph { states: 6, edges: 210, depth: 3, .. } }
+    contract.try_liveness(graph.space, .{ name: "release pin" }).assert_proved()
+
+    let defect = verify.spec<CallContract, CallBoundary, PublicCall>(CallContract { lose_rollback: true })
+    let broken = defect.try_explore(.{ name: "lost release", deadlock: true })
+    broken.verdict.assert_proved()
+    let progress = defect.try_liveness(broken.space, .{ name: "release pin" })
+    verify.breaks("forgot rollback", progress, kind: .Some(.Liveness)).assert_caught()
+}

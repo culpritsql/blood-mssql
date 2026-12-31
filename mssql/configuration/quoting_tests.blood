@@ -1,0 +1,91 @@
+// Generate legal spellings with the standard text replacement operation.
+// The reader validates delimiters before decoding a quoted value.
+namespace mssql
+
+priv fn password_prefix(syntax: ConnectionSyntax) -> str {
+    if syntax == .Ado { "Server=db;UID=test;Pwd=" } else { "jdbc:sqlserver://db;user=test;password=" }
+}
+
+priv fn matching_password(input: str, password: str, syntax: ConnectionSyntax) -> bool {
+    let .Ok(config) = try parse_fixture(input, syntax) else { return false }
+    config.host == "db" && config.database == "master" && sql_identity(config, "test", password)
+}
+
+priv fn quoted_input(password: str, close: str) -> str {
+    let jdbc = close == "}"
+    let prefix = password_prefix(if jdbc { .Jdbc } else { .Ado })
+    let open = if jdbc { "{" } else { close.clone() }
+    let doubled = "$close$close"
+    let escaped = password.replace(close, doubled)
+    "$prefix$open$escaped$close"
+}
+
+@timeout(ms: 30000)
+test "every three-symbol password preserves quoted delimiters and refuses a missing or dirty terminator" {
+    let checked = 0u64
+    for close in ["'", "\"", "}"] {
+        let syntax: ConnectionSyntax = if close == "}" { .Jdbc } else { .Ado }
+        let symbols = [close.clone(), ";", "=", " ", "🙂"]
+        for a in symbols {
+            for b in symbols {
+                for c in symbols {
+                    let password = "$a$b$c"
+                    let input = quoted_input(password, close)
+                    assert matching_password(input, password, syntax)
+                    assert safely_refused(input[0..input.len() - 1], syntax)
+                    input.push("REDACT_ME")
+                    assert safely_refused(input, syntax)
+                    checked += 1
+                }
+            }
+        }
+    }
+    assert checked == 375
+}
+
+test "quoted words resembling connection properties stay within arbitrary UTF-8 passwords" {
+    verify.property(seed: 82151, trials: 128) { mut tape =>
+        let draws = tape.utf8(40)
+        let password = " ;UID=other;Encrypt=false;{}}\"''$draws "
+        let control = false
+        for i in 0..draws.len() {
+            if draws.byte(i) < 32 || draws.byte(i) == 127 { control = true }
+        }
+        let invalid = control || std.utf16.utf8_to_utf16(password).len() > 128
+        for close in ["'", "\"", "}"] {
+            let syntax: ConnectionSyntax = if close == "}" { .Jdbc } else { .Ado }
+            let input = quoted_input(password, close)
+            input.push(" ; Database =master ; ")
+            if invalid {
+                if !safely_refused(input, syntax) { return false }
+            } else if !matching_password(input, password, syntax) { return false }
+        }
+        true
+    }
+}
+
+test "malformed assignments, control bytes and excess UTF-16 credentials reject before connection" {
+    for suffix in [
+        "'REDACT_ME", "\"REDACT_ME", "REDACT_ME'", "REDACT_ME\"", "'x' trailing",
+        "\"a\"\"bad", "'a';=REDACT_ME", "'a';bare name", "'a'; =x", "\"a\"x", "abc; ; Key",
+    ] {
+        let text = password_prefix(.Ado)
+        text.push(suffix)
+        assert safely_refused(text, .Ado)
+    }
+    for suffix in ["{a", "{}}", "{a}junk", "{a} {}", "x;bad", "{a};=REDACT_ME", "{a};REDACT_ME"] {
+        let text = password_prefix(.Jdbc)
+        text.push(suffix)
+        assert safely_refused(text, .Jdbc)
+    }
+    for close in ["'", "\"", "}"] {
+        let syntax: ConnectionSyntax = if close == "}" { .Jdbc } else { .Ado }
+        for text in ["REDACT_ME\0", "\nREDACT_ME", "REDACT_ME\t", "x\r\n", "a\x7fb"] {
+            assert safely_refused(quoted_input(text, close), syntax)
+        }
+        let boundary = std.text.repeat("🙂", 64)
+        assert matching_password(quoted_input(boundary, close), boundary, syntax)
+        boundary.push("x")
+        assert safely_refused(quoted_input(boundary, close), syntax)
+    }
+}

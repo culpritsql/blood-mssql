@@ -1,0 +1,61 @@
+/// One request deadline spans the whole operation, including the final
+/// acknowledgment. Rollback retains the existing separate cleanup window.
+namespace mssql
+
+priv fn broker_statement(
+    mut c: Conn, text: str, values: [tds.Value], deadline: Deadline,
+) -> tds.QueryResult from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let request = prepare_request(c, .Rpc { text, values }, deadline)?
+    let reply = execute_request(mut c, move request)?
+    // sp_executesql can reject a command with a nonzero RETURNSTATUS
+    // even when ERROR is absent. Never settle such a transaction.
+    if reply.result.return_status != .Some(0) { fail invalid_notification() }
+    move reply.result
+}
+
+priv fn receive_and_end(
+    mut c: Conn, text: str, wait_ms: u32, deadline: Deadline,
+) -> Option<BrokerMessage> from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let result = broker_statement(mut c, text, [.Int(wait_ms.to_i32())], deadline)?
+    let .Some(delivery) = read_notification(move result)? else { return .None }
+    let end = broker_statement(mut c, "END CONVERSATION @P1", [.Guid(delivery.conversation)], deadline)?
+    if !end.sets.is_empty() { fail invalid_notification() }
+    .Some(move delivery)
+}
+
+// finish_response accepts the terminal COMMIT before its final deadline
+// check. A late cancellation must not erase the only copy of a delivery.
+priv fn notification_commit_error(
+    move cause: Error, move message: Option<BrokerMessage>,
+) -> NotificationReadError {
+    if cause.outcome == .NotSent { return .BeforeCommit(move cause) }
+    if cause.outcome == .Completed && cause.stage == .Result && (cause.kind is .Timeout | .Cancelled) {
+        return .CommittedLate { cause: move cause, message: move message }
+    }
+    .CommitUnconfirmed { cause: move cause, provisional: move message }
+}
+
+/// Consume the next message and end its conversation in one transaction.
+/// Use a dedicated query notification queue and an idle connection.
+/// An empty wait yields None. Inspect settlement before any further read.
+pub fn Conn.receive_notification(
+    mut c: Conn, queue: NotificationQueue, wait_ms: u32,
+) -> Option<BrokerMessage> from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { NotificationReadError }
+{
+    let deadline = after_ms(c.request_timeout_ms)
+    let text = try { receive_statement(queue, wait_ms)? } catch {
+        kind => fail .BeforeCommit(rejected(.Bind, move kind)),
+    }
+    try { control(mut c, .Begin(.Current), deadline)? } catch {
+        error => fail .BeforeCommit(move error),
+    }
+    defer rollback_uncommitted(mut c)
+    let message = try { receive_and_end(mut c, text, wait_ms, deadline)? } catch {
+        error => fail .BeforeCommit(move error),
+    }
+    try { control(mut c, .Commit, deadline)? } catch {
+        error => fail notification_commit_error(move error, move message),
+    }
+    move message
+}

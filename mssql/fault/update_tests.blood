@@ -1,0 +1,71 @@
+// Independent SP_EXECUTESQL fixture. Omitted NULL predicates consume
+// no slot, but an assignment to NULL retains its named INTN parameter.
+namespace mssql
+
+priv fn expected_update() -> str from {} {
+    let rpc = "ffff0a000000"
+    rpc.push("0000e7401f0000000000780055005000440041005400450020005b0054005d00200053004500540020005b0061005d003d004000500031002c005b0062005d003d0040005000320020005700480045005200450020005b0063005d0020004900530020004e0055004c004c00200041004e00440020005b0064005d003d00400050003300")
+    rpc.push("0000e7401f00000000002e00400050003100200069006e0074002c00400050003200200069006e0074002c00400050003300200069006e007400")
+    rpc.push("034000500031000026040407000000")
+    rpc.push("0340005000320000260400")
+    rpc.push("03400050003300002604042a000000")
+    move rpc
+}
+
+priv fn update_inside_transaction(tx: Tx, patch: Update) -> Vec<u64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts }
+    fails { Error }
+{
+    let visits = 0u64
+    let _ = tx.stream(.Batch("SELECT 42 AS i"), |move _event: tds.ReplyEvent| -> StreamAction {
+        let assert .Err(busy) = try tx.update(patch)
+        require_busy(busy)
+        visits += 1
+        .Continue
+    })?
+    assert visits == 3
+    tx.update(patch)?
+}
+
+priv fn expect_invalid_update(mut c: Conn, patch: Update)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts }
+{
+    let assert .Err(error) = try c.update(patch)
+    assert error.stage == .Bind && error.kind is .Configuration(_) && error.outcome == .NotSent
+}
+
+@tag("fault")
+test "updates use exact ordinal RPCs on the active descriptor and reject reentry and incomplete filters without I/O" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let patch = Update.new("T")?
+        expect_invalid_update(mut c, patch)
+        patch.set("a", .Int(7))?
+        expect_invalid_update(mut c, patch)
+        patch.set("b", .Null(.Int))?
+        patch.where_equal("c", .Null(.Int))?
+        patch.where_equal("d", .Int(42))?
+        let count = "ff1100c10005000000000000007900000000fe0000e0000000000000000000"
+        let replies = queue_replies(c, mut peer, [count.clone(), BEGAN, SINGLE_ROW, count, ENDED])?
+        provide { ScriptedDelivery(move replies) } {
+            assert c.update(patch)? == [5u64]
+            let result = c.tx<Vec<u64>>(|tx: Tx| -> Vec<u64> { update_inside_transaction(tx, patch)? })?
+            assert result == [5u64]
+        }
+        let expected = expected_update()
+        expect_statement_rpc(mut peer, 0, expected)?
+        expect_transaction(mut peer, .Begin, 0)?
+        expect_batch(mut peer, "SELECT 42 AS i", PEER_DESCRIPTOR)?
+        expect_statement_rpc(mut peer, PEER_DESCRIPTOR, expected)?
+        expect_transaction(mut peer, .Commit, PEER_DESCRIPTOR)?
+        assert (try patch.where_equal("", .Int(9))) is .Err(.Configuration(_))
+        expect_invalid_update(mut c, patch)
+        assert observe_call_boundary(c)? == .Idle && queued_ciphertext(peer)? == 0
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}

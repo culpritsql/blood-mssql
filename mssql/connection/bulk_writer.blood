@@ -1,0 +1,88 @@
+/// The sender never borrows a row across a producer call. Only one packet
+/// and the current encoded row are needed, regardless of the total load.
+namespace mssql
+
+@derive(Copy)
+priv struct BulkBudget {
+    priv bytes: u64,
+    priv rows: u64 = 0,
+    priv cells: u64 = 0,
+}
+
+priv fn charge_row(mut budget: BulkBudget, bytes: u64, width: u64) fails { ErrorKind } {
+    if budget.rows >= tds.MAX_STREAM_ROWS || budget.cells > tds.MAX_STREAM_CELLS ||
+        width > tds.MAX_STREAM_CELLS - budget.cells {
+        fail .Wire(.Limit("bulk row or cell count"))
+    }
+    if budget.bytes > tds.MAX_STREAM_BYTES || bytes > tds.MAX_STREAM_BYTES - budget.bytes {
+        fail .Wire(.Limit("bulk message size"))
+    }
+    budget.rows += 1
+    budget.bytes += bytes
+    budget.cells += width
+}
+
+priv fn send_bulk_packet(
+    mut ch: Channel, packet: [u8], deadline: Deadline,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { ErrorKind } {
+    checkpoint(deadline)?
+    transfer(mut ch, packet, packet.len().to_u16(), deadline)?
+}
+
+priv fn write_bulk_token(
+    mut ch: Channel, mut packets: tds.BulkPackets, data: [u8], deadline: Deadline,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { ErrorKind } {
+    let at = 0u64
+    while at < data.len() {
+        let progress = packets.push(data[at..])
+        at += progress.consumed
+        if progress.packet is .Some(packet) {
+            send_bulk_packet(mut ch, packet, deadline)?
+        } else if progress.consumed == 0 { fail .NoProgress }
+    }
+}
+
+priv fn write_bulk_row(
+    mut ch: Channel, mut packets: tds.BulkPackets, mut encoder: tds.BulkEncoder,
+    values: [tds.Value], mut budget: BulkBudget, deadline: Deadline,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { ErrorKind } {
+    checkpoint(deadline)?
+    let encoded = try { encoder.row(values)? } catch { e => fail wire_error(move e) }
+    defer encoder.clear()
+    charge_row(mut budget, encoded.len(), values.len())?
+    write_bulk_token(mut ch, mut packets, encoded, deadline)?
+}
+
+priv linear struct BulkTail {
+    priv packet: tds.BulkPacket,
+    priv submitted: u64,
+}
+
+// Only a successful producer exit writes the DONE token. An errdefer
+// consumes the staging buffer on cancellation, validation or I/O failure.
+@inline
+priv fn write_bulk_rows(
+    mut ch: Channel, plan: BulkPlan, size: u16, deadline: Deadline,
+    produce: |[tds.Column]| -> Option<Vec<tds.Value>> from {} fails E,
+) -> BulkTail needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error, E } {
+    let packets = try { tds.BulkPackets.new(size)? } catch { e => fail uncertain(.Send, wire_error(move e)) }
+    errdefer packets.discard()
+    let done = tds.bulk_done()
+    let budget = BulkBudget { bytes: plan.layout.header().len() + done.len() }
+    try {
+        write_bulk_token(mut ch, mut packets, plan.layout.header(), deadline)?
+    } catch { e => fail uncertain(.Send, move e) }
+    let encoder = plan.layout.encoder()
+    defer encoder.release()
+    loop {
+        try { checkpoint(deadline)? } catch { e => fail uncertain(.Send, move e) }
+        let .Some(row) = produce(plan.columns.view_of())? else { break }
+        try {
+            write_bulk_row(mut ch, mut packets, mut encoder, row.view_of(), mut budget, deadline)?
+        } catch { e => fail uncertain(.Send, move e) }
+    }
+    try {
+        write_bulk_token(mut ch, mut packets, done, deadline)?
+    } catch { e => fail uncertain(.Send, move e) }
+    BulkTail { packet: packets.finish(), submitted: budget.rows }
+}

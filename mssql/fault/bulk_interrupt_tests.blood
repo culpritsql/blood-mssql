@@ -1,0 +1,111 @@
+/// A two-packet catalog RPC precedes the setup SQLBatch and BCP message.
+/// Losing the setup response leaves the server's next expected packet unclear.
+namespace mssql
+
+@derive(Copy, Eq)
+priv enum BulkWait { Setup, Receipt }
+
+priv fn bulk_window(wait: BulkWait, ack: str) -> Vec<str> from {} {
+    let replies: Vec<str> = ["", BULK_INT]
+    if wait == .Receipt { replies.push(FINAL_DONE.clone()) }
+    replies.push("")
+    replies.push(ack.clone())
+    move replies
+}
+
+priv fn bulk_at_barrier(
+    mut client: Conn, target: BulkTarget, ordinal: u64, sent: std.sync.WaitFlag, cancelled: std.sync.WaitFlag,
+) -> Result<BulkResult, Error> from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    provide { WriteBarrier(sent, cancelled, ordinal) } { try client.bulk_insert(target, [[.Int(42)]]) }
+}
+
+priv fn interrupt_bulk(mut c: Conn, wait: BulkWait, cancel: bool) -> Result<BulkResult, Error> from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.tasks.Tasks, std.test.Asserts }
+{
+    let target = BulkTarget { table: "t" }
+    if !cancel { return try c.bulk_insert(target, [[.Int(42)]]) }
+    let ordinal = if wait == .Receipt { 4u64 } else { 3u64 }
+    cancel_on_signal<Result<BulkResult, Error>>(mut c, |mut client, sent, cancelled| {
+        bulk_at_barrier(mut client, target, ordinal, sent, cancelled)
+    })
+}
+
+priv fn check_bulk_wait(error: Error, mut c: Conn, mut peer: Peer, wait: BulkWait, cancel: bool, ack: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl,
+        tls.Tls, std.test.Asserts }
+    fails { PeerError, std.sys.IoError }
+{
+    assert error.kind == (if cancel { ErrorKind.Cancelled } else { ErrorKind.Timeout })
+    assert error.outcome == .Unknown && error.stage == .Receive
+    expect_bulk_setup(mut peer, 0)?
+    if wait == .Receipt {
+        let message = expect_message(mut peer, 7, 512)?
+        assert std.enc.hex_str(message.view_of()) == BULK_ONE
+    }
+    expect_attention(mut peer)?
+    if ack.is_empty() { assert error.cleanup == .Some(.Timeout) }
+    else { assert error.cleanup.is_none() }
+    if wait == .Receipt && !ack.is_empty() {
+        assert peer.inbox.is_empty() && queued_ciphertext(peer)? == 0
+        drive_exchange(mut c, mut peer, .Batch, true, 0)?
+    } else { check_retired(mut c) }
+}
+
+@tag("fault")
+test "Q07 cancellation and deadline reuse require a complete BCP send and acknowledged interruption" {
+    for wait in [BulkWait.Setup, .Receipt] {
+        for cancel in [true, false] {
+            for ack in [ATTN_ACK, "$FINAL_DONE/$ATTN_ACK", ""] {
+                provide { SimulatedNetwork, tls.Unaudited, std.tasks.PoolTasks } {
+                    let (transport, peer) = connected_pair()?
+                    let c = ready_connection(move transport)
+                    errdefer c.close()
+                    errdefer close_peer(move peer)
+                    let replies = queue_replies(c, mut peer, bulk_window(wait, ack))?
+                    let outcome = provide { ScriptedDelivery(move replies) } { interrupt_bulk(mut c, wait, cancel) }
+                    let assert .Err(error) = outcome
+                    check_bulk_wait(error, mut c, mut peer, wait, cancel, ack)?
+                    c.close()
+                    close_peer(move peer)
+                    assert_no_handles()
+                }
+            }
+        }
+    }
+}
+
+@tag("fault")
+test "Q07 metadata and incremental rows use the same pinned owner" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let columns = "81010000000000000038016e00$FINAL_DONE"
+        let replies = queue_replies(c, mut peer, [BEGAN, columns, "", BULK_INT, FINAL_DONE, FINAL_DONE, ENDED])?
+        let sent = provide { ScriptedDelivery(move replies) } {
+            c.tx<BulkResult>(|tx: Tx| -> BulkResult {
+                let target = BulkTarget { table: "t" }
+                let physical = tx.column_metadata(target)?
+                assert physical.len() == 1 && physical[0].name == "n"
+                let first = true
+                tx.bulk_copy(target, |layout: [tds.Column]| -> Option<Vec<tds.Value>> {
+                    assert layout.len() == 1 && layout[0].name == physical[0].name
+                    if !first { return .None }
+                    first = false
+                    .Some([.Int(42)])
+                })?
+            })?
+        }
+        assert sent.submitted == 1 && sent.result.counts.is_empty()
+        expect_transaction(mut peer, .Begin, 0)?
+        expect_batch(mut peer, "SELECT TOP (0) * FROM [t]", PEER_DESCRIPTOR)?
+        expect_bulk_setup(mut peer, PEER_DESCRIPTOR)?
+        let message = expect_message(mut peer, 7, 512)?
+        assert std.enc.hex_str(message.view_of()) == BULK_ONE
+        expect_transaction(mut peer, .Commit, PEER_DESCRIPTOR)?
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}

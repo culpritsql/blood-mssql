@@ -1,0 +1,187 @@
+/// S02. Compose real transaction manager requests with each first-reply class.
+/// The observer checks descriptors on the encrypted channel and the driver's
+/// public status independently of Session's transition helpers.
+namespace mssql
+
+priv const BEGAN: str = "e30b000808010203040506070800fd000000000000000000000000"
+priv const ENDED: str = "e30b000900080102030405060708fd000000000000000000000000"
+priv const UNDONE: str = "e30b000a00080102030405060708fd000000000000000000000000"
+
+priv fn expect_active_begin(mut c: Conn, mut peer: Peer)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls, std.test.Asserts }
+    fails { Error, PeerError }
+{
+    let start = queue_replies(c, mut peer, [BEGAN])?
+    provide { ScriptedDelivery(move start) } { c.begin()? }
+    assert c.tx_status() == .Active
+    expect_transaction(mut peer, .Begin, 0)?
+    let assert .Err(nested) = try c.begin()
+    assert nested.kind is .Transaction(_) && nested.outcome == .NotSent
+}
+
+priv fn check_poisoned_transaction(mut c: Conn, peer: Peer)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.sim.NetCtrl, std.sim.ClockCtrl, std.test.Asserts }
+    fails { std.sys.IoError }
+{
+    assert c.tx_status() == .RollbackOnly
+    let assert .Err(idle) = try c.check_idle()
+    assert idle.kind is .Transaction(_) && idle.stage == .Bind && idle.outcome == .NotSent
+    let assert .Err(ping) = try c.ping()
+    assert ping.kind is .Transaction(_) && ping.stage == .Bind && ping.outcome == .NotSent
+    let assert .Err(reset) = try c.reset()
+    assert reset.kind is .Transaction(_) && reset.stage == .Bind && reset.outcome == .NotSent
+    let assert .Err(statement) = try c.simple_query("never submitted")
+    let assert .Err(commit) = try c.commit()
+    assert statement.kind is .Transaction(_) && statement.outcome == .NotSent
+    assert commit.kind is .Transaction(_) && commit.outcome == .NotSent
+    assert queued_ciphertext(peer)? == 0
+}
+
+priv fn finish_active(mut c: Conn, mut peer: Peer, commit: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls, std.test.Asserts }
+    fails { Error, PeerError }
+{
+    let reply = if commit { ENDED } else { UNDONE }
+    let schedule = queue_replies(c, mut peer, [reply])?
+    provide { ScriptedDelivery(move schedule) } {
+        if commit { c.commit()? } else { c.rollback()? }
+    }
+    let command: Command = if commit { .Commit } else { .Rollback }
+    expect_transaction(mut peer, command, PEER_DESCRIPTOR)?
+    assert !c.is_closed() && c.tx_status() == .Idle
+}
+
+@tag("fault")
+@timeout(ms: 30000)
+test "every operation class preserves the transaction pin, demands rollback or retires" {
+    for step in EXCHANGE_CASES {
+        provide { SimulatedNetwork, tls.Unaudited } {
+            let (transport, peer) = connected_pair()?
+            let c = ready_connection(move transport)
+            errdefer c.close()
+            errdefer close_peer(move peer)
+            expect_active_begin(mut c, mut peer)?
+            drive_exchange(mut c, mut peer, step, false, PEER_DESCRIPTOR)?
+            if expected_retirement(step) {
+                check_retired(mut c)
+            } else {
+                let poisoned = step is .Server | .Late | .Cancel | .Race
+                if poisoned {
+                    check_poisoned_transaction(mut c, peer)?
+                } else {
+                    assert c.tx_status() == .Active
+                }
+                finish_active(mut c, mut peer, !poisoned)?
+                drive_exchange(mut c, mut peer, .Batch, true, 0)?
+            }
+            c.close()
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum BodyExit { Commit, UserFailure, ForwardError, CaughtError }
+
+@derive(Copy, Eq)
+priv enum ControlReply { Valid, Lost, Missing, Wrong, WrongKind }
+
+priv fn scripted_control(exit: BodyExit, reply: ControlReply) -> Vec<str> {
+    let commit = exit == .Commit
+    let query = if exit is .ForwardError | .CaughtError { DUPLICATE } else { SINGLE_ROW }
+    let ending = match reply {
+        .Valid => if commit { ENDED } else { UNDONE },
+        .Lost => "",
+        .Missing => FINAL_DONE,
+        .Wrong => if commit {
+            "e30b000900080202030405060708$FINAL_DONE"
+        } else {
+            "e30b000a00080202030405060708$FINAL_DONE"
+        }
+        .WrongKind => if commit { UNDONE } else { ENDED },
+    }
+    [BEGAN, query, ending]
+}
+
+priv fn exercise_pinned_body(tx: Tx, exit: BodyExit) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts } fails { Error, Abort }
+{
+    let attempt = try tx.simple_query("SELECT 42 AS i")
+    if exit == .CaughtError {
+        assert attempt is .Err(e) && e.kind == .Server
+        return 42
+    }
+    match move attempt {
+        .Err(e) => fail e,
+        .Ok(result) => check_single_row(result),
+    }
+    if exit == .UserFailure { fail Abort.Application }
+    42
+}
+
+priv fn check_rollback_diagnostic(c: Conn, exit: BodyExit, reply: ControlReply) needs { std.test.Asserts } {
+    if exit == .Commit || reply == .Valid {
+        assert c.scoped_rollback_error() is .None
+        return
+    }
+    let assert .Some(error) = c.scoped_rollback_error()
+    assert error.stage == .Receive && error.outcome == .Unknown && error.cleanup is .None
+    if reply == .Lost { assert error.kind == .Timeout } else { assert error.kind is .Transaction(_) }
+}
+
+priv fn check_scope_outcome(mut c: Conn, exit: BodyExit, reply: ControlReply)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts }
+{
+    try {
+        let value = c.tx<u64>(|tx: Tx| -> u64 { exercise_pinned_body(tx, exit)? })?
+        assert exit == .Commit && reply == .Valid && value == 42
+    } catch {
+        Abort.Application => assert exit == .UserFailure,
+        error => match exit {
+            .UserFailure => assert false,
+            .Commit => {
+                assert reply != .Valid && error.outcome == .Unknown
+                if reply == .Lost { assert error.kind == .Timeout } else { assert error.kind is .Transaction(_) }
+            }
+            .ForwardError => {
+                assert error.kind == .Server && error.outcome == .Completed
+                assert error.server is .Some(message) && message.number == 2627
+            }
+            .CaughtError => assert error.kind is .Transaction(_) && error.outcome == .NotSent,
+        }
+    }
+}
+
+@tag("fault")
+@timeout(ms: 30000)
+test "all twenty callback and control reply pairs preserve primary failure and actual owner" {
+    for exit in [BodyExit.Commit, .UserFailure, .ForwardError, .CaughtError] {
+        for reply in [ControlReply.Valid, .Lost, .Missing, .Wrong, .WrongKind] {
+            provide { SimulatedNetwork, tls.Unaudited } {
+                let (transport, peer) = connected_pair()?
+                let c = ready_connection(move transport)
+                errdefer c.close()
+                errdefer close_peer(move peer)
+                let schedule = queue_replies(c, mut peer, scripted_control(exit, reply).view_of())?
+                provide { ScriptedDelivery(move schedule) } { check_scope_outcome(mut c, exit, reply) }
+                check_rollback_diagnostic(c, exit, reply)
+                expect_transaction(mut peer, .Begin, 0)?
+                expect_batch(mut peer, "SELECT 42 AS i", PEER_DESCRIPTOR)?
+                let ending: Command = if exit == .Commit { .Commit } else { .Rollback }
+                expect_transaction(mut peer, ending, PEER_DESCRIPTOR)?
+                assert queued_ciphertext(peer)? == 0 && peer.inbox.is_empty()
+                if reply == .Valid {
+                    assert c.tx_status() == .Idle && !c.is_closed()
+                    drive_exchange(mut c, mut peer, .Batch, true, 0)?
+                } else {
+                    check_retired(mut c)
+                    assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+                }
+                c.close()
+                close_peer(move peer)
+                assert_no_handles()
+            }
+        }
+    }
+}

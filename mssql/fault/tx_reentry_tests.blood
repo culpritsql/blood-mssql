@@ -1,0 +1,71 @@
+// A stream visitor runs while the checked-out connection is exclusively
+// owned by the outer operation. Reentry must not wait on a lock, touch
+// the channel, taint the pin or steal it from the eventual scope exit.
+namespace mssql
+
+priv fn require_busy(error: Error) needs { std.test.Asserts } {
+    assert error.stage == .Transaction && error.outcome == .NotSent
+    assert error.kind == .Transaction("transaction is busy")
+    assert error.server.is_none() && error.cleanup.is_none()
+}
+
+priv fn try_reentry(tx: Tx)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts }
+{
+    let assert .Err(statement) = try tx.simple_query("SELECT 999")
+    require_busy(statement)
+    let assert .Err(idle) = try tx.check_idle()
+    require_busy(idle)
+    let assert .Err(ping) = try tx.ping()
+    require_busy(ping)
+    let assert .Err(control) = try tx.rollback_to("not-issued")
+    require_busy(control)
+}
+
+priv fn visit_pinned(tx: Tx, abort: bool) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts }
+    fails { Error, Abort }
+{
+    let visits = 0u64
+    let _ = tx.stream(.Batch("SELECT 42 AS i"), |move _event: tds.ReplyEvent| -> StreamAction {
+        try_reentry(tx)
+        visits += 1
+        .Continue
+    })?
+    assert visits == 3
+    tx.save("A🙂")?
+    if abort { fail .Application }
+    visits
+}
+
+@tag("fault")
+@timeout(ms: 15000)
+test "busy Tx visitors preserve the descriptor for a later savepoint and a unique commit or rollback" {
+    for abort in [false, true] {
+        provide { SimulatedNetwork, tls.Unaudited } {
+            let (transport, peer) = connected_pair()?
+            let c = ready_connection(move transport)
+            errdefer c.close()
+            errdefer close_peer(move peer)
+            let final = if abort { UNDONE } else { ENDED }
+            let replies = queue_replies(c, mut peer, [BEGAN, SINGLE_ROW, FINAL_DONE, final])?
+            provide { ScriptedDelivery(move replies) } {
+                try {
+                    let visits = c.tx<u64>(|tx: Tx| -> u64 { visit_pinned(tx, abort)? })?
+                    assert !abort && visits == 3
+                } catch { Abort.Application => assert abort, error => fail error }
+            }
+            expect_transaction(mut peer, .Begin, 0)?
+            expect_batch(mut peer, "SELECT 42 AS i", PEER_DESCRIPTOR)?
+            expect_marker(mut peer, false)?
+            let exit: Command = if abort { .Rollback } else { .Commit }
+            expect_transaction(mut peer, exit, PEER_DESCRIPTOR)?
+            assert observe_call_boundary(c)? == .Idle && queued_ciphertext(peer)? == 0
+            assert c.scoped_rollback_error().is_none()
+            drive_exchange(mut c, mut peer, .Batch, true, 0)?
+            c.close()
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}

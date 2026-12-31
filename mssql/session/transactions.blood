@@ -1,0 +1,77 @@
+/// Server transaction descriptors come exclusively from validated ENVCHANGE tokens.
+namespace mssql
+
+@derive(Copy, Eq, Show)
+pub enum TxStatus { Idle, Active, RollbackOnly }
+
+@derive(Copy, Eq, Show)
+priv enum Transaction { Idle, Active(u64), RollbackOnly(u64) }
+
+@derive(Copy, Eq, Show)
+priv enum Command { Statement, Begin, Commit, Rollback, Savepoint }
+
+priv fn status_of(tx: Transaction) -> TxStatus {
+    match tx {
+        .Idle => .Idle,
+        .Active(_) => .Active,
+        .RollbackOnly(_) => .RollbackOnly,
+    }
+}
+
+priv fn descriptor(tx: Transaction) -> u64 {
+    match tx {
+        .Idle => 0,
+        .Active(id) | .RollbackOnly(id) => id,
+    }
+}
+
+priv fn allow_command(tx: Transaction, command: Command) fails { ErrorKind } {
+    match tx {
+        .Idle => if command is .Commit | .Rollback | .Savepoint {
+            fail .Transaction("no active transaction")
+        }
+        .Active(_) => if command == .Begin {
+            fail .Transaction("nested transactions are unsupported")
+        }
+        .RollbackOnly(_) => if command != .Rollback {
+            fail .Transaction("rollback required")
+        }
+    }
+}
+
+// A failed statement can narrow the current owner's authority. It can
+// never create a new transaction, clear a pin or change the descriptor.
+priv fn mark_rollback_only(mut tx: Transaction) {
+    if tx is .Active(id) { tx = .RollbackOnly(id) }
+}
+
+// A statement cannot silently replace the driver's transaction. Treat an unexpected
+// automatic rollback as loss of the pin, even when it follows a server diagnostic.
+priv fn transaction_change(
+    tx: Transaction, command: Command, change: tds.Change,
+) -> Transaction fails { ErrorKind } {
+    match change {
+        .Begin(id) => {
+            if command != .Begin || tx != .Idle || id == 0 { fail .Transaction("unexpected transaction start") }
+            .Active(id)
+        }
+        .Commit(id) => {
+            if command != .Commit || tx != .Active(id) || id == 0 { fail .Transaction("unexpected transaction commit") }
+            .Idle
+        }
+        .Rollback(id) => {
+            if command != .Rollback || descriptor(tx) != id || id == 0 { fail .Transaction("unexpected transaction rollback") }
+            .Idle
+        }
+        _ => tx,
+    }
+}
+
+priv fn check_completion(tx: Transaction, command: Command) fails { ErrorKind } {
+    match command {
+        .Statement => (),
+        .Begin => if !(tx is .Active(_)) { fail .Transaction("missing begin descriptor") }
+        .Savepoint => if !(tx is .Active(_)) { fail .Transaction("lost savepoint descriptor") }
+        .Commit | .Rollback => if tx != .Idle { fail .Transaction("transaction did not end") }
+    }
+}

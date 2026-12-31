@@ -1,0 +1,207 @@
+// Retry the real waiters under the same scripted clock and event source.
+// A ready signal permits work only at a subsequent successful checkpoint.
+namespace mssql
+
+@derive(Copy, Eq)
+priv enum Wake { Quiet, Interrupted, Ready, Fault }
+
+@derive(Copy)
+priv struct PollStep {
+    priv wake: Wake,
+    priv delay_ns: u64,
+    priv cancel: bool = false,
+}
+
+priv struct PollSchedule {
+    priv steps: Vec<PollStep> = [],
+    priv calls: u64 = 0,
+    priv deadline: u64 = 0,
+}
+
+priv fn scheduled_event(token: u64) -> std.sys.PollEvent {
+    .{ token: .{ raw: token }, readable: true, writable: true, error: false, hangup: false }
+}
+
+priv fn take_poll_step(
+    schedule: std.sync.Shared<std.sync.Mutex<PollSchedule>>, now: u64, timeout: Option<u64>,
+)
+    -> PollStep fails { std.sys.IoError }
+{
+    let next = std.sync.Shared.with_mutex<PollSchedule, Option<PollStep>>(schedule, |mut s: PollSchedule| {
+        let i = s.calls
+        s.calls += 1
+        if i >= s.steps.len() || now >= s.deadline { return .None }
+        if timeout != .Some(std.num.min<u64>(50_000_000, s.deadline - now)) { return .None }
+        .Some(s.steps[i])
+    })
+    let .Some(step) = next else { fail std.sys.io(.Invalid, "unexpected poll or renewed deadline") }
+    step
+}
+
+priv layer ScheduledPoll(
+    schedule: std.sync.Shared<std.sync.Mutex<PollSchedule>>,
+    reached: std.sync.WaitFlag,
+): std.sys.Poll
+    needs { std.sys.Poll, std.sim.ClockCtrl }
+{
+    fn wait(
+        mut _p: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        let now = std.sim.ClockCtrl.peek_ns()
+        if !events.is_empty() { fail std.sys.io(.Invalid, "stale poll event") }
+        let step = take_poll_step(schedule, now, timeout)?
+        std.sim.ClockCtrl.advance(step.delay_ns)
+        if step.cancel { cancel_dial_here(reached) }
+        match step.wake {
+            .Ready => { events.push(scheduled_event(1)); 1u64 },
+            .Quiet => 0u64,
+            .Fault => fail poll_fault(.Wait),
+            .Interrupted => {
+                // Deliberately stronger fault than the normal Poll contract.
+                events.push(scheduled_event(std.u64.MAX))
+                fail std.sys.io_of(std.os.EINTR, "interrupted")
+            },
+        }
+    }
+    ..
+}
+
+priv fn check_poll_count(schedule: std.sync.Shared<std.sync.Mutex<PollSchedule>>) needs { std.test.Asserts } {
+    let exhausted = std.sync.Shared.with_mutex<PollSchedule, bool>(schedule, |mut s: PollSchedule| {
+        s.calls == s.steps.len()
+    })
+    assert exhausted
+}
+
+priv fn count_permitted_work(
+    mut watch: Watch, fd: std.os.BorrowedFd, deadline: Deadline, parallel: bool, mut work: u64,
+) needs { std.sys.Poll, std.sys.Clock } fails { ErrorKind } {
+    while true {
+        if parallel {
+            wait_for_attempt(mut watch.poller, mut watch.events, deadline)?
+            if watch.events.is_empty() { continue }
+        } else {
+            wait_ready(mut watch, fd, std.sys.Interest.of(.Readable), deadline)?
+            checkpoint(deadline)?
+        }
+        if watch.events.len() != 1 || watch.events[0].token != socket_token() { fail .NoProgress }
+        work += 1
+    }
+}
+
+priv struct WaitFixture {
+    priv prefix: Vec<Wake>,
+    priv stop: Wake,
+    priv cancel: bool,
+}
+
+priv fn poll_fixture(fixture: WaitFixture, now: u64) -> (PollSchedule, u64, u64) {
+    let plan = PollSchedule { deadline: now + 130 * NS_PER_MS }
+    let ready = 0u64
+    let finish = plan.deadline
+    if fixture.stop == .Quiet || fixture.stop == .Fault { finish += 1 }
+    let at = now
+    for wake in fixture.prefix {
+        let delay_ns = if wake == .Quiet { 35 * NS_PER_MS } else { 0u64 }
+        plan.steps.push(.{ wake, delay_ns })
+        at += delay_ns
+        if wake == .Ready { ready += 1 }
+    }
+    plan.steps.push(.{ wake: fixture.stop, delay_ns: finish - at, cancel: fixture.cancel })
+    (move plan, ready, finish)
+}
+
+priv fn expected_stop(fixture: WaitFixture) -> ErrorKind {
+    if fixture.cancel { return .Cancelled }
+    if fixture.stop == .Fault { return .Io(poll_fault(.Wait)) }
+    .Timeout
+}
+
+priv fn poll_prefixes() -> Vec<Vec<Wake>> {
+    let prefixes: Vec<Vec<Wake>> = []
+    let letters = [Wake.Quiet, .Interrupted, .Ready]
+    for a in letters {
+        for b in letters {
+            for c in letters { prefixes.push([a, b, c]) }
+        }
+    }
+    move prefixes
+}
+
+priv fn wait_fixtures() -> Vec<WaitFixture> {
+    let cases: Vec<WaitFixture> = []
+    for stop in [Wake.Ready, .Quiet, .Interrupted, .Fault] {
+        for prefix in poll_prefixes() { cases.push(.{ prefix: prefix.clone(), stop, cancel: false }) }
+        cases.push(.{ prefix: [.Quiet, .Interrupted, .Ready], stop, cancel: true })
+    }
+    let prefix: Vec<Wake> = []
+    for _ in 0..257 {
+        prefix.push(.Interrupted)
+        prefix.push(.Ready)
+    }
+    cases.push(.{ prefix, stop: .Ready, cancel: false })
+    move cases
+}
+
+priv fn cancel_pending_poll(reached: view std.sync.WaitFlag, token: std.tasks.CancelToken)
+    -> bool needs { std.tasks.Tasks }
+{
+    let ready = reached.wait_timeout(RENDEZVOUS_NS)
+    if ready { token.cancel() }
+    ready
+}
+
+priv fn wait_result(
+    mut watch: Watch, fd: std.os.BorrowedFd, deadline: Deadline, parallel: bool, mut work: u64,
+    cancel: bool, reached: view std.sync.WaitFlag,
+) -> Result<(), ErrorKind> from {}
+    needs { std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.test.Asserts }
+{
+    if !cancel { return try count_permitted_work(mut watch, fd, deadline, parallel, mut work) }
+    scope {
+        let token = std.tasks.scope_token()
+        let sibling = fork { cancel_pending_poll(reached, token) }
+        let result = try count_permitted_work(mut watch, fd, deadline, parallel, mut work)
+        assert sibling.join_ok()
+        result
+    }
+}
+
+priv fn run_wait_fixture(
+    mut watch: Watch, fd: std.os.BorrowedFd, fixture: WaitFixture, parallel: bool, reached: view std.sync.WaitFlag,
+) needs { std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sim.ClockCtrl, std.test.Asserts } {
+    let (plan, ready, finish) = poll_fixture(fixture, std.sim.ClockCtrl.peek_ns())
+    let deadline = Deadline { end_ns: plan.deadline }
+    let schedule = std.sync.Shared.new_mutex<PollSchedule>(move plan)
+    defer std.sync.Shared.release_mutex<PollSchedule>(move schedule)
+    watch.events.push(scheduled_event(0))
+    let work = 0u64
+    let result = provide { ScheduledPoll(schedule, reached) } {
+        wait_result(mut watch, fd, deadline, parallel, mut work, fixture.cancel, reached)
+    }
+    assert result == .Err(expected_stop(fixture))
+    assert work == ready && std.sim.ClockCtrl.peek_ns() == finish
+    check_poll_count(schedule)
+}
+
+@tag("fault")
+@timeout(ms: 15000)
+test "both waiters gate retry work across interrupted polls, cancellation and late readiness" {
+    provide { SimulatedNetwork, std.tasks.PoolTasks } {
+        defer assert_no_handles()
+        let (client, peer) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move client)
+        defer std.sys.Net.close_quiet(move peer)
+        let watch = watch_socket(client.borrow())?
+        defer { let _ = release_watch(move watch) }
+        let cases = wait_fixtures()
+        assert cases.len() == 113
+        for parallel in [false, true] {
+            for fixture in cases {
+                let reached = std.sync.WaitFlag.new()
+                defer reached.close()
+                run_wait_fixture(mut watch, client.borrow(), fixture, parallel, reached)
+            }
+        }
+    }
+}

@@ -1,0 +1,97 @@
+namespace mssql
+
+/// A connection has exactly one authentication mechanism. An access token
+/// is already issued for this server. Integrated requires a security provider.
+pub enum Authentication {
+    Sql { user: str, password: std.Redacted<str> },
+    AccessToken(std.Redacted<str>),
+    Integrated,
+}
+
+/// Use SQL Browser for a single named instance on the configured host.
+/// Any positive port, including the default 1433, bypasses discovery.
+pub const DISCOVER_INSTANCE_PORT: u16 = 0
+
+/// The caller retains its credentials, endpoint and trust policy.
+pub struct Config {
+    pub host: str,
+    pub port: u16 = 1433,
+    pub auth: Authentication,
+    pub database: str = "master",
+    pub application_name: str = "blood-mssql",
+    pub client_name: str = "",
+    pub instance: str = "",
+    pub certificate_name: Option<str> = .None,
+    pub packet_size: u16 = tds.DEFAULT_PACKET_SIZE,
+    pub read_only: bool = false,
+    pub multi_subnet_failover: bool = false,
+    pub utf8: bool = true,
+    // Applies only to incoming user data. The UTF-8 capability above
+    // negotiates an encoding and is independent of malformed input.
+    pub decoding: tds.TextDecoding = .{},
+    pub connect_timeout_ms: u64 = 15_000,
+    pub request_timeout_ms: u64 = 30_000,
+    pub cleanup_timeout_ms: u64 = 5_000,
+    /// Request optional SQL Server 2025 data types at login.
+    pub native: tds.NativeTypes = .{},
+    /// False sends inferred text inputs as VARCHAR using the active database
+    /// collation. Unrepresentable values fail before transmission.
+    pub send_string_parameters_as_unicode: bool = true,
+}
+
+// SQL Server Setup's lexical rules within the portable PRELOGIN alphabet.
+priv fn portable_instance(name: str) -> bool {
+    if name.is_empty() || name.len() > 16 || !std.text.is_ascii_alpha(name.byte(0)) || name.ends_with("_") {
+        return false
+    }
+    for i in 1..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '_' || c == '$') { return false }
+    }
+    true
+}
+
+priv fn verified_host(config: Config) -> view str from { config } {
+    if config.certificate_name is .Some(name) { return name }
+    config.host
+}
+
+priv fn login_fields(config: Config, initial: [u8], required: bool) -> tds.Login7 from { config, initial } {
+    let auth: tds.Authentication = match config.auth {
+        .Sql { user, password } => .Sql { user, password },
+        .AccessToken(token) => .AccessToken { token, required },
+        .Integrated => .Integrated { initial },
+    }
+    tds.Login7 {
+        host: config.host, database: config.database, application_name: config.application_name,
+        client_name: config.client_name, packet_size: config.packet_size, read_only: config.read_only,
+        utf8: config.utf8, native: config.native, bulk: true, auth,
+    }
+}
+
+priv fn validate_config(config: Config) -> tls.ServerName fails { ErrorKind } {
+    if config.port == DISCOVER_INSTANCE_PORT {
+        if !portable_instance(config.instance) { fail .Configuration("SQL Browser requires a named instance") }
+        if config.multi_subnet_failover { fail .Configuration("parallel dialing requires a TCP port") }
+    }
+    if config.database.is_empty() { fail .Configuration("missing database") }
+    if config.auth is .Sql { password, .. } && password.expose().is_empty() {
+        fail .Configuration("missing password")
+    }
+    validate_timeout(config.connect_timeout_ms)?
+    validate_timeout(config.request_timeout_ms)?
+    validate_timeout(config.cleanup_timeout_ms)?
+    try {
+        tds.validate_instance(config.instance)?
+        let fields = login_fields(config, [], false)
+        if config.auth is .Integrated {
+            tds.validate_login_fields(fields)?
+        } else {
+            tds.validate_login7(fields)?
+        }
+    } catch { e => fail wire_error(move e) }
+    try {
+        if config.certificate_name.is_some() { let _ = tls.ServerName.parse(config.host)? }
+        tls.ServerName.parse(verified_host(config))?
+    } catch { _ => fail ErrorKind.Configuration("invalid TLS server name") }
+}

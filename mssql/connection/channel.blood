@@ -1,0 +1,144 @@
+/// The sole owner of the wire. Retain the reader through an interrupted read so
+/// ATTENTION recovery can finish a split response without losing its prefix.
+namespace mssql
+
+priv linear struct Channel {
+    priv transport: Transport,
+    priv messages: tds.MessageReader,
+    priv scratch: std.bytes.Bytes,
+}
+
+priv fn open_channel(move transport: Transport) -> Channel {
+    Channel { transport, messages: tds.MessageReader.new(), scratch: std.bytes.Bytes.new() }
+}
+
+priv fn release_channel(
+    move ch: Channel, graceful: bool,
+) -> Option<ErrorKind> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Channel { transport, .. } = move ch
+    release_transport(move transport, graceful)
+}
+
+// Only an active exchange admits received bytes to the packet reader.
+priv fn receive_available(mut ch: Channel) -> bool needs { std.sys.Net, tls.Tls } fails { ErrorKind } {
+    ch.scratch.clear()
+    match try_receive(mut ch.transport, mut ch.scratch, .Socket)? {
+        .Waiting => false,
+        .Closed => fail .EndOfStream,
+        .Bytes => true,
+    }
+}
+
+priv fn collect_bytes(mut ch: Channel) -> bool needs { std.sys.Net, tls.Tls } fails { ErrorKind } {
+    if !receive_available(mut ch)? { return false }
+    try { ch.messages.push(ch.scratch.view_of())? } catch { e => fail wire_error(move e) }
+    true
+}
+
+// Read while a write is stalled. A peer can return an error before draining its input.
+priv fn relieve_backpressure(
+    mut ch: Channel, deadline: Deadline,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { ErrorKind } {
+    if !collect_bytes(mut ch)? && has_pending_output(ch.transport) {
+        wait_for_stream(mut ch.transport, deadline)?
+    }
+}
+
+priv fn send_all(
+    mut ch: Channel, data: [u8], deadline: Deadline,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { ErrorKind } {
+    checkpoint(deadline)?
+    transfer(mut ch, data, tds.DEFAULT_PACKET_SIZE, deadline)?
+}
+
+// The caller checks the deadline immediately before the first attempt. Once
+// TLS has been invoked a failure may occur after a partial network write.
+// SQL Server 2025 can close the connection on coalesced request packets.
+// Keep each write inside one packet, including retries after a short write.
+priv fn transfer(
+    mut ch: Channel, data: [u8], packet_size: u16, deadline: Deadline,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { ErrorKind } {
+    if packet_size == 0 { fail .NoProgress }
+    let sent = 0u64
+    let end = 0u64
+    let first = true
+    while sent < data.len() || has_pending_output(ch.transport) {
+        if !first { checkpoint(deadline)? }
+        first = false
+        if sent == end { end += std.num.min(packet_size.to_u64(), data.len() - sent) }
+        match try_send(mut ch.transport, data[sent..end])? {
+            .Some(n) => sent += n,
+            .None => relieve_backpressure(mut ch, deadline)?,
+        }
+    }
+}
+
+priv fn supply_input(
+    mut ch: Channel, deadline: Deadline,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { ErrorKind } {
+    if !collect_bytes(mut ch)? { wait_for_stream(mut ch.transport, deadline)? }
+}
+
+priv fn read_packet(
+    mut ch: Channel, size: u16, deadline: Deadline,
+) -> tds.ResponsePacket needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { ErrorKind } {
+    loop {
+        checkpoint(deadline)?
+        let next = try { ch.messages.next_packet(size)? } catch { e => fail wire_error(move e) }
+        if move next is .Some(packet) { return move packet }
+        supply_input(mut ch, deadline)?
+    }
+}
+
+priv fn read_message(
+    mut ch: Channel, size: u16, deadline: Deadline,
+) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { ErrorKind } {
+    loop ( ) {
+        checkpoint(deadline)?
+        let next = try { ch.messages.next(size)? } catch { e => fail wire_error(move e) }
+        if move next is .Some(bytes) { break bytes }
+        supply_input(mut ch, deadline)?
+        continue()
+    }
+}
+
+@derive(Copy)
+priv enum Boundary { Clean, PeerClosed }
+
+// Inspect complete TLS records already owned by this read. A ticket or a
+// partial record is not an extra reply. Never poll for a future record here.
+priv fn response_boundary(mut ch: Channel) -> Boundary needs { std.sys.Net, tls.Tls } fails { ErrorKind } {
+    if !ch.messages.is_idle() { fail .Wire(.Protocol("unrequested bytes after response")) }
+    if !has_buffered_input(ch.transport) { return .Clean }
+    ch.scratch.clear()
+    match try_receive(mut ch.transport, mut ch.scratch, .Buffered)? {
+        .Waiting => .Clean,
+        .Closed => .PeerClosed,
+        .Bytes => fail .Wire(.Protocol("unrequested record after response")),
+    }
+}
+
+priv fn require_boundary(mut ch: Channel) needs { std.sys.Net, tls.Tls } fails { ErrorKind } {
+    if response_boundary(mut ch)? is .PeerClosed { fail .EndOfStream }
+}
+
+// Use the same nonblocking observation for explicit probes and the write
+// gate. Only the write gate waits for an ambiguous TLS record to finish.
+priv fn inspect_idle(
+    mut ch: Channel,
+) -> IdleInput needs { std.sys.Net, tls.Tls } fails { ErrorKind } {
+    require_boundary(mut ch)?
+    if receive_available(mut ch)? { fail .Wire(.Protocol("unsolicited response")) }
+    if has_buffered_input(ch.transport) { .PartialRecord } else { .Quiet }
+}
+
+priv fn wait_until_idle(
+    mut ch: Channel, deadline: Deadline,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { ErrorKind } {
+    while inspect_idle(mut ch)? == .PartialRecord {
+        // A TLS record prefix alone cannot distinguish a control record from
+        // old application data. Finish reading it before sending any request.
+        wait_for_stream(mut ch.transport, deadline)?
+        checkpoint(deadline)?
+    }
+}

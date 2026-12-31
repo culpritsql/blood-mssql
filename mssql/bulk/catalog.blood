@@ -1,0 +1,107 @@
+/// The catalog identifies generated columns that a projection alone cannot
+/// always distinguish. Physical type information comes from COLMETADATA.
+namespace mssql
+
+priv const SYSTEM_ROWVERSION: i32 = 189
+
+priv struct CatalogEntry {
+    priv identity: bool,
+    priv generated: bool,
+    priv collation: Option<str>,
+}
+
+// The collation follows COLLATE unquoted. Admit only one ASCII token
+// even when the name comes from an authenticated catalog response.
+priv fn valid_collation_name(name: str) -> bool {
+    if name.is_empty() || name.len() > SQL_NAME_UNITS || !std.text.is_ascii_alpha(name.byte(0)) {
+        return false
+    }
+    for i in 1u64..name.len() {
+        let c = name.byte(i)
+        if c != '_' && !std.text.is_ascii_alnum(c) { return false }
+    }
+    true
+}
+
+priv fn catalog_collation(value: tds.Value) -> Option<str> from {} fails { ErrorKind } {
+    if value is .Null(.Text) { return .None }
+    let .Text(name) = value else { fail .Shape("expected collation name") }
+    if !valid_collation_name(name) { fail .Shape("invalid collation name") }
+    .Some(name.clone())
+}
+
+priv fn record_column(mut catalog: Map<str, CatalogEntry>, row: [tds.Value]) fails { ErrorKind } {
+    if row.len() != 7 { fail .Shape("bulk catalog width") }
+    let .Text(name) = row[0] else { fail .Shape("bulk catalog name") }
+    check_identifier(name, SQL_NAME_UNITS)?
+    if catalog.contains(name) { fail .Shape("repeated bulk catalog column") }
+    let .Bit(identity) = row[2] else { fail .Shape("bulk identity flag") }
+    let .Bit(computed) = row[3] else { fail .Shape("bulk computed flag") }
+    let .Int(physical) = row[4] else { fail .Shape("bulk system type") }
+    let .Int(generation) = row[5] else { fail .Shape("bulk generation kind") }
+    let .Bit(hidden) = row[6] else { fail .Shape("bulk visibility flag") }
+    let generated = computed || hidden || generation != 0 || physical == SYSTEM_ROWVERSION
+    catalog.insert(name.clone(), .{ identity, generated, collation: catalog_collation(row[1])? })
+}
+
+priv fn read_catalog(rows: tds.RowSet) -> Map<str, CatalogEntry> from {} fails { ErrorKind } {
+    if rows.columns.len() != 7 || rows.rows.is_empty() || rows.rows.len() > BULK_COLUMNS {
+        fail .Shape("unexpected bulk catalog")
+    }
+    let catalog = Map.new<str, CatalogEntry>()
+    for row in rows.rows { record_column(mut catalog, row.view_of())? }
+    move catalog
+}
+
+priv struct Projection {
+    priv columns: Vec<tds.Column> = [],
+    priv declarations: Vec<str> = [],
+}
+
+priv fn use_column(column: tds.Column, entry: CatalogEntry, keep_identity: bool) -> bool {
+    if entry.generated || column.descriptor.computed() { return false }
+    keep_identity || !(entry.identity || column.descriptor.identity())
+}
+
+priv fn project_column(
+    mut selected: Projection, column: tds.Column, entry: CatalogEntry, native: tds.NativeTypes,
+) fails { ErrorKind } {
+    let sql_type = try { tds.bulk_declaration(column, native)? } catch { e => fail wire_error(move e) }
+    let name = bracket(column.name)
+    let declaration = "$name $sql_type"
+    if column.sql_type is .Text | .LegacyText | .NText {
+        let .Some(collation) = entry.collation else { fail .Shape("missing bulk collation") }
+        declaration.push(" COLLATE $collation")
+    }
+    selected.declarations.push(move declaration)
+    selected.columns.push(column.clone())
+}
+
+priv fn project_table(
+    metadata: tds.QueryResult, target: BulkTarget, options: BulkOptions, native: tds.NativeTypes = .{},
+) -> Projection from {} fails { ErrorKind } {
+    if metadata.sets.len() != 2 || !metadata.sets[0].rows.is_empty() {
+        fail .Shape("expected bulk metadata and catalog")
+    }
+    let candidate = metadata.sets[0].columns.view_of()
+    let explicit = !target.columns.is_empty()
+    if candidate.len() > BULK_COLUMNS || (explicit && candidate.len() != target.columns.len()) {
+        fail .Shape("wrong bulk projection width")
+    }
+    let catalog = read_catalog(metadata.sets[1])?
+    let selected = Projection {}
+    for i in 0..candidate.len() {
+        let column = candidate[i]
+        if explicit && !std.text.eq_ignore_ascii_case(column.name, target.columns[i]) {
+            fail .Shape("wrong bulk projection order")
+        }
+        let .Some(entry) = catalog.remove(column.name) else { fail .Shape("unmatched bulk column") }
+        if use_column(column, entry, options.keep_identity) {
+            project_column(mut selected, column, entry, native)?
+        } else if explicit {
+            fail .Configuration("explicit bulk column is not writable")
+        }
+    }
+    if selected.columns.is_empty() { fail .Configuration("empty bulk projection") }
+    move selected
+}

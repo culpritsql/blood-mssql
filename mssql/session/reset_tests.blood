@@ -1,0 +1,56 @@
+namespace mssql
+
+test "reset admission requires Ready and Idle before obtaining any transport" {
+    let checked = 0u64
+    for phase in SESSION_PHASES {
+        for id in SESSION_IDS {
+            for tx in [Transaction.Idle, .Active(id), .RollbackOnly(id)] {
+                let session = Session { phase, database: "before", transaction: tx }
+                let result = try require_reset(session)
+                if phase == .Retired {
+                    assert result is .Err(.Closed)
+                } else if phase != .Ready {
+                    assert result is .Err(.Wire(.Protocol(_)))
+                } else if tx == .Idle {
+                    assert result.is_ok()
+                } else {
+                    assert result is .Err(.Transaction(_))
+                }
+                assert session.phase == phase && session.transaction == tx
+                checked += 1
+            }
+        }
+    }
+    assert checked == 126
+}
+
+test "reset retains a login snapshot across long replacements and restores only the three environment fields" {
+    let database = std.text.repeat("original_", 13)
+    let language = std.text.repeat("language_", 11)
+    let collations: [Option<[u8; 5]>; 2] = [.None, .Some([9, 4, 208, 0, 52])]
+    for initial in collations {
+        let session = Session {
+            phase: .Ready, transaction: .Idle, database: database.clone(), language: language.clone(),
+            collation: initial, packet_size: 8192, utf8: true, send_string_parameters_as_unicode: false,
+        }
+        let login = login_environment(session)
+        for _ in 0..3 {
+            apply_changes(mut session, .Statement, [
+                .Database(std.text.repeat("borrower_", 10)), .Language("French"), .Collation([1; 5]),
+            ])?
+            assert session.database != database && session.language != language
+            assert session.collation != initial
+            transition(mut session, .Start)?
+            transition(mut session, .Flushed)?
+            let candidate = reset_candidate(session, login)
+            assert session.database != database && session.language != language && session.collation != initial
+            session = move candidate
+            assert session.database == database && session.language == language && session.collation == initial
+            assert session.packet_size == 8192 && session.utf8 && !session.send_string_parameters_as_unicode
+            assert session.transaction == .Idle && session.phase == .Reading
+            complete_response(mut session, .Statement, .{ changes: [.Language("British")] })?
+            assert session.database == database && session.language == "British" && session.collation == initial
+            assert session.phase == .Ready
+        }
+    }
+}

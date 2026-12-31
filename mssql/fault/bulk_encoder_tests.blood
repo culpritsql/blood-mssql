@@ -1,0 +1,71 @@
+namespace mssql
+
+// A short binary value of 600 bytes needs a ROW byte and a u16 count.
+// A 512-byte packet must reach the transport during the row itself.
+@tag("fault")
+test "Q07 bulk budget rejection precedes handoff and a failed send aborts an admitted row" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        errdefer close_peer(move peer)
+        let ch = open_channel(move transport)
+        errdefer { let _ = release_channel(move ch, false) }
+        let packets = tds.BulkPackets.new(512)?
+        defer packets.discard()
+        let layout = tds.BulkLayout.new([tds.Column {
+            name: "b", sql_type: .Binary, nullable: true, descriptor: .{ tag: 0xa5, max_bytes: 600, flags: 1 },
+        }])?
+        let encoder = layout.encoder()
+        defer encoder.release()
+        let row: Vec<tds.Value> = [.Binary(Vec.filled<u8>(600, 0x9a))]
+        let deadline = after_ms(1000)
+        let budget = BulkBudget { bytes: tds.MAX_STREAM_BYTES - 602 }
+        let rejected = try write_bulk_row(mut ch, mut packets, mut encoder, row, mut budget, deadline)
+        assert rejected is .Err(.Wire(.Limit(_)))
+        assert budget.bytes == tds.MAX_STREAM_BYTES - 602 && budget.rows == 0 && budget.cells == 0
+        assert queued_ciphertext(peer)? == 0
+
+        budget.bytes -= 1
+        std.sim.NetCtrl.set_faults(.{ reset_one_in: 1 })
+        let sent = try write_bulk_row(mut ch, mut packets, mut encoder, row, mut budget, deadline)
+        assert sent == .Err(.Io(std.sys.io_of(std.os.ECONNRESET, "")))
+        assert budget.bytes == tds.MAX_STREAM_BYTES && budget.rows == 1 && budget.cells == 1
+        let _ = release_channel(move ch, false)
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "Q07 the row crossing a packet boundary finishes before the sole terminal DONE" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let sizes = queue_replies(c, mut peer, ["", BULK_INT, FINAL_DONE, "", FINAL_DONE])?
+        let rows = (512u64 - 8 - 13) / 5 + 1
+        let supplied = 0u64
+        let sent = provide { ScriptedDelivery(move sizes) } {
+            c.bulk_copy(.{ table: "t" }, |_columns: [tds.Column]| -> Option<Vec<tds.Value>> {
+                supplied += 1
+                if supplied > rows { return .None }
+                .Some([.Int(supplied.to_i32())])
+            })?
+        }
+        assert supplied == rows + 1 && sent.submitted == rows
+        expect_bulk_setup(mut peer, 0)?
+        let message = expect_message(mut peer, 7, 512)?
+        let data = message.view_of()
+        assert data.len() == 13 + rows * 5 + 13
+        assert std.enc.hex_str(data[..13]) == "81010000000000000038016e00"
+        for i in 0u64..rows {
+            let at = 13 + i * 5
+            assert data[at] == 0xd1 && std.bytes.load_u32_le(data, at + 1).to_u64() == i + 1
+        }
+        assert std.enc.hex_str(data[13 + rows * 5..]) == "fd000000000000000000000000"
+        assert queued_ciphertext(peer)? == 0
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}

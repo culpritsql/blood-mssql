@@ -1,0 +1,120 @@
+/// One monotonic budget spans DNS, instance resolution, TCP, TLS, PRELOGIN and authentication.
+namespace mssql
+
+/// Open a verified TLS connection with system roots. Supply the same TLS layer for
+/// the entire lifetime of the connection. Blood TLS is pre-alpha and unaudited.
+pub fn connect(
+    config: Config,
+) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error } {
+    let deadline = after_ms(config.connect_timeout_ms)
+    let name = prepare_endpoint(config, deadline, false)?
+    let opened = open_endpoint(config, move name, system_roots()?, deadline)?
+    establish(config, move opened, deadline)?
+}
+
+/// Use only the supplied trust anchors. Never fall back to system roots or an insecure connection.
+pub fn connect_with_roots(
+    config: Config, move roots: tls.TrustStore,
+) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    let deadline = after_ms(config.connect_timeout_ms)
+    let name = prepare_endpoint(config, deadline, false)?
+    let opened = open_endpoint(config, move name, move roots, deadline)?
+    establish(config, move opened, deadline)?
+}
+
+priv fn system_roots() -> tls.TrustStore needs { std.sys.TlsRoots } fails { Error } {
+    try { tls.TrustStore.system()? } catch { e => fail rejected(.Trust, .Tls(move e)) }
+}
+
+priv fn prepare_endpoint(
+    config: Config, deadline: Deadline, integrated: bool,
+) -> tls.ServerName needs { std.sys.Clock } fails { Error } {
+    if integrated != (config.auth is .Integrated) {
+        fail rejected(.Configure, .Configuration("integrated login requires the integrated constructor and provider"))
+    }
+    try {
+        let name = validate_config(config)?
+        checkpoint(deadline)?
+        name
+    } catch { e => fail rejected(.Configure, move e) }
+}
+
+priv fn establish(
+    config: Config, move opened: OpenedEndpoint, deadline: Deadline,
+) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let OpenedEndpoint { channel, fed_auth_required, .. } = move opened
+    let result: Result<Session, Error> = try login(mut channel, config, deadline, fed_auth_required)
+    finish_open(config, move channel, move result, deadline)?
+}
+
+priv linear struct OpenedEndpoint {
+    priv channel: Channel,
+    priv fed_auth_required: bool,
+    priv port: u16,
+}
+
+priv fn dial_endpoint(config: Config, deadline: Deadline)
+    -> (std.os.Fd, u16) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    if config.port == DISCOVER_INSTANCE_PORT {
+        return open_named_socket(config.host, config.instance, deadline)?
+    }
+    let socket = if config.multi_subnet_failover {
+        open_parallel_socket(config.host, config.port, deadline)?
+    } else { open_socket(config.host, config.port, deadline)? }
+    (socket, config.port)
+}
+
+priv fn open_endpoint(
+    config: Config, move name: tls.ServerName, move roots: tls.TrustStore, deadline: Deadline,
+) -> OpenedEndpoint needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    require_roots(roots)?
+    let (socket, port) = dial_endpoint(config, deadline)?
+    secure_endpoint(config, move socket, port, move name, move roots, deadline)?
+}
+
+priv fn require_roots(roots: tls.TrustStore) fails { Error } {
+    if roots.len() == 0 { fail rejected(.Trust, .Configuration("no trusted certificates")) }
+}
+
+priv fn secure_endpoint(
+    config: Config, move socket: std.os.Fd, port: u16,
+    move name: tls.ServerName, move roots: tls.TrustStore, deadline: Deadline,
+) -> OpenedEndpoint needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error } {
+    let transport = secure_socket(move socket, move name, move roots, deadline)?
+    let channel = open_channel(move transport)
+    let fed_auth_required = try {
+        prelogin(mut channel, config, deadline)?
+    } catch { kind => {
+        let error = rejected(.Prelogin, move kind)
+        fail close_opening(move channel, move error)
+    } }
+    OpenedEndpoint { channel, fed_auth_required, port }
+}
+
+priv fn close_opening(move channel: Channel, move primary: Error) -> Error
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    primary.cleanup = release_channel(move channel, false)
+    move primary
+}
+
+// The login routines have wiped their response buffers and released any
+// security context. Recheck the shared deadline only on a successful login.
+priv fn finish_open(
+    config: Config, move channel: Channel, move outcome: Result<Session, Error>, deadline: Deadline,
+) -> Conn from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let session = try {
+        let candidate = outcome?
+        check_login_budget(deadline)?
+        move candidate
+    } catch { error => fail close_opening(move channel, move error) }
+    Conn {
+        channel: .Some(move channel),
+        login: login_environment(session),
+        session,
+        request_timeout_ms: config.request_timeout_ms,
+        cleanup_timeout_ms: config.cleanup_timeout_ms,
+        decoding: config.decoding,
+    }
+}

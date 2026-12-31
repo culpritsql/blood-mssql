@@ -1,0 +1,93 @@
+namespace mssql
+
+// One ROW is five bytes. The 99th row fills a 504-byte packet payload
+// after the 13-byte COLMETADATA token and spills four bytes to the next.
+priv const ROWS_BEFORE_FAILURE: u64 = 99
+@derive(Copy, Eq)
+priv enum ProducerStop { Aborted, Invalid, Expired, ExpiredAtEnd, Cancelled }
+
+priv fn stop_producing(stop: ProducerStop, token: std.tasks.CancelToken)
+    -> Option<Vec<tds.Value>> from {}
+    needs { std.tasks.Tasks, std.sim.ClockCtrl } fails { ConsumerFailure }
+{
+    match stop {
+        .Aborted => fail ConsumerFailure.Application,
+        .Invalid => return .Some([.Text("wrong type")]),
+        .Expired | .ExpiredAtEnd => std.sim.ClockCtrl.advance(20 * NS_PER_MS),
+        .Cancelled => token.cancel(),
+    }
+    if stop == .ExpiredAtEnd { .None } else { .Some([.Int(0)]) }
+}
+
+priv fn check_producer_error(error: Error, stop: ProducerStop) needs { std.test.Asserts } {
+    assert error.stage == .Send && error.outcome == .Unknown && error.server.is_none()
+    match stop {
+        .Invalid => assert error.kind is .Wire(.Value(_)),
+        .Expired | .ExpiredAtEnd => assert error.kind == .Timeout,
+        .Cancelled => assert error.kind == .Cancelled,
+        .Aborted => assert false,
+    }
+}
+
+priv fn produce_until_failure(mut c: Conn, stop: ProducerStop, count: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, tls.Tls, std.tasks.Tasks, std.test.Asserts }
+{
+    let supplied = 0u64
+    scope {
+        let token = std.tasks.scope_token()
+        try {
+            let _ = c.bulk_copy(.{ table: "t" }, |layout: [tds.Column]| -> Option<Vec<tds.Value>> {
+                assert layout.len() == 1 && layout[0].name == "n"
+                supplied += 1
+                if supplied <= count { return .Some([.Int(supplied.to_i32())]) }
+                stop_producing(stop, token)?
+            })?
+            assert false
+        } catch {
+            ConsumerFailure.Application => assert stop == .Aborted,
+            error => check_producer_error(error, stop),
+        }
+    }
+    assert supplied == count + 1
+}
+
+priv fn verify_incomplete_packet(mut peer: Peer)
+    needs { std.sys.Net, std.sys.Clock, tls.Tls, std.test.Asserts } fails { PeerError }
+{
+    peer_fill(mut peer, 512)?
+    let packet = peer.inbox.view_of()
+    assert packet.len() == 512
+    assert std.enc.hex_str(packet[..21]) == "070002000000010081010000000000000038016e00"
+    for i in 0..98u64 {
+        let offset = 21 + i * 5
+        assert packet[offset] == 0xd1
+        assert std.bytes.load_u32_le(packet, offset + 1).to_u64() == i + 1
+    }
+    assert packet[511] == 0xd1
+}
+
+@tag("fault")
+test "Q07 abandoning an accepted load never sends DONE, retries or masks the producer failure" {
+    for count in [0u64, ROWS_BEFORE_FAILURE] {
+        for stop in [ProducerStop.Aborted, .Invalid, .Expired, .ExpiredAtEnd, .Cancelled] {
+            provide { SimulatedNetwork, tls.Unaudited, std.tasks.PoolTasks } {
+                let (transport, peer) = connected_pair()?
+                let c = ready_connection(move transport)
+                errdefer c.close()
+                errdefer close_peer(move peer)
+                let schedule = queue_replies(c, mut peer, ["", BULK_INT, FINAL_DONE, ""])?
+                provide { ScriptedDelivery(move schedule), RejectPoll(.Close) } {
+                    produce_until_failure(mut c, stop, count)
+                }
+                check_retired(mut c)
+                expect_bulk_setup(mut peer, 0)?
+                if count != 0 { verify_incomplete_packet(mut peer)? }
+                assert queued_ciphertext(peer)? == 0
+                let release = c.close_checked()
+                close_peer(move peer)
+                assert_no_handles()
+                assert release is .Some(.Io(e)) && e.kind == .Denied
+            }
+        }
+    }
+}

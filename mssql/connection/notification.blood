@@ -1,0 +1,81 @@
+/// The receiver is for a dedicated, one-shot query notification service.
+/// It accepts the next message regardless of type or correlation string.
+namespace mssql
+
+/// Supply names as single, unquoted components in the current database.
+pub struct NotificationQueue {
+    pub schema: str,
+    pub name: str,
+}
+
+/// An owned Service Broker message. Type names and payloads are explicit
+/// because both can contain application data. No default text rendering.
+@derive(Eq)
+pub struct BrokerMessage {
+    pub conversation: std.Uuid,
+    pub message_type: str,
+    pub body: Option<Vec<u8>>,
+}
+
+/// Only a successful COMMIT or CommittedLate confirms destructive receipt.
+/// A provisional value cannot establish delivery. Do not retry automatically.
+@derive(Eq)
+pub enum NotificationReadError {
+    BeforeCommit(Error),
+    CommittedLate { cause: Error, message: Option<BrokerMessage> },
+    CommitUnconfirmed { cause: Error, provisional: Option<BrokerMessage> },
+}
+
+impl std.Show for NotificationReadError {
+    fn show(failure: Self, mut out: str) {
+        match failure {
+            .BeforeCommit(cause) => {
+                out.push("Notification read before commit ")
+                std.Show.show(cause, mut out)
+            },
+            .CommittedLate { cause, .. } => {
+                out.push("Notification read committed late ")
+                std.Show.show(cause, mut out)
+            },
+            .CommitUnconfirmed { cause, .. } => {
+                out.push("Notification read commit unconfirmed ")
+                std.Show.show(cause, mut out)
+            },
+        }
+    }
+}
+
+priv fn receive_statement(queue: NotificationQueue, wait_ms: u32) -> str from {} fails { ErrorKind } {
+    if wait_ms > std.i32.MAX.to_u32() { fail .Configuration("notification wait") }
+    check_identifier(queue.schema, SQL_NAME_UNITS)?
+    check_identifier(queue.name, SQL_NAME_UNITS)?
+    let source = "${bracket(queue.schema)}.${bracket(queue.name)}"
+    "WAITFOR (RECEIVE TOP (1) conversation_handle, message_type_name, message_body FROM $source), TIMEOUT @P1"
+}
+
+priv fn invalid_notification() -> Error {
+    Error { kind: .Shape("unexpected notification result"), stage: .Result, outcome: .Completed }
+}
+
+priv fn notification_columns(columns: [tds.Column]) -> bool {
+    columns.len() == 3 && columns[0].sql_type is .Guid &&
+        columns[1].sql_type is .Text && columns[2].sql_type is .Binary
+}
+
+// Require the declared result even when the wait yielded no row.
+// A NULL body and a zero-byte message are different broker events.
+priv fn read_notification(move result: tds.QueryResult) -> Option<BrokerMessage> fails { Error } {
+    if result.sets.len() != 1 { fail invalid_notification() }
+    let .Some(set) = result.sets.try_pop() else { fail invalid_notification() }
+    if !notification_columns(set.columns) || set.rows.len() > 1 { fail invalid_notification() }
+    let .Some(row) = set.rows.try_pop() else { return .None }
+    if row.len() != 3 { fail invalid_notification() }
+    let cell = row.try_pop()
+    let body: Option<Vec<u8>> = if cell is .Some(.Null(.Binary)) { .None } else {
+        let .Some(.Binary(payload)) = cell else { fail invalid_notification() }
+        .Some(move payload)
+    }
+    let .Some(.Text(message_type)) = row.try_pop() else { fail invalid_notification() }
+    let .Some(.Guid(conversation)) = row.try_pop() else { fail invalid_notification() }
+    .Some(BrokerMessage { conversation, message_type: move message_type, body: move body })
+}

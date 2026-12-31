@@ -1,0 +1,103 @@
+/// Replay a shortest representative history for each source state. The
+/// next operation also runs on this same connection before consuming it.
+namespace mssql
+
+priv fn boundary_history(s: CallBoundary) -> Vec<PublicCall> {
+    match s {
+        .Idle => [],
+        .Active(id) => [.Begin(id)],
+        .RollbackOnly(id) => [.Begin(id), .Query(.Server)],
+        .Retired => [.Query(.Malformed)],
+    }
+}
+
+priv fn matches_edge(s: CallBoundary, a: PublicCall, actual: CallSample) -> bool {
+    let next = after_call(s, a)
+    let resources = if next == .Retired {
+        NetworkResources { sockets: 1, pollers: 0 }
+    } else { NetworkResources { sockets: 2, pollers: 1 } }
+    actual.state == next && actual.live == resources &&
+        actual.wire == expected_call_packet(s, a) && actual.effect == expected_call(s, a) &&
+        actual.elapsed_ns == call_duration(s, a)
+}
+
+priv fn reach_boundary(mut c: Conn, mut peer: Peer, s: CallBoundary)
+    needs {
+        std.sys.Net, std.sys.Clock, std.sys.Poll, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls,
+        std.tasks.Tasks, std.test.Asserts,
+    }
+    fails { PeerError, std.sys.IoError }
+{
+    let before = observe_call_boundary(c)?
+    assert before == .Idle
+    for a in boundary_history(s) {
+        let sample = sample_open_call(mut c, mut peer, before, a)?
+        assert matches_edge(before, a, sample)
+        before = sample.state
+    }
+    assert before == s
+}
+
+priv fn check_successor(mut c: Conn, mut peer: Peer, s: CallBoundary)
+    needs {
+        std.sys.Net, std.sys.Clock, std.sys.Poll, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls,
+        std.tasks.Tasks, std.test.Asserts,
+    }
+    fails { PeerError, std.sys.IoError }
+{
+    if s == .Retired {
+        check_retired(mut c)
+        assert queued_ciphertext(peer)? == 0
+        return
+    }
+    let reusable = s
+    if s is .RollbackOnly(_) {
+        check_poisoned_transaction(mut c, peer)?
+        let rollback = sample_open_call(mut c, mut peer, s, .Rollback(.Granted))?
+        assert matches_edge(s, .Rollback(.Granted), rollback)
+        reusable = .Idle
+    }
+    drive_exchange(mut c, mut peer, .Batch, true, call_descriptor(reusable))?
+    assert observe_call_boundary(c)? == reusable
+}
+
+priv fn closing_reply(s: CallBoundary, a: PublicCall) -> bool {
+    admitted(s, a) && (a is .CloseBatch | .CloseBegin | .Commit(.Closed) | .Rollback(.Closed))
+}
+
+priv fn release_call_owner(move c: Conn) -> NetworkResources
+    needs { std.sys.Net, std.sys.Poll, std.sim.NetCtrl, tls.Tls, std.test.Asserts }
+{
+    let closed = c.close_checked()
+    assert closed.is_none()
+    network_resources()
+}
+
+priv fn replay_call(move transport: Transport, move peer: Peer, s: CallBoundary, a: PublicCall) -> CallSample
+    needs {
+        std.sys.Net, std.sys.Clock, std.sys.Poll, std.sim.ClockCtrl, std.sim.NetCtrl,
+        tls.Tls, std.tasks.Tasks, std.test.Asserts,
+    }
+    fails { PeerError, std.sys.IoError }
+{
+    let c = ready_connection(move transport)
+    errdefer c.close()
+    try { reach_boundary(mut c, mut peer, s)? } catch { e => { close_peer(move peer); fail e } }
+    if closing_reply(s, a) {
+        let reply = peer_tokens(s, a)
+        let wire = close_after_reply(move peer, reply[0])?
+        errdefer wire.close()
+        let sample = sample_closing_call(mut c, mut wire, a)?
+        check_retired(mut c)
+        assert wire.readable()? == 0
+        sample.after_close = .Some(release_call_owner(move c))
+        wire.close()
+        return sample
+    }
+    errdefer close_peer(move peer)
+    let sample = sample_open_call(mut c, mut peer, s, a)?
+    check_successor(mut c, mut peer, sample.state)?
+    sample.after_close = .Some(release_call_owner(move c))
+    close_peer(move peer)
+    sample
+}

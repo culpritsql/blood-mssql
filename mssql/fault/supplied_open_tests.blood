@@ -1,0 +1,154 @@
+/// Exercise a real encrypted exchange over one chosen simulated TCP
+/// socket. The client must enable nonblocking mode before any TLS I/O.
+namespace mssql
+
+priv fn require_nonblocking(fd: std.os.Fd) needs { std.sim.NetCtrl } fails { std.sys.IoError } {
+    if !std.sim.NetCtrl.is_nonblocking(fd.borrow().raw_fd()) {
+        fail std.sys.io(.Invalid, "blocking TLS I/O")
+    }
+}
+
+priv layer ConnectedOnly: std.sys.Net needs { std.sys.Net, std.sim.NetCtrl } {
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "unexpected TCP dial")
+    }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "unexpected parallel dial")
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        require_nonblocking(fd)?
+        std.sys.Net.send_from(fd, tx, from)?
+    }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        require_nonblocking(fd)?
+        std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+    }
+    ..
+}
+
+priv fn open_on_selected_socket(
+    config: Config, move client: std.os.Fd, move trust: Option<tls.TrustStore>,
+    listener: std.os.Fd, script: OpeningScript, reached: view std.sync.WaitFlag,
+) needs {
+    std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, std.sys.TlsRoots,
+    std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls, std.test.Asserts,
+} fails { Error } {
+    let id = client.borrow().raw_fd()
+    provide {
+        ConnectedOnly, OpeningInput(script.gate), OpeningPoll(listener, script.state, script.path, script.gate, reached),
+    } {
+        let opened = match move trust {
+            .Some(roots) => try connect_with_stream_roots(config, move client, move roots),
+            .None => provide { SlowSystemRoots(5 * NS_PER_MS) } { try connect_with_stream(config, move client) },
+        }
+        if opened is .Ok(_) { assert single_registration() == .Some(id) }
+        if opened is .Err(e) { assert e.cleanup.is_none() }
+        observe_handoff(move opened, script.path)?
+    }
+}
+
+priv fn supplied_pair(port: u16, cert: TestAuthority, source: OpeningRoots)
+    -> (std.os.Fd, tls.Server) needs { std.sys.Net, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls, std.test.Asserts }
+    fails { PeerError, std.sys.IoError }
+{
+    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move client)
+    let id = client.borrow().raw_fd()
+    assert !std.sim.NetCtrl.is_nonblocking(id)
+    if source == .Supplied {
+        std.sys.Net.set_nonblocking(client, true)?
+        std.sim.ClockCtrl.advance(5 * NS_PER_MS)
+    }
+    let identity = test_listener_identity(cert, ["tds/8.0"])?
+    (client, identity)
+}
+
+priv fn replay_supplied_socket(
+    path: OpenPath, source: OpeningRoots, reached: view std.sync.WaitFlag,
+) needs {
+    std.sys.Net, std.sys.DnsTable, std.sys.Random, std.sys.Poll, std.sys.Clock,
+    std.sys.TlsRoots, std.sys.TlsRoots.TestControl, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls, std.test.Asserts,
+} fails { PeerError, tls.CertRejected, std.sys.IoError, Error } {
+    let cert = simulated_certificate()?
+    defer std.mem.volatile_zero(mut cert.signing_key)
+    let trust: Option<tls.TrustStore> = if source == .System {
+        std.sys.TlsRoots.Test.set_der([cert.root.clone()])
+        .None
+    } else {
+        std.sys.TlsRoots.Test.set_error(.Denied, "unexpected system root lookup")
+        .Some(simulated_roots(cert)?)
+    }
+    let listener = open_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let config = opening_config(listener)?
+    let (client, identity) = supplied_pair(config.port, cert, source)?
+    let id = client.borrow().raw_fd()
+    // The logical target is distinct from the chosen local peer.
+    config.port = 1444
+    config.multi_subnet_failover = true
+    std.sys.DnsTable.set_error(config.host, .TemporaryFailure { host: config.host.clone() })
+    let script = OpeningScript {
+        path, state: std.sync.Mutex.new<OpeningPeer>(.Listening(move identity)),
+        gate: std.sync.Mutex.new<NextRead>(.All),
+    }
+    let log = std.sync.Shared.new_mutex<CallReleases>(.{})
+    defer std.sync.Shared.release_mutex<CallReleases>(move log)
+    let result = provide { CountSocketReleases(log), CountPollReleases(log) } {
+        try open_on_selected_socket(config, move client, move trust, listener, script, reached)
+    }
+    assert std.sync.Shared.with_mutex<CallReleases, bool>(log, |mut counts: CallReleases| {
+        counts.pollers == 1 && counts.sockets == [id]
+    })
+    let OpeningScript { state, gate, .. } = move script
+    assert std.sync.Mutex.into_inner(move gate) is .All
+    inspect_open_peer(std.sync.Mutex.into_inner(move state), path)?
+    result?
+}
+
+@tag("fault")
+@timeout(ms: 15000)
+test "supplied blocking and nonblocking sockets reach one verified session without redialing" {
+    for source in [OpeningRoots.Supplied, .System] {
+        provide { SimulatedNetwork, tls.Unaudited, std.sys.TlsRoots.Test } {
+            let reached = std.sync.WaitFlag.new()
+            defer reached.close()
+            replay_supplied_socket(.Ready, source, reached)?
+            assert_no_handles()
+        }
+    }
+}
+
+@tag("fault")
+@timeout(ms: 15000)
+test "supplied sockets share one trust and login deadline and return the original denial" {
+    for path in [OpenPath.Mars, .LoginTimeout, .Denied, .Expires] {
+        provide { SimulatedNetwork, tls.Unaudited, std.sys.TlsRoots.Test } {
+            let reached = std.sync.WaitFlag.new()
+            defer reached.close()
+            replay_supplied_socket(path, .System, reached)?
+            assert_no_handles()
+        }
+    }
+}
+
+@tag("fault")
+@timeout(ms: 15000)
+test "a cancelled login on the supplied socket releases its registration and the correct descriptor" {
+    provide { SimulatedNetwork, tls.Unaudited, std.sys.TlsRoots.Test, std.tasks.PoolTasks } {
+        let reached = std.sync.WaitFlag.new()
+        defer reached.close()
+        scope {
+            let token = std.tasks.scope_token()
+            let cancel = fork {
+                let ready = reached.wait_timeout(RENDEZVOUS_NS)
+                if ready { token.cancel() }
+                ready
+            }
+            try { replay_supplied_socket(.Cancelled, .Supplied, reached)? } catch {
+                e => { let _ = cancel.join_ok(); fail e },
+            }
+            assert cancel.join_ok()
+        }
+        assert_no_handles()
+    }
+}

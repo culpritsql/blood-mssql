@@ -1,0 +1,177 @@
+/// Read and settle one dedicated broker conversation over a real TLS peer.
+namespace mssql
+
+// GUID, NVARCHAR(256), VARBINARY(MAX). The UUID starts with three
+// little-endian fields. The message body uses a PLP stream.
+priv const INBOX_COLUMNS: str = "810300000000000000241000000000000000e700020904d0003400000000000100a5ffff00"
+priv const INBOX_ROW: str = "d11033221100554477668899aabbccddeeff040051000326"
+priv const INBOX_SQL: str = "WAITFOR (RECEIVE TOP (1) conversation_handle, message_type_name, message_body FROM [lab]]owner].[queue.1]), TIMEOUT @P1"
+
+priv fn inbox() -> NotificationQueue {
+    .{ schema: "lab]owner", name: "queue.1" }
+}
+
+@derive(Copy, Eq)
+priv enum ReceiveCase {
+    Payload, EmptyBody, NullBody, NoMessage, WrongColumns, FailedReceive, EndRows, FailedEnd,
+    EndRejected, RollbackLost, CommitLost, ConfirmedLate, ServerAbort, ForeignAbort,
+}
+
+priv fn inbox_script(example: ReceiveCase) -> Vec<str> from {} {
+    let events = "$INBOX_COLUMNS$INBOX_ROW"
+    let received = "${events}03000000000000000300000000ff8100000000$RPC_CHANGED"
+    let ended = "7900000000fe0000e0000000000000000000"
+    match example {
+        .Payload | .ConfirmedLate => [BEGAN, move received, ended, ENDED],
+        .EmptyBody => [BEGAN, "${events}000000000000000000000000$RPC_CHANGED", ended, ENDED],
+        .NullBody => [BEGAN, "${events}ffffffffffffffff$RPC_CHANGED", ended, ENDED],
+        .NoMessage => [BEGAN, "${INBOX_COLUMNS}ff0100c1000000000000000000$ended", ENDED],
+        .WrongColumns => [BEGAN, RPC_ROW, UNDONE],
+        .ServerAbort | .ForeignAbort => [BEGAN, aborted_statement(example == .ServerAbort)],
+        .FailedReceive => [BEGAN, "${events}000000000000000000000000ff1100c10001000000000000007901000000fe0000e0000000000000000000", UNDONE],
+        .FailedEnd => [BEGAN, move received, "79fffffffffe0000e0000000000000000000", UNDONE],
+        .EndRows => [BEGAN, move received, RPC_ROW, UNDONE],
+        .EndRejected => [BEGAN, move received, DUPLICATE, UNDONE],
+        .RollbackLost => [BEGAN, move received, RPC_ROW, ""],
+        .CommitLost => [BEGAN, move received, ended, ""],
+    }
+}
+
+// One short TDS response per encrypted record. By the time the COMMIT
+// reply arrives, six milliseconds of the original ten have been spent.
+priv layer SlowCommit: std.sys.Net needs { std.sys.Net, std.sim.ClockCtrl } {
+    let reads: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        if n == 0 { return n }
+        let count = std.sync.Shared.with_mutex<u64, u64>(reads, |mut value: u64| {
+            value += 1
+            value
+        })
+        if count < 4 { std.sim.ClockCtrl.advance(2 * NS_PER_MS) }
+        if count == 4 { std.sim.ClockCtrl.set_step(6 * NS_PER_MS) }
+        n
+    }
+    ..
+}
+
+priv fn expect_broker_rpc(mut peer: Peer, text: str, declaration: str, parameter: str)
+    needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError }
+{
+    let packet = expect_statement(mut peer, 3, PEER_DESCRIPTOR)?
+    let expected = std.bytes.Bytes.new()
+    expected.push_bytes(bytes_of("ffff0a000000")?)
+    for field in [text.clone(), declaration.clone()] {
+        let units = std.utf16.utf8_to_utf16(field)
+        expected.push_bytes(bytes_of("0000e7401f0000000000")?)
+        expected.push_u16_le((2 * units.len()).to_u16())
+        for unit in units { expected.push_u16_le(unit) }
+    }
+    expected.push_bytes(bytes_of("0340005000310000$parameter")?)
+    if !std.bytes.eq(packet.view_of()[22..], expected.view_of()) { fail .Payload }
+}
+
+priv fn expect_receive_start(mut peer: Peer)
+    needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError }
+{
+    expect_transaction(mut peer, .Begin, 0)?
+    expect_broker_rpc(mut peer, INBOX_SQL, "@P1 int", "26040407000000")?
+}
+
+priv fn expect_bound_end(mut peer: Peer)
+    needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError }
+{
+    expect_broker_rpc(mut peer, "END CONVERSATION @P1", "@P1 uniqueidentifier",
+        "24101033221100554477668899aabbccddeeff")?
+}
+
+priv fn check_inbox_transcript(mut peer: Peer, example: ReceiveCase)
+    needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError }
+{
+    expect_receive_start(mut peer)?
+    if example is .ServerAbort | .ForeignAbort { return }
+    if !(example is .NoMessage | .WrongColumns | .FailedReceive) { expect_bound_end(mut peer)? }
+    let roll_back = example is .WrongColumns | .FailedReceive | .EndRows | .FailedEnd | .EndRejected | .RollbackLost
+    let final: Command = if roll_back { .Rollback } else { .Commit }
+    expect_transaction(mut peer, final, PEER_DESCRIPTOR)?
+}
+
+priv fn check_inbox_message(message: BrokerMessage, example: ReceiveCase) needs { std.test.Asserts } {
+    assert message.conversation == std.Uuid { hi: 0x0011223344556677, lo: 0x8899aabbccddeeff }
+    assert message.message_type == "Q☃"
+    if example == .NullBody { assert message.body.is_none(); return }
+    let assert .Some(bytes) = message.body
+    if example == .EmptyBody { assert bytes.is_empty(); return }
+    assert std.bytes.eq(bytes.view_of(), [0, 0xff, 0x81])
+}
+
+priv fn check_inbox_result(result: Result<Option<BrokerMessage>, NotificationReadError>, example: ReceiveCase)
+    needs { std.test.Asserts }
+{
+    match example {
+        .Payload | .NullBody | .EmptyBody => {
+            let assert .Ok(.Some(message)) = result
+            check_inbox_message(message, example)
+        },
+        .NoMessage => assert result is .Ok(.None),
+        .WrongColumns | .FailedReceive | .EndRows | .FailedEnd | .EndRejected | .RollbackLost => {
+            let assert .Err(.BeforeCommit(cause)) = result
+            if example == .EndRejected {
+                assert cause.kind == .Server && cause.server is .Some(message) && message.number == 2627
+            } else {
+                assert cause.kind is .Shape(_) && cause.stage == .Result
+            }
+        },
+        .ServerAbort | .ForeignAbort => {
+            let assert .Err(.BeforeCommit(cause)) = result
+            let correct = example == .ServerAbort
+            let kind: ErrorKind = if correct { .Server } else { .Transaction("unexpected transaction rollback") }
+            assert cause == Error {
+                kind: move kind, stage: .Receive, server: .Some(expected_duplicate_key()),
+                outcome: if correct { .Completed } else { .Unknown },
+            }
+        },
+        .ConfirmedLate => {
+            let assert .Err(.CommittedLate { cause, message: .Some(message) }) = result
+            check_completed_timeout(cause)
+            check_inbox_message(message, example)
+        },
+        .CommitLost => {
+            let assert .Err(.CommitUnconfirmed { cause, provisional: .Some(message) }) = result
+            assert cause.outcome == .Unknown && cause.kind == .Timeout
+            check_inbox_message(message, example)
+        },
+    }
+}
+
+@tag("fault")
+@timeout(ms: 30000)
+test "a broker receive settles one conversation and keeps a delivery through late or lost commit" {
+    for example in [ReceiveCase.Payload, .EmptyBody, .NullBody, .NoMessage, .WrongColumns, .FailedReceive,
+        .ServerAbort, .ForeignAbort, .EndRows, .FailedEnd, .EndRejected, .RollbackLost, .CommitLost, .ConfirmedLate] {
+        provide { SimulatedNetwork, tls.Unaudited } {
+            let (c, peer, schedule) = query_peer(inbox_script(example).view_of())?
+            errdefer c.close()
+            errdefer close_peer(move peer)
+            let result = provide { ScriptedDelivery(move schedule) } {
+                if example == .ConfirmedLate {
+                    provide { SlowCommit } { try c.receive_notification(inbox(), 7) }
+                } else {
+                    try c.receive_notification(inbox(), 7)
+                }
+            }
+            std.sim.ClockCtrl.set_step(0)
+            check_inbox_result(result, example)
+            check_inbox_transcript(mut peer, example)?
+            assert queued_ciphertext(peer)? == 0 && peer.inbox.is_empty()
+            let retired = example is .ServerAbort | .ForeignAbort | .RollbackLost | .CommitLost
+            assert c.is_closed() == retired && c.tx_status() == .Idle
+            assert c.scoped_rollback_error().is_some() == (example == .RollbackLost)
+            assert c.close_checked().is_none()
+            close_peer(move peer)
+            assert_no_handles()
+            // No row, diagnostic or provisional body can borrow the closed session.
+            check_inbox_result(result, example)
+        }
+    }
+}

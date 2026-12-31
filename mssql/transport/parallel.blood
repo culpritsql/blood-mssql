@@ -1,0 +1,167 @@
+// MultiSubnetFailover races TCP endpoints only. No competing attempt
+// reaches TLS, receives authentication data or outlives the dial call.
+namespace mssql
+
+// SqlClient supports at most 64 server IPs. Each pending socket owns
+// one bit at its stable vector index until failure or final selection.
+priv const PARALLEL_ADDRESSES: u64 = 64
+
+priv linear struct DialAttempts {
+    priv poller: std.sys.Poller,
+    priv sockets: Vec<std.os.Fd>,
+    priv pending: u64 = 0,
+    priv cleanup: Option<ErrorKind> = .None,
+}
+
+priv fn parallel_targets(host: str, port: u16, deadline: Deadline)
+    -> Vec<std.sys.SocketAddr> needs { std.sys.Dns, std.sys.Clock } fails { ErrorKind }
+{
+    checkpoint(deadline)?
+    let addresses = resolve_endpoint(host, port)?
+    let targets: Vec<std.sys.SocketAddr> = []
+    for address in addresses {
+        if targets.contains(address) { continue }
+        if targets.len() == PARALLEL_ADDRESSES { fail .Configuration("too many parallel TCP addresses") }
+        targets.push(address)
+    }
+    move targets
+}
+
+priv fn register_attempt(mut attempts: DialAttempts, move fd: std.os.Fd)
+    needs { std.sys.Poll } fails { ErrorKind }
+{
+    let index = attempts.sockets.len()
+    // Transfer ownership before the first fallible operation.
+    attempts.sockets.push_linear(move fd)
+    let token = std.sys.Token { raw: index }
+    try {
+        std.sys.Poll.register_fd(
+            mut attempts.poller, attempts.sockets[index].borrow(), token, std.sys.Interest.of(.Writable),
+        )?
+    } catch { e => fail io_failure(move e) }
+    attempts.pending |= 1u64 << index
+}
+
+priv fn wait_for_attempt(
+    mut poller: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, deadline: Deadline,
+) needs { std.sys.Poll, std.sys.Clock } fails { ErrorKind } {
+    let remaining = time_left(deadline)?
+    let wait = std.num.min(remaining, POLL_INTERVAL_NS)
+    events.clear()
+    try {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(wait))?
+    } catch { e => {
+        if !e.is_interrupted() { fail io_failure(move e) }
+        events.clear()
+    } }
+    checkpoint(deadline)?
+}
+
+// Claim readiness exactly once before reading SO_ERROR. The poll token is
+// the vector index. Duplicate and stale events cannot revive a failed dial.
+priv fn claim_attempt(mut pending: u64, event: std.sys.PollEvent) -> bool {
+    if !event.writable && !event.hangup && !event.error { return false }
+    if event.token.raw >= PARALLEL_ADDRESSES { return false }
+    let bit = 1u64 << event.token.raw
+    if (pending & bit) == 0 { return false }
+    pending &= ~bit
+    true
+}
+
+priv fn finish_attempt(mut attempts: DialAttempts, index: u64, mut last: ErrorKind)
+    -> bool needs { std.sys.Net, std.sys.Poll } fails { ErrorKind }
+{
+    let fd = attempts.sockets[index].borrow()
+    let completed = try std.sys.Net.connect_finish(attempts.sockets[index])
+    let .Err(error) = move completed else { return true }
+    let cause = io_failure(move error)
+    try { std.sys.Poll.deregister_fd(mut attempts.poller, fd)? } catch { e => {
+        attempts.cleanup = .Some(.Io(move e))
+        fail move cause
+    } }
+    last = move cause
+    false
+}
+
+priv fn choose_socket(mut attempts: DialAttempts, targets: [std.sys.SocketAddr], deadline: Deadline)
+    -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ErrorKind }
+{
+    let last: ErrorKind = .NoAddress
+    for target in targets {
+        checkpoint(deadline)?
+        let started: Result<std.os.TcpConnectStart, std.sys.IoError> = try std.sys.Net.connect_start(target)
+        match move started {
+            .Ok(.Connected { fd }) => return fd,
+            .Ok(.InProgress { fd }) => register_attempt(mut attempts, move fd)?,
+            .Err(e) => last = io_failure(move e),
+        }
+    }
+
+    let events: Vec<std.sys.PollEvent> = []
+    while attempts.pending != 0 {
+        wait_for_attempt(mut attempts.poller, mut events, deadline)?
+        for event in events {
+            if !claim_attempt(mut attempts.pending, event) { continue }
+            checkpoint(deadline)?
+            let index = event.token.raw
+            if finish_attempt(mut attempts, index, mut last)? {
+                // No token is inspected after removing the winner.
+                let .Ok(fd) = try attempts.sockets.swap_remove(index) else { fail .NoProgress }
+                return fd
+            }
+        }
+    }
+    checkpoint(deadline)?
+    fail move last
+}
+
+priv fn record_dial_close(mut failure: Option<Error>, move result: Result<(), std.sys.IoError>) {
+    let .Err(e) = move result else { return }
+    let prior = std.mem.replace<Option<Error>>(mut failure, .None)
+    let .Some(error) = move prior else {
+        failure = .Some(rejected(.Dial, .Io(move e)))
+        return
+    }
+    if error.cleanup.is_none() { error.cleanup = .Some(.Io(move e)) }
+    failure = .Some(move error)
+}
+
+priv fn finish_race(
+    move attempts: DialAttempts, move result: Result<std.os.Fd, ErrorKind>, deadline: Deadline,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let DialAttempts { poller, sockets, cleanup, .. } = move attempts
+    let failure: Option<Error> = .None
+    let winner: Option<std.os.Fd> = match move result {
+        .Err(kind) => { failure = .Some(Error { stage: .Dial, kind, cleanup }); .None },
+        .Ok(fd) => {
+            if (try checkpoint(deadline)) is .Err(late) { failure = .Some(rejected(.Dial, move late)) }
+            .Some(move fd)
+        },
+    }
+    // The queue borrows all registered descriptors. Retire it first.
+    record_dial_close(mut failure, try std.sys.Poll.close(mut poller))
+    for loser in move sockets {
+        record_dial_close(mut failure, try std.sys.Net.close(move loser))
+    }
+
+    if move winner is .Some(fd) {
+        if failure.is_none() {
+            let .Err(late) = try checkpoint(deadline) else { return fd }
+            failure = .Some(rejected(.Dial, move late))
+        }
+        record_dial_close(mut failure, try std.sys.Net.close(move fd))
+    }
+    let .Some(error) = move failure else { fail rejected(.Dial, .NoProgress) }
+    fail move error
+}
+
+priv fn open_parallel_socket(host: str, port: u16, deadline: Deadline)
+    -> std.os.Fd needs { std.sys.Dns, std.sys.Clock, std.sys.Net, std.sys.Poll } fails { Error }
+{
+    let targets = try { parallel_targets(host, port, deadline)? } catch { e => fail rejected(.Resolve, move e) }
+    try { checkpoint(deadline)? } catch { e => fail rejected(.Dial, move e) }
+    let poller = try { std.sys.Poll.open()? } catch { e => fail rejected(.Dial, io_failure(move e)) }
+    let attempts = DialAttempts { poller, sockets: Vec.new_linear<std.os.Fd>() }
+    let outcome = try choose_socket(mut attempts, targets, deadline)
+    finish_race(move attempts, move outcome, deadline)?
+}

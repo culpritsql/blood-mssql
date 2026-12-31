@@ -1,0 +1,102 @@
+// A discarded third error can own a heap string. Exercise that branch with
+// every socket reporting a different diagnostic after consuming ownership.
+namespace mssql
+
+priv fn socket_release_error(fd: i32) -> std.sys.IoError {
+    std.sys.io(.Denied, "parallel close reported an error after consuming descriptor $fd")
+}
+
+priv layer FailSocketReleases(history: std.sync.Shared<std.sync.Mutex<LeaseHistory>>): std.sys.Net
+    needs { std.sys.Net }
+{
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let start = std.sys.Net.connect_start(addr)?
+        if start is .InProgress { fd } { record_lease(history, .Attempt(fd.borrow().raw_fd())) }
+        move start
+    }
+
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.connect_finish(fd)?
+        record_lease(history, .Selected(fd.borrow().raw_fd()))
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let id = fd.borrow().raw_fd()
+        record_lease(history, .Socket(id))
+        std.sys.Net.close(move fd)?
+        fail socket_release_error(id)
+    }
+    ..
+}
+
+priv fn check_parallel_order(
+    history: std.sync.Shared<std.sync.Mutex<LeaseHistory>>, winner: u64,
+) -> (i32, i32) needs { std.test.Asserts } {
+    let marks = std.sync.Shared.with_mutex<LeaseHistory, Vec<LeaseMark>>(history, |mut h: LeaseHistory| {
+        h.marks.clone()
+    })
+    let ids: Vec<i32> = []
+    let distinct = Set.new<i32>()
+    for mark in marks {
+        let .Attempt(id) = mark else { break }
+        assert distinct.insert(id)
+        ids.push(id)
+    }
+    assert ids.len() == 64
+    let at = ids.len()
+    while at < marks.len() && marks[at] == .Wait { at += 1 }
+    assert at > ids.len() && marks.len() == at + 2 + ids.len()
+    assert marks[at] == .Selected(ids[winner]) && marks[at + 1] == .Queue
+    let selected = ids[winner]
+    ids[winner] = ids[63]
+    ids[63] = selected
+    for i in 0u64..ids.len() { assert marks[at + 2 + i] == .Socket(ids[i]) }
+    (ids[0], ids[1])
+}
+
+priv fn check_failed_race_cleanup(winner: u64, queue_fault: bool)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.DnsTable, std.sys.Clock,
+        std.sim.NetCtrl, std.test.Asserts,
+    }
+    fails { std.sys.IoError, PeerError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let addresses: Vec<str> = []
+    for i in 0u64..64 { addresses.push(if i == winner { "127.0.0.1" } else { "192.0.2.${i + 1}" }) }
+    std.sys.DnsTable.set(RACE_HOST, addresses)
+    let history = std.sync.Shared.new_mutex<LeaseHistory>(.{})
+    defer std.sync.Shared.release_mutex<LeaseHistory>(move history)
+    let error = provide { DialDelays(0, 3) } {
+        provide { FailSocketReleases(history), ObserveQueue(history) } {
+            failed_parallel_dial(port, after_ms(10))?
+        }
+    }
+    let (first, second) = check_parallel_order(history, winner)
+    assert error.stage == .Dial && error.outcome == .NotSent
+    if queue_fault {
+        assert error.kind == .Io(poll_fault(.Close))
+        assert error.cleanup == .Some(.Io(socket_release_error(first)))
+    } else {
+        assert error.kind == .Io(socket_release_error(first))
+        assert error.cleanup == .Some(.Io(socket_release_error(second)))
+    }
+    let server = std.sys.Net.accept_nonblocking(listener)?
+    defer std.sys.Net.close_quiet(move server)
+    assert std.sys.Net.readable(server)? == 0
+    assert network_resources() == NetworkResources { sockets: 2, pollers: 0 }
+}
+
+@tag("fault")
+test "64 failing closes consume every attempt once and revoke the winner after all losers" {
+    provide { SimulatedNetwork } {
+        for winner in [0u64, 31u64, 63u64] {
+            check_failed_race_cleanup(winner, false)?
+            assert_no_handles()
+            provide { RejectPoll(.Close) } { check_failed_race_cleanup(winner, true)? }
+            assert_no_handles()
+        }
+    }
+}

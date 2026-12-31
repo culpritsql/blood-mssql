@@ -1,0 +1,48 @@
+// The barrier reports an accepted write to a cancelling task. Keep the
+// connection and its borrowed arguments on the caller's stack.
+namespace mssql
+
+priv layer WriteBarrier(sent: std.sync.WaitFlag, cancelled: std.sync.WaitFlag, ordinal: u64): std.sys.Net
+    needs { std.sys.Net }
+{
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.send_from(fd, tx, from)?
+        if n > 0 && n == tx.len() - from {
+            let at = std.sync.Shared.with_mutex<u64, u64>(count, |mut value: u64| {
+                value += 1
+                value
+            })
+            if at == ordinal {
+                sent.notify_all()
+                if !cancelled.wait_timeout(2 * NS_PER_SECOND) { fail std.sys.io(.TimedOut, "cancel barrier") }
+            }
+        }
+        n
+    }
+    ..
+}
+
+// A read or write barrier signals exactly when the task can cancel.
+// Only the two notifications and cancellation token cross tasks.
+@inline
+priv fn cancel_on_signal<T>(
+    mut c: Conn, attempt: |mut Conn, std.sync.WaitFlag, std.sync.WaitFlag| -> T from { attempt },
+) -> T needs { std.tasks.Tasks, std.test.Asserts } {
+    let sent = std.sync.WaitFlag.new()
+    let cancelled = std.sync.WaitFlag.new()
+    defer sent.close()
+    defer cancelled.close()
+    scope {
+        let token = std.tasks.scope_token()
+        let worker = fork {
+            let ready = sent.wait_timeout(2 * NS_PER_SECOND)
+            if ready { token.cancel() }
+            cancelled.notify_all()
+            ready
+        }
+        let result = attempt(mut c, sent, cancelled)
+        assert worker.join_ok()
+        result
+    }
+}

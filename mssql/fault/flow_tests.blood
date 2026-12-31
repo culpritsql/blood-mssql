@@ -1,0 +1,176 @@
+/// Backpressure at the socket boundary, including the case where TLS has
+/// already accepted the plaintext but only part of its ciphertext was sent.
+namespace mssql
+
+priv layer WritablePrefix(limit: u64): std.sys.Net needs { std.sys.Net } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        if from > tx.len() { fail std.sys.io(.Invalid, "bad write offset") }
+        if from == tx.len() { return 0 }
+        if from >= limit { fail std.sys.io(.WouldBlock, "send buffer full") }
+        let end = std.num.min(limit, tx.len())
+        std.sys.Net.send(fd, tx.view_range(from, end))?
+        end - from
+    }
+    ..
+}
+
+priv fn check_partial_writes(mut transport: Transport, mut peer: Peer)
+    needs { std.sys.Net, std.sys.Clock, tls.Tls, std.test.Asserts } fails { ErrorKind, PeerError }
+{
+    provide { WritablePrefix(0) } {
+        assert try_send(mut transport, "payload")? == .Some(7)
+        assert has_pending_output(transport) && transport.stream.sent_bytes() == 0
+    }
+    let record_len = transport.stream.pending_write()
+    assert record_len > 7 && record_len <= tls.RECORD_HEADER_LEN + tls.RECORD_MAX_CIPHER
+    for cut in 1..record_len {
+        provide { WritablePrefix(cut) } {
+            assert try_send(mut transport, "")? == .None
+            assert transport.stream.sent_bytes() == cut
+            assert transport.stream.pending_write() == record_len - cut
+            assert try_send(mut transport, "suffix")? == .None
+        }
+    }
+    assert try_send(mut transport, "")? == .Some(0)
+    assert !has_pending_output(transport)
+    assert try_send(mut transport, "suffix")? == .Some(6)
+    peer_fill(mut peer, 13)?
+    assert peer.inbox.view_of() == b"payloadsuffix"
+}
+
+@tag("fault")
+test "every ciphertext cut preserves the accepted prefix exactly once through write and flush" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        errdefer close_peer(move peer)
+        errdefer { let _ = release_transport(move transport, false) }
+        check_partial_writes(mut transport, mut peer)?
+        close_peer(move peer)
+        let closed = release_transport(move transport, false)
+        assert closed == .None
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "queued writes leave the receive path live when the server responds early" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let ch = open_channel(move transport)
+        errdefer close_peer(move peer)
+        errdefer { let _ = release_channel(move ch, false) }
+        let deadline = after_ms(10)
+        respond(mut peer, "010203")?
+        provide { WritablePrefix(3) } {
+            assert try_send(mut ch.transport, "query")? == .Some(5)
+            relieve_backpressure(mut ch, deadline)?
+            assert ch.transport.stream.sent_bytes() == 3 && has_pending_output(ch.transport)
+            assert !ch.messages.is_idle()
+            let reply = read_message(mut ch, 512, deadline)?
+            assert reply.view_of() == [1, 2, 3]
+            require_boundary(mut ch)?
+        }
+        send_all(mut ch, "", deadline)?
+        assert !has_pending_output(ch.transport)
+        peer_fill(mut peer, 5)?
+        assert peer.inbox.view_of() == b"query"
+        close_peer(move peer)
+        let closed = release_channel(move ch, false)
+        assert closed == .None
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "record boundaries and short TCP writes and reads preserve every plaintext byte" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let ch = open_channel(move transport)
+        errdefer close_peer(move peer)
+        errdefer { let _ = release_channel(move ch, false) }
+        let data = Vec.filled<u8>(2 * 16_384 + 1, 0x5a)
+        data[16_383] = 0xff
+        data[16_384] = 0x00
+        data[32_768] = 0xaa
+        std.sim.NetCtrl.set_faults(.{ short_io: true })
+        // Force one-byte and half-length transfers in each direction.
+        std.sim.TapeCtrl.load([1, 2, 0])
+        assert try_send(mut ch.transport, data.view_of())? == .Some(16_384)
+        send_all(mut ch, data[16_384..], after_ms(10))?
+        assert !has_pending_output(ch.transport)
+        std.sim.TapeCtrl.load([1, 2, 0])
+        peer_fill(mut peer, data.len())?
+        assert peer.inbox.view_of() == data.view_of()
+        close_peer(move peer)
+        let closed = release_channel(move ch, false)
+        assert closed == .None
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "outgoing TLS records respect negotiated packet boundaries even across short writes" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let ch = open_channel(move transport)
+        errdefer close_peer(move peer)
+        errdefer { let _ = release_channel(move ch, false) }
+        let sizes: [u16; 9] = [512, 1537, 4096, 4266, 8192, 16383, 16384, 16385, 32767]
+        for size in sizes {
+            let capacity = size.to_u64() - 8
+            for extra in [0u64, 1u64, capacity] {
+                let data = Vec.filled<u8>(capacity + extra, 0x5a)
+                let framed = tds.frame(.Batch, data.view_of(), size)?
+                std.sim.NetCtrl.set_faults(.{ short_io: true })
+                std.sim.TapeCtrl.load([1, 2, 0])
+                transfer(mut ch, framed.view_of(), size, after_ms(10))?
+                assert !has_pending_output(ch.transport)
+                peer.inbox.clear()
+                // Observe every decrypted record. A packet larger than 16 KiB
+                // occupies multiple records. Its last record still stops at
+                // the packet boundary, even with another full packet queued.
+                let expected = 0u64
+                while expected < framed.len() {
+                    let packet_end = std.num.min(expected + size.to_u64(), framed.len())
+                    while expected < packet_end {
+                        peer_fill(mut peer, expected + 1)?
+                        expected = std.num.min(expected + 16_384, packet_end)
+                        assert peer.inbox.len() == expected
+                    }
+                }
+                assert peer.inbox.view_of() == framed.view_of()
+            }
+        }
+        close_peer(move peer)
+        let closed = release_channel(move ch, false)
+        assert closed == .None
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "timeout at every packet split retains the exact prefix until a complete reply arrives" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let ch = open_channel(move transport)
+        errdefer close_peer(move peer)
+        errdefer { let _ = release_channel(move ch, false) }
+        let packet = response_packet(SINGLE_ROW)?
+        for cut in 1..packet.len() {
+            peer_write(mut peer, packet[0..cut])?
+            let deadline = after_ms(1)
+            let first = try read_message(mut ch, 512, deadline)
+            assert first is .Err(.Timeout)
+            assert std.sim.ClockCtrl.peek_ns() == deadline.end_ns
+            assert !ch.messages.is_idle()
+            peer_write(mut peer, packet[cut..])?
+            let complete = read_message(mut ch, 512, after_ms(1))?
+            assert complete.view_of() == packet[8..]
+            require_boundary(mut ch)?
+        }
+        close_peer(move peer)
+        let closed = release_channel(move ch, false)
+        assert closed == .None
+        assert_no_handles()
+    }
+}

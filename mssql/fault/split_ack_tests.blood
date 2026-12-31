@@ -1,0 +1,96 @@
+// A blocked batch can end with a bare DONE_ERROR before the server replies
+// to ATTENTION. Each slash in a scheduled response emits another TDS message.
+namespace mssql
+
+priv const BLOCKED_BATCH: str = "WAITFOR DELAY '00:00:30'"
+priv const BATCH_ABORTED: str = "fd020000000000000000000000"
+
+@derive(Copy, Eq)
+priv enum SplitAck { Complete, Missing, Truncated, RepeatedDone, Fatal }
+
+priv fn split_ack_messages(kind: SplitAck) -> str {
+    match kind {
+        .Complete => "$BATCH_ABORTED/$ATTN_ACK",
+        .Missing => BATCH_ABORTED,
+        .Truncated => "$BATCH_ABORTED/fd20",
+        .RepeatedDone => "$BATCH_ABORTED/$BATCH_ABORTED",
+        .Fatal => "fd000100000000000000000000",
+    }
+}
+
+priv fn waitfor_at_barrier(
+    mut client: Conn, sent: std.sync.WaitFlag, cancelled: std.sync.WaitFlag,
+) -> Result<tds.QueryResult, Error> from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    provide { WriteBarrier(sent, cancelled, 1) } { try client.simple_query(BLOCKED_BATCH) }
+}
+
+priv fn interrupt_waitfor(mut c: Conn, cancel: bool) -> Result<tds.QueryResult, Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.tasks.Tasks, std.test.Asserts }
+{
+    if !cancel { return try c.simple_query(BLOCKED_BATCH) }
+    cancel_on_signal<Result<tds.QueryResult, Error>>(mut c, |mut client, sent, cancelled| {
+        waitfor_at_barrier(mut client, sent, cancelled)
+    })
+}
+
+priv fn check_split_ack_failure(e: Error, kind: SplitAck, cancel: bool) needs { std.test.Asserts } {
+    assert e.kind == (if cancel { ErrorKind.Cancelled } else { .Timeout })
+    assert e.stage == .Receive && e.outcome == .Unknown && e.server.is_none()
+    match kind {
+        .Complete => assert e.cleanup.is_none(),
+        .Missing => assert e.cleanup == .Some(.Timeout),
+        .Truncated => assert e.cleanup is .Some(.Wire(.Protocol(_))),
+        .RepeatedDone => assert e.cleanup == .Some(.Wire(.Protocol("out-of-order session event"))),
+        .Fatal => assert e.cleanup == .Some(.Server),
+    }
+}
+
+priv fn check_split_ack(mut c: Conn, mut peer: Peer, kind: SplitAck, active: bool, cancel: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl,
+        tls.Tls, std.tasks.Tasks, std.test.Asserts }
+    fails { Error, PeerError, std.sys.IoError }
+{
+    if active { expect_active_begin(mut c, mut peer)? }
+    let schedule = queue_replies(c, mut peer, ["", split_ack_messages(kind)])?
+    let result = provide { ScriptedDelivery(move schedule) } { interrupt_waitfor(mut c, cancel) }
+    let assert .Err(error) = result
+    check_split_ack_failure(error, kind, cancel)
+    expect_batch(mut peer, BLOCKED_BATCH, if active { PEER_DESCRIPTOR } else { 0 })?
+    expect_attention(mut peer)?
+    assert peer.inbox.is_empty() && queued_ciphertext(peer)? == 0
+    if kind != .Complete {
+        check_retired(mut c)
+        return
+    }
+    assert !c.is_closed() && encrypted_bytes(c)? == 0
+    if active {
+        check_poisoned_transaction(mut c, peer)?
+        finish_active(mut c, mut peer, false)?
+    }
+    // A stale acknowledgment would make this command return without a row.
+    drive_exchange(mut c, mut peer, .Batch, true, 0)?
+}
+
+@tag("fault")
+@timeout(ms: 30000)
+test "split attention after a bare DONE_ERROR requires its own DONE_ATTN before reuse" {
+    let checked = 0u64
+    for kind in [SplitAck.Complete, .Missing, .Truncated, .RepeatedDone, .Fatal] {
+        for active in [false, true] {
+            for cancel in [false, true] {
+                provide { SimulatedNetwork, tls.Unaudited, std.tasks.PoolTasks } {
+                    let (transport, peer) = connected_pair()?
+                    let c = ready_connection(move transport)
+                    errdefer c.close()
+                    errdefer close_peer(move peer)
+                    check_split_ack(mut c, mut peer, kind, active, cancel)?
+                    c.close()
+                    close_peer(move peer)
+                    assert_no_handles()
+                    checked += 1
+                }
+            }
+        }
+    }
+    assert checked == 20
+}

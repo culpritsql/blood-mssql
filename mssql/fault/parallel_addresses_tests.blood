@@ -1,0 +1,106 @@
+// O02. The final candidate requires the high bit of the pending set.
+// Verify concurrency before the first wait and no registration at handoff.
+namespace mssql
+
+priv layer RequireAllPending(size: u64): std.sys.Poll
+    needs { std.sys.Poll, std.sim.NetCtrl }
+{
+    fn wait(
+        mut p: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        if std.sim.NetCtrl.open_socket_count() != size + 1 {
+            fail std.sys.io(.Invalid, "wrong parallel population")
+        }
+        let count = std.sys.Poll.wait(mut p, mut events, timeout)?
+        if count == 0 { return count }
+        let first = events[0]
+        let invalid = first
+        invalid.token.raw = 64
+        events[0] = invalid
+        invalid.token.raw = std.u64.MAX
+        events.push(invalid)
+        events.push(first)
+        events.len()
+    }
+    ..
+}
+
+priv fn check_maximum_parallel()
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.DnsTable, std.sys.Clock,
+        std.sim.NetCtrl, std.sim.ClockCtrl, std.test.Asserts,
+    }
+    fails { std.sys.IoError, Error, PeerError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let ips: Vec<str> = []
+    for i in 1..64 { ips.push("192.0.2.$i") }
+    ips.push("127.0.0.1")
+    ips.push("127.0.0.1") // Duplicate resolution must not schedule an extra dial.
+    std.sys.DnsTable.set(RACE_HOST, ips)
+    let log = std.sync.Shared.new_mutex<CallReleases>(.{})
+    defer std.sync.Shared.release_mutex<CallReleases>(move log)
+    let client = provide {
+        DialDelays(0, 3), RequireAllPending(64), CountSocketReleases(log), CountPollReleases(log),
+    } { open_parallel_socket(RACE_HOST, port, after_ms(10))? }
+    defer std.sys.Net.close_quiet(move client)
+    check_dial_releases(log, 1, 63)
+    let server = std.sys.Net.accept_nonblocking(listener)?
+    defer std.sys.Net.close_quiet(move server)
+    assert std.sim.ClockCtrl.peek_ns() == 3 * NS_PER_MS
+    assert network_resources() == NetworkResources { sockets: 3, pollers: 0 }
+    std.sys.Net.send(client, [0x2a])?
+    assert std.sys.Net.readable(server)? == 1
+
+    ips.push("192.0.2.64")
+    std.sys.DnsTable.set(RACE_HOST, ips)
+    provide { RejectPoll(.Open) } {
+        let over = failed_parallel_dial(port, after_ms(10))?
+        assert over.stage == .Resolve && over.kind is .Configuration(_) && over.outcome == .NotSent
+        assert network_resources() == NetworkResources { sockets: 3, pollers: 0 }
+    }
+}
+
+@tag("fault")
+test "the 64th address can win while a 65th distinct address fails before creating a poller" {
+    provide { SimulatedNetwork } {
+        check_maximum_parallel()?
+        assert_no_handles()
+    }
+}
+
+priv fn simultaneous_connections()
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.DnsTable, std.sys.Clock,
+        std.sim.NetCtrl, std.test.Asserts,
+    }
+    fails { std.sys.IoError, Error }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.unspecified(0), .{ backlog: 2 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    std.sys.DnsTable.set(RACE_HOST, ["127.0.0.1", "127.0.0.2"])
+    let client = provide { DialDelays(0, 3), RequireAllPending(2) } {
+        open_parallel_socket(RACE_HOST, port, after_ms(5))?
+    }
+    defer std.sys.Net.close_quiet(move client)
+    let first = std.sys.Net.accept_nonblocking(listener)?
+    defer std.sys.Net.close_quiet(move first)
+    let second = std.sys.Net.accept_nonblocking(listener)?
+    defer std.sys.Net.close_quiet(move second)
+    assert network_resources() == NetworkResources { sockets: 4, pollers: 0 }
+    std.sys.Net.send(client, [0x2a])?
+    let one = std.sys.Net.readable(first)?
+    let two = std.sys.Net.readable(second)?
+    assert one + two == 1
+}
+
+@tag("fault")
+test "only one of two simultaneous TCP winners reaches application data" {
+    provide { SimulatedNetwork } {
+        simultaneous_connections()?
+        assert_no_handles()
+    }
+}

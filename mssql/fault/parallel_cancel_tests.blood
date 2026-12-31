@@ -1,0 +1,116 @@
+// Stop the native task scope at deterministic service boundaries. The
+// underlying network, poller and monotonic clock remain simulated.
+namespace mssql
+
+@derive(Copy, Eq)
+priv enum DialStop { Registration, Immediate, Readiness, Completion, PollRelease, SocketRelease }
+
+// Do not return from the selected operation until the sibling has
+// cancelled the scope. The wall-clock bound only guards a broken test.
+priv fn cancel_dial_here(reached: std.sync.WaitFlag) {
+    if reached.is_set() { return }
+    let wake = std.sync.WaitFlag.new()
+    defer wake.close()
+    reached.notify_all()
+    let _ = wake.wait_cancel(.Some(RENDEZVOUS_NS))
+}
+
+priv layer StopDialNet(at: DialStop, reached: std.sync.WaitFlag): std.sys.Net needs { std.sys.Net } {
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let start = std.sys.Net.connect_start(addr)?
+        if at == .Immediate && start is .Connected { .. } { cancel_dial_here(reached) }
+        move start
+    }
+
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.connect_finish(fd)?
+        if at == .Completion { cancel_dial_here(reached) }
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Net.close(move fd)?
+        if at == .SocketRelease { cancel_dial_here(reached) }
+    }
+    ..
+}
+
+priv layer StopDialPoll(at: DialStop, reached: std.sync.WaitFlag): std.sys.Poll needs { std.sys.Poll } {
+    fn register(
+        mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest,
+    ) fails { std.sys.IoError } {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+        if at == .Registration && token.raw == 1 { cancel_dial_here(reached) }
+    }
+
+    fn wait(
+        mut p: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Poll.wait(mut p, mut events, timeout)?
+        if at == .Readiness && n > 0 { cancel_dial_here(reached) }
+        n
+    }
+
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        std.sys.Poll.close(mut p)?
+        if at == .PollRelease { cancel_dial_here(reached) }
+    }
+    ..
+}
+
+priv fn interrupt_dial(
+    at: DialStop, port: u16, reached: view std.sync.WaitFlag,
+) -> Result<Error, PeerError> from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sim.NetCtrl, std.test.Asserts }
+{
+    let v4 = if at == .Immediate { 0u64 } else { 4u64 }
+    provide { DialDelays(40, v4), StopDialNet(at, reached), StopDialPoll(at, reached) } {
+        try count_dial_failure(port, 1, 2)
+    }
+}
+
+priv fn check_cancelled_dial(at: DialStop)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.DnsTable, std.sys.Clock, std.tasks.Tasks,
+        std.sim.NetCtrl, std.test.Asserts,
+    }
+    fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    std.sys.DnsTable.set(RACE_HOST, ["::1", "127.0.0.1"])
+    let reached = std.sync.WaitFlag.new()
+    defer reached.close()
+    let result: Result<Error, PeerError> = scope {
+        let token = std.tasks.scope_token()
+        let cancel = fork {
+            let ready = reached.wait_timeout(RENDEZVOUS_NS)
+            if ready { token.cancel() }
+            ready
+        }
+        let sample = interrupt_dial(at, port, reached)
+        assert cancel.join_ok()
+        sample
+    }
+    let assert .Ok(error) = move result
+    assert error.kind == .Cancelled && error.cleanup.is_none()
+    if at != .Registration {
+        let peer = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        assert std.sys.Net.readable(peer)? == 0
+    }
+    assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+}
+
+@tag("fault")
+@timeout(ms: 15000)
+test "cancellation during acquire, selection and release always revokes the TCP handoff" {
+    for point in [
+        DialStop.Registration, .Immediate, .Readiness, .Completion, .PollRelease, .SocketRelease,
+    ] {
+        provide { SimulatedNetwork, std.tasks.PoolTasks } {
+            check_cancelled_dial(point)?
+            assert_no_handles()
+        }
+    }
+}

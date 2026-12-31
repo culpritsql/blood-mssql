@@ -1,0 +1,204 @@
+// Integrated authentication over simulated TLS. The provider increments
+// a shared call log independently of how many continuations reach the peer.
+namespace mssql
+
+@derive(Copy, Eq)
+priv enum ChallengeRun {
+    Maximum, Seventeenth, Coalesced, Unexpected, Empty, Oversized,
+    MissingProof, UnsentProof, ProviderFailure, Expired, Cancelled,
+}
+
+priv fn provider_for(run: ChallengeRun) -> SecurityCase {
+    match run {
+        .Maximum | .Seventeenth | .MissingProof => .RoundLimit,
+        .Coalesced | .Empty => .FinalToken,
+        .Unexpected => .Immediate,
+        .ProviderFailure => .ProviderFailure,
+        _ => .Continue,
+    }
+}
+
+priv fn security_counts(log: std.sync.Shared<std.sync.Mutex<SecurityLog>>) -> SecurityLog {
+    std.sync.Shared.with_mutex<SecurityLog, SecurityLog>(log, |mut value: SecurityLog| value)
+}
+
+priv layer ChallengeStep(
+    run: ChallengeRun, log: std.sync.Shared<std.sync.Mutex<SecurityLog>>, cancellation: std.tasks.CancelToken,
+): IntegratedSecurity needs { IntegratedSecurity, std.sim.ClockCtrl, std.tasks.Tasks } {
+    fn advance(context: u64, challenge: [u8], deadline_ns: u64) -> SecurityStep fails { SecurityFailure } {
+        let step = IntegratedSecurity.advance(context, challenge, deadline_ns)?
+        if run == .Cancelled { cancellation.cancel() }
+        if run == .Expired { std.sim.ClockCtrl.advance(OPENING_LIMIT_MS * NS_PER_MS) }
+        if run == .MissingProof {
+            step.bytes.zeroize()
+            return fixture_step([], false)
+        }
+        let last = run == .Maximum && security_counts(log).advances == 16
+        if last || run == .Oversized {
+            step.bytes.zeroize()
+            let count = if last { 131_071u64 } else { 131_072u64 }
+            let bytes = std.bytes.Bytes.with_capacity(count)
+            for i in 0..count { bytes.push_byte((i % 251).to_u8()) }
+            return SecurityStep { bytes, complete: true }
+        }
+        move step
+    }
+    ..
+}
+
+priv fn check_proof(
+    mut peer: Peer, large: bool,
+) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    let proof = expect_message(mut peer, 0x11, 4096)?
+    defer proof.zeroize()
+    if !large {
+        if !std.bytes.eq(proof.view_of(), [0xc3, 0xd4]) { fail .Payload }
+        return
+    }
+    if proof.len() != 131_071 { fail .Payload }
+    for i in 0..proof.len() {
+        if proof[i] != (i % 251).to_u8() { fail .Payload }
+    }
+}
+
+priv fn serve_challenge(
+    move state: OpeningPeer, listener: std.os.Fd, run: ChallengeRun, advances: u64,
+) -> OpeningPeer needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, tls.Tls } fails { PeerError } {
+    let ack = "$AUTH_OK$ENCODING_OK$FINAL_DONE"
+    match move state {
+        .Options(peer) => {
+            errdefer close_peer(move peer)
+            let login = expect_message(mut peer, 0x10, 4096)?
+            defer login.zeroize()
+            expect_auth_fields(login, .Continue)?
+            if !login_matches(login, 52, BROWSER_ALIAS) { fail .Payload }
+            let joined = run is .Coalesced | .MissingProof | .UnsentProof
+            respond(mut peer, if joined { "$TEST_CHALLENGE$ack" } else { TEST_CHALLENGE })?
+            if run is .Maximum | .Seventeenth { return .LoggedIn(move peer) }
+            .Finished(move peer, .Login)
+        }
+        .LoggedIn(peer) => {
+            errdefer close_peer(move peer)
+            let finished = advances == 16
+            let success = finished && run == .Maximum
+            check_proof(mut peer, success)?
+            respond(mut peer, if success { ack } else { TEST_CHALLENGE })?
+            if finished { return .Finished(move peer, .Login) }
+            .LoggedIn(move peer)
+        }
+        .Finished(peer, _) => {
+            errdefer close_peer(move peer)
+            expect_batch(mut peer, "SELECT 42 AS i", 0)?
+            respond(mut peer, SINGLE_ROW)?
+            .Finished(move peer, .Receive)
+        }
+        other => serve_named_login(move other, listener)?,
+    }
+}
+
+priv layer ChallengePoll(
+    listener: std.os.Fd, state: std.sync.Mutex<OpeningPeer>, run: ChallengeRun, log: std.sync.Shared<std.sync.Mutex<SecurityLog>>,
+): std.sys.Poll needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, tls.Tls } {
+    fn wait(
+        mut p: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        let advances = security_counts(log).advances
+        let previous = state.with(|mut current: OpeningPeer| { std.mem.replace(mut current, .Empty) })
+        let next = try { serve_challenge(move previous, listener, run, advances)? } catch { e => OpeningPeer.Fault(move e) }
+        let failed = next is .Fault(_)
+        state.with(|mut current: OpeningPeer| { std.mem.swap(mut current, mut next) })
+        close_opening_peer(move next)
+        if failed { fail std.sys.io(.Invalid, "integrated challenge fixture") }
+        std.sys.Poll.wait(mut p, mut events, timeout)?
+    }
+    ..
+}
+
+priv fn run_challenges(
+    config: Config, move roots: tls.TrustStore, listener: std.os.Fd, state: view std.sync.Mutex<OpeningPeer>,
+    run: ChallengeRun, log: std.sync.Shared<std.sync.Mutex<SecurityLog>>,
+) -> Result<(), Error> from {} needs {
+    std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll,
+    tls.Tls, std.sim.ClockCtrl, IntegratedSecurity, std.test.Asserts,
+} {
+    provide { CheckSecurityEndpoint(config.port), ChallengePoll(listener, state, run, log) } {
+        try {
+            let c = connect_integrated_with_roots(config, move roots)?
+            defer c.close()
+            assert security_counts(log).releases == 1
+            check_single_row(c.simple_query("SELECT 42 AS i")?)
+            Result.Ok(())
+        } catch { failure => Result.Err(move failure) }
+    }
+}
+
+priv fn check_challenge_result(run: ChallengeRun, counts: SecurityLog, outcome: Result<(), Error>)
+    needs { std.test.Asserts }
+{
+    let advances = match run {
+        .Maximum | .Seventeenth => 16u64,
+        .Unexpected => 0u64,
+        _ => 1u64,
+    }
+    assert counts.starts == 1 && counts.advances == advances && counts.releases == 1
+    assert counts.deadline == OPENING_LIMIT_MS * NS_PER_MS
+    if run is .Maximum | .Coalesced {
+        assert outcome.is_ok()
+        return
+    }
+    let assert .Err(error) = outcome
+    let expected = match run {
+        .Expired => ErrorKind.Timeout,
+        .Cancelled => ErrorKind.Cancelled,
+        _ => ErrorKind.Authentication,
+    }
+    assert error.stage == .Login && error.outcome == .NotSent && error.kind == expected
+    assert error.cleanup.is_none() && error.server.is_none()
+}
+
+priv fn check_challenge_run(
+    run: ChallengeRun, log: std.sync.Shared<std.sync.Mutex<SecurityLog>>,
+) needs {
+    std.sys.Net, std.sys.Dns, std.sys.DnsTable, std.sys.Random, std.sys.Clock, std.sys.Poll, tls.Tls,
+    std.sim.ClockCtrl, std.sim.NetCtrl, IntegratedSecurity, std.test.Asserts,
+} fails { PeerError, std.sys.IoError, ErrorKind, tls.CertRejected } {
+    std.sim.ClockCtrl.set_wall_base(SIMULATED_WALL_NS)
+    let cert = issue_test_certificate("sql.example.test")?
+    defer std.mem.volatile_zero(mut cert.signing_key)
+    let roots = simulated_roots(cert)?
+    let listener = open_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let config = parse_fixture("jdbc:sqlserver://$BROWSER_ALIAS\\DEV:$port;integratedSecurity=true", .Jdbc)?
+    security_config(mut config, provider_for(run))
+    config.connect_timeout_ms = OPENING_LIMIT_MS
+    std.sys.DnsTable.set(BROWSER_ALIAS, ["127.0.0.1"])
+    let identity = test_listener_identity(cert, [TDS_ALPN])?
+    let state = std.sync.Mutex.new<OpeningPeer>(.Listening(move identity))
+    let result = run_challenges(config, move roots, listener, state, run, log)
+    check_challenge_result(run, security_counts(log), result)
+    let path = if result.is_ok() { OpenPath.Ready } else { OpenPath.Denied }
+    inspect_open_peer(std.sync.Mutex.into_inner(move state), path)?
+    assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+}
+
+@tag("fault")
+@timeout(ms: 30000)
+test "integrated challenge schedules preserve provider ownership and reject unusable proofs before publication" {
+    for run in [
+        ChallengeRun.Maximum, .Seventeenth, .Unexpected, .Empty, .Oversized, .Coalesced,
+        .MissingProof, .UnsentProof, .ProviderFailure, .Expired, .Cancelled,
+    ] {
+        provide { SimulatedNetwork, tls.Unaudited, std.sys.TlsRoots.Test, std.tasks.Tasks.Deterministic } {
+            defer assert_no_handles()
+            let log = std.sync.Shared.new_mutex<SecurityLog>(.{})
+            defer std.sync.Shared.release_mutex<SecurityLog>(move log)
+            scope {
+                let token = std.tasks.scope_token()
+                provide { TestSecurity(provider_for(run), log), ChallengeStep(run, log, token) } {
+                    check_challenge_run(run, log)?
+                }
+            }
+        }
+    }
+}

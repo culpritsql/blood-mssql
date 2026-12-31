@@ -1,0 +1,260 @@
+/// The scripted peer validates the client's decrypted RPC independently.
+/// A positional TVP precedes two named outputs, returned in LOB-last order.
+namespace mssql
+
+priv fn procedure_arguments() -> Vec<tds.ProcedureParam> {
+    [
+        .Table { name: "", table: .{
+            schema: "dbo", type_name: "t",
+            columns: [.{ name: "local", sql_type: .TinyInt, nullable: false }], rows: [[.TinyInt(2)]],
+        } },
+        .Output {
+            column: .{ name: "@b", sql_type: .Binary, nullable: true, descriptor: .{ tag: 0xa5, max_bytes: 65535 } },
+            initial: .Null(.Binary),
+        },
+        .Output { column: .{ name: "@i", sql_type: .Int, nullable: false }, initial: .Int(7) },
+    ]
+}
+
+priv fn expect_procedure(
+    mut peer: Peer, id: u64,
+) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    let packet = expect_statement(mut peer, 3, id)?
+    let expected = "0100700000000000f30003640062006f0001740001000000000000002601000001010200"
+    expected.push("024000620001a5ffffffffffffffffffff02400069000126040407000000")
+    if !std.bytes.eq(packet.view_of()[22..], bytes_of(expected)?) { fail .Payload }
+}
+
+priv const CALL_ROW: str = "81010000000000000038016900d12a000000ff1100c100010000000000000079ffffffff"
+priv const CALL_INTEGER: str = "ac0200024000690001000000000000260404feffffff"
+priv const CALL_BINARY: str = "ac0100024000620001000000000000a5ffff020000000000000002000000fdac00000000"
+priv const CALL_DUPLICATE: str = "aa1800430a0000010e030064007500700001730001700078563412"
+priv const CALL_END: str = "fe0000e0000000000000000000"
+
+priv fn successful_call() -> str { "$CALL_ROW$CALL_INTEGER$CALL_BINARY$CALL_END" }
+
+priv fn check_procedure_result(call: tds.ProcedureResult) needs { std.test.Asserts } {
+    check_single_row(call.result)
+    assert call.result.return_status == .Some(-1)
+    assert call.outputs == [
+        tds.OutputParameter {
+            ordinal: 1, column: .{ name: "@b", sql_type: .Binary, nullable: true, descriptor: .{ tag: 0xa5, max_bytes: 65535 } },
+            value: .Binary([0xfd, 0xac]),
+        },
+        tds.OutputParameter {
+            ordinal: 2, column: .{ name: "@i", sql_type: .Int, nullable: false, descriptor: .{ tag: 0x26, max_bytes: 4 } },
+            value: .Int(-2),
+        },
+    ]
+}
+
+@tag("fault")
+test "Tx.call pins a TVP and two outputs until commit and owns them after transport release" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let arguments = procedure_arguments()
+        let assert .Err(early) = try c.call("", arguments)
+        assert early.kind is .Wire(.Value(_)) && early.outcome == .NotSent && early.stage == .Bind
+        assert queued_ciphertext(peer)? == 0
+        let replies = queue_replies(c, mut peer, [BEGAN, successful_call(), ENDED])?
+        let result = provide { ScriptedDelivery(move replies) } {
+            c.tx<tds.ProcedureResult>(|tx: Tx| -> tds.ProcedureResult { tx.call("p", arguments)? })?
+        }
+        expect_transaction(mut peer, .Begin, 0)?
+        expect_procedure(mut peer, PEER_DESCRIPTOR)?
+        expect_transaction(mut peer, .Commit, PEER_DESCRIPTOR)?
+        assert observe_call_boundary(c)? == .Idle && queued_ciphertext(peer)? == 0
+        drive_exchange(mut c, mut peer, .Batch, true, 0)?
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+        check_procedure_result(result)
+    }
+}
+
+priv fn call_at_barrier(
+    mut client: Conn, args: [tds.ProcedureParam], sent: std.sync.WaitFlag, cancelled: std.sync.WaitFlag,
+) -> Result<tds.ProcedureResult, Error> from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    provide { WriteBarrier(sent, cancelled, 1) } { try client.call("p", args) }
+}
+
+priv fn cancelled_procedure(mut c: Conn, args: [tds.ProcedureParam]) -> Result<tds.ProcedureResult, Error> from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.tasks.Tasks, std.test.Asserts }
+{
+    cancel_on_signal<Result<tds.ProcedureResult, Error>>(mut c, |mut client, sent, cancelled| {
+        call_at_barrier(mut client, args, sent, cancelled)
+    })
+}
+
+@derive(Copy, Eq)
+priv enum ProcedureRace {
+    Ack, Partial, Completed, Failed, MissingOutput, BrokenAfterError, MissingAck,
+    DirectRepeat, DirectWithoutStatus, RacedWithoutStatus, RepeatedInAck, WithoutStatusInAck, AfterFailureInAck,
+}
+
+priv const PROCEDURE_RACES: [ProcedureRace; 13] = [
+    .Ack, .Partial, .Completed, .Failed, .MissingOutput, .BrokenAfterError, .MissingAck,
+    .DirectRepeat, .DirectWithoutStatus, .RacedWithoutStatus, .RepeatedInAck, .WithoutStatusInAck, .AfterFailureInAck,
+]
+
+priv fn procedure_race(fault: ProcedureRace) -> str {
+    let full = successful_call()
+    let rejected = "$CALL_ROW$CALL_INTEGER$CALL_DUPLICATE$CALL_END"
+    match fault {
+        .Ack => ATTN_ACK,
+        .Partial => "$CALL_ROW$CALL_INTEGER$ATTN_ACK",
+        .Completed => "$full/$ATTN_ACK",
+        .Failed => "$rejected/$ATTN_ACK",
+        .MissingOutput => "$CALL_ROW$CALL_INTEGER$CALL_END/$ATTN_ACK",
+        .BrokenAfterError => "${CALL_ROW}${SECOND_DIAGNOSTIC}ac0100/$ATTN_ACK",
+        .MissingAck => full,
+        .DirectRepeat => "$CALL_ROW$CALL_INTEGER$CALL_INTEGER$ATTN_ACK",
+        .DirectWithoutStatus => "$CALL_INTEGER$ATTN_ACK",
+        .RacedWithoutStatus => "$CALL_END/$ATTN_ACK",
+        .RepeatedInAck => "$full/7900000000$CALL_INTEGER$ATTN_ACK",
+        .WithoutStatusInAck => "$full/$CALL_INTEGER$ATTN_ACK",
+        .AfterFailureInAck => "$rejected/7900000000$CALL_BINARY$ATTN_ACK",
+    }
+}
+
+priv fn check_procedure_interruption(error: Error, fault: ProcedureRace, cancel: bool) needs { std.test.Asserts } {
+    assert error.stage == .Receive && error.outcome == .Unknown
+    assert error.kind == (if cancel { ErrorKind.Cancelled } else { ErrorKind.Timeout })
+    match fault {
+        .Failed | .AfterFailureInAck => assert error.server is .Some(message) && message.number == 2627,
+        .BrokenAfterError => assert error.server is .Some(message) && message.number == 1205,
+        _ => assert error.server.is_none(),
+    }
+    match fault {
+        .Ack | .Partial | .Completed | .Failed => assert error.cleanup.is_none(),
+        .MissingAck => assert error.cleanup == .Some(.Timeout),
+        .MissingOutput | .BrokenAfterError | .DirectRepeat | .DirectWithoutStatus | .RacedWithoutStatus => {
+            assert error.cleanup is .Some(.Wire(.Protocol(_)))
+        },
+        .RepeatedInAck | .WithoutStatusInAck | .AfterFailureInAck => {
+            assert error.cleanup is .Some(.Wire(.Unsupported(_)))
+        },
+    }
+}
+
+priv fn observe_procedure_race(
+    mut c: Conn, mut peer: Peer, fault: ProcedureRace, active: bool, cancel: bool, outcome: Result<tds.ProcedureResult, Error>,
+)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl,
+        tls.Tls, std.test.Asserts,
+    }
+    fails { Error, PeerError, std.sys.IoError }
+{
+    let assert .Err(error) = outcome
+    check_procedure_interruption(error, fault, cancel)
+    expect_procedure(mut peer, if active { PEER_DESCRIPTOR } else { 0 })?
+    expect_attention(mut peer)?
+    assert peer.inbox.is_empty() && queued_ciphertext(peer)? == 0
+    if error.cleanup.is_some() {
+        check_retired(mut c)
+        return
+    }
+    if active {
+        check_poisoned_transaction(mut c, peer)?
+        finish_active(mut c, mut peer, false)?
+    }
+    drive_exchange(mut c, mut peer, .Batch, true, 0)?
+}
+
+@tag("fault")
+@timeout(ms: 30000)
+test "Conn.call validates interrupted outputs through acknowledgment and reuses only recovered sessions" {
+    provide { tls.Unaudited } {
+        let config = replay_config()?
+        defer close_pair_config(move config)
+        let checked = 0u64
+        for fault in PROCEDURE_RACES {
+            for active in [false, true] {
+                for cancel in [false, true] {
+                    provide { SimulatedNetwork, std.tasks.PoolTasks } {
+                        with_ready_pair(config, |mut c, mut peer| {
+                            if active { expect_active_begin(mut c, mut peer)? }
+                            let schedule = queue_replies(c, mut peer, ["", procedure_race(fault)])?
+                            let args = procedure_arguments()
+                            let outcome = provide { ScriptedDelivery(move schedule) } {
+                                if cancel { cancelled_procedure(mut c, args) } else { try c.call("p", args) }
+                            }
+                            observe_procedure_race(mut c, mut peer, fault, active, cancel, outcome)?
+                        })?
+                        checked += 1
+                    }
+                }
+            }
+        }
+        assert checked == 52
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ProcedureFault { WrongSlot, WrongType, Missing, AfterDiagnostic, Rejected, Late }
+
+priv fn failed_procedure(kind: ProcedureFault) -> str {
+    match kind {
+        .WrongSlot => "${CALL_ROW}ac0000024000690001000000000000260404feffffff$CALL_BINARY$CALL_END",
+        .WrongType => "${CALL_ROW}ac0200024000690001000000000000260202feff$CALL_BINARY$CALL_END",
+        .Missing => "$CALL_ROW$CALL_INTEGER$CALL_END",
+        .AfterDiagnostic => "$CALL_ROW$CALL_INTEGER$CALL_DUPLICATE$CALL_INTEGER$CALL_END",
+        .Rejected => "$CALL_ROW$CALL_INTEGER$CALL_DUPLICATE$CALL_END",
+        .Late => successful_call(),
+    }
+}
+
+priv fn check_failed_procedure(error: Error, kind: ProcedureFault) needs { std.test.Asserts } {
+    assert error.cleanup.is_none()
+    if kind is .AfterDiagnostic | .Rejected {
+        assert error.server is .Some(message) && message.number == 2627
+    } else { assert error.server.is_none() }
+    match kind {
+        .Late => check_completed_timeout(error),
+        .Rejected => assert error.kind == .Server && error.stage == .Receive && error.outcome == .Completed,
+        _ => assert error.kind is .Wire(.Protocol(_)) && error.stage == .Receive && error.outcome == .Unknown,
+    }
+}
+
+@tag("fault")
+test "malformed output retires Conn.call while server rejection and a late complete result permit reuse" {
+    for kind in [
+        ProcedureFault.WrongSlot, .WrongType, .Missing, .AfterDiagnostic, .Rejected, .Late,
+    ] {
+        provide { SimulatedNetwork, tls.Unaudited } {
+            let (transport, peer) = connected_pair()?
+            let c = ready_connection(move transport)
+            errdefer c.close()
+            errdefer close_peer(move peer)
+            let schedule = queue_replies(c, mut peer, [failed_procedure(kind)])?
+            let args = procedure_arguments()
+            let outcome = provide { ScriptedDelivery(move schedule) } {
+                if kind == .Late {
+                    provide { ExpireDuringDecode } { try c.call("p", args) }
+                } else { try c.call("p", args) }
+            }
+            std.sim.ClockCtrl.set_step(0)
+            let assert .Err(error) = outcome
+            check_failed_procedure(error, kind)
+            expect_procedure(mut peer, 0)?
+            assert peer.inbox.is_empty() && queued_ciphertext(peer)? == 0
+            if kind is .Rejected | .Late {
+                assert observe_call_boundary(c)? == .Idle
+                let repeat = queue_replies(c, mut peer, [successful_call()])?
+                let result = provide { ScriptedDelivery(move repeat) } { c.call("p", args)? }
+                check_procedure_result(result)
+                expect_procedure(mut peer, 0)?
+            } else {
+                assert observe_call_boundary(c)? == .Retired
+                check_retired(mut c)
+            }
+            c.close()
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}

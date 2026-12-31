@@ -1,0 +1,110 @@
+/// A live result owns its connection. Delivery stops on exhaustion or
+/// the first read failure. Only finish, cancel or close consumes the owner.
+namespace mssql
+
+/// Read owned events on demand, then call finish to get the statement
+/// outcome and the connection. Call cancel to interrupt pending work.
+pub linear struct QueryStream {
+    priv conn: Conn,
+    priv channel: Channel,
+    priv request: Request,
+    priv cursor: StreamCursor,
+    priv progress: PullProgress = .Reading,
+}
+
+// The public outcomes inherit the obligation to consume their linear
+// payloads. An explicit linear enum would seal matching to this package.
+/// Both outcomes preserve the caller's single connection owner.
+pub enum StreamStart {
+    Opened(QueryStream),
+    Failed { conn: Conn, error: Error },
+}
+
+priv enum PullProgress { Reading, End, Failed(Error) }
+
+/// Send the statement with the connection's ordinary request deadline.
+/// No reference to the query, its parameters or a caller-owned lock escapes.
+pub fn Conn.query_stream(move c: Conn, query: StreamQuery) -> StreamStart from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let request = try { prepare_stream(c, query)? } catch {
+        error => return .Failed { conn: move c, error: move error },
+    }
+    let (channel, cursor) = try { start_delivery(mut c, mut request, .Typed)? } catch {
+        error => return .Failed { conn: move c, error: move error },
+    }
+    .Opened(.{ conn: move c, channel, request, cursor })
+}
+
+/// Pull one provisional event. None stops delivery, including on failure.
+/// Call finish even after None to obtain the final result or first error.
+/// Time between calls counts against the original request deadline.
+pub fn QueryStream.next(mut s: QueryStream) -> Option<tds.ReplyEvent> from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    if !(s.progress is .Reading) { return .None }
+    let item = try {
+        next_event(mut s.channel, mut s.cursor, s.conn.session.packet_size, s.request.deadline)?
+    } catch { failure => {
+        s.progress = .Failed(move failure)
+        return .None
+    } }
+    if item.is_none() { s.progress = .End }
+    move item
+}
+
+// A failure detected by next always takes precedence over a later
+// cancellation. Preserve its cursor for validation and ATTENTION recovery.
+priv fn interrupt_query(move s: QueryStream) -> (Conn, Error)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let QueryStream { conn, request, channel, cursor, progress } = move s
+    let failure = match move progress {
+        .Failed(cause) => move cause,
+        .Reading | .End => cursor_error(cursor, .Cancelled),
+    }
+    let error = {
+        defer release_exchange(mut conn, move channel)
+        stop_delivery(mut conn, mut channel, request, move cursor, move failure)
+    }
+    (move conn, move error)
+}
+
+/// Drain unread rows and validate the terminal response. The returned
+/// result has no materialized sets. A retired connection still needs close.
+pub fn QueryStream.finish(move s: QueryStream) -> (Conn, Result<tds.QueryResult, Error>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    s.cursor.decoder.discard_events()
+    while s.next().is_some() {}
+    if s.progress is .Failed(_) {
+        let (conn, cause) = interrupt_query(move s)
+        return (move conn, .Err(move cause))
+    }
+    let QueryStream { conn, request, channel, cursor, .. } = move s
+    let result: Result<tds.QueryResult, Error> = try {
+        defer release_exchange(mut conn, move channel)
+        let reply = finish_delivery(mut conn, mut channel, request, move cursor)?
+        .Ok(move reply.result)
+    } catch { failure => .Err(move failure) }
+    (move conn, move result)
+}
+
+/// Withhold the result. Return the first read failure if present, otherwise
+/// Cancelled. The error records any independently observed recovery fault.
+pub fn QueryStream.cancel(move s: QueryStream) -> (Conn, Error)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    interrupt_query(move s)
+}
+
+/// Abandon the entire connection. No more requests or ATTENTION are sent.
+/// The result describes transport shutdown only.
+pub fn QueryStream.close_checked(move s: QueryStream) -> Option<ErrorKind>
+    needs { std.sys.Net, std.sys.Poll, tls.Tls }
+{
+    let QueryStream { conn, channel, .. } = move s
+    retire(mut conn.session)
+    replace_channel(mut conn, .Some(move channel))
+    conn.close_checked()
+}

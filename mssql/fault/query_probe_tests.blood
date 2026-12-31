@@ -1,0 +1,112 @@
+/// Replay only plain data during verification. Each observation was
+/// captured on its own complete TLS connection before entering the graph.
+namespace mssql
+
+priv struct PullEdge {
+    priv before: PullPosition,
+    priv action: PullAction,
+    priv sample: PullSample,
+}
+
+priv struct PullProbe {
+    priv body: PullBody,
+    priv edges: Vec<PullEdge> = [],
+    priv position: PullPosition = .Sent,
+    priv last: Option<u64> = .None,
+}
+
+priv fn find_pull_edge(p: PullProbe, before: PullPosition, action: PullAction) -> Option<u64> {
+    for i in 0..p.edges.len() {
+        let edge = p.edges[i]
+        if edge.before == before && edge.action == action { return .Some(i) }
+    }
+    .None
+}
+
+impl verify.Snapshot<PullPosition> for PullProbe {
+    fn save(p: Self) -> PullPosition { p.position }
+    fn restore(mut p: Self, move position: PullPosition) { p.position = position; p.last = .None }
+}
+
+impl verify.Sut<PullPosition, PullAction> for PullProbe {
+    fn reset(mut p: Self) { p.position = .Sent; p.last = .None }
+
+    fn apply(mut p: Self, a: PullAction) fails { verify.Refused } {
+        let .Some(i) = find_pull_edge(p, p.position, a) else { fail verify.Refused {} }
+        p.position = p.edges[i].sample.after
+        p.last = .Some(i)
+    }
+
+    fn observe(p: Self) -> PullPosition { p.position }
+}
+
+priv fn matches_pull_output(s: PullPosition, a: PullAction, p: PullProbe) -> bool {
+    let .Some(i) = p.last else { return false }
+    let edge = p.edges[i]
+    edge.before == s && edge.action == a &&
+        edge.sample.output == expected_pull_output(p.body, s, a) &&
+        edge.sample.wire == expected_pull_request(s, a)
+}
+
+priv fn measure_pull_edges(
+    mut probe: PullProbe, config: PairConfig, model: PullContract, before: PullPosition,
+) needs { std.tasks.Tasks, std.test.Asserts, tls.Tls }
+    fails { Error, PeerError, std.sys.IoError, ErrorKind }
+{
+    let actions: Vec<PullAction> = []
+    verify.Model.actions(model, before, mut actions)
+    assert actions.len() == (if holds_stream(before) { 4 } else { 0 })
+    for action in actions {
+        assert find_pull_edge(probe, before, action).is_none()
+        let sample = provide { SimulatedNetwork } { replay_pull(config, model.body, before, action)? }
+        probe.edges.push(.{ before, action, sample: move sample })
+    }
+}
+
+@tag("fault")
+@timeout(ms: 60000)
+test "pull ownership refines every action at each prefix of complete late-error and malformed batches" {
+    provide { std.tasks.PoolTasks, tls.Unaudited } {
+        let config = replay_config()?
+        defer close_pair_config(move config)
+        for body in [PullBody.Complete, .LateError, .Malformed] {
+            let model = PullContract { body }
+            let spec = verify.spec<PullContract, PullPosition, PullAction>(model)
+            let graph = spec.try_explore(.{ name: "pull actions" })
+            graph.verdict.assert_proved()
+            assert graph.space.is_exhausted()
+            let probe = PullProbe { body }
+            for i in 0..graph.space.states_len() {
+                let .Some(state) = graph.space.get_cloned(i) else { fail PeerError.Setup }
+                measure_pull_edges(mut probe, config, model, state)?
+            }
+            assert probe.edges.len() == graph.space.generated_edges()
+            spec.try_conform(graph.space, mut probe, .{ name: "returned owner" }).assert_proved()
+            let proof = spec.try_refine_out(
+                graph.space, mut probe, .{ name: "measured pull transcript" },
+                { x: PullPosition => x }, matches_pull_output,
+            )
+            proof.assert_proved()
+            if body == .Malformed {
+                let .Some(i) = find_pull_edge(probe, .Failed, .Cancel) else { fail PeerError.Setup }
+                probe.edges[i].sample.after = .Returned
+                let drift = spec.try_conform(graph.space, mut probe, .{ name: "bad recovery" })
+                verify.breaks("returned damaged channel", drift, kind: .Some(.ConformDrift)).assert_caught()
+            } else {
+                let action: PullAction = if body == .Complete { .Cancel } else { .Finish }
+                let .Some(i) = find_pull_edge(probe, .SetEnd, action) else { fail PeerError.Setup }
+                let wrong: CallEffect = if body == .Complete {
+                    .Rows(.{ sets: [], counts: [1] })
+                } else {
+                    .Failed(.{ kind: .Server, outcome: .Completed })
+                }
+                probe.edges[i].sample.output = .Result(move wrong)
+                let mismatch = spec.try_refine_out(
+                    graph.space, mut probe, .{ name: "changed final result" },
+                    { x: PullPosition => x }, matches_pull_output,
+                )
+                verify.breaks("published a provisional count or lost the diagnostic", mismatch, kind: .Some(.ConformOutput)).assert_caught()
+            }
+        }
+    }
+}

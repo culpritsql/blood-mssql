@@ -1,0 +1,45 @@
+// The server supplied the surrounding text and the entire token length.
+// Only the substituted string ended between two surrogate halves.
+namespace mssql
+
+priv const CLIPPED_PRINT: str = "ab1200000000000100020041003dd8000011000000"
+priv const CLIPPED_CONVERSION: str = "aa1800f50000000110030041003dd8420001530001500011000000"
+
+@tag("fault")
+test "server display preserves a split surrogate diagnostic, following rows and connection ownership" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let schedule = queue_replies(c, mut peer, [
+            "$CLIPPED_PRINT$SINGLE_ROW", "$CLIPPED_CONVERSION$BATCH_ABORTED", SINGLE_ROW,
+            "$CLIPPED_CONVERSION${BATCH_ABORTED}00",
+        ])?
+        let diagnostic = tds.ServerMessage {
+            number: 245, state: 1, severity: 16, message: "A�B", server: "S", procedure: "P", line: 17,
+        }
+        provide { ScriptedDelivery(move schedule) } {
+            let printed = c.simple_query("PRINT @s; SELECT 42 AS i")?
+            check_single_row(printed)
+            assert printed.messages == [tds.ServerMessage {
+                number: 0, state: 1, severity: 0, message: "A�", server: "", procedure: "", line: 17,
+            }]
+            let assert .Err(conversion) = try c.simple_query("SELECT CAST(@s AS int)")
+            assert conversion.kind == .Server && conversion.server == .Some(diagnostic.clone())
+            assert conversion.stage == .Receive && conversion.outcome == .Completed && conversion.cleanup.is_none()
+            assert !std.text.show(conversion).contains("A�B")
+            check_sentinel(mut c)?
+            let assert .Err(late) = try c.simple_query("SELECT 1")
+            assert late.kind is .Wire(.Protocol(_)) && late.server == .Some(diagnostic.clone())
+            check_retired(mut c)
+        }
+        for sql in ["PRINT @s; SELECT 42 AS i", "SELECT CAST(@s AS int)", "SELECT 42 AS i", "SELECT 1"] {
+            expect_batch(mut peer, sql, 0)?
+        }
+        assert peer.inbox.is_empty() && queued_ciphertext(peer)? == 0
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}

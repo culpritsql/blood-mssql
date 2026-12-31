@@ -1,0 +1,142 @@
+namespace mssql
+
+priv layer PeerHost = {
+    std.tasks.PoolTasks, tls.Unaudited, std.sys.Net.Live, std.sys.Dns.Live,
+    std.sys.Random.Live, std.sys.Clock.Live, std.sys.Poll.Live,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Scenario { Query, Open(OpenCase), Result(ResultCase), Tx(TxCase), Cancel(CancelCase), Security(SecurityCase) }
+
+priv const SERVER_OPTIONS: str = "00000b00060100110001ff11000001000001"
+priv const LOGIN_OK: str = "e311000403350031003200043400300039003600ad0c00017400000401530011000001fd000000000000000000000000"
+priv const SINGLE_ROW: str = "81010000000000000038016900d12a000000fd100000000100000000000000"
+priv const RPC_ROW: str = "81010000000000000038016900d12a000000ff1100c10001000000000000007900000000fe0000e0000000000000000000"
+priv const FINAL_DONE: str = "fd000000000000000000000000"
+priv const DUPLICATE: str = "aa1800430a0000010e030064007500700001730001700078563412fd020000000000000000000000"
+
+// The malformed rollback descriptor differs only in the most significant bit.
+priv fn aborted_statement(matching: bool) -> str {
+    let descriptor = if matching { "0102030405060708" } else { "0102030405060788" }
+    "e30b000a0008$descriptor$DUPLICATE"
+}
+
+priv fn expect_rpc(mut peer: Peer) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    expect_rpc_text(mut peer, "SELECT @P1 AS i", 0)?
+    let bytes = response_packet(RPC_ROW)?
+    // Every header and payload byte arrives in its own TLS record.
+    for index in 0..bytes.len() { peer_write(mut peer, bytes[index..index + 1])? }
+}
+
+priv fn act_as_server(
+    listener: std.os.Fd, cert: TestAuthority, scenario: Scenario, started: std.sync.WaitFlag,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } fails { PeerError } {
+    let protocols: Vec<str> = if scenario == .Open(.NoAlpn) { [] } else { ["tds/8.0"] }
+    let identity = test_listener_identity(cert, move protocols)?
+    defer tls.Tls.close_server(move identity)
+    let end_ns = std.sys.Clock.now() + 8_000_000_000
+    let seed: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut seed)
+    peer_key(mut seed)?
+    let fd = accept_peer(listener, end_ns)?
+    if scenario == .Open(.NoTls) { std.sys.Net.close_quiet(move fd); return }
+    let connection: Result<Peer, PeerError> = try accept_tls(identity, move fd, end_ns, seed)
+    let peer = match move connection {
+        .Ok(open) => open,
+        .Err(reason) => {
+            if rejects_identity(scenario) && (reason is .Tls(_) || reason is .End) { return }
+            fail reason
+        }
+    }
+    defer close_peer(move peer)
+    if rejects_identity(scenario) { fail .Assertion("untrusted connection reached TDS") }
+    if scenario != .Open(.NoAlpn) && peer.stream.alpn() != .Some("tds/8.0") { fail .Assertion("missing ALPN") }
+    if scenario is .Security(flow) { serve_security(mut peer, flow)?; return }
+    if !exchange_login(mut peer, scenario)? { return }
+    match scenario {
+        .Query | .Open(.NoAlpn) => expect_rpc(mut peer)?,
+        .Open(_) | .Security(_) => fail PeerError.Assertion("unexpected open"),
+        .Result(example) => serve_result(mut peer, example)?,
+        .Tx(example) => serve_tx(mut peer, example)?,
+        .Cancel(example) => serve_cancellation(mut peer, example, started)?,
+    }
+}
+
+priv fn exercise_client(
+    config: Config, move roots: tls.TrustStore, scenario: Scenario, started: std.sync.WaitFlag,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Random, tls.Tls, std.test.Asserts, std.tasks.Tasks } fails { Error } {
+    if scenario is .Security(flow) { check_security(config, move roots, flow)?; return }
+    let connection: Result<Conn, Error> = try connect_with_roots(config, move roots)
+    let c = match move connection {
+        .Ok(open) => open,
+        .Err(e) => {
+            if scenario is .Open(expected) { check_open_error(e, expected); return }
+            fail e
+        }
+    }
+    defer c.close()
+    assert c.packet_size() == 512 && !c.is_closed()
+    assert c.database() == config.database
+    match scenario {
+        .Query | .Open(.NoAlpn) => {
+            let result = c.query("SELECT @P1 AS i", [.Int(42)])?
+            check_single_row(result)
+            assert result.return_status == .Some(0)
+        }
+        .Open(_) | .Security(_) => assert false,
+        .Result(example) => check_result(mut c, example)?,
+        .Tx(example) => check_tx(mut c, example)?,
+        .Cancel(example) => check_cancellation(mut c, example, started)?,
+    }
+}
+
+priv fn run_peer(scenario: Scenario)
+    needs { std.test.Asserts, std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, tls.Tls }
+    fails { Error, PeerError, tls.CertRejected, std.sys.IoError }
+{
+    let name = match scenario {
+        .Open(.WrongName) => "other.test",
+        .Security(_) => "sql.example.test",
+        _ => "127.0.0.1",
+    }
+    let cert = issue_test_certificate(name)?
+    defer std.mem.volatile_zero(mut cert.signing_key)
+    let roots = tls.TrustStore.new()
+    if scenario == .Open(.Untrusted) {
+        let other = issue_test_certificate(name)?
+        defer std.mem.volatile_zero(mut other.signing_key)
+        roots.insert_der(other.root.view_of())?
+    } else {
+        roots.insert_der(cert.root.view_of())?
+    }
+    let listener = open_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let config = Config {
+        host: "127.0.0.1", port: std.sys.Net.local_port(listener)?,
+        auth: .Sql { user: "test_driver", password: std.Redacted.new<str>("fake loopback credential") },
+        connect_timeout_ms: 3000, request_timeout_ms: 2000, cleanup_timeout_ms: 1000,
+    }
+    if scenario is .Security(flow) { security_config(mut config, flow) }
+    if scenario is .Cancel(example) {
+        config.request_timeout_ms = match example {
+            .Task | .BeforeSend | .ScopedTask | .BeforeCommit => 3000u64,
+            _ => 200u64,
+        }
+        config.cleanup_timeout_ms = 500
+    }
+    let started = std.sync.WaitFlag.new()
+    defer started.close()
+    let (client, server) = scope {
+        let worker = fork { act_as_server(listener, cert, scenario, started)? }
+        let result: Result<(), Error> = try exercise_client(config, move roots, scenario, started)
+        (move result, worker.join())
+    }
+    if move server is .Err(cause) { fail cause }
+    if move client is .Err(cause) { fail cause }
+}
+
+@tag("peer")
+@timeout(ms: 15000)
+test "verified TLS, PRELOGIN, LOGIN7 and RPC survive one TLS record per reply byte" {
+    provide { PeerHost } { run_peer(.Query)? }
+}

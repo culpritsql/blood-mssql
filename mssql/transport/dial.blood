@@ -1,0 +1,40 @@
+/// Address selection is the only layer allowed to retry. Once a socket is connected
+/// all further failures belong to that single attempt, including identity failures.
+namespace mssql
+
+priv fn resolve_endpoint(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { ErrorKind } {
+    let literal: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(host, port)?)
+    } catch { std.Malformed { .. } => .None }
+    if literal is .Some(addr) { return [addr] }
+    let ips = try { std.sys.Dns.resolve(host)? } catch { e => fail ErrorKind.Dns(move e) }
+    if ips.is_empty() { fail .NoAddress }
+    try { std.sys.SocketAddr.from_dns(ips, port)? } catch { _ => fail ErrorKind.NoAddress }
+}
+
+priv fn open_socket(
+    host: str, port: u16,
+    deadline: Deadline,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, std.sys.Clock } fails { Error } {
+    let addrs = try {
+        checkpoint(deadline)?
+        resolve_endpoint(host, port)?
+    } catch { e => fail rejected(.Resolve, move e) }
+    let last: ErrorKind = .NoAddress
+    for addr in addrs {
+        let remaining = try { time_left(deadline)? } catch { e => fail rejected(.Dial, move e) }
+        let dial: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, .Some(socket_timeout(remaining)))
+        match move dial {
+            .Ok(fd) => return fd,
+            .Err(e) => last = io_failure(move e),
+        }
+    }
+    try { checkpoint(deadline)? } catch { e => fail rejected(.Dial, move e) }
+    fail rejected(.Dial, move last)
+}
+
+priv fn io_failure(move e: std.sys.IoError) -> ErrorKind {
+    if std.tasks.scope_cancelled() { return .Cancelled }
+    if e.kind is .TimedOut { return .Timeout }
+    .Io(move e)
+}

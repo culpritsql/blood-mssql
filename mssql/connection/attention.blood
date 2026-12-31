@@ -1,0 +1,78 @@
+/// Cancellation is a protocol exchange, never a local reset.
+/// See MS-TDS 2.2.1.7 and 2.2.2.9.
+namespace mssql
+
+priv fn send_attention(
+    mut ch: Channel, size: u16, deadline: Deadline,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { ErrorKind } {
+    let packet = try { tds.frame(.Attention, [], size)? } catch { e => fail wire_error(move e) }
+    send_all(mut ch, packet.view_of(), deadline)?
+}
+
+priv fn interrupted_reply(
+    mut ch: Channel, size: u16, kind: tds.ReplyKind, plan: ReplyPlan,
+    deadline: Deadline, move stream: Option<StreamCursor>, mut error: Error,
+) -> tds.Reply from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { ErrorKind } {
+    let reply = try {
+        match move stream {
+            .Some(cursor) => drain_cursor(mut ch, move cursor, size, kind, deadline)?,
+            .None => {
+                let received = read_reply(mut ch, size, kind, deadline, plan)?
+                move received.reply
+            }
+        }
+    } catch { failure => {
+        if error.server is .None { error.server = move failure.server }
+        fail move failure.kind
+    } }
+    if error.server is .None { error.server = reply.server_error.clone() }
+    move reply
+}
+
+priv fn interrupt_request(
+    mut ch: Channel, mut session: Session, request: Request,
+    deadline: Deadline, move stream: Option<StreamCursor>, mut error: Error,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { ErrorKind } {
+    let kind: tds.ReplyKind = match request.response {
+        .Query => .Cancel,
+        .Rpc => .CancelRpc,
+        _ => fail ErrorKind.Wire(.Protocol("unexpected interrupted reply kind")),
+    }
+    if stream is .Some(s) && s.eom {
+        let reply = interrupted_reply(mut ch, session.packet_size, kind, .{}, deadline, move stream, mut error)?
+        accept_terminal(mut ch, mut session, request, reply)?
+        withhold_result(mut session, request.command)
+        error.outcome = .Completed
+        checkpoint(deadline)?
+        return
+    }
+    transition(mut session, .Interrupt)?
+    send_attention(mut ch, session.packet_size, deadline)?
+    // At most one ordinary reply can have won the race. There is no pipelining.
+    while session.phase == .Cancelling || session.phase == .Raced {
+        // An ordinary response consumes the contract. Its later acknowledgment
+        // belongs to ATTENTION and has no procedure outputs of its own.
+        let ack = ReplyPlan {}
+        let plan = if session.phase == .Cancelling { request.plan } else { ack }
+        let reply = interrupted_reply(mut ch, session.packet_size, kind, plan, deadline, stream.take(), mut error)?
+        discard_response(mut session, .Statement, reply)?
+    }
+    require_boundary(mut ch)?
+    checkpoint(deadline)?
+}
+
+// Blood shields defer from the enclosing task's cancellation. The fresh deadline
+// bounds this cleanup even if a silent peer never acknowledges the interruption.
+priv fn recover_interruption(
+    mut ch: Channel, mut session: Session, request: Request,
+    cleanup_ms: u64, move stream: Option<StreamCursor>, mut error: Error,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    defer {
+        try {
+            interrupt_request(mut ch, mut session, request, after_ms(cleanup_ms), move stream, mut error)?
+        } catch { cause => {
+            error.cleanup = .Some(move cause)
+            retire(mut session)
+        } }
+    }
+}

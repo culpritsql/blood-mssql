@@ -1,0 +1,161 @@
+// Every retry uses a different address from the original resolver result.
+// No address inherits another family's port or a fresh connection budget.
+namespace mssql
+
+@derive(Copy, Eq)
+priv enum BrowserFallback { Silent, Unreachable, NoTcp, Refused }
+
+priv layer FailV6Browser: std.sys.Net needs { std.sys.Net } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if addr.is_v6() { fail std.sys.io_of(std.os.ENETUNREACH, "no IPv6 route") }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    ..
+}
+
+priv fn check_browser_fallback(first: BrowserFallback)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.DnsTable, std.sys.Clock, std.sim.ClockCtrl,
+        std.sim.NetCtrl, std.test.Asserts,
+    }
+    fails { std.sys.IoError, Error }
+{
+    let browser = std.sys.bind_udp(local_browser(false))?
+    defer std.sys.Net.close_quiet(move browser)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let answer = BrowserAnswer { endpoint: local_browser(false), record: "${BROWSER_FIELDS}tcp;$port;;", delay_ms: 3 }
+    std.sys.DnsTable.set(BROWSER_ALIAS, ["::1", "::1", "127.0.0.1"])
+    let deadline = after_ms(1010)
+    let (client, selected) = provide { BrowserDatagrams(browser, answer), SingleResolution, DelayedDns(5 * NS_PER_MS) } {
+        match first {
+            .Silent => open_named_socket(BROWSER_ALIAS, "DEV", deadline)?,
+            .Unreachable => provide { FailV6Browser } { open_named_socket(BROWSER_ALIAS, "DEV", deadline)? },
+            .NoTcp | .Refused => {
+                let v6 = std.sys.bind_udp(local_browser(true))?
+                defer std.sys.Net.close_quiet(move v6)
+                let block = if first == .NoTcp { "np;pipe" } else { "tcp;1" }
+                let lost = BrowserAnswer { endpoint: local_browser(true), record: "$BROWSER_FIELDS$block;;", delay_ms: 2 }
+                provide { BrowserDatagrams(v6, lost) } { open_named_socket(BROWSER_ALIAS, "DEV", deadline)? }
+            },
+        }
+    }
+    defer std.sys.Net.close_quiet(move client)
+    let peer = std.sys.Net.accept_nonblocking(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let delay = match first {
+        .Silent => 1000u64,
+        .Unreachable => 0u64,
+        .NoTcp | .Refused => 2u64,
+    }
+    assert std.sim.ClockCtrl.peek_ns() == (delay + 8) * NS_PER_MS
+    assert selected == port && network_resources() == NetworkResources { sockets: 4, pollers: 0 }
+}
+
+@tag("fault")
+test "silence, no IPv6 route, missing TCP and refusal all require a fresh lookup for IPv4" {
+    for first in [BrowserFallback.Silent, .Unreachable, .NoTcp, .Refused] {
+        provide { SimulatedNetwork } {
+            check_browser_fallback(first)?
+            assert_no_handles()
+        }
+    }
+}
+
+@tag("fault")
+test "instance lookup waits at most one second within the original DNS and TCP budget" {
+    provide { SimulatedNetwork } {
+        let silence = failed_named_dial("127.0.0.1", after_ms(5000))?
+        assert silence.kind == .Timeout && silence.stage == .Resolve && silence.outcome == .NotSent
+        assert std.sim.ClockCtrl.peek_ns() == NS_PER_SECOND
+        assert_no_handles()
+    }
+    provide { SimulatedNetwork, DelayedDns(5 * NS_PER_MS), InterruptPollUntil(10 * NS_PER_MS) } {
+        defer assert_no_handles()
+        let browser = std.sys.bind_udp(local_browser(false))?
+        defer std.sys.Net.close_quiet(move browser)
+        std.sys.DnsTable.set(BROWSER_ALIAS, ["127.0.0.1", "::1"])
+        let answer = BrowserAnswer { endpoint: local_browser(false), record: "${BROWSER_FIELDS}tcp;1;;", delay_ms: 68 }
+        let error = provide { BrowserDatagrams(browser, answer) } { failed_named_dial(BROWSER_ALIAS, after_ms(73))? }
+        assert error.stage == .Resolve && error.kind == .Timeout && error.outcome == .NotSent
+        assert std.sim.ClockCtrl.peek_ns() == 73 * NS_PER_MS
+    }
+}
+
+@tag("fault")
+test "an invalid reply from the requested address never tries the next browser or default SQL port" {
+    provide { SimulatedNetwork } {
+        defer assert_no_handles()
+        let browser = std.sys.bind_udp(local_browser(false))?
+        defer std.sys.Net.close_quiet(move browser)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(1433), .{ backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.DnsTable.set(BROWSER_ALIAS, ["127.0.0.1", "::1"])
+        let other = BROWSER_FIELDS.replace("DEV", "OTHER")
+        for record in [
+            "${BROWSER_FIELDS}tcp;65536;;", "${BROWSER_FIELDS}tcp;1433;tcp;1;;",
+            "${other}tcp;1433;;", "${BROWSER_FIELDS}tcp;1433;;${BROWSER_FIELDS}tcp;1;;",
+            std.text.repeat("x", 1025),
+        ] {
+            let answer = BrowserAnswer { endpoint: local_browser(false), record: record.clone() }
+            let error = provide { BrowserDatagrams(browser, answer) } { failed_named_dial(BROWSER_ALIAS, after_ms(50))? }
+            assert error.stage == .Resolve && error.kind is .Io(_) && error.outcome == .NotSent
+            assert error.cleanup.is_none() && !std.text.show(error).contains("DEV")
+            assert std.sim.ClockCtrl.peek_ns() == 0
+            assert network_resources() == NetworkResources { sockets: 2, pollers: 0 }
+        }
+    }
+}
+
+@tag("fault")
+test "TCP receives only the opening budget left after DNS and SQL Browser" {
+    provide { SimulatedNetwork, DelayedDns(5 * NS_PER_MS) } {
+        defer assert_no_handles()
+        let browser = std.sys.bind_udp(local_browser(false))?
+        defer std.sys.Net.close_quiet(move browser)
+        std.sys.DnsTable.set(BROWSER_ALIAS, ["127.0.0.1"])
+        let answer = BrowserAnswer { endpoint: local_browser(false), record: "${BROWSER_FIELDS}tcp;1;;", delay_ms: 3 }
+        std.sim.NetCtrl.set_faults(.{ connect_timeout_one_in: 1 })
+        let error = provide { BrowserDatagrams(browser, answer) } { failed_named_dial(BROWSER_ALIAS, after_ms(30))? }
+        assert error.stage == .Dial && error.kind == .Timeout && error.outcome == .NotSent
+        assert std.sim.ClockCtrl.peek_ns() == 30 * NS_PER_MS
+    }
+}
+
+priv layer RetryBrowserIo: std.sys.Net needs { std.sys.Net, std.sim.ClockCtrl } {
+    fn send_to(fd: std.os.Fd, addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let now = std.sim.ClockCtrl.peek_ns()
+        if now < 2 * NS_PER_MS {
+            std.sim.ClockCtrl.advance(NS_PER_MS)
+            if now == 0 { fail std.sys.io_of(std.os.EINTR, "interrupted send") }
+            fail std.sys.io(.WouldBlock, "busy socket")
+        }
+        std.sys.Net.send_to(fd, addr, bytes)?
+    }
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        if std.sim.ClockCtrl.peek_ns() == 2 * NS_PER_MS {
+            std.sim.ClockCtrl.advance(NS_PER_MS)
+            fail std.sys.io_of(std.os.EINTR, "interrupted receive")
+        }
+        std.sys.Net.recv_from(fd, mut into, max)?
+    }
+    ..
+}
+
+@tag("fault")
+test "interrupted datagrams and temporary backpressure retain the pending instance request" {
+    provide { SimulatedNetwork } {
+        defer assert_no_handles()
+        let endpoint = local_browser(false)
+        let browser = std.sys.bind_udp(endpoint)?
+        defer std.sys.Net.close_quiet(move browser)
+        let answer = BrowserAnswer { endpoint, record: "${BROWSER_FIELDS}tcp;1234;;", delay_ms: 4 }
+        let request = browser_request("DEV")?
+        let port = provide { BrowserDatagrams(browser, answer), RetryBrowserIo } {
+            query_browser(endpoint, "DEV", request.view_of(), after_ms(7))?
+        }
+        assert port == .Ok(1234) && std.sim.ClockCtrl.peek_ns() == 6 * NS_PER_MS
+        assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+    }
+}

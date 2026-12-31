@@ -1,0 +1,220 @@
+namespace mssql
+
+@derive(Copy, Eq, Show)
+priv enum TxCase {
+    Explicit, Scoped, Abort, Rejected, CaughtError, RollbackLost, BeginMissing, CommitLost,
+    CommitMissing, WrongDescriptor, UnexpectedEnd, Deadlock, MismatchedAbort,
+}
+
+priv const PEER_DESCRIPTOR: u64 = 0x0807_0605_0403_0201
+priv const BEGIN_TOKEN: str = "e30b000808010203040506070800"
+priv const COMMIT_TOKEN: str = "e30b000900080102030405060708"
+priv const ROLLBACK_TOKEN: str = "e30b000a00080102030405060708"
+
+priv fn expect_batch(
+    mut peer: Peer, text: str, descriptor_id: u64,
+) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    let packet = expect_statement(mut peer, 1, descriptor_id)?
+    let encoded = std.utf16.utf8_to_utf16(text)
+    if packet.len() != 22 + 2 * encoded.len() { fail .Payload }
+    for i in 0..encoded.len() {
+        if std.bytes.load_u16_le(packet.view_of(), 22 + 2 * i) != encoded[i] { fail .Payload }
+    }
+}
+
+priv fn expect_transaction(
+    mut peer: Peer, command: Command, id: u64,
+) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    let code: u8 = match command {
+        .Begin => 5,
+        .Commit => 7,
+        .Rollback => 8,
+        .Statement | .Savepoint => fail .Assertion("expected a whole-transaction operation"),
+    }
+    let packet = expect_statement(mut peer, 0x0e, id)?
+    if !std.bytes.eq(packet.view_of()[22..], [code, 0, 0, 0]) { fail .Payload }
+}
+
+priv fn serve_begin(mut peer: Peer) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    expect_transaction(mut peer, .Begin, 0)?
+    respond(mut peer, "${BEGIN_TOKEN}${FINAL_DONE}")?
+}
+
+priv fn serve_rollback(mut peer: Peer) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    expect_transaction(mut peer, .Rollback, PEER_DESCRIPTOR)?
+    respond(mut peer, "${ROLLBACK_TOKEN}${FINAL_DONE}")?
+}
+
+priv fn serve_tx(
+    mut peer: Peer, example: TxCase,
+) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    if example == .BeginMissing {
+        expect_transaction(mut peer, .Begin, 0)?
+        respond(mut peer, FINAL_DONE)?
+        return
+    }
+    serve_begin(mut peer)?
+    match example {
+        .Explicit | .Scoped => {
+            if example == .Scoped {
+                let _ = expect_statement(mut peer, 1, PEER_DESCRIPTOR)?
+                respond(mut peer, SINGLE_ROW)?
+                let _ = expect_statement(mut peer, 3, PEER_DESCRIPTOR)?
+                respond(mut peer, RPC_ROW)?
+            }
+            let _ = expect_statement(mut peer, 3, PEER_DESCRIPTOR)?
+            respond(mut peer, RPC_CHANGED)?
+            expect_transaction(mut peer, .Commit, PEER_DESCRIPTOR)?
+            respond(mut peer, "${COMMIT_TOKEN}${FINAL_DONE}")?
+        }
+        .Rejected | .CaughtError => {
+            let _ = expect_statement(mut peer, 1, PEER_DESCRIPTOR)?
+            respond(mut peer, DUPLICATE)?
+            serve_rollback(mut peer)?
+        }
+        .Abort => serve_rollback(mut peer)?,
+        .RollbackLost => { expect_transaction(mut peer, .Rollback, PEER_DESCRIPTOR)?; return }
+        .Deadlock | .MismatchedAbort => {
+            let _ = expect_statement(mut peer, 1, PEER_DESCRIPTOR)?
+            let rollback = if example == .Deadlock { ROLLBACK_TOKEN } else { "e30b000a00080202030405060708" }
+            respond(mut peer, "aa0e00b5040000010d0000000000000000${rollback}fd020000000000000000000000")?
+            return
+        }
+        .UnexpectedEnd => {
+            let _ = expect_statement(mut peer, 1, PEER_DESCRIPTOR)?
+            respond(mut peer, "${ROLLBACK_TOKEN}${FINAL_DONE}")?
+            return
+        }
+        .CommitLost | .CommitMissing | .WrongDescriptor => {
+            expect_transaction(mut peer, .Commit, PEER_DESCRIPTOR)?
+            if example == .CommitMissing { respond(mut peer, FINAL_DONE)? }
+            if example == .WrongDescriptor {
+                respond(mut peer, "e30b000900080202030405060708${FINAL_DONE}")?
+            }
+            return
+        }
+        .BeginMissing => fail PeerError.Assertion("unexpected successful BEGIN"),
+    }
+    serve_sentinel(mut peer)?
+}
+
+@derive(Copy, Eq, Show)
+priv enum Abort { Application }
+
+priv fn abort_body(
+    mut c: Conn,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error, Abort } {
+    c.tx<u64>(|_owned: Tx| -> u64 { fail Abort.Application })?
+}
+
+priv fn check_abort(
+    mut c: Conn, lost: bool,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts } fails { Error } {
+    let preserved = try {
+        let _ = abort_body(mut c)?
+        false
+    } catch { Abort.Application => true, error => fail error }
+    assert preserved
+    if lost { check_retired(mut c) } else { check_sentinel(mut c)? }
+}
+
+priv fn check_scoped_tx(
+    mut c: Conn,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts } fails { Error } {
+    let count = c.tx<u64>(|owned: Tx| -> u64 {
+        check_single_row(owned.simple_query("SELECT 42 AS i")?)
+        check_single_row(owned.query("SELECT @P1 AS i", [.Int(42)])?)
+        let rows = owned.exec("UPDATE t SET i=@P1", [.Int(1)])?
+        assert rows.len() == 1
+        rows[0]
+    })?
+    assert count == 1
+    check_sentinel(mut c)?
+}
+
+priv fn check_caught_tx_error(
+    mut c: Conn,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts } fails { Error } {
+    let result: Result<(), Error> = try c.tx<()>(|tx: Tx| {
+        let statement: Result<tds.QueryResult, Error> = try tx.simple_query("INSERT ...")
+        let assert .Err(server) = statement
+        assert server.kind == .Server && server.outcome == .Completed
+        // Catching an error inside a successful callback cannot turn it into a commit.
+    })
+    let assert .Err(commit) = result
+    assert commit.kind is .Transaction(_) && commit.outcome == .NotSent
+    check_sentinel(mut c)?
+}
+
+priv fn check_explicit_tx(
+    mut c: Conn, example: TxCase,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts } fails { Error } {
+    c.begin()?
+    assert c.tx_status() == .Active
+    assert (try { c.begin()?; false } catch { e => e.kind is .Transaction(_) && e.outcome == .NotSent })
+    if example == .Rejected {
+        let failure: Result<tds.QueryResult, Error> = try c.simple_query("INSERT ...")
+        assert failure is .Err(e) && e.kind == .Server
+        assert c.tx_status() == .RollbackOnly
+        assert (try { c.commit()?; false } catch { e => e.kind is .Transaction(_) })
+        assert (try { let _ = c.query("NEVER SENT", [])?; false } catch { e => e.kind is .Transaction(_) })
+        c.rollback()?
+    } else {
+        assert c.exec("UPDATE t SET i=@P1", [.Int(1)])? == [1u64]
+        c.commit()?
+    }
+    check_sentinel(mut c)?
+}
+
+priv fn check_tx(
+    mut c: Conn, example: TxCase,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts } fails { Error } {
+    match example {
+        .Explicit | .Rejected => check_explicit_tx(mut c, example)?,
+        .Scoped => check_scoped_tx(mut c)?,
+        .CaughtError => check_caught_tx_error(mut c)?,
+        .Deadlock | .MismatchedAbort => {
+            c.begin()?
+            let result: Result<tds.QueryResult, Error> = try c.simple_query("UPDATE t SET i=7")
+            let assert .Err(error) = result
+            let assert .Some(message) = error.server
+            assert message.number == 1205
+            if example == .Deadlock { assert error.kind == .Server && error.outcome == .Completed } else { assert error.kind is .Transaction(_) }
+            check_retired(mut c)
+        }
+        .Abort | .RollbackLost => check_abort(mut c, example == .RollbackLost)?,
+        _ => {
+            let failure: Result<(), Error> = try {
+                c.begin()?
+                if example == .UnexpectedEnd {
+                    let _ = c.simple_query("ROLLBACK")?
+                } else { c.commit()? }
+                .Ok(())
+            } catch { e => .Err(move e) }
+            let assert .Err(error) = failure
+            assert error.outcome == .Unknown
+            if example != .CommitLost { assert error.kind is .Transaction(_) }
+            check_retired(mut c)
+        }
+    }
+}
+
+@tag("peer")
+@timeout(ms: 50000)
+test "transactions carry the server descriptor and honor explicit and scoped ownership" {
+    provide { PeerHost } {
+        for fixture in [TxCase.Explicit, .Scoped, .Rejected, .CaughtError, .Abort, .RollbackLost] {
+            run_peer(.Tx(fixture))?
+        }
+    }
+}
+
+@tag("peer")
+@timeout(ms: 50000)
+test "missing, replaced and lost transaction acknowledgments never indicate success" {
+    provide { PeerHost } {
+        for fixture in [TxCase.BeginMissing, .CommitMissing, .CommitLost, .WrongDescriptor, .UnexpectedEnd, .Deadlock, .MismatchedAbort] {
+            run_peer(.Tx(fixture))?
+        }
+    }
+}

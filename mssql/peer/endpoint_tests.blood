@@ -1,0 +1,122 @@
+/// Real loopback, real TLS, synthetic test identities. No external server or files.
+/// This peer uses only public TLS primitives and never calls the client codec.
+namespace mssql
+
+@derive(Eq, Show)
+priv enum PeerError {
+    Setup,
+    Timeout,
+    Io(std.sys.IoError),
+    Tls(tls.Error),
+    End,
+    Framing,
+    Unexpected(u8),
+    Payload,
+    Assertion(str),
+}
+
+priv struct TestAuthority {
+    priv root: Vec<u8>,
+    priv leaf: Vec<u8>,
+    priv signing_key: [u8; 32],
+}
+
+// These test-only keys are generated afresh and kept inside one test.
+priv fn peer_key(mut key: [u8; 32]) needs { std.sys.Random } fails { PeerError } {
+    let source = try { std.sys.Random.bytes(32)? } catch { _ => fail PeerError.Setup }
+    defer source.zeroize()
+    if source.len() != 32 { fail .Setup }
+    let _ = std.slice.copy_bytes(mut key, source.view_of())
+    // Keep the fixture scalar nonzero and below the curve order.
+    key[0] = 1
+}
+
+priv fn issue_test_certificate(
+    host: str,
+) -> TestAuthority needs { std.sys.Clock, std.sys.Random } fails { PeerError } {
+    let issuer: [u8; 32] = [0; 32]
+    let signing_key: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut issuer)
+    errdefer std.mem.volatile_zero(mut signing_key)
+    peer_key(mut issuer)?
+    peer_key(mut signing_key)?
+    let now = std.sys.Clock.wall()
+    let hour_ns = 3_600_000_000_000i64
+    let validity = tls.CertValidity {
+        not_before: .{ ns: now.ns - hour_ns },
+        not_after: .{ ns: now.ns + hour_ns },
+    }
+    try {
+        let root = tls.cert_ca_p256(tls.CertAuthority {
+            common_name: "Blood TDS test", key: issuer, serial: [1; 16], validity,
+        })?
+        let leaf = tls.cert_leaf_p256(host, validity, root.view_of(), issuer, signing_key, [2; 16])?
+        TestAuthority { root, leaf, signing_key }
+    } catch { _ => fail PeerError.Setup }
+}
+
+priv fn test_listener_identity(
+    cert: TestAuthority, move protocols: Vec<str>,
+) -> tls.Server needs { tls.Tls } fails { PeerError } {
+    let key = try { tls.ServerKey.p256(cert.signing_key)? } catch { _ => fail PeerError.Setup }
+    let identity = tls.ServerIdentity { chain: [cert.leaf.clone()], key }
+    try {
+        tls.Tls.open_server(tls.ServerConfig { identities: [move identity], fallback: .Some(0), alpn: protocols })?
+    } catch { _ => fail PeerError.Setup }
+}
+
+priv struct Peer {
+    priv stream: tls.io.Stream,
+    priv end_ns: u64,
+    priv inbox: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn wait_peer(end_ns: u64) needs { std.sys.Clock } fails { PeerError } {
+    if std.tasks.scope_cancelled() || std.sys.Clock.now() >= end_ns { fail .Timeout }
+    std.sys.Clock.sleep(std.time.millis(1))
+}
+
+priv fn accept_peer(
+    listener: std.os.Fd, end_ns: u64,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
+    loop {
+        let attempt: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(listener)
+        match move attempt {
+            .Ok(fd) => return fd,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) && !e.is_interrupted() { fail .Io(move e) }
+                wait_peer(end_ns)?
+            }
+        }
+    }
+}
+
+priv fn accept_tls(
+    server: tls.Server, move fd: std.os.Fd, end_ns: u64, seed: [u8; 32],
+) -> Peer needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    let handshake = try {
+        tls.io.Handshake.server_manual(server, move fd, seed)?
+    } catch { e => fail PeerError.Tls(move e) }
+    loop (hs: tls.io.Handshake = handshake) {
+        let step = try { hs.advance()? } catch { e => fail PeerError.Tls(move e) }
+        match move step {
+            .Open { stream } => break Peer { stream, end_ns },
+            .Waiting { hs: pending } => {
+                try { wait_peer(end_ns)? } catch { e => { pending.close(); fail e } }
+                continue(pending)
+            }
+        }
+    }
+}
+
+priv fn close_peer(move peer: Peer) needs { std.sys.Net, tls.Tls } {
+    let Peer { stream, .. } = move peer
+    stream.close()
+}
+
+priv fn open_listener() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 1 })?
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    listener
+}

@@ -1,0 +1,104 @@
+// A single UDP request and its response share ownership of one ephemeral
+// socket and poller. Only the matching endpoint can supply a TCP port.
+namespace mssql
+
+priv fn browser_watch(fd: std.os.Fd, family: std.sys.IpFamily)
+    -> Watch needs { std.sys.Net, std.sys.Poll } fails { Error }
+{
+    let local = if family == .V4 { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.bind(fd, local)?
+    } catch { e => fail rejected(.Resolve, io_failure(move e)) }
+    try { watch_socket(fd.borrow())? } catch { error => {
+        error.stage = .Resolve
+        fail move error
+    } }
+}
+
+priv fn retry_datagram(
+    move error: std.sys.IoError, mut watch: Watch, fd: std.os.Fd, interest: std.sys.Interest, deadline: Deadline,
+) needs { std.sys.Poll, std.sys.Clock } fails { ErrorKind } {
+    if error.is_interrupted() { return }
+    if error.kind != .WouldBlock { fail io_failure(move error) }
+    wait_ready(mut watch, fd.borrow(), interest, deadline)?
+}
+
+priv fn send_browser_request(
+    fd: std.os.Fd, mut watch: Watch, target: std.sys.SocketAddr, request: [u8], deadline: Deadline,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ErrorKind } {
+    loop {
+        checkpoint(deadline)?
+        let result = try std.sys.Net.send_to(fd, target, request)
+        match move result {
+            .Ok(n) => {
+                if n != request.len() { fail .NoProgress }
+                return
+            },
+            .Err(e) => retry_datagram(move e, mut watch, fd, std.sys.Interest.of(.Writable), deadline)?,
+        }
+    }
+}
+
+priv fn receive_browser_reply(
+    fd: std.os.Fd, mut watch: Watch, target: std.sys.SocketAddr, instance: str, deadline: Deadline,
+) -> u16 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ErrorKind } {
+    // [MC-SQLR] 3.2.2 starts the single-instance timer just after send.
+    let response_end = std.u64.saturating_add(std.sys.Clock.now(), NS_PER_SECOND)
+    let until = Deadline { end_ns: std.num.min(response_end, deadline.end_ns) }
+    let bytes = std.bytes.Bytes.with_capacity(BROWSER_MAX_PACKET)
+    loop {
+        checkpoint(until)?
+        bytes.clear()
+        let result = try std.sys.Net.recv_from(fd, mut bytes, BROWSER_MAX_PACKET)
+        match move result {
+            .Ok(packet) => {
+                checkpoint(until)?
+                if packet.addr != target { continue }
+                if packet.len != bytes.len() { fail .NoProgress }
+                return browser_reply(bytes.view_of(), instance)?
+            },
+            .Err(e) => retry_datagram(move e, mut watch, fd, std.sys.Interest.of(.Readable), until)?,
+        }
+    }
+}
+
+// A failed exchange can still permit the next address. A failed release
+// always stops resolution. Retain the exchange error if both failed.
+priv fn query_browser(
+    target: std.sys.SocketAddr, instance: str, request: [u8], deadline: Deadline,
+) -> Result<u16, ErrorKind> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let fd = try {
+        std.sys.Net.socket(target.family(), .Datagram)?
+    } catch { e => return .Err(io_failure(move e)) }
+    let cleanup: Option<ErrorKind> = .None
+    let result: Result<u16, ErrorKind> = match try browser_watch(fd, target.family()) {
+        .Err(error) => {
+            cleanup = move error.cleanup
+            .Err(move error.kind)
+        },
+        .Ok(watch) => {
+            let reply: Result<u16, ErrorKind> = try {
+                send_browser_request(fd, mut watch, target, request, deadline)?
+                receive_browser_reply(fd, mut watch, target, instance, deadline)?
+            }
+            cleanup = release_watch(move watch)
+            move reply
+        },
+    }
+    close_browser(move fd, move result, move cleanup)?
+}
+
+priv fn close_browser(
+    move fd: std.os.Fd, move result: Result<u16, ErrorKind>, move poll_failure: Option<ErrorKind>,
+) -> Result<u16, ErrorKind> needs { std.sys.Net } fails { Error } {
+    let closed = try std.sys.Net.close(move fd)
+    let socket_failure: Option<ErrorKind> = if move closed is .Err(e) { .Some(.Io(move e)) } else { .None }
+    let failure = if move poll_failure is .Some(kind) {
+        Error { stage: .Resolve, kind, cleanup: socket_failure }
+    } else if move socket_failure is .Some(kind) { rejected(.Resolve, move kind) }
+    else { return move result }
+
+    if move result is .Err(kind) { fail Error { stage: .Resolve, kind, cleanup: .Some(move failure.kind) } }
+    fail move failure
+}

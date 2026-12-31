@@ -1,0 +1,66 @@
+/// All transaction control goes through the normal, descriptor-aware request path.
+namespace mssql
+
+priv fn control(
+    mut c: Conn, action: tds.TransactionRequest, deadline: Deadline,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let request = prepare_request(c, .Control(action), deadline)?
+    let _ = execute_request(mut c, move request)?
+}
+
+/// Begin an explicit transaction. Nested transactions are rejected before I/O.
+/// Current preserves the session's isolation level, including earlier choices.
+pub fn Conn.begin(mut c: Conn, isolation: tds.IsolationLevel = .Current) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let deadline = after_ms(c.request_timeout_ms)
+    control(mut c, .Begin(isolation), deadline)?
+}
+
+/// A lost commit acknowledgment reports an unknown outcome and closes the session.
+pub fn Conn.commit(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let deadline = after_ms(c.request_timeout_ms)
+    control(mut c, .Commit, deadline)?
+}
+
+/// A failed rollback cannot leave a live connection with an uncertain transaction.
+pub fn Conn.rollback(mut c: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let deadline = after_ms(c.cleanup_timeout_ms)
+    control(mut c, .Rollback, deadline)?
+}
+
+/// Savepoints belong to the current transaction. A repeated name selects
+/// the most recent matching marker on the server.
+pub fn Conn.save(mut c: Conn, name: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let deadline = after_ms(c.request_timeout_ms)
+    control(mut c, .Save(name), deadline)?
+}
+
+/// Roll back to a named marker without releasing the transaction descriptor.
+pub fn Conn.rollback_to(mut c: Conn, name: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let deadline = after_ms(c.request_timeout_ms)
+    control(mut c, .RollbackTo(name), deadline)?
+}
+
+priv fn rollback_uncommitted(
+    mut c: Conn,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if c.is_closed() || c.tx_status() == .Idle { return }
+    let rollback: Result<(), Error> = try c.rollback()
+    if move rollback is .Err(failure) {
+        c.scoped_rollback_failure = .Some(move failure)
+        abandon(mut c)
+    }
+}
+
+/// Execute a callback with statement and savepoint access to the pinned connection.
+/// The owner cannot be swapped out, committed or released by the callback.
+@inline
+pub fn Conn.tx<T>(
+    mut c: Conn, body: |Tx| -> T from { body } fails E, isolation: tds.IsolationLevel = .Current,
+) -> T needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error, E } {
+    c.begin(isolation)?
+    let tx = Tx { lease: pin_connection(mut c) }
+    defer { restore_transaction(mut c, move tx) }
+    let value = body(tx)?
+    commit_pinned(tx)?
+    value
+}

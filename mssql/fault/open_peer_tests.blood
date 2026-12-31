@@ -1,0 +1,226 @@
+/// O01–O05. A scripted server advances only when the public constructor or
+/// its first query is waiting for input. All network deadlines use virtual time.
+namespace mssql
+
+@derive(Copy, Eq, Show)
+priv enum OpenPath {
+    Ready, OptionsTimeout, Mars, EarlyLogin, LoginTimeout, Denied,
+    Transaction, Trailing, CleanClose, Expires, Cancelled,
+}
+
+priv const OPENING_LIMIT_MS: u64 = 100
+priv const OPENING_OPTIONS_NS: u64 = 60 * NS_PER_MS
+priv const OPENING_LOGIN_NS: u64 = OPENING_LIMIT_MS * NS_PER_MS - 1
+
+priv enum OpeningPeer {
+    Listening(tls.Server),
+    Hello(tls.io.Handshake, tls.Server),
+    Options(Peer),
+    LoggedIn(Peer),
+    Finished(Peer, Stage),
+    Closed(tls.io.Wire),
+    Fault(PeerError),
+    Empty,
+}
+
+@derive(Copy)
+priv enum NextRead { All, Prefix(u64), Tick }
+
+priv fn close_opening_peer(move state: OpeningPeer) needs { std.sys.Net, tls.Tls } {
+    match move state {
+        .Empty | .Fault(_) => (),
+        .Listening(identity) => tls.Tls.close_server(move identity),
+        .Hello(hs, identity) => { hs.close(); tls.Tls.close_server(move identity) },
+        .Options(peer) | .LoggedIn(peer) | .Finished(peer, _) => close_peer(move peer),
+        .Closed(wire) => wire.close(),
+    }
+}
+
+priv fn open_statement() -> str {
+    "SELECT 42 AS i --${std.text.repeat("x", 256)}"
+}
+
+priv fn issue_challenge(
+    listener: std.os.Fd, move identity: tls.Server,
+) -> OpeningPeer needs { std.sys.Net, std.sys.Random, std.sim.ClockCtrl, tls.Tls } fails { PeerError } {
+    errdefer tls.Tls.close_server(move identity)
+    let seed: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut seed)
+    peer_key(mut seed)?
+    let fd = try { std.sys.Net.accept_nonblocking(listener)? } catch { e => fail PeerError.Io(move e) }
+    std.sim.ClockCtrl.advance(25 * NS_PER_MS)
+    .Hello(simulated_server_hello(identity, move fd, seed)?, move identity)
+}
+
+priv fn finish_opening_handshake(
+    move hs: tls.io.Handshake,
+) -> Peer needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    let final = try { hs.advance()? } catch { e => fail PeerError.Tls(move e) }
+    match move final {
+        // The client must already have written the entire request before the
+        // poll. An unexpected wait fails immediately, without advancing time.
+        .Open { stream } => Peer { stream, end_ns: std.sys.Clock.now() },
+        .Waiting { hs: partial } => { partial.close(); fail .Assertion("missing TLS Finished") },
+    }
+}
+
+priv fn serve_options(
+    move hs: tls.io.Handshake, path: OpenPath, gate: std.sync.Mutex<NextRead>,
+) -> OpeningPeer needs {
+    std.sys.Net, std.sys.Clock, std.sim.NetCtrl, std.sim.ClockCtrl, tls.Tls,
+} fails { PeerError } {
+    let peer = finish_opening_handshake(move hs)?
+    errdefer close_peer(move peer)
+    if peer.stream.alpn() != .Some("tds/8.0") { fail .Setup }
+    let body = expect_message(mut peer, 0x12, 4096)?
+    if std.enc.hex_str(body) != "00001a00060100200001020021000103002200040400260001ff00010000000001000000000000" {
+        fail .Payload
+    }
+    if path == .OptionsTimeout { return .Finished(move peer, .Prelogin) }
+    std.sim.ClockCtrl.advance(30 * NS_PER_MS)
+    if path == .Mars {
+        respond(mut peer, "00000b00060400110001ff11000001000001")?
+        return .Finished(move peer, .Prelogin)
+    }
+    respond(mut peer, SERVER_OPTIONS)?
+    if path == .EarlyLogin {
+        // Restrict the client's first receive to PRELOGIN. The premature
+        // LOGINACK is already waiting in the socket when idle is checked.
+        let .Some(fd) = single_registration() else { fail .Setup }
+        let size = try { std.sim.NetCtrl.readable(fd, std.sim.ClockCtrl.peek_ns())? } catch {
+            e => fail PeerError.Io(move e),
+        }
+        if size == 0 { fail .Setup }
+        respond(mut peer, LOGIN_OK)?
+        gate.with(|mut read: NextRead| { read = .Prefix(size) })
+        return .Finished(move peer, .Prelogin)
+    }
+    .Options(move peer)
+}
+
+// Inspect the configuration as received over TLS, independently of
+// login_fields and the encoder. Each slot contains an offset and a unit count.
+priv fn login_matches(body: [u8], slot: u64, expected: str) -> bool {
+    let start = std.bytes.load_u16_le(body, slot).to_u64()
+    let units = std.utf16.utf8_to_utf16(expected)
+    if start < 94 || start + units.len() * 2 > body.len() ||
+        std.bytes.load_u16_le(body, slot + 2).to_u64() != units.len() { return false }
+    for i in 0..units.len() {
+        if std.bytes.load_u16_le(body, start + i * 2) != units[i] { return false }
+    }
+    true
+}
+
+priv fn expect_open_login(
+    mut peer: Peer,
+) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    let body = expect_message(mut peer, 0x10, 4096)?
+    defer body.zeroize()
+    if body.len() < 94 || std.bytes.load_u32_le(body, 0).to_u64() != body.len() ||
+        !login_matches(body, 40, "test_driver") || !login_matches(body, 48, "probe 🧪") ||
+        !login_matches(body, 52, "db.example.test") || !login_matches(body, 68, "s") {
+        fail .Payload
+    }
+}
+
+priv fn serve_authentication(
+    move peer: Peer, path: OpenPath, gate: std.sync.Mutex<NextRead>,
+) -> OpeningPeer needs {
+    std.sys.Net, std.sys.Clock, std.sim.ClockCtrl, tls.Tls,
+} fails { PeerError } {
+    try { expect_open_login(mut peer)? } catch { e => { close_peer(move peer); fail e } }
+    if path == .CleanClose { return .Closed(close_after_reply(move peer, LOGIN_OK)?) }
+    errdefer close_peer(move peer)
+    if path == .LoginTimeout {
+        // Complete header, but no final byte of the announced login body.
+        let packet = response_packet(LOGIN_OK)?
+        peer_write(mut peer, packet[0..packet.len() - 1])?
+        return .Finished(move peer, .Login)
+    }
+    std.sim.ClockCtrl.advance(40 * NS_PER_MS - 1)
+    // Database s → d, collation 09 04 d0 00 34, language e.
+    let changes = "e3070001016400017300e3080007050904d0003400e305000201650000"
+    match path {
+        .Denied => respond(mut peer, DUPLICATE)?,
+        .Transaction => respond(mut peer, "$changes$BEGIN_TOKEN$LOGIN_OK")?,
+        .Trailing => {
+            respond(mut peer, LOGIN_OK)?
+            respond(mut peer, SINGLE_ROW)?
+        },
+        _ => respond(mut peer, "$changes$LOGIN_OK")?,
+    }
+    if path == .Expires { gate.with(|mut read: NextRead| { read = .Tick }) }
+    if path == .Ready { .LoggedIn(move peer) } else { .Finished(move peer, .Login) }
+}
+
+priv fn opening_response(
+    move stage: OpeningPeer, listener: std.os.Fd,
+    path: OpenPath, gate: std.sync.Mutex<NextRead>,
+) -> OpeningPeer needs {
+    std.sys.Net, std.sys.Clock, std.sys.Random, std.sim.NetCtrl, std.sim.ClockCtrl, tls.Tls,
+} fails { PeerError } {
+    match move stage {
+        .Listening(identity) => issue_challenge(listener, move identity)?,
+        .Hello(hs, identity) => {
+            defer tls.Tls.close_server(move identity)
+            serve_options(move hs, path, gate)?
+        },
+        .Options(peer) => serve_authentication(move peer, path, gate)?,
+        .LoggedIn(peer) => {
+            errdefer close_peer(move peer)
+            expect_batch(mut peer, open_statement(), 0)?
+            // The first result arrives after the opening deadline but within
+            // the 41 ms request budget. A reused deadline would reject it.
+            std.sim.ClockCtrl.advance(20 * NS_PER_MS)
+            respond(mut peer, SINGLE_ROW)?
+            .Finished(move peer, .Receive)
+        },
+        other => move other,
+    }
+}
+
+// The owner remains outside the layers so the test can inspect the last
+// state and dispose the fixture after measuring client teardown.
+priv linear struct OpeningScript {
+    priv path: OpenPath,
+    priv state: std.sync.Mutex<OpeningPeer>,
+    priv gate: std.sync.Mutex<NextRead>,
+}
+
+priv layer OpeningPoll(
+    listener: std.os.Fd, state: std.sync.Mutex<OpeningPeer>,
+    path: OpenPath, gate: std.sync.Mutex<NextRead>, reached: std.sync.WaitFlag,
+): std.sys.Poll needs {
+    std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sim.NetCtrl, std.sim.ClockCtrl,
+    tls.Tls,
+} {
+    fn wait(
+        mut p: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        let previous = state.with(|mut current: OpeningPeer| { std.mem.replace(mut current, .Empty) })
+        let next = try { opening_response(move previous, listener, path, gate)? } catch {
+            e => OpeningPeer.Fault(move e),
+        }
+        let failed = next is .Fault(_)
+        let cancel = path == .Cancelled && next is .Finished(_, .Login)
+        state.with(|mut current: OpeningPeer| { std.mem.swap(mut current, mut next) })
+        close_opening_peer(move next)
+        if failed { fail std.sys.io(.Invalid, "opening fixture") }
+        if cancel {
+            return provide { CancelOnWait(reached) } { std.sys.Poll.wait(mut p, mut events, timeout)? }
+        }
+        std.sys.Poll.wait(mut p, mut events, timeout)?
+    }
+    ..
+}
+
+priv layer OpeningInput(gate: std.sync.Mutex<NextRead>): std.sys.Net needs { std.sys.Net, std.sim.ClockCtrl } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let mode = gate.with(|mut current: NextRead| { std.mem.replace(mut current, .All) })
+        let limit = if mode is .Prefix(n) { std.num.min(max_bytes, n) } else { max_bytes }
+        let n = std.sys.Net.recv_upto(fd, mut into, limit)?
+        if mode is .Tick && n > 0 { std.sim.ClockCtrl.set_step(1) }
+        n
+    }
+    ..
+}

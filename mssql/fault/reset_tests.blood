@@ -1,0 +1,186 @@
+/// S01–S03. Real streams over a simulated network. The peer checks the
+/// complete request independently, including lengths and reset status.
+namespace mssql
+
+priv const RESET_DONE: str = "e30300120000fd000000000000000000000000"
+
+priv fn expect_reset(mut peer: Peer) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    // One 122-byte packet, status 9, descriptor zero, one outstanding
+    // request and a UTF-16LE SET TRANSACTION ISOLATION LEVEL READ COMMITTED.
+    let bytes = bytes_of("0109007a000001001600000012000000020000000000000000000100000053004500540020005400520041004e00530041004300540049004f004e002000490053004f004c004100540049004f004e0020004c004500560045004c0020005200450041004400200043004f004d004d0049005400540045004400")?
+    peer_fill(mut peer, bytes.len())?
+    if !std.bytes.eq(peer.inbox.view_of(), bytes) { fail .Payload }
+    peer.inbox.consume(bytes.len())
+}
+
+@tag("fault")
+test "reset uses one fixed packet, refuses pins, applies changes and restores the original environment" {
+    provide { SimulatedNetwork, tls.Unaudited, std.tasks.Tasks.Deterministic } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        scope {
+            std.tasks.scope_token().cancel()
+            let assert .Err(refusal) = try c.reset()
+            assert refusal.kind == .Cancelled && refusal.stage == .Bind && refusal.outcome == .NotSent
+        }
+        assert !c.is_closed() && queued_ciphertext(peer)? == 0
+        expect_active_begin(mut c, mut peer)?
+        let assert .Err(pinned) = try c.reset()
+        assert pinned.kind is .Transaction(_) && pinned.stage == .Bind && pinned.outcome == .NotSent
+        assert queued_ciphertext(peer)? == 0 && c.tx_status() == .Active
+        finish_active(mut c, mut peer, false)?
+        let messages = queue_replies(c, mut peer, ["e305000101410000$RESET_DONE", RESET_DONE, PING_ROW])?
+        provide { ScriptedDelivery(move messages) } {
+            c.reset()?
+            assert c.database() == "A" && c.tx_status() == .Idle && c.packet_size() == 512
+            c.reset()?
+            assert c.database() == "master"
+            c.ping()?
+        }
+        expect_reset(mut peer)?
+        expect_reset(mut peer)?
+        expect_batch(mut peer, "SELECT 1 AS i", 0)?
+        assert queued_ciphertext(peer)? == 0
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ResetFailure { Missing, Duplicate, Data, Server, Truncated, Timeout, Late, Extra }
+
+priv fn reset_failure_reply(fault: ResetFailure) -> str {
+    match fault {
+        .Missing => FINAL_DONE.clone(),
+        .Duplicate => "e30300120000$RESET_DONE",
+        .Data => "e30300120000$SINGLE_ROW",
+        .Server => DUPLICATE.clone(),
+        .Truncated => "${DUPLICATE}00",
+        .Timeout => "",
+        .Late => RESET_DONE.clone(),
+        .Extra => "$RESET_DONE/$FINAL_DONE",
+    }
+}
+
+priv fn check_reset_failure(fault: ResetFailure, error: Error) needs { std.test.Asserts } {
+    if fault == .Late {
+        check_completed_timeout(error)
+        return
+    }
+    assert error.stage == .Receive && error.cleanup.is_none()
+    if fault is .Server | .Truncated {
+        assert error.server is .Some(message) && message.number == 2627
+    } else { assert error.server.is_none() }
+    if fault == .Server {
+        assert error.kind == .Server && error.outcome == .Completed
+    } else {
+        assert error.outcome == .Unknown
+        if fault == .Timeout { assert error.kind == .Timeout }
+        else { assert error.kind is .Wire(.Protocol(_)) }
+    }
+}
+
+@tag("fault")
+test "reset failure retires the channel and preserves a validated server rejection" {
+    provide { tls.Unaudited } {
+        let config = replay_config()?
+        defer close_pair_config(move config)
+        for fault in [ResetFailure.Missing, .Duplicate, .Data, .Server, .Truncated, .Timeout, .Late, .Extra] {
+            provide { SimulatedNetwork } {
+                with_ready_pair(config, |mut c, mut peer| {
+                    let change = queue_replies(c, mut peer, ["e305000101410000$FINAL_DONE"])?
+                    provide { ScriptedDelivery(move change) } { let _ = c.simple_query("USE A")? }
+                    expect_batch(mut peer, "USE A", 0)?
+                    assert c.database() == "A"
+                    let sizes = queue_replies(c, mut peer, [reset_failure_reply(fault)])?
+                    let result = if fault == .Late {
+                        provide { ScriptedDelivery(move sizes), ExpireDuringDecode } { try c.reset() }
+                    } else {
+                        provide { ScriptedDelivery(move sizes) } { try c.reset() }
+                    }
+                    std.sim.ClockCtrl.set_step(0)
+                    let assert .Err(error) = result
+                    check_reset_failure(fault, error)
+                    assert c.database() == "A"
+                    check_retired(mut c)
+                    expect_reset(mut peer)?
+                    assert queued_ciphertext(peer)? == 0
+                })?
+            }
+        }
+    }
+}
+
+@tag("fault")
+test "reset cannot authorize reuse when the peer closes at the acknowledged boundary" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        let wire = close_after_reply(move peer, RESET_DONE)?
+        errdefer wire.close()
+        let size = encrypted_bytes(c)?
+        let result = provide { ScriptedDelivery([size]) } { try c.reset() }
+        let assert .Err(error) = result
+        assert error.kind == .EndOfStream && error.stage == .Result && error.outcome == .Completed
+        check_retired(mut c)
+        wire.close()
+        c.close()
+        assert_no_handles()
+    }
+}
+
+priv fn reset_at_write(
+    mut c: Conn, sent: std.sync.WaitFlag, cancelled: std.sync.WaitFlag,
+) -> Result<(), Error> from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    provide { WriteBarrier(sent, cancelled, 1) } { try c.reset() }
+}
+
+@tag("fault")
+test "a reset cancelled after the complete TLS write retires without issuing ATTENTION" {
+    provide { SimulatedNetwork, tls.Unaudited, std.tasks.PoolTasks } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let result = cancel_on_signal<Result<(), Error>>(mut c, |mut client, sent, cancelled| {
+            reset_at_write(mut client, sent, cancelled)
+        })
+        let assert .Err(error) = result
+        assert error.kind == .Cancelled && error.outcome == .Unknown && error.cleanup.is_none()
+        check_retired(mut c)
+        expect_reset(mut peer)?
+        assert queued_ciphertext(peer)? == 0
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "a reset acknowledgement received before the write cannot restore the session" {
+    provide { tls.Unaudited } {
+        let config = replay_config()?
+        defer close_pair_config(move config)
+        for partial in [false, true] {
+            provide { SimulatedNetwork } {
+                with_ready_pair(config, |mut c, mut peer| {
+                    // Expose either no bytes or all but the final byte of a stale
+                    // ACK record while completing the previous borrower's query.
+                    let sizes = queue_replies(c, mut peer, ["e305000101410000$FINAL_DONE", RESET_DONE])?
+                    let prefix = if partial { sizes[1] - 1 } else { 0u64 }
+                    provide { ScriptedDelivery([sizes[0] + prefix]) } { let _ = c.simple_query("USE A")? }
+                    expect_batch(mut peer, "USE A", 0)?
+                    assert c.database() == "A" && encrypted_bytes(c)? == sizes[1] - prefix
+                    let assert .Err(error) = try c.reset()
+                    assert error.stage == .Send && error.outcome == .NotSent && error.kind is .Wire(.Protocol(_))
+                    assert c.database() == "A" && queued_ciphertext(peer)? == 0
+                    check_retired(mut c)
+                })?
+            }
+        }
+    }
+}

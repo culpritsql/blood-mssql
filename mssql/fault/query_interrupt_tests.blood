@@ -1,0 +1,284 @@
+/// Interruption can happen before the first read, between two events
+/// in a single packet or while a second row is only partly available.
+namespace mssql
+
+priv fn require_interrupted(move stream: QueryStream) -> (Conn, Error)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { PeerError }
+{
+    if stream.next().is_some() {
+        let _ = stream.close_checked()
+        fail PeerError.Assertion("an event escaped after interruption")
+    }
+    let (conn, result) = stream.finish()
+    if move result is .Err(error) { return (move conn, move error) }
+    conn.close()
+    fail PeerError.Assertion("interrupted stream reported success")
+}
+
+@derive(Copy)
+priv enum PullStop { Owner, Scope, Deadline, DeadlineNoAck, NoAck, Malformed, Racing }
+
+priv fn interrupt_pull(move stream: QueryStream, stop: PullStop) -> (Conn, Error)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, tls.Tls, std.tasks.Tasks,
+    } fails { PeerError }
+{
+    if stop is .Scope {
+        return scope {
+            std.tasks.scope_token().cancel()
+            require_interrupted(move stream)?
+        }
+    }
+    if stop is .Deadline | .DeadlineNoAck {
+        std.sim.ClockCtrl.advance(10 * NS_PER_MS)
+        return require_interrupted(move stream)?
+    }
+    stream.cancel()
+}
+
+@tag("fault")
+test "a suspended query sends exactly one ATTENTION and only a validated response permits reuse" {
+    for stop in [PullStop.Owner, .Scope, .Deadline, .DeadlineNoAck, .NoAck, .Malformed, .Racing] {
+        provide { SimulatedNetwork, tls.Unaudited, std.tasks.Tasks.Deterministic } {
+            let reply = match stop {
+                .NoAck | .DeadlineNoAck => "",
+                .Malformed => "00",
+                .Racing => "$SINGLE_ROW/$ATTN_ACK",
+                _ => ATTN_ACK,
+            }
+            let (c, peer, sizes) = query_peer(["", reply])?
+            errdefer close_peer(move peer)
+            let (conn, error) = provide { ScriptedDelivery(move sizes) } {
+                let stream = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+                interrupt_pull(move stream, stop)?
+            }
+            errdefer conn.close()
+            assert error.stage == .Receive && error.outcome == .Unknown
+            if stop is .Deadline | .DeadlineNoAck { assert error.kind == .Timeout } else { assert error.kind == .Cancelled }
+            expect_batch(mut peer, STREAM_BATCH, 0)?
+            expect_attention(mut peer)?
+            assert queued_ciphertext(peer)? == 0
+            if stop is .NoAck | .DeadlineNoAck | .Malformed {
+                if stop is .NoAck | .DeadlineNoAck { assert error.cleanup == .Some(.Timeout) }
+                else { assert error.cleanup is .Some(.Wire(_)) }
+                check_retired(mut conn)
+            } else {
+                assert error.cleanup.is_none()
+                drive_exchange(mut conn, mut peer, .Batch, true, 0)?
+            }
+            conn.close()
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}
+
+@tag("fault")
+test "cancel after one pulled row validates the split second row before the acknowledgment" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        errdefer close_peer(move peer)
+        let c = ready_connection(move transport)
+        let sizes = try { queue_split_row(c, mut peer)? } catch { failure => { c.close(); fail failure } }
+        let (conn, error) = provide { ScriptedDelivery(move sizes) } {
+            let stream = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+            assert stream.next() is .Some(.Metadata(_))
+            assert stream.next() == .Some(.Row([.Int(42)]))
+            stream.cancel()
+        }
+        errdefer conn.close()
+        assert error.kind == .Cancelled && error.outcome == .Unknown && error.cleanup.is_none()
+        expect_batch(mut peer, STREAM_BATCH, 0)?
+        expect_attention(mut peer)?
+        drive_exchange(mut conn, mut peer, .Batch, true, 0)?
+        conn.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "a held event cannot extend a request deadline or release a transaction pin" {
+    for stop in [PullStop.Owner, .Scope, .Deadline] {
+        provide { SimulatedNetwork, tls.Unaudited, std.tasks.Tasks.Deterministic } {
+            let (c, peer, sizes) = query_peer([RPC_ROW], .InTransaction)?
+            errdefer close_peer(move peer)
+            let (conn, error) = provide { ScriptedDelivery(move sizes) } {
+                let stream = local_statement(move c, "i", 42)?
+                assert stream.next() is .Some(.Metadata(_))
+                interrupt_pull(move stream, stop)?
+            }
+            errdefer conn.close()
+            if stop is .Deadline { assert error.kind == .Timeout } else { assert error.kind == .Cancelled }
+            assert error.outcome == .Completed && error.cleanup.is_none()
+            expect_rpc_text(mut peer, STREAM_RPC, PEER_DESCRIPTOR)?
+            check_poisoned_transaction(mut conn, peer)?
+            finish_active(mut conn, mut peer, false)?
+            conn.close()
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}
+
+@tag("fault")
+test "abandoning a pulled query consumes the channel without another write and preserves close faults" {
+    for fault in [false, true] {
+        provide { SimulatedNetwork, tls.Unaudited, std.tasks.Tasks.Deterministic } {
+            let (transport, peer) = connected_pair()?
+            errdefer close_peer(move peer)
+            let c = ready_connection(move transport)
+            let stream = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+            let shutdown = scope {
+                std.tasks.scope_token().cancel()
+                if fault { provide { RejectPoll(.Close) } { stream.close_checked() } }
+                else { stream.close_checked() }
+            }
+            if fault { assert shutdown == .Some(.Io(poll_fault(.Close))) }
+            else { assert shutdown.is_none() }
+            expect_batch(mut peer, STREAM_BATCH, 0)?
+            assert queued_ciphertext(peer)? == 0
+            assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}
+
+@tag("fault")
+test "a cancelled buffered query preserves the first diagnostic, malformed tail and shutdown failure" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (c, peer, sizes) = query_peer(["$STREAM_PREFIX${DUPLICATE}00"])?
+        errdefer close_peer(move peer)
+        let (conn, error) = provide { ScriptedDelivery(move sizes) } {
+            let stream = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+            assert stream.next() is .Some(.Metadata(_))
+            provide { RejectPoll(.Close) } { stream.cancel() }
+        }
+        errdefer conn.close()
+        assert error.kind == .Cancelled && error.stage == .Receive && error.outcome == .Unknown
+        assert error.server is .Some(message) && message.number == 2627
+        assert error.cleanup is .Some(.Wire(.Protocol(_)))
+        expect_batch(mut peer, STREAM_BATCH, 0)?
+        assert queued_ciphertext(peer)? == 0
+        check_retired(mut conn)
+        assert conn.close_checked() == .Some(.Io(poll_fault(.Close)))
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "finish after an expired pause checks the original deadline before draining buffered events" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (c, peer, sizes) = query_peer([SINGLE_ROW])?
+        errdefer close_peer(move peer)
+        let (conn, result) = provide { ScriptedDelivery(move sizes) } {
+            let stream = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+            assert stream.next() is .Some(.Metadata(_))
+            std.sim.ClockCtrl.advance(10 * NS_PER_MS)
+            stream.finish()
+        }
+        errdefer conn.close()
+        let assert .Err(error) = result
+        assert error.kind == .Timeout && error.stage == .Receive && error.outcome == .Completed
+        assert error.cleanup.is_none() && !conn.is_closed()
+        expect_batch(mut peer, STREAM_BATCH, 0)?
+        assert queued_ciphertext(peer)? == 0
+        drive_exchange(mut conn, mut peer, .Batch, true, 0)?
+        conn.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+// Delivery ends before the statement result is published. Exhaustion and
+// sticky read failures both stop network activity until an owner acts.
+@tag("fault")
+test "end of delivery is stable and a second read cannot change a completed reply into a read timeout" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (c, peer, sizes) = query_peer([SINGLE_ROW])?
+        errdefer close_peer(move peer)
+        let (conn, result) = provide { ScriptedDelivery(move sizes) } {
+            let stream = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+            assert stream.next() is .Some(.Metadata(_))
+            assert stream.next() == .Some(.Row([.Int(42)]))
+            assert stream.next() == .Some(.EndSet(.Some(1)))
+            assert stream.next().is_none()
+            std.sim.ClockCtrl.advance(10 * NS_PER_MS)
+            assert stream.next().is_none() && stream.progress is .End
+            stream.finish()
+        }
+        errdefer conn.close()
+        let assert .Err(error) = result
+        assert error.kind == .Timeout && error.stage == .Result && error.outcome == .Completed
+        expect_batch(mut peer, STREAM_BATCH, 0)?
+        assert queued_ciphertext(peer)? == 0
+        drive_exchange(mut conn, mut peer, .Batch, true, 0)?
+        conn.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "a failed read wins over subsequent reads and explicit cancellation" {
+    for mode in [("00", false), ("00", true), ("810000", false), ("810000", true)] {
+        let (suffix, cancel) = mode
+        provide { SimulatedNetwork, tls.Unaudited } {
+            let (c, peer, sizes) = query_peer(["$STREAM_PREFIX$suffix"])?
+            errdefer close_peer(move peer)
+            let (conn, result) = provide { ScriptedDelivery(move sizes) } {
+                let stream = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+                assert stream.next() is .Some(.Metadata(_))
+                assert stream.next() == .Some(.Row([.Int(42)]))
+                assert stream.next().is_none()
+                std.sim.ClockCtrl.advance(10 * NS_PER_MS)
+                assert stream.next().is_none()
+                if cancel {
+                    let (owner, failure) = stream.cancel()
+                    let rejected: Result<tds.QueryResult, Error> = .Err(move failure)
+                    (move owner, move rejected)
+                } else { stream.finish() }
+            }
+            errdefer conn.close()
+            let assert .Err(error) = result
+            if suffix == "00" { assert error.kind is .Wire(.Unsupported(_)) }
+            else { assert error.kind is .Wire(.Protocol(_)) }
+            assert error.stage == .Receive && error.outcome == .Unknown
+            assert error.cleanup.is_none()
+            expect_batch(mut peer, STREAM_BATCH, 0)?
+            assert queued_ciphertext(peer)? == 0
+            check_retired(mut conn)
+            conn.close()
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}
+
+@tag("fault")
+test "cancel after exhaustion preserves a completed server error without another read or ATTENTION" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (c, peer, sizes) = query_peer(["$STREAM_PREFIX$MORE_ROWS_DONE$DUPLICATE"])?
+        errdefer close_peer(move peer)
+        let (conn, error) = provide { ScriptedDelivery(move sizes) } {
+            let stream = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+            assert stream.next() is .Some(.Metadata(_))
+            assert stream.next() == .Some(.Row([.Int(42)]))
+            assert stream.next() == .Some(.EndSet(.Some(1)))
+            assert stream.next().is_none() && stream.progress is .End
+            stream.cancel()
+        }
+        errdefer conn.close()
+        assert error.kind == .Cancelled && error.stage == .Receive && error.outcome == .Completed
+        assert error.server is .Some(message) && message.number == 2627
+        assert error.cleanup.is_none() && !conn.is_closed()
+        expect_batch(mut peer, STREAM_BATCH, 0)?
+        assert queued_ciphertext(peer)? == 0
+        drive_exchange(mut conn, mut peer, .Batch, true, 0)?
+        conn.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}

@@ -1,0 +1,110 @@
+/// A clean close consumes the server TLS stream before the client writes.
+/// In this case only, retain the client's application bytes at sealing
+/// and match the emitted bytes exactly against the server's raw socket.
+namespace mssql
+
+priv struct ClosingRequest {
+    priv plain: Vec<u8> = [],
+    priv sent: Vec<u8> = [],
+}
+
+priv layer ObserveClosingRequest(log: std.sync.Shared<std.sync.Mutex<ClosingRequest>>): tls.Tls
+    needs { tls.Tls }
+{
+    fn seal_pair(conn: tls.Conn, head: [u8], body: [u8], mut tx: Vec<u8>) fails { tls.Error } {
+        let start = tx.len()
+        tls.Tls.seal_pair(conn, head, body, mut tx)?
+        std.sync.Shared.with_mutex<ClosingRequest, ()>(log, |mut packet: ClosingRequest| {
+            packet.plain.push_bytes(head)
+            packet.plain.push_bytes(body)
+            packet.sent.push_bytes(tx[start..])
+        })
+    }
+    ..
+}
+
+priv fn call_before_close(
+    mut c: Conn, a: PublicCall, size: u64, log: std.sync.Shared<std.sync.Mutex<ClosingRequest>>,
+) -> CallEffect from {}
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sim.ClockCtrl, tls.Tls, std.tasks.Tasks, std.test.Asserts }
+{
+    provide { ObserveClosingRequest(log) } { scheduled_call(mut c, a, [size]) }
+}
+
+priv fn sample_closing_call(mut c: Conn, mut wire: tls.io.Wire, a: PublicCall) -> CallSample from {}
+    needs {
+        std.sys.Net, std.sys.Clock, std.sys.Poll, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls,
+        std.tasks.Tasks, std.test.Asserts,
+    }
+    fails { PeerError, std.sys.IoError }
+{
+    let log = std.sync.Shared.new_mutex<ClosingRequest>(.{})
+    defer std.sync.Shared.release_mutex<ClosingRequest>(move log)
+    let size = encrypted_bytes(c)?
+    let before = std.sim.ClockCtrl.peek_ns()
+    let effect = call_before_close(mut c, a, size, log)
+    let elapsed_ns = std.sim.ClockCtrl.peek_ns() - before
+    let record = std.sync.Shared.with_mutex<ClosingRequest, ClosingRequest>(log, |mut packet: ClosingRequest| {
+        std.mem.replace(mut packet, ClosingRequest {})
+    })
+    let received = std.bytes.Bytes.new()
+    if !(wire.receive() is .Moved { .. }) { fail PeerError.Assertion("no request at closing peer") }
+    wire.take_read(mut received)
+    assert !record.sent.is_empty() && received.view_of() == record.sent.view_of() && wire.readable()? == 0
+    .{
+        state: observe_call_boundary(c)?, effect, wire: std.enc.hex_str(record.plain),
+        elapsed_ns, live: network_resources(),
+    }
+}
+
+// A final zero resource balance alone would not reveal a second attempt
+// to release the same descriptor. Record actual service invocations too.
+priv struct CallReleases {
+    priv sockets: Vec<i32> = [],
+    priv pollers: u64 = 0,
+}
+
+priv layer CountSocketReleases(log: std.sync.Shared<std.sync.Mutex<CallReleases>>): std.sys.Net
+    needs { std.sys.Net }
+{
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let id = fd.borrow().raw_fd()
+        std.sync.Shared.with_mutex<CallReleases, ()>(log, |mut counts: CallReleases| { counts.sockets.push(id) })
+        std.sys.Net.close(move fd)?
+    }
+    ..
+}
+
+priv layer CountPollReleases(log: std.sync.Shared<std.sync.Mutex<CallReleases>>): std.sys.Poll
+    needs { std.sys.Poll }
+{
+    fn close(mut poller: std.sys.Poller) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<CallReleases, ()>(log, |mut counts: CallReleases| { counts.pollers += 1 })
+        std.sys.Poll.close(mut poller)?
+    }
+    ..
+}
+
+priv fn count_releases(
+    config: PairConfig, s: CallBoundary, a: PublicCall,
+    log: std.sync.Shared<std.sync.Mutex<CallReleases>>,
+) -> CallSample from {}
+    needs {
+        std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sim.ClockCtrl, std.sim.NetCtrl,
+        tls.Tls, std.tasks.Tasks, std.test.Asserts,
+    }
+    fails { PeerError, std.sys.IoError, ErrorKind }
+{
+    // Count only the poller and both fresh sockets of this exchange.
+    let (transport, peer) = start_pair(config)?
+    let client = transport.stream.borrow_fd().raw_fd()
+    let server = peer.stream.borrow_fd().raw_fd()
+    let sample = provide { CountSocketReleases(log), CountPollReleases(log) } {
+        replay_call(move transport, move peer, s, a)?
+    }
+    let balanced = std.sync.Shared.with_mutex<CallReleases, bool>(log, |mut counts: CallReleases| {
+        counts.pollers == 1 && client != server && counts.sockets == [client, server]
+    })
+    assert balanced
+    move sample
+}

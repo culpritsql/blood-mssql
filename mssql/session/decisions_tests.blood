@@ -1,0 +1,430 @@
+/// Local session decisions. The sequence model checks reachable histories.
+/// These tables enter the individual functions directly, including refusals
+/// that a well-behaved caller filters out before invoking them.
+namespace mssql
+
+priv const SESSION_PHASES: [Phase; 7] = [.Opening, .Ready, .Sending, .Reading, .Cancelling, .Raced, .Retired]
+priv const SESSION_COMMANDS: [Command; 5] = [.Statement, .Begin, .Commit, .Rollback, .Savepoint]
+
+// Include collisions in the low word and in all but the top bit.
+priv const SESSION_IDS: [u64; 6] = [
+    0, 1, 0x0000_0001_0000_0001, 0x8000_0000_0000_0000, 0x8000_0000_0000_0001, std.u64.MAX,
+]
+
+@derive(Copy)
+priv struct EventRoute {
+    priv event: Event,
+    priv source: Phase,
+    priv alternate: Option<Phase> = .None,
+    priv destination: Phase,
+}
+
+test "all 49 raw session handoffs preserve the pin and refuse every misplaced event" {
+    let routes: [EventRoute; 7] = [
+        .{ event: .Authenticated, source: .Opening, destination: .Ready },
+        .{ event: .Start, source: .Ready, destination: .Sending },
+        .{ event: .Flushed, source: .Sending, destination: .Reading },
+        .{ event: .Complete, source: .Reading, destination: .Ready },
+        .{ event: .Interrupt, source: .Reading, destination: .Cancelling },
+        .{ event: .RacingDone, source: .Cancelling, destination: .Raced },
+        .{ event: .AttentionAck, source: .Cancelling, alternate: .Some(.Raced), destination: .Ready },
+    ]
+    let accepted = 0u64
+    for route in routes {
+        for phase in SESSION_PHASES {
+            let session = Session { phase, database: "db", transaction: .Active(std.u64.MAX) }
+            let result = try transition(mut session, route.event)
+            if phase == route.source || route.alternate == .Some(phase) {
+                assert result.is_ok() && session.phase == route.destination
+                accepted += 1
+            } else {
+                assert result is .Err(.Wire(.Protocol(_))) && session.phase == phase
+            }
+            assert session.transaction == .Active(std.u64.MAX) && session.database == "db"
+        }
+    }
+    assert accepted == 8
+}
+
+@derive(Copy)
+priv struct PinWitness {
+    priv value: Transaction,
+    priv status: TxStatus,
+    priv id: u64,
+}
+
+priv fn pin_witnesses(include_invalid_zero: bool = false) -> Vec<PinWitness> {
+    let pins: Vec<PinWitness> = [.{ value: .Idle, status: .Idle, id: 0 }]
+    for id in SESSION_IDS {
+        if id == 0 && !include_invalid_zero { continue }
+        pins.push(.{ value: .Active(id), status: .Active, id })
+        pins.push(.{ value: .RollbackOnly(id), status: .RollbackOnly, id })
+    }
+    move pins
+}
+
+// Precondition and postcondition are intentionally distinct. For instance,
+// BEGIN starts from an unpinned session and finishes with a committable pin.
+priv fn permits(status: TxStatus, command: Command) -> bool {
+    match command {
+        .Statement => status != .RollbackOnly,
+        .Begin => status == .Idle,
+        .Commit | .Savepoint => status == .Active,
+        .Rollback => status != .Idle,
+    }
+}
+
+test "every permission checks the phase before the command and every release clears the descriptor" {
+    let permitted = 0u64
+    let completed = 0u64
+    for pin in pin_witnesses() {
+        assert descriptor(pin.value) == pin.id && status_of(pin.value) == pin.status
+        for command in SESSION_COMMANDS {
+            let post = match pin.status {
+                .Idle => command != .Begin && command != .Savepoint,
+                .Active => command is .Begin | .Statement | .Savepoint,
+                .RollbackOnly => command == .Statement,
+            }
+            let result = try check_completion(pin.value, command)
+            if post {
+                assert result.is_ok()
+                completed += 1
+            } else { assert result is .Err(.Transaction(_)) }
+        }
+        for phase in SESSION_PHASES {
+            let session = Session { phase, transaction: pin.value, database: "db" }
+            for command in SESSION_COMMANDS {
+                let ready = try require_ready(session, command)
+                if phase == .Retired {
+                    assert ready == .Err(.Closed)
+                } else if phase != .Ready {
+                    assert ready is .Err(.Wire(.Protocol(_)))
+                } else if !permits(pin.status, command) {
+                    assert ready is .Err(.Transaction(_))
+                } else {
+                    assert ready.is_ok()
+                    permitted += 1
+                }
+            }
+            retire(mut session)
+            assert session.phase == .Retired && session.transaction == .Idle
+        }
+    }
+    assert permitted == 27 && completed == 23
+}
+
+priv fn descriptor_changes() -> Vec<tds.Change> {
+    let changes: Vec<tds.Change> = []
+    for id in SESSION_IDS {
+        changes.push(.Begin(id))
+        changes.push(.Commit(id))
+        changes.push(.Rollback(id))
+    }
+    move changes
+}
+
+// Look up the expected wire event by authorized command. A commit or
+// rollback must echo exactly the descriptor already pinned by the driver.
+priv fn descriptor_effect(pin: PinWitness, command: Command, change: tds.Change) -> Option<Transaction> {
+    if !permits(pin.status, command) { return .None }
+    match command {
+        .Begin => if change is .Begin(id) && id != 0 { return .Some(.Active(id)) }
+        .Commit => if pin.id != 0 && change == .Commit(pin.id) { return .Some(.Idle) }
+        .Rollback => if pin.id != 0 && change == .Rollback(pin.id) { return .Some(.Idle) }
+        .Statement | .Savepoint => (),
+    }
+    .None
+}
+
+test "transaction changes compare all 64 descriptor bits and reject zero" {
+    let accepted = 0u64
+    let changes = descriptor_changes()
+    for pin in pin_witnesses(true) {
+        for command in SESSION_COMMANDS {
+            for change in changes {
+                let outcome = try transaction_change(pin.value, command, change)
+                if descriptor_effect(pin, command, change) is .Some(expected) {
+                    assert outcome == .Ok(expected)
+                    accepted += 1
+                } else {
+                    assert outcome is .Err(.Transaction(_))
+                }
+            }
+            for neutral in [
+                tds.Change.Database("db"), .Language("en"), .Collation([0, 1, 2, 3, 4]), .PacketSize(512),
+            ] {
+                assert (try transaction_change(pin.value, command, neutral)) == .Ok(pin.value)
+            }
+        }
+    }
+    assert accepted == 20
+}
+
+test "two transaction changes in one response never complete a single authorized command" {
+    let changes = descriptor_changes()
+    let checked = 0u64
+    for pin in pin_witnesses() {
+        for command in SESSION_COMMANDS {
+            if !permits(pin.status, command) { continue }
+            for first in changes {
+                for second in changes {
+                    let session = Session { phase: .Reading, transaction: pin.value, database: "db" }
+                    let events = [first.clone(), second.clone(), tds.Change.Database("unreachable")]
+                    let result = try apply_changes(mut session, command, events)
+                    assert result is .Err(.Transaction(_)) && session.database == "db"
+                    checked += 1
+                }
+            }
+        }
+    }
+    assert checked == 8748
+}
+
+priv fn assert_refused_sizes(mut session: Session, phase: Phase, start: u64, end: u64)
+    needs { std.test.Asserts }
+{
+    // Every refusal must preserve the size in force at entry to this interval.
+    let previous = session.packet_size
+    let n = start
+    while n < end {
+        let change: [tds.Change; 1] = [.PacketSize(n.to_u16())]
+        let assert .Err(.Wire(.Protocol(_))) = try apply_changes(mut session, .Statement, change)
+        assert session.packet_size == previous
+        assert session.phase == phase && session.transaction is .Idle
+        n += 1
+    }
+}
+
+test "all packet sizes negotiate only during opening and illegal sizes leave the previous value intact" {
+    let first = 512u64
+    let oversized = 32768u64
+    let end = 65536u64
+    let accepted = 0u64
+    for phase in SESSION_PHASES {
+        let session = Session { phase, database: "before", packet_size: 4096 }
+        if !(phase is .Opening) {
+            assert_refused_sizes(mut session, phase, 0, end)
+            continue
+        }
+        assert_refused_sizes(mut session, phase, 0, first)
+        for n in first..oversized {
+            let assert .Ok(_) = try apply_changes(mut session, .Statement, [.PacketSize(n.to_u16())])
+            assert session.packet_size == n
+            assert session.phase == phase && session.transaction is .Idle
+            accepted += 1
+        }
+        assert_refused_sizes(mut session, phase, oversized, end)
+    }
+    assert accepted == 32_256
+}
+
+test "database language and collation compose in wire order without replacing a pin" {
+    let first: Vec<tds.Change> = [.Database("db1"), .Language("lang1"), .Collation([1; 5])]
+    let last: Vec<tds.Change> = [.Database("db2"), .Language("lang2"), .Collation([2; 5])]
+    for phase in SESSION_PHASES {
+        for i in 0u64..3 {
+            for j in 0u64..3 {
+                let session = Session { phase, database: "db", transaction: .Active(1) }
+                apply_changes(mut session, .Statement, [first[i].clone(), last[j].clone()])?
+                assert session.database == (if j == 0 { "db2" } else if i == 0 { "db1" } else { "db" })
+                assert session.language == (if j == 1 { "lang2" } else if i == 1 { "lang1" } else { "" })
+                let expected: Option<[u8; 5]> = if j == 2 { .Some([2; 5]) } else if i == 2 { .Some([1; 5]) } else { .None }
+                assert session.collation == expected && session.phase == phase
+                assert session.transaction == .Active(1) && session.packet_size == 4096
+            }
+        }
+    }
+}
+
+// A nested transport timeout is not the driver's request timeout. Use one
+// representative of each outer cause, including an I/O timeout as a control.
+test "only a flushed statement with a driver timeout or cancellation can send attention" {
+    let causes: Vec<ErrorKind> = [
+        .Timeout, .Cancelled, .Configuration("bad config"), .Dns(.TemporaryFailure { host: "db" }),
+        .NoAddress, .Random, .Io(std.sys.io(.TimedOut, "socket")), .Tls(.Truncated { at: .Connected }),
+        .EndOfStream, .Alpn, .NoProgress, .Wire(.Protocol("bad token")), .Server,
+        .Transaction("bad pin"), .Shape("wrong columns"), .Closed,
+        .Authentication, .Routed(.{ host: "other.example.test", port: 1433 }),
+    ]
+    assert causes.len() == 18
+    let allowed = 0u64
+    for phase in SESSION_PHASES {
+        for pin in pin_witnesses() {
+            let session = Session { phase, transaction: pin.value, database: "db" }
+            for command in SESSION_COMMANDS {
+                for i in 0..causes.len() {
+                    let actual = can_interrupt(session, command, causes[i])
+                    let expected = i < 2 && phase == .Reading && command == .Statement
+                    assert actual == expected
+                    if actual { allowed += 1 }
+                }
+            }
+        }
+    }
+    assert allowed == 22
+}
+
+// Encode the four flags as a truth table, including otherwise unreachable
+// states such as fatal without failed. The only successful login mask is 1.
+priv fn decision_reply(bits: u64) -> tds.Reply {
+    tds.Reply {
+        login_ack: bits % 2 == 1, attention_ack: bits / 2 % 2 == 1,
+        failed: bits / 4 % 2 == 1, fatal: bits >= 8,
+        changes: [.Database("new")],
+    }
+}
+
+test "all login and statement reply flags enforce phase and failure precedence" {
+    for phase in SESSION_PHASES {
+        for bits in 0u64..16 {
+            let reply = decision_reply(bits)
+            let login = Session { phase, database: "old" }
+            let auth = try authenticate(mut login, reply)
+            if bits >= 4 {
+                assert auth == .Err(.Server) && login.database == "old"
+            } else if bits == 1 && phase == .Opening {
+                assert auth.is_ok() && login.phase == .Ready && login.database == "new"
+            } else { assert auth is .Err(.Wire(.Protocol(_))) }
+            if auth.is_err() { assert login.phase == phase }
+
+            let query = Session { phase, database: "old", transaction: .Active(1) }
+            let result = try complete_response(mut query, .Statement, reply)
+            if bits == 8 || bits == 12 {
+                assert result == .Err(.Server) && query.database == "old"
+            } else if (bits == 0 || bits == 4) && phase == .Reading {
+                assert result.is_ok() && query.phase == .Ready && query.database == "new"
+                assert query.transaction == (if bits == 0 { Transaction.Active(1) } else { .RollbackOnly(1) })
+            } else { assert result is .Err(.Wire(.Protocol(_))) }
+            if result.is_err() { assert query.phase == phase }
+        }
+    }
+}
+
+test "only an outstanding attention can consume a racing result or acknowledge cancellation" {
+    for phase in SESSION_PHASES {
+        for bits in 0u64..8 {
+            // The token grammar excludes LOGINACK from either cancellation mode.
+            let reply = decision_reply(2 * bits)
+            let session = Session { phase, database: "old", transaction: .Active(1) }
+            let result = try discard_response(mut session, .Statement, reply)
+            if bits >= 4 {
+                assert result == .Err(.Server) && session.database == "old"
+            } else if bits % 2 == 1 && (phase == .Cancelling || phase == .Raced) {
+                assert result.is_ok() && session.phase == .Ready && session.transaction == .RollbackOnly(1)
+            } else if bits % 2 == 0 && phase == .Cancelling {
+                assert result.is_ok() && session.phase == .Raced && session.transaction == .Active(1)
+            } else { assert result is .Err(.Wire(.Protocol(_))) }
+            if result.is_ok() { assert session.database == "new" } else { assert session.phase == phase }
+        }
+    }
+    for phase in [Phase.Cancelling, .Raced] {
+        for command in [Command.Begin, .Commit, .Rollback, .Savepoint] {
+            let session = Session { phase, database: "db" }
+            let ack = tds.Reply { attention_ack: true }
+            assert (try discard_response(mut session, command, ack)) is .Err(.Transaction(_))
+            assert session.phase == phase
+        }
+    }
+}
+
+test "a discarded statement cannot change a transaction descriptor even on recoverable error" {
+    let checked = 0u64
+    let changes = descriptor_changes()
+    for pin in pin_witnesses() {
+        if pin.status == .RollbackOnly { continue }
+        for phase in [Phase.Cancelling, .Raced] {
+            for bits in 0u64..4 {
+                let reply = decision_reply(2 * bits)
+                for change in changes {
+                    let session = Session { phase, transaction: pin.value, database: "db" }
+                    reply.changes = [change.clone()]
+                    let result = try discard_response(mut session, .Statement, reply)
+                    assert result is .Err(.Transaction(_))
+                    assert session.phase == phase && session.transaction == pin.value
+                    checked += 1
+                }
+            }
+        }
+    }
+    assert checked == 864
+}
+
+@derive(Copy)
+priv enum TerminalDecision { Ready(Transaction), Server, InvalidChange }
+
+// The table is indexed by the wire evidence, independently of how the
+// client chooses which operation to validate when SQL Server reports ERROR.
+priv fn terminal_decision(pin: PinWitness, command: Command, reply: tds.Reply) -> TerminalDecision {
+    if reply.changes.is_empty() {
+        if command == .Savepoint && !reply.failed { return .Ready(pin.value) }
+        if command != .Statement { return if reply.failed { .Server } else { .InvalidChange } }
+        if reply.failed && pin.id != 0 { return .Ready(.RollbackOnly(pin.id)) }
+        return .Ready(pin.value)
+    }
+    let change = reply.changes[0]
+    if reply.failed && command == .Statement && pin.id != 0 && change == .Rollback(pin.id) {
+        return .Server
+    }
+    let .Some(next) = descriptor_effect(pin, command, change) else { return .InvalidChange }
+    if reply.failed { return .Server }
+    .Ready(next)
+}
+
+priv fn check_withholding(mut session: Session, command: Command, id: u64) needs { std.test.Asserts } {
+    withhold_result(mut session, command)
+    if command == .Begin {
+        assert session.phase == .Retired && session.transaction == .Idle
+    } else {
+        assert session.phase == .Ready
+        if (command is .Statement | .Savepoint) && id != 0 {
+            assert session.transaction == .RollbackOnly(id)
+        } else { assert session.transaction == .Idle }
+    }
+}
+
+test "completion distinguishes server rollback and stale descriptors before withholding a known result" {
+    let ready = 0u64
+    let server = 0u64
+    let invalid = 0u64
+    let withheld = 0u64
+    let changes = descriptor_changes()
+    for pin in pin_witnesses() {
+        for command in SESSION_COMMANDS {
+            if !permits(pin.status, command) { continue }
+            for failed in [false, true] {
+                for index in 0..changes.len() + 1 {
+                    let reply = tds.Reply { failed }
+                    if index < changes.len() { reply.changes.push(changes[index].clone()) }
+                    let session = Session { phase: .Reading, transaction: pin.value, database: "db" }
+                    let outcome = try complete_response(mut session, command, reply)
+                    match terminal_decision(pin, command, reply) {
+                        .Ready(tx) => {
+                            assert outcome.is_ok() && session.phase == .Ready && session.transaction == tx
+                            ready += 1
+                            if !failed {
+                                check_withholding(mut session, command, pin.id)
+                                withheld += 1
+                            }
+                        },
+                        .Server => {
+                            assert outcome == .Err(.Server) && session.phase == .Reading
+                            server += 1
+                        },
+                        .InvalidChange => {
+                            assert outcome is .Err(.Transaction(_)) && session.phase == .Reading
+                            invalid += 1
+                        },
+                    }
+                }
+            }
+        }
+    }
+    assert ready == 37 && server == 46 && invalid == 943 && withheld == 31
+    // A clean server close can precede the deadline check. BEGIN cannot
+    // reach that check after disconnect because it requires a live pin.
+    for command in [Command.Statement, .Commit, .Rollback] {
+        let session = Session { phase: .Retired, database: "db" }
+        withhold_result(mut session, command)
+        assert session.phase == .Retired && session.transaction == .Idle
+    }
+}

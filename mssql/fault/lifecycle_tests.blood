@@ -1,0 +1,243 @@
+/// Request fault tests start with a real connected transport and a ready
+/// post-login session. No command may be retried on an abandoned channel.
+namespace mssql
+
+priv fn ready_connection(move transport: Transport) -> Conn {
+    Conn {
+        channel: .Some(open_channel(move transport)),
+        login: .{ database: "master", language: "", collation: .None },
+        session: .{ phase: .Ready, packet_size: 512, database: "master" },
+        request_timeout_ms: 10,
+        cleanup_timeout_ms: 5,
+    }
+}
+
+priv layer NoWriteProgress: std.sys.Net needs { std.sys.Net } {
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 { 0 }
+    ..
+}
+
+priv fn failed_request(mut c: Conn, stage: Stage, outcome: Outcome)
+    -> ErrorKind needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts, std.sim.NetCtrl }
+{
+    let result: Result<tds.QueryResult, Error> = try c.simple_query("SELECT 1")
+    let assert .Err(error) = result
+    assert error.stage == stage && error.outcome == outcome
+    assert error.cleanup == .None
+    assert std.sim.NetCtrl.live_pollers().is_empty()
+    check_retired(mut c)
+    move error.kind
+}
+
+@tag("fault")
+@timeout(ms: 5000)
+test "partial sends retire on deadline with no ATTENTION on an incomplete packet" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        // Simulated poll may indicate writability while the next send still blocks.
+        std.sim.ClockCtrl.set_step(100_000)
+        let budget = c.request_timeout_ms * NS_PER_MS
+        let began = std.sim.ClockCtrl.peek_ns()
+        provide { WritablePrefix(3) } {
+            let kind = failed_request(mut c, .Send, .Unknown)
+            assert kind == .Timeout
+        }
+        let elapsed = std.sim.ClockCtrl.peek_ns() - began
+        assert elapsed >= budget && elapsed < budget + NS_PER_MS
+        c.close()
+        assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+        let end: Result<(), PeerError> = try peer_fill(mut peer, 1)
+        assert end == .Err(.Tls(.Truncated { at: .Connected }))
+        assert peer.inbox.is_empty()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+// scope_cancelled() observes the native task scope only.
+@tag("fault")
+test "cancellation stops a pending flush before any further network progress" {
+    provide { SimulatedNetwork, tls.Unaudited, std.tasks.Tasks.Deterministic } {
+        let (transport, peer) = connected_pair()?
+        let ch = open_channel(move transport)
+        errdefer close_peer(move peer)
+        errdefer { let _ = release_channel(move ch, false) }
+        provide { WritablePrefix(2) } {
+            assert try_send(mut ch.transport, "partial")? == .Some(7)
+        }
+        let result: Result<(), ErrorKind> = scope {
+            std.tasks.scope_token().cancel()
+            assert io_failure(poll_fault(.Wait)) == .Cancelled
+            try send_all(mut ch, "", after_ms(10))
+        }
+        assert result == .Err(.Cancelled)
+        assert ch.transport.stream.sent_bytes() == 2 && has_pending_output(ch.transport)
+        let closed = release_channel(move ch, false)
+        assert closed == .None
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "zero-progress TCP send becomes a broken pipe and consumes the failed TLS stream" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        provide { NoWriteProgress } {
+            let kind = failed_request(mut c, .Send, .Unknown)
+            let assert .Io(error) = kind
+            assert error.kind == .BrokenPipe
+        }
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "readiness failures after flush preserve an unknown outcome and retire without replay" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        for point in [PollFailure.Modify, .Wait] {
+            let (transport, peer) = connected_pair()?
+            errdefer close_peer(move peer)
+            let c = ready_connection(move transport)
+            provide { RejectPoll(point) } {
+                let kind = failed_request(mut c, .Receive, .Unknown)
+                assert kind == .Io(poll_fault(point))
+            }
+            c.close()
+            let _ = expect_statement(mut peer, 1, 0)?
+            await_abandon(mut peer)?
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}
+
+@tag("fault")
+test "idle streams distinguish TLS close, TCP truncation and reset before writing a command" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        for clean in [false, true] {
+            let (transport, peer) = connected_pair()?
+            let c = ready_connection(move transport)
+            let Peer { stream, .. } = move peer
+            if clean {
+                let flushed = stream.shutdown_write().close()
+                assert flushed == .Done
+            } else {
+                stream.close()
+            }
+            let kind = failed_request(mut c, .Send, .NotSent)
+            if clean { assert kind == .EndOfStream } else {
+                assert kind == .Tls(.Truncated { at: .Connected })
+            }
+            c.close()
+            assert_no_handles()
+        }
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        std.sim.NetCtrl.set_faults(.{ reset_one_in: 1 })
+        let kind = failed_request(mut c, .Send, .NotSent)
+        assert kind == .Io(std.sys.io_of(std.os.ECONNRESET, ""))
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "checked close consumes even pending notifications and reports poll and write failures" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        provide { WritablePrefix(1), RejectPoll(.Close) } {
+            let closed = c.close_checked()
+            assert closed == .Some(.Io(poll_fault(.Close)))
+        }
+        close_peer(move peer)
+        assert_no_handles()
+        let (next, remote) = connected_pair()?
+        let another = ready_connection(move next)
+        provide { NoWriteProgress } {
+            let closed = another.close_checked()
+            let assert .Some(.Io(error)) = closed
+            assert error.kind == .BrokenPipe
+        }
+        close_peer(move remote)
+        assert_no_handles()
+    }
+}
+
+priv layer SendFailureAfter(deadline_ns: u64): std.sys.Net needs { std.sys.Net, std.sim.ClockCtrl } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        if std.sim.ClockCtrl.peek_ns() >= deadline_ns { fail std.sys.io(.BrokenPipe, "write after timeout") }
+        std.sys.Net.send_from(fd, tx, from)?
+    }
+    ..
+}
+
+@tag("fault")
+test "failed ATTENTION write preserves the original read timeout and retires the channel" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        errdefer close_peer(move peer)
+        let c = ready_connection(move transport)
+        let deadline = after_ms(c.request_timeout_ms)
+        provide { SendFailureAfter(deadline.end_ns) } {
+            let result: Result<tds.QueryResult, Error> = try c.simple_query("SELECT 1")
+            let assert .Err(error) = result
+            assert error.stage == .Receive && error.kind == .Timeout && error.outcome == .Unknown
+            assert error.cleanup == .Some(.Io(std.sys.io(.BrokenPipe, "write after timeout")))
+            assert std.sim.ClockCtrl.peek_ns() == deadline.end_ns
+            check_retired(mut c)
+        }
+        c.close()
+        assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+        let _ = expect_statement(mut peer, 1, 0)?
+        await_abandon(mut peer)?
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "deadline at the last preflight check sends nothing and preserves the idle channel" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        // Deadline starts at zero, bind and idle checks at 4 and 8 ms,
+        // next clock read just before writing at 12 ms exceeds the 10 ms budget.
+        std.sim.ClockCtrl.set_step(4_000_000)
+        let result: Result<tds.QueryResult, Error> = try c.simple_query("SELECT 1")
+        let assert .Err(error) = result
+        assert error.kind == .Timeout && error.stage == .Send && error.outcome == .NotSent
+        assert !c.is_closed() && c.tx_status() == .Idle
+        std.sim.ClockCtrl.set_step(0)
+        c.close()
+        let end: Result<(), PeerError> = try peer_fill(mut peer, 1)
+        assert end == .Err(.End) && peer.inbox.is_empty()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "partial unsolicited TLS records block new writes and time out without sending a command" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        for prefix in [1u64, 5, 12] {
+            let (transport, peer) = connected_pair()?
+            let c = ready_connection(move transport)
+            let current: tls.io.Stream = move peer.stream
+            let (stream, flow) = provide { WritablePrefix(prefix) } { current.write("stale reply") }
+            peer.stream = stream
+            assert flow is .Moved { n: 11 }
+            assert peer.stream.wants_write()
+            assert failed_request(mut c, .Send, .NotSent) == .Timeout
+            c.close()
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}

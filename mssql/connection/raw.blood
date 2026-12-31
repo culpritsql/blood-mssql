@@ -1,0 +1,103 @@
+/// Deliver one result column in its original encoding. The client owns
+/// result shape and sink lifetime. TDS owns parsing and fragment assembly.
+namespace mssql
+
+@derive(Copy, Eq)
+priv enum RawPhase { Awaiting, Reading, Complete, Invalid }
+
+@derive(Copy)
+priv struct RawDelivery {
+    priv progress: RawPhase = .Awaiting,
+    priv bytes: u64 = 0,
+}
+
+priv fn raw_cell(move row: Vec<tds.Value>) -> Option<Vec<u8>> from {} {
+    if row.len() != 1 { return .None }
+    match row.try_pop() {
+        .Some(.Binary(value)) => .Some(move value),
+        .Some(.Image(value)) => .Some(move value),
+        _ => .None,
+    }
+}
+
+// A complete field occupies at least its payload length on the wire.
+// Keep the independent total check even when used outside a live cursor.
+priv fn charge_raw(mut delivery: RawDelivery, amount: u64) -> bool {
+    if delivery.progress != .Reading || delivery.bytes > tds.MAX_STREAM_BYTES ||
+        amount > tds.MAX_STREAM_BYTES - delivery.bytes { return false }
+    delivery.bytes += amount
+    true
+}
+
+priv fn raw_fragment(mut delivery: RawDelivery, move event: tds.ReplyEvent) -> Option<Vec<u8>> from {} {
+    match move event {
+        .Metadata(columns) => {
+            if delivery.progress == .Awaiting && columns.len() == 1 && tds.raw_payload_type(columns[0].sql_type).is_some() {
+                delivery.progress = .Reading
+                return .None
+            }
+        },
+        .Row(values) => {
+            if raw_cell(move values) is .Some(bytes) && charge_raw(mut delivery, bytes.len()) {
+                return .Some(move bytes)
+            }
+        },
+        .EndSet(_) => {
+            if delivery.progress == .Reading {
+                delivery.progress = .Complete
+                return .None
+            }
+        },
+    }
+    delivery.progress = .Invalid
+    .None
+}
+
+priv fn next_fragment(mut delivery: RawDelivery, mut decoder: tds.ReplyStream)
+    -> Option<Vec<u8>> from {} fails { tds.ReplyFailure }
+{
+    loop {
+        let .Some(event) = decoder.next()? else { return .None }
+        let bytes = raw_fragment(mut delivery, move event)
+        if bytes.is_some() { return move bytes }
+        if delivery.progress == .Invalid { decoder.discard_events() }
+    }
+}
+
+// Called only after terminal validation. A successful response normally
+// includes EndSet. Drain deliberately suppresses that event after the
+// caller has accepted a prefix, in which case the phase stays Reading.
+priv fn finish_raw(delivery: RawDelivery, drained: bool) -> u64 fails { Error } {
+    let expected: RawPhase = if drained { .Reading } else { .Complete }
+    if delivery.progress != expected {
+        fail Error { kind: .Shape("expected one non-NULL text or binary column in one result"), stage: .Result, outcome: .Completed }
+    }
+    delivery.bytes
+}
+
+/// Write each non-NULL field of one text, binary or native JSON column without
+/// character conversion or added separators. The sink owns each fragment.
+/// Drain stops delivery and returns the byte count for that prefix.
+/// Combine Unicode fragments before decoding UTF-16LE. Native JSON uses
+/// UTF-8 when Conn.utf8_enabled() is true and UTF-16LE otherwise.
+/// The sink belongs to the caller. Its writes are provisional until
+/// this call succeeds. A sink error retires the unfinished connection.
+@inline
+pub fn Conn.stream_raw(
+    mut c: Conn, query: StreamQuery, write: |move Vec<u8>| -> StreamAction from { write } fails E,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error, E } {
+    let request = prepare_stream(c, query)?
+    let delivery = RawDelivery {}
+    let completed = stream_delivery<Vec<u8>>(mut c, move request, .Raw, |mut decoder| {
+        try next_fragment(mut delivery, mut decoder)
+    }, write)?
+    finish_raw(delivery, completed.drained)?
+}
+
+/// Hold the same transaction pin until the sink and response are finished.
+@inline
+pub fn Tx.stream_raw(
+    tx: Tx, query: StreamQuery, write: |move Vec<u8>| -> StreamAction from { write } fails E,
+) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error, E } {
+    with_pinned<u64>(.Transaction(tx), |mut c| { c.stream_raw(query, write)? })?
+}

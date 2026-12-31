@@ -1,0 +1,144 @@
+/// Query access to a transaction controlled by Conn.tx. The callback receives
+/// an immutable borrow. Only the guard can consume this owner or issue COMMIT.
+namespace mssql
+
+pub linear struct Tx {
+    priv lease: ConnectionPin,
+}
+
+priv linear struct ConnectionPin {
+    priv slot: std.sync.Mutex<Option<Conn>>,
+}
+
+// This tag copies only a borrow. The pin and its connection stay linear.
+@derive(Copy)
+priv enum PinOwner { Transaction(view Tx), Statement(view Prepared) }
+
+priv fn pin_connection(mut c: Conn) -> ConnectionPin {
+    let absent = Conn {
+        login: .{ database: "", language: "", collation: .None },
+        channel: .None, session: .{ phase: .Retired, database: "" },
+        request_timeout_ms: c.request_timeout_ms, cleanup_timeout_ms: c.cleanup_timeout_ms,
+    }
+    let owner = std.mem.replace(mut c, move absent)
+    ConnectionPin { slot: std.sync.Mutex.new<Option<Conn>>(.Some(move owner)) }
+}
+
+// Only the lexical scope that installed the placeholder can reclaim
+// the pinned owner. Transaction and statement scopes then finish separately.
+priv fn release_pin(
+    mut c: Conn, move pin: ConnectionPin,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let ConnectionPin { slot } = move pin
+    let owner = std.sync.Mutex.into_inner(move slot)
+    if move owner is .Some(original) {
+        std.mem.swap(mut c, mut original)
+        original.close()
+    }
+}
+
+priv fn restore_transaction(
+    mut c: Conn, move tx: Tx,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let Tx { lease } = move tx
+    release_pin(mut c, move lease)
+    rollback_uncommitted(mut c)
+}
+
+// The lock covers only an ownership transfer. No user or I/O code runs inside.
+priv fn return_pinned(
+    pin: ConnectionPin, move conn: Conn,
+) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let next: Option<Conn> = .Some(move conn)
+    pin.slot.with(|mut current: Option<Conn>| { std.mem.swap(mut current, mut next) })
+    if move next is .Some(old) { old.close() }
+}
+
+priv fn take_pinned(pin: ConnectionPin) -> Option<Conn> from {} {
+    pin.slot.with(|mut current: Option<Conn>| { current.take() })
+}
+
+priv fn take_transaction(tx: Tx) -> Conn from {} fails { Error } {
+    let owner = take_pinned(tx.lease)
+    let .Some(c) = move owner else {
+        fail rejected(.Transaction, .Transaction("transaction is busy"))
+    }
+    move c
+}
+
+// Bind the busy diagnostic to the owner supplying the slot.
+priv fn claim_command(source: PinOwner) -> (view ConnectionPin, Conn) from { source } fails { Error } {
+    match source {
+        .Transaction(tx) => (tx.lease, take_transaction(tx)?),
+        .Statement(p) => {
+            let owner = take_pinned(p.lease)
+            let .Some(c) = move owner else { fail rejected(.Bind, .StatementBusy) }
+            (p.lease, move c)
+        },
+    }
+}
+
+@inline
+priv fn with_pinned<T>(
+    source: PinOwner, operation: |mut Conn| -> T from { operation } fails E,
+) -> T needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error, E } {
+    let (pin, c) = claim_command(source)?
+    defer return_pinned(pin, move c)
+    operation(mut c)?
+}
+
+priv fn commit_pinned(
+    tx: Tx,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    with_pinned<()>(.Transaction(tx), |mut c| { c.commit()? })?
+}
+
+pub fn Tx.simple_query(
+    tx: Tx, text: str,
+) -> tds.QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    with_pinned<tds.QueryResult>(.Transaction(tx), |mut c| { c.simple_query(text)? })?
+}
+
+pub fn Tx.query(
+    tx: Tx, text: str, params: [tds.Value],
+) -> tds.QueryResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    with_pinned<tds.QueryResult>(.Transaction(tx), |mut c| { c.query(text, params)? })?
+}
+
+pub fn Tx.exec(
+    tx: Tx, text: str, params: [tds.Value],
+) -> Vec<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    with_pinned<Vec<u64>>(.Transaction(tx), |mut c| { c.exec(text, params)? })?
+}
+
+pub fn Tx.save(
+    tx: Tx, name: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    with_pinned<()>(.Transaction(tx), |mut c| { c.save(name)? })?
+}
+
+pub fn Tx.rollback_to(
+    tx: Tx, name: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    with_pinned<()>(.Transaction(tx), |mut c| { c.rollback_to(name)? })?
+}
+
+pub fn Tx.column_metadata(
+    tx: Tx, target: BulkTarget,
+) -> Vec<tds.Column> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    with_pinned<Vec<tds.Column>>(.Transaction(tx), |mut c| { c.column_metadata(target)? })?
+}
+
+@inline
+pub fn Tx.bulk_copy(
+    tx: Tx, target: BulkTarget, produce: |[tds.Column]| -> Option<Vec<tds.Value>> from {} fails E,
+    options: BulkOptions = .{},
+) -> BulkResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error, E } {
+    with_pinned<BulkResult>(.Transaction(tx), |mut c| { c.bulk_copy(target, produce, options)? })?
+}
+
+pub fn Tx.bulk_insert(
+    tx: Tx, target: BulkTarget, move rows: Vec<Vec<tds.Value>>, options: BulkOptions = .{},
+) -> BulkResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    with_pinned<BulkResult>(.Transaction(tx), |mut c| { c.bulk_insert(target, move rows, options)? })?
+}

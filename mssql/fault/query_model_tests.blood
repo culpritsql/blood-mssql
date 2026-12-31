@@ -1,0 +1,92 @@
+/// State and output specification of an already sent, one-row SQL batch.
+/// Terminal positions have no stream left. Only a read can hold the owner.
+namespace mssql
+
+@derive(Copy, Eq)
+priv enum PullBody { Complete, LateError, Malformed }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum PullPosition { Sent, Metadata, Row, SetEnd, Exhausted, Failed, Returned, Retired, Closed }
+
+@derive(Copy, Eq, Show)
+priv enum PullAction { Next, Finish, Cancel, Close }
+
+@derive(Copy)
+priv struct PullContract {
+    priv body: PullBody,
+    priv lose_release: bool = false,
+}
+
+priv fn holds_stream(position: PullPosition) -> bool {
+    !(position is .Returned | .Retired | .Closed)
+}
+
+priv fn after_next(body: PullBody, position: PullPosition) -> Option<PullPosition> {
+    match position {
+        .Sent => .Some(.Metadata),
+        .Metadata => .Some(.Row),
+        .Row => if body == .Malformed { .Some(.Failed) } else { .Some(.SetEnd) },
+        .SetEnd | .Exhausted => .Some(.Exhausted),
+        .Failed => .Some(.Failed),
+        .Returned | .Retired | .Closed => .None,
+    }
+}
+
+impl verify.Named<PullAction> for PullContract {
+    fn action_name(_m: Self, a: PullAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<PullPosition, PullAction> for PullContract {
+    fn init(_m: Self, mut out: Vec<PullPosition>) { out.push(.Sent) }
+
+    fn actions(_m: Self, s: PullPosition, mut out: Vec<PullAction>) {
+        if holds_stream(s) { out.append_move([.Next, .Finish, .Cancel, .Close]) }
+    }
+
+    fn step(m: Self, s: PullPosition, a: PullAction) -> Option<PullPosition> {
+        if !holds_stream(s) { return .None }
+        if a == .Next { return after_next(m.body, s) }
+        if m.lose_release { return .Some(s) }
+        if a == .Close { return .Some(.Closed) }
+        if m.body == .Malformed { .Some(.Retired) } else { .Some(.Returned) }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum PullPredicate { Open, Released }
+
+@derive(Copy, Eq)
+priv enum PullFairness { Consume }
+
+impl verify.Temporal<PullPosition, PullAction, PullPredicate, PullFairness> for PullContract {
+    fn law(_m: Self, a: PullAction) -> Option<PullFairness> {
+        if a == .Next { .None } else { .Some(.Consume) }
+    }
+    fn holds(_m: Self, p: PullPredicate, s: PullPosition) -> bool {
+        holds_stream(s) == (p == .Open)
+    }
+    fn properties(_m: Self, mut goals: Vec<verify.Property<PullPredicate>>, mut laws: Vec<verify.Fairness<PullFairness>>) {
+        goals.push(.LeadsTo { trigger: .Open, response: .Released })
+        laws.push(.Weak { law: .Consume })
+    }
+}
+
+test "fair completion consumes the stream even when the last read can repeat forever" {
+    for body in [PullBody.Complete, .LateError, .Malformed] {
+        let model = PullContract { body }
+        let spec = verify.spec<PullContract, PullPosition, PullAction>(model)
+        let graph = spec.try_explore(.{ name: "open stream" })
+        graph.verdict.assert_proved()
+        assert graph.space.is_exhausted()
+        assert graph.space.states_len() == (if body == .Malformed { 6 } else { 7 })
+        assert graph.space.generated_edges() == (if body == .Malformed { 16 } else { 20 })
+        spec.try_liveness(graph.space, .{ name: "stream release" }).assert_proved()
+
+        model.lose_release = true
+        let bad = verify.spec<PullContract, PullPosition, PullAction>(model)
+        let retained = bad.try_explore(.{ name: "retained stream" })
+        retained.verdict.assert_proved()
+        let failure = bad.try_liveness(retained.space, .{ name: "lost release" })
+        verify.breaks("forgot to consume the stream", failure, kind: .Some(.Liveness)).assert_caught()
+    }
+}

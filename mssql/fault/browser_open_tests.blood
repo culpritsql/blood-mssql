@@ -1,0 +1,140 @@
+// Verify the selected port and TLS name at the public integrated
+// constructor. Neither SQL Browser nor DNS can choose a new identity.
+namespace mssql
+
+priv layer CheckSecurityEndpoint(expected: u16): IntegratedSecurity needs { IntegratedSecurity } {
+    fn start(host: str, port: u16, deadline_ns: u64) -> SecurityStart fails { SecurityFailure } {
+        if port != expected || host != "sql.example.test" || deadline_ns != OPENING_LIMIT_MS * NS_PER_MS {
+            fail SecurityFailure {}
+        }
+        IntegratedSecurity.start(host, port, deadline_ns)?
+    }
+    ..
+}
+
+// Both the provider cleanup and SQL Browser tests use this peer. The
+// native profile deliberately grants VECTOR but leaves JSON disabled.
+priv fn named_login_acknowledgment(body: [u8]) -> str fails { PeerError } {
+    if body.len() < 60 || std.bytes.load_u16_le(body, 58) != 4 { fail .Payload }
+    let slot = std.bytes.load_u16_le(body, 56).to_u64()
+    if slot + 4 > body.len() { fail .Payload }
+    let start = std.bytes.load_u32_le(body, slot).to_u64()
+    if start > body.len() { fail .Payload }
+    match std.enc.hex_str(body[start..]) {
+        "0a0100000001ff" => ENCODING_OK,
+        "0a01000000010d01000000010e0100000001ff" => "ae0e01000000010a0100000001ff",
+        _ => fail .Payload,
+    }
+}
+
+priv fn serve_named_login(
+    move state: OpeningPeer, listener: std.os.Fd,
+) -> OpeningPeer needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, tls.Tls } fails { PeerError } {
+    match move state {
+        .Listening(identity) => issue_challenge(listener, move identity)?,
+        .Hello(hs, identity) => {
+            defer tls.Tls.close_server(move identity)
+            let peer = finish_opening_handshake(move hs)?
+            errdefer close_peer(move peer)
+            let options = expect_message(mut peer, 0x12, 4096)?
+            let named = "00001a00060100200001020021000403002500040400290001ff00010000000001444556000000000000"
+            if std.enc.hex_str(options) != named || peer.stream.alpn() != .Some("tds/8.0") { fail .Payload }
+            respond(mut peer, SERVER_OPTIONS)?
+            .Options(move peer)
+        },
+        .Options(peer) => {
+            errdefer close_peer(move peer)
+            let login = expect_message(mut peer, 0x10, 4096)?
+            defer login.zeroize()
+            expect_auth_fields(login, .Immediate)?
+            if !login_matches(login, 52, BROWSER_ALIAS) { fail .Payload }
+            let accepted = named_login_acknowledgment(login.view_of())?
+            respond(mut peer, "$AUTH_OK$accepted$FINAL_DONE")?
+            .LoggedIn(move peer)
+        },
+        .LoggedIn(peer) => {
+            errdefer close_peer(move peer)
+            expect_batch(mut peer, "SELECT 42 AS i", 0)?
+            respond(mut peer, SINGLE_ROW)?
+            .Finished(move peer, .Receive)
+        },
+        other => move other,
+    }
+}
+
+priv layer NamedOpeningPoll(listener: std.os.Fd, state: std.sync.Mutex<OpeningPeer>): std.sys.Poll
+    needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, tls.Tls }
+{
+    fn wait(
+        mut p: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        let previous = state.with(|mut current: OpeningPeer| { std.mem.replace(mut current, .Empty) })
+        let next = try { serve_named_login(move previous, listener)? } catch { e => OpeningPeer.Fault(move e) }
+        let failed = next is .Fault(_)
+        state.with(|mut current: OpeningPeer| { std.mem.swap(mut current, mut next) })
+        close_opening_peer(move next)
+        if failed { fail std.sys.io(.Invalid, "named opening fixture") }
+        std.sys.Poll.wait(mut p, mut events, timeout)?
+    }
+    ..
+}
+
+priv fn check_named_login(
+    config: Config, move roots: tls.TrustStore, log: std.sync.Shared<std.sync.Mutex<SecurityLog>>,
+    listener: std.os.Fd, state: view std.sync.Mutex<OpeningPeer>,
+) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, tls.Tls, IntegratedSecurity,
+    std.sim.NetCtrl, std.sim.ClockCtrl, std.test.Asserts,
+} fails { Error } {
+    provide { NamedOpeningPoll(listener, state) } {
+        let c = connect_integrated_with_roots(config, move roots)?
+        defer c.close()
+        let counts = std.sync.Shared.with_mutex<SecurityLog, SecurityLog>(log, |mut current: SecurityLog| { current })
+        assert counts.starts == 1 && counts.advances == 0 && counts.releases == 1
+        assert network_resources() == NetworkResources { sockets: 4, pollers: 1 }
+        assert c.utf8_enabled()
+        assert c.native_types() == tds.NativeTypes { vector: true }
+        check_single_row(c.simple_query("SELECT 42 AS i")?)
+    }
+}
+
+@tag("fault")
+@timeout(ms: 15000)
+test "integrated opening uses the selected port, verified identity and original host through the first query" {
+    for discover in [true, false] {
+        provide { SimulatedNetwork, tls.Unaudited } {
+            defer assert_no_handles()
+            std.sim.ClockCtrl.set_wall_base(SIMULATED_WALL_NS)
+            let cert = issue_test_certificate("sql.example.test")?
+            defer std.mem.volatile_zero(mut cert.signing_key)
+            let roots = simulated_roots(cert)?
+            let browser = std.sys.bind_udp(local_browser(false))?
+            defer std.sys.Net.close_quiet(move browser)
+            let listener = open_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let config = if discover {
+                parse_fixture("Server=$BROWSER_ALIAS\\DEV;Integrated Security=yes", .Ado)?
+            } else {
+                parse_fixture("jdbc:sqlserver://$BROWSER_ALIAS\\DEV:$port;integratedSecurity=true", .Jdbc)?
+            }
+            security_config(mut config, .Immediate)
+            config.native = .{ json: true, vector: true }
+            config.connect_timeout_ms = OPENING_LIMIT_MS
+            std.sys.DnsTable.set(BROWSER_ALIAS, ["127.0.0.1"])
+            let reported = if discover { port } else { 1u16 }
+            let answer = BrowserAnswer { endpoint: local_browser(false), record: "${BROWSER_FIELDS}tcp;$reported;;" }
+            let identity = test_listener_identity(cert, ["tds/8.0"])?
+            let state = std.sync.Mutex.new<OpeningPeer>(.Listening(move identity))
+            let log = std.sync.Shared.new_mutex<SecurityLog>(.{})
+            defer std.sync.Shared.release_mutex<SecurityLog>(move log)
+            let result = provide {
+                BrowserDatagrams(browser, answer), SingleResolution,
+                TestSecurity(.Immediate, log), CheckSecurityEndpoint(port),
+            } { try check_named_login(config, move roots, log, listener, state) }
+            inspect_open_peer(std.sync.Mutex.into_inner(move state), .Ready)?
+            result?
+            assert network_resources() == NetworkResources { sockets: 2, pollers: 0 }
+        }
+    }
+}

@@ -1,0 +1,113 @@
+namespace mssql
+
+@derive(Copy)
+priv struct SecurityLog {
+    priv starts: u64 = 0,
+    priv advances: u64 = 0,
+    priv releases: u64 = 0,
+    priv deadline: u64 = 0,
+}
+
+priv fn fixture_step(data: [u8], complete: bool) -> SecurityStep from {} {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(data)
+    SecurityStep { bytes, complete }
+}
+
+priv layer TestSecurity(flow: SecurityCase, log: std.sync.Shared<std.sync.Mutex<SecurityLog>>): IntegratedSecurity {
+    fn start(host: str, port: u16, deadline_ns: u64) -> SecurityStart fails { SecurityFailure } {
+        std.sync.Shared.with_mutex<SecurityLog, ()>(log, |mut current: SecurityLog| {
+            current.starts += 1
+            current.deadline = deadline_ns
+        })
+        if host != "sql.example.test" || port == 0 || deadline_ns == 0 || flow == .StartFailure {
+            fail SecurityFailure {}
+        }
+        SecurityStart { context: 73, first: fixture_step([0xa1, 0xb2], flow == .Immediate) }
+    }
+    fn advance(context: u64, challenge: [u8], deadline_ns: u64) -> SecurityStep fails { SecurityFailure } {
+        let same_deadline = std.sync.Shared.with_mutex<SecurityLog, bool>(log, |mut current: SecurityLog| {
+            current.advances += 1
+            current.deadline == deadline_ns
+        })
+        if !same_deadline || context != 73 || !std.bytes.eq(challenge, [0xa6, 0xb7]) || flow == .ProviderFailure {
+            fail SecurityFailure {}
+        }
+        if flow == .FinalToken { return fixture_step([], true) }
+        fixture_step([0xc3, 0xd4], flow != .RoundLimit)
+    }
+    fn release(context: u64) {
+        std.sync.Shared.with_mutex<SecurityLog, ()>(log, |mut current: SecurityLog| {
+            current.releases += if context == 73 { 1u64 } else { 2u64 }
+        })
+    }
+}
+
+priv fn check_security_error(error: Error, flow: SecurityCase) needs { std.test.Asserts } {
+    assert error.outcome == .NotSent
+    assert error.stage == (if flow == .Unsupported { Stage.Prelogin } else { .Login })
+    let text = std.text.show(error)
+    assert !text.contains("mock") && !text.contains("db")
+    match flow {
+        .Unsupported => assert error.kind is .Wire(.Unsupported(_)),
+        .MissingAck | .InvalidRoute => assert error.kind is .Wire(.Protocol(_)),
+        .Denied => assert error.kind == .Server && error.server.is_some(),
+        .Routing => assert error.kind == .Routed(tds.Route { host: "db", port: 1433 }),
+        .StartFailure | .MissingProof | .RoundLimit | .ProviderFailure => assert error.kind == .Authentication,
+        _ => assert false,
+    }
+}
+
+priv fn check_security(config: Config, move roots: tls.TrustStore, flow: SecurityCase)
+    needs { std.test.Asserts, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Dns, tls.Tls }
+    fails { Error }
+{
+    let log = std.sync.Shared.new_mutex<SecurityLog>(.{})
+    defer std.sync.Shared.release_mutex<SecurityLog>(move log)
+    let outcome: Result<Conn, Error> = if config.auth is .Integrated {
+        provide { TestSecurity(flow, log) } {
+            try connect_integrated_with_roots(config, move roots)
+        }
+    } else { try connect_with_roots(config, move roots) }
+    let counts = std.sync.Shared.with_mutex<SecurityLog, SecurityLog>(log, |mut value: SecurityLog| { value })
+    let integrated = config.auth is .Integrated
+    let expected = match flow {
+        .Continue | .FinalToken | .ProviderFailure => 1u64,
+        .RoundLimit => 16u64,
+        _ => 0u64,
+    }
+    assert counts.starts == (if integrated { 1u64 } else { 0u64 })
+    assert counts.releases == (if integrated && flow != .StartFailure { 1u64 } else { 0u64 })
+    assert counts.advances == expected
+    match move outcome {
+        .Err(error) => check_security_error(error, flow),
+        .Ok(c) => {
+            defer c.close()
+            assert flow is .Immediate | .Continue | .FinalToken | .Required | .Optional
+            assert c.utf8_enabled()
+            check_single_row(c.simple_query("SELECT 42 AS i")?)
+        }
+    }
+}
+
+@tag("fault")
+test "wrong authentication constructors refuse before trust, DNS or provider calls" {
+    provide { SimulatedNetwork, tls.Unaudited, std.sys.TlsRoots.Test } {
+        let cfg = test_config()
+        let log = std.sync.Shared.new_mutex<SecurityLog>(.{})
+        defer std.sync.Shared.release_mutex<SecurityLog>(move log)
+        provide { TestSecurity(.Immediate, log) } {
+            match try connect_integrated(cfg) {
+                .Err(e) => assert e.kind is .Configuration(_) && e.stage == .Configure,
+                .Ok(c) => { c.close(); assert false }
+            }
+        }
+        assert std.sync.Shared.with_mutex<SecurityLog, SecurityLog>(log, |mut value: SecurityLog| { value }).starts == 0
+        cfg.auth = .Integrated
+        match try connect(cfg) {
+            .Err(e) => assert e.kind is .Configuration(_) && e.stage == .Configure,
+            .Ok(c) => { c.close(); assert false }
+        }
+        assert_no_handles()
+    }
+}

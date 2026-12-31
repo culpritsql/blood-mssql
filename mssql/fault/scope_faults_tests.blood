@@ -1,0 +1,133 @@
+/// Each complete write opens one reply window. Send a partial record through
+/// the simulated socket directly so the reply gate never opens on a prefix.
+namespace mssql
+
+@derive(Copy, Eq, Show)
+priv enum ScopeFault {
+    ShortRpc, ShortAttention, MalformedRace, MalformedAck, SilentAck,
+    Recovered, ShortRollback, SilentRollback, RejectedRollback,
+    ServerError, ApplicationError, RollbackDeadline,
+}
+
+priv const SCOPE_RPC: u64 = 2
+priv const SCOPE_ATTENTION: u64 = 3
+priv const SCOPE_ROLLBACK: u64 = 4
+priv const SCOPE_PREFIX: u64 = 5
+
+priv fn interrupted_record(fault: ScopeFault, index: u64) -> bool {
+    match fault {
+        .ShortRpc => index == SCOPE_RPC,
+        .ShortAttention => index == SCOPE_ATTENTION,
+        .ShortRollback => index == SCOPE_ROLLBACK,
+        _ => false,
+    }
+}
+
+priv fn scoped_write_error() -> std.sys.IoError { std.sys.io(.BrokenPipe, "short scoped write") }
+
+// Cancel synchronously at the socket so the real public API sees cancellation
+// without depending on task scheduling. Every frame fits one TLS record.
+priv layer InterruptScopedRpc(fault: ScopeFault, reached: std.sync.WaitFlag, cancelled: std.sync.WaitFlag): std.sys.Net
+    needs { std.sys.Net }
+{
+    let writes: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        if from != 0 {
+            if fault == .ShortRpc { fail std.sys.io(.WouldBlock, "RPC stalled") }
+            fail scoped_write_error()
+        }
+        let index = std.sync.Shared.with_mutex<u64, u64>(writes, |mut n: u64| { n += 1; n })
+        let sent = if interrupted_record(fault, index) {
+            if tx.len() <= SCOPE_PREFIX { fail std.sys.io(.Invalid, "expected a longer TLS record") }
+            std.sys.Net.send(fd, tx.view_range(0, SCOPE_PREFIX))?
+            SCOPE_PREFIX
+        } else { std.sys.Net.send_from(fd, tx, from)? }
+        if index == SCOPE_RPC {
+            reached.notify_all()
+            if !cancelled.wait_timeout(2 * NS_PER_SECOND) { fail std.sys.io(.TimedOut, "cancel barrier") }
+        }
+        sent
+    }
+    ..
+}
+
+// The RPC failure is 2627. A second diagnostic carries 1205 so that a
+// rollback or malformed acknowledgment cannot silently replace the first.
+priv const SECOND_DIAGNOSTIC: str = "aa0e00b5040000010d0000000000000000"
+priv fn rejected_rollback() -> str { "${SECOND_DIAGNOSTIC}fd020000000000000000000000" }
+
+priv fn scoped_responses(fault: ScopeFault) -> Vec<str> {
+    let race = "$DUPLICATE/$ATTN_ACK"
+    match fault {
+        .ApplicationError => [BEGAN, rejected_rollback()],
+        .ServerError => [BEGAN, DUPLICATE, rejected_rollback()],
+        .ShortRpc | .RollbackDeadline => [BEGAN],
+        .ShortAttention => [BEGAN, ""],
+        .MalformedRace => [BEGAN, "", "${SECOND_DIAGNOSTIC}fd21"],
+        .MalformedAck => [BEGAN, "", "$DUPLICATE/${SECOND_DIAGNOSTIC}fd21"],
+        .SilentAck => [BEGAN, "", DUPLICATE],
+        .Recovered => [BEGAN, "", race, UNDONE],
+        .ShortRollback => [BEGAN, "", race],
+        .SilentRollback => [BEGAN, "", race, ""],
+        .RejectedRollback => [BEGAN, "", race, rejected_rollback()],
+    }
+}
+
+@derive(Eq)
+priv enum ScopeExit { Returned, Application, Driver(Error) }
+
+priv fn scoped_body(tx: Tx, fault: ScopeFault)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, tls.Tls }
+    fails { Error, Abort }
+{
+    if fault == .RollbackDeadline {
+        // Expire the 5 ms cleanup budget at bind, before rollback can borrow
+        // the channel. The request budget would still have time left.
+        std.sim.ClockCtrl.set_step(6 * NS_PER_MS)
+        fail Abort.Application
+    }
+    if fault == .ApplicationError { fail Abort.Application }
+    let _ = tx.query("SELECT @P1 AS i", [.Int(42)])?
+}
+
+priv fn scoped_exit(mut c: Conn, fault: ScopeFault) -> ScopeExit from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, tls.Tls }
+{
+    defer std.sim.ClockCtrl.set_step(0)
+    try {
+        c.tx<()>(|tx: Tx| { scoped_body(tx, fault)? })?
+        ScopeExit.Returned
+    } catch {
+        Abort.Application => .Application,
+        error => .Driver(move error),
+    }
+}
+
+priv fn stop_at_rpc(mut c: Conn, fault: ScopeFault, reached: std.sync.WaitFlag, cancelled: std.sync.WaitFlag)
+    -> ScopeExit from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, tls.Tls }
+{
+    provide { InterruptScopedRpc(fault, reached, cancelled) } { scoped_exit(mut c, fault) }
+}
+
+priv fn interrupt_scope(mut c: Conn, fault: ScopeFault) -> ScopeExit from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.tasks.Tasks, std.test.Asserts, tls.Tls }
+{
+    if fault is .ServerError | .ApplicationError | .RollbackDeadline { return scoped_exit(mut c, fault) }
+    let reached = std.sync.WaitFlag.new()
+    let cancelled = std.sync.WaitFlag.new()
+    defer reached.close()
+    defer cancelled.close()
+    scope {
+        let token = std.tasks.scope_token()
+        let worker = fork {
+            let ready = reached.wait_timeout(2 * NS_PER_SECOND)
+            if ready { token.cancel() }
+            cancelled.notify_all()
+            ready
+        }
+        let result = stop_at_rpc(mut c, fault, reached, cancelled)
+        assert worker.join_ok()
+        result
+    }
+}

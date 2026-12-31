@@ -1,0 +1,118 @@
+// Every call uses simulated network, clock and DNS services. A delayed
+// refused address competes with the reachable listener without blocking it.
+namespace mssql
+
+priv const RACE_HOST: str = "cluster.example.test"
+
+priv layer DialDelays(v6_ms: u64, v4_ms: u64): std.sys.Net needs { std.sys.Net, std.sim.NetCtrl } {
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let saved = std.sim.NetCtrl.faults()
+        defer std.sim.NetCtrl.set_faults(saved)
+        let delay = if addr.is_v6() { v6_ms } else { v4_ms }
+        std.sim.NetCtrl.set_faults(.{ base_delay_ns: delay * NS_PER_MS })
+        std.sys.Net.connect_start(addr)?
+    }
+    ..
+}
+
+// A failed socket can report readiness twice. Its first connect_finish
+// consumes SO_ERROR, so processing the duplicate could turn refusal into success.
+priv layer RepeatReadiness: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(
+        mut p: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        let count = std.sys.Poll.wait(mut p, mut events, timeout)?
+        if count == 0 { return count }
+        let first = events[0]
+        events.push(first)
+        events.len()
+    }
+    ..
+}
+
+priv fn check_parallel_win(v6_ms: u64, v4_ms: u64)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.DnsTable, std.sys.Clock,
+        std.sim.NetCtrl, std.sim.ClockCtrl, std.test.Asserts,
+    }
+    fails { std.sys.IoError, Error }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{ backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    std.sys.DnsTable.set(RACE_HOST, ["::1", "127.0.0.1"])
+    let fd = provide { DialDelays(v6_ms, v4_ms), RepeatReadiness, DelayedDns(2 * NS_PER_MS) } {
+        open_parallel_socket(RACE_HOST, port, after_ms(20))?
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    assert std.sim.ClockCtrl.peek_ns() == (2 + v4_ms) * NS_PER_MS
+    assert std.sim.NetCtrl.is_nonblocking(fd.borrow().raw_fd())
+    let server = std.sys.Net.accept_nonblocking(listener)?
+    defer std.sys.Net.close_quiet(move server)
+    assert network_resources() == NetworkResources { sockets: 3, pollers: 0 }
+    std.sys.Net.send(fd, [0x2a])?
+    assert std.sys.Net.readable(server)? == 1
+}
+
+@tag("fault")
+test "an earlier refusal or a slower first subnet never hides the second socket" {
+    let v6_delays: [u64; 4] = [0, 1, 5, 50]
+    let v4_delays: [u64; 3] = [0, 5, 10]
+    for v6_ms in v6_delays {
+        for v4_ms in v4_delays {
+            provide { SimulatedNetwork } {
+                check_parallel_win(v6_ms, v4_ms)?
+                assert_no_handles()
+            }
+        }
+    }
+}
+
+priv fn failed_parallel_dial(port: u16, deadline: Deadline)
+    -> Error needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock } fails { PeerError }
+{
+    let result: Result<std.os.Fd, Error> = try open_parallel_socket(RACE_HOST, port, deadline)
+    match move result {
+        .Err(error) => error,
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            fail .Assertion("unexpected parallel connection")
+        },
+    }
+}
+
+@tag("fault")
+test "parallel resolution, launch and completion failures retain distinct stages" {
+    provide { SimulatedNetwork } {
+        std.sys.DnsTable.set_error(RACE_HOST, .TemporaryFailure { host: RACE_HOST.clone() })
+        let dns = failed_parallel_dial(1433, after_ms(10))?
+        assert dns.stage == .Resolve && dns.kind is .Dns(_) && dns.outcome == .NotSent
+        std.sys.DnsTable.set(RACE_HOST, ["::1", "127.0.0.1"])
+        let refused = failed_parallel_dial(1433, after_ms(10))?
+        assert refused.stage == .Dial && refused.kind is .Io(_) && refused.outcome == .NotSent
+        provide { DialDelays(2, 6), RepeatReadiness } {
+            let later = failed_parallel_dial(1433, after_ms(10))?
+            assert later.stage == .Dial && later.kind is .Io(_) && later.outcome == .NotSent
+            assert later.cleanup.is_none() && std.sim.ClockCtrl.peek_ns() == 6 * NS_PER_MS
+        }
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "parallel waits share the DNS deadline through interruptions and a late first response" {
+    provide { SimulatedNetwork } {
+        std.sys.DnsTable.set(RACE_HOST, ["::1", "127.0.0.1"])
+        provide { DelayedDns(5 * NS_PER_MS), DialDelays(250, 300), InterruptPollUntil(10 * NS_PER_MS) } {
+            let error = failed_parallel_dial(1433, after_ms(112))?
+            assert error.stage == .Dial && error.kind == .Timeout && error.outcome == .NotSent
+            assert error.cleanup.is_none() && std.sim.ClockCtrl.peek_ns() == 112 * NS_PER_MS
+        }
+        assert_no_handles()
+        provide { DelayedDns(4 * NS_PER_MS), RejectPoll(.Open) } {
+            let late = failed_parallel_dial(1433, after_ms(4))?
+            assert late.kind == .Timeout && late.stage == .Dial
+        }
+        assert_no_handles()
+    }
+}

@@ -1,0 +1,100 @@
+namespace mssql
+
+// A missing capability is distinct from an explicit zero. This driver
+// requires confirmation of FEDAUTH support before sending a bearer token.
+priv fn confirm_federation(reply: tds.PreloginReply, federated: bool) -> bool fails { ErrorKind } {
+    if federated && reply.fed_auth_required.is_none() {
+        fail .Wire(.Unsupported("server did not confirm federated login"))
+    }
+    reply.fed_auth_required == .Some(true)
+}
+
+priv fn prelogin(
+    mut ch: Channel, config: Config, deadline: Deadline,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { ErrorKind } {
+    let federated = config.auth is .AccessToken(_)
+    let framed = try {
+        let preamble = tds.encode_prelogin_with(config.instance, federated)?
+        tds.frame(.Prelogin, preamble.view_of(), tds.DEFAULT_PACKET_SIZE)?
+    } catch { e => fail wire_error(move e) }
+    send_all(mut ch, framed.view_of(), deadline)?
+    let response = read_message(mut ch, tds.DEFAULT_PACKET_SIZE, deadline)?
+    require_boundary(mut ch)?
+    let flags = try {
+        tds.decode_prelogin(response.view_of(), federated)?
+    } catch { e => fail wire_error(move e) }
+    let required = confirm_federation(flags, federated)?
+    wait_until_idle(mut ch, deadline)?
+    required
+}
+
+priv fn check_login_budget(deadline: Deadline) needs { std.sys.Clock } fails { Error } {
+    try { checkpoint(deadline)? } catch { e => fail rejected(.Login, move e) }
+}
+
+priv fn send_secret(
+    mut ch: Channel, kind: tds.PacketKind, bytes: [u8], deadline: Deadline,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { ErrorKind } {
+    let framed = try {
+        tds.frame(kind, bytes, tds.DEFAULT_PACKET_SIZE)?
+    } catch { e => fail wire_error(move e) }
+    defer framed.zeroize()
+    send_all(mut ch, framed.view_of(), deadline)?
+}
+
+priv fn send_login(
+    mut ch: Channel, fields: tds.Login7, deadline: Deadline,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    try {
+        let body = try { tds.encode_login7(fields)? } catch { e => fail wire_error(move e) }
+        defer body.zeroize()
+        send_secret(mut ch, .Login, body.view_of(), deadline)?
+    } catch { e => fail rejected(.Login, move e) }
+}
+
+priv fn login_message(
+    mut ch: Channel, deadline: Deadline,
+) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    try { read_message(mut ch, tds.DEFAULT_PACKET_SIZE, deadline)? } catch { e => fail rejected(.Login, move e) }
+}
+
+priv fn decode_opening(bytes: [u8], config: Config) -> tds.LoginReply from {} fails { Error } {
+    let features = tds.LoginFeatures { access_token: config.auth is .AccessToken(_), utf8: config.utf8, native: config.native }
+    try {
+        tds.decode_login(bytes, features)?
+    } catch { failure => {
+        let error = rejected(.Login, wire_error(move failure.cause))
+        error.server = move failure.server
+        fail error
+    } }
+}
+
+// A validated redirect ends this connection. The caller chooses whether
+// to authenticate again, with which credentials, name and trust roots.
+priv fn accept_opening(
+    mut ch: Channel, config: Config, move response: tds.LoginReply,
+) -> Session from {} needs { std.sys.Net, tls.Tls } fails { Error } {
+    let session = Session {
+        database: config.database.clone(), utf8: response.utf8, native: response.native,
+        send_string_parameters_as_unicode: config.send_string_parameters_as_unicode,
+    }
+    try {
+        let boundary = response_boundary(mut ch)?
+        authenticate(mut session, response.reply)?
+        if move response.route is .Some(route) {
+            if (try tls.ServerName.parse(route.host)).is_err() { fail ErrorKind.Wire(.Protocol("invalid routing host")) }
+            fail ErrorKind.Routed(move route)
+        }
+        if boundary is .PeerClosed { fail ErrorKind.EndOfStream }
+    } catch { e => fail Error { stage: .Login, kind: move e, server: move response.reply.server_error } }
+    session
+}
+
+priv fn login(
+    mut ch: Channel, config: Config, deadline: Deadline, required: bool = false,
+) -> Session needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    send_login(mut ch, login_fields(config, [], required), deadline)?
+    let bytes = login_message(mut ch, deadline)?
+    defer bytes.zeroize()
+    accept_opening(mut ch, config, decode_opening(bytes.view_of(), config)?)?
+}

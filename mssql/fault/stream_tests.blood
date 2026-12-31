@@ -1,0 +1,161 @@
+namespace mssql
+
+priv const STREAM_PREFIX: str = "81010000000000000038016900d12a000000"
+priv const STREAM_BATCH: str = "SELECT 42 AS i"
+priv const STREAM_RPC: str = "SELECT @P1 AS i"
+
+@tag("fault")
+test "stream transfers owned events, validates every terminal token and retains no rows" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let events = Vec.new<tds.ReplyEvent>()
+        let sizes = queue_replies(c, mut peer, [RPC_ROW])?
+        let result = provide { ScriptedDelivery(move sizes) } {
+            c.stream(.Rpc { text: STREAM_RPC, params: [.Int(42)] }, |move event: tds.ReplyEvent| -> StreamAction {
+                events.push(move event)
+                .Continue
+            })?
+        }
+        expect_rpc_text(mut peer, STREAM_RPC, 0)?
+        assert result.sets.is_empty() && result.return_status == .Some(0)
+        drive_exchange(mut c, mut peer, .Batch, true, 0)?
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+        assert events.len() == 3
+        assert events[0] is .Metadata(columns) && columns.len() == 1 && columns[0].name == "i"
+        assert events[1] == .Row([.Int(42)])
+        assert events[2] == .EndSet(.Some(1))
+    }
+}
+
+priv fn queue_split_row(c: Conn, mut peer: Peer) -> Vec<u64> from {}
+    needs { std.sys.Net, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls }
+    fails { PeerError }
+{
+    let prefix = response_packet("${STREAM_PREFIX}d12b00")?
+    prefix[1] = 0
+    peer_write(mut peer, prefix.view_of())?
+    let first = encrypted_bytes(c)?
+    respond(mut peer, "0000fd100000000200000000000000")?
+    respond(mut peer, ATTN_ACK)?
+    [first, encrypted_bytes(c)? - first]
+}
+
+@tag("fault")
+test "a callback can interrupt before the peer is allowed to deliver the rest of a split token" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let sizes = queue_split_row(c, mut peer)?
+        let rows = 0u64
+        let result: Result<tds.QueryResult, Error> = provide { ScriptedDelivery(move sizes) } {
+            try c.stream(.Batch(STREAM_BATCH), |move event: tds.ReplyEvent| -> StreamAction {
+                if event is .Row(_) { rows += 1; return .Cancel }
+                .Continue
+            })
+        }
+        let assert .Err(e) = result
+        assert rows == 1 && e.kind == .Cancelled && e.outcome == .Unknown
+        assert e.cleanup.is_none() && !c.is_closed()
+        expect_batch(mut peer, STREAM_BATCH, 0)?
+        expect_attention(mut peer)?
+        drive_exchange(mut c, mut peer, .Batch, true, 0)?
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "draining a scoped stream after one event still checks the final server error and rolls back" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let sizes = queue_replies(c, mut peer, [BEGAN, "$STREAM_PREFIX$DUPLICATE", UNDONE])?
+        let calls = 0u64
+        let result: Result<tds.QueryResult, Error> = provide { ScriptedDelivery(move sizes) } {
+            try c.tx<tds.QueryResult>(|tx: Tx| -> tds.QueryResult {
+                tx.stream(.Batch(STREAM_BATCH), |move _event: tds.ReplyEvent| -> StreamAction {
+                    calls += 1
+                    .Drain
+                })?
+            })
+        }
+        let assert .Err(e) = result
+        assert calls == 1 && e.kind == .Server && e.outcome == .Completed
+        assert e.server is .Some(message) && message.number == 2627
+        assert !c.is_closed() && c.tx_status() == .Idle && c.scoped_rollback_error().is_none()
+        expect_transaction(mut peer, .Begin, 0)?
+        expect_batch(mut peer, STREAM_BATCH, PEER_DESCRIPTOR)?
+        expect_transaction(mut peer, .Rollback, PEER_DESCRIPTOR)?
+        drive_exchange(mut c, mut peer, .Batch, true, 0)?
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "cancelling after the final packet validates locally without ATTENTION and only allows rollback" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        expect_active_begin(mut c, mut peer)?
+        let sizes = queue_replies(c, mut peer, [RPC_ROW])?
+        let result: Result<tds.QueryResult, Error> = provide { ScriptedDelivery(move sizes) } {
+            try c.stream(.Rpc { text: STREAM_RPC, params: [.Int(42)] }, |move _event: tds.ReplyEvent| -> StreamAction {
+                .Cancel
+            })
+        }
+        let assert .Err(e) = result
+        assert e.kind == .Cancelled && e.outcome == .Completed && e.cleanup.is_none()
+        expect_rpc_text(mut peer, STREAM_RPC, PEER_DESCRIPTOR)?
+        check_poisoned_transaction(mut c, peer)?
+        finish_active(mut c, mut peer, false)?
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ConsumerFailure { Application }
+
+@tag("fault")
+test "a visitor failure is never replaced by a wire error and abandons the unfinished channel" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let sizes = queue_replies(c, mut peer, ["${STREAM_PREFIX}ff"])?
+        let refused = provide { ScriptedDelivery(move sizes) } {
+            try {
+                let _ = c.stream(.Batch(STREAM_BATCH), |move event: tds.ReplyEvent| -> StreamAction {
+                    if event is .Row(_) { fail ConsumerFailure.Application }
+                    .Continue
+                })?
+                false
+            } catch {
+                ConsumerFailure.Application => true,
+                error => fail error,
+            }
+        }
+        assert refused && c.is_closed()
+        expect_batch(mut peer, STREAM_BATCH, 0)?
+        check_retired(mut c)
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}

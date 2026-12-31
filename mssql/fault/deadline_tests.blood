@@ -1,0 +1,114 @@
+/// The first clock read after receipt admits the buffered message. The next
+/// read observes expiry, just as if decoding had consumed the entire budget.
+namespace mssql
+
+priv layer ExpireDuringDecode: std.sys.Net needs { std.sys.Net, std.sim.ClockCtrl } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+        if n > 0 { std.sim.ClockCtrl.set_step(20 * NS_PER_MS) }
+        n
+    }
+    ..
+}
+
+priv fn check_completed_timeout(error: Error) needs { std.test.Asserts } {
+    assert error.stage == .Result && error.kind == .Timeout
+    assert error.outcome == .Completed && error.cleanup.is_none() && error.server.is_none()
+}
+
+@tag("fault")
+test "expiry during materialization withholds rows without attention or replay" {
+    for active in [false, true] {
+        for step in [ExchangeCase.Batch, .Rpc, .Server, .Malformed] {
+            provide { SimulatedNetwork, tls.Unaudited } {
+                let (transport, peer) = connected_pair()?
+                let c = ready_connection(move transport)
+                errdefer c.close()
+                errdefer close_peer(move peer)
+                if active { expect_active_begin(mut c, mut peer)? }
+                let replies = scripted_response(step, false)
+                let sizes = queue_replies(c, mut peer, replies.view_of())?
+                let attempt = provide { ScriptedDelivery(move sizes), ExpireDuringDecode } {
+                    try submit_exchange(mut c, step, 42)
+                }
+                std.sim.ClockCtrl.set_step(0)
+                let assert .Err(error) = attempt
+                if step is .Batch | .Rpc {
+                    check_completed_timeout(error)
+                } else {
+                    check_exchange_failure(step, error)
+                }
+                check_transcript(mut peer, step, 42, if active { PEER_DESCRIPTOR } else { 0 })?
+                assert queued_ciphertext(peer)? == 0
+                if step == .Malformed {
+                    check_retired(mut c)
+                } else {
+                    if active {
+                        check_poisoned_transaction(mut c, peer)?
+                        finish_active(mut c, mut peer, false)?
+                    }
+                    drive_exchange(mut c, mut peer, .Batch, true, 0)?
+                }
+                c.close()
+                close_peer(move peer)
+                assert_no_handles()
+            }
+        }
+    }
+}
+
+@tag("fault")
+test "late control completion retains known decisions and never leaks an unclaimed pin" {
+    for command in [Command.Begin, .Commit, .Rollback] {
+        provide { SimulatedNetwork, tls.Unaudited } {
+            let (transport, peer) = connected_pair()?
+            let c = ready_connection(move transport)
+            errdefer c.close()
+            errdefer close_peer(move peer)
+            if command != .Begin { expect_active_begin(mut c, mut peer)? }
+            let reply = if command == .Begin { BEGAN } else if command == .Commit { ENDED } else { UNDONE }
+            let sizes = queue_replies(c, mut peer, [reply])?
+            let attempt: Result<(), Error> = provide { ScriptedDelivery(move sizes), ExpireDuringDecode } {
+                try {
+                    if command == .Begin { c.begin()? } else if command == .Commit { c.commit()? } else { c.rollback()? }
+                }
+            }
+            std.sim.ClockCtrl.set_step(0)
+            let assert .Err(error) = attempt
+            check_completed_timeout(error)
+            expect_transaction(mut peer, command, if command == .Begin { 0 } else { PEER_DESCRIPTOR })?
+            assert c.tx_status() == .Idle && queued_ciphertext(peer)? == 0
+            if command == .Begin {
+                check_retired(mut c)
+            } else {
+                drive_exchange(mut c, mut peer, .Batch, true, 0)?
+            }
+            c.close()
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}
+
+@tag("fault")
+test "a late attention acknowledgement cannot renew an expired cleanup budget" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let c = ready_connection(move transport)
+        errdefer c.close()
+        errdefer close_peer(move peer)
+        let sizes = queue_replies(c, mut peer, ["", ATTN_ACK])?
+        let result = provide { ScriptedDelivery(move sizes), ExpireDuringDecode } { try c.simple_query("WAITFOR") }
+        std.sim.ClockCtrl.set_step(0)
+        let assert .Err(error) = result
+        assert error.stage == .Receive && error.kind == .Timeout && error.outcome == .Unknown
+        assert error.cleanup == .Some(.Timeout)
+        check_retired(mut c)
+        expect_batch(mut peer, "WAITFOR", 0)?
+        expect_attention(mut peer)?
+        assert queued_ciphertext(peer)? == 0 && peer.inbox.is_empty()
+        c.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}

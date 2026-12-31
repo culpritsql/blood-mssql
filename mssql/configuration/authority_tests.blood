@@ -1,0 +1,118 @@
+// Every failure must be local and redact the supplied test markers, even
+// where hostile input attempts to move a secret into a key or hostname.
+namespace mssql
+
+priv fn safely_refused(text: str, syntax: ConnectionSyntax) -> bool {
+    let .Err(error) = try parse_fixture(text, syntax) else { return false }
+    if !(error is .Configuration(_)) { return false }
+    let shown = std.text.show(error)
+    !shown.contains("REDACT_ME") && !shown.contains("redact_me")
+}
+
+test "server authority grammar refuses malformed URLs, user info and ambiguous ports" {
+    for authority in [
+        "", "tcp:", "tcp:db:", "db,0", "db,", "db,65536", "db,+12", "db:1234", "db,5,6",
+        "db\\INSTANCE,0", "db\\,5", "db\\a\\b,5", "db\\a:b,5", "db\\a/b,5", "db\\a b,5", "db\\Ω,5",
+        "db\\_A,5", "db\\A_,5", "db\\1A,5", "db\\a?pwd=bad,5", "db\\a@b,5", "db\\abcdefghijklmnopq,5",
+        "[", "[::1", "[::1]junk", "[[::1]]", "[db],5", "db]", "db@REDACT_ME", "(local)", "np:db",
+    ] {
+        let input = "Server=$authority;Integrated Security=true"
+        assert safely_refused(input, .Ado)
+    }
+    for source in [
+        "", "jdbc:sqlserver:/db", "jdbc:other://db", "jdbc:sqlserver://", "jdbc:sqlserver://:1433",
+        "jdbc:sqlserver://db:", "jdbc:sqlserver://db:0", "jdbc:sqlserver://db:65536",
+        "jdbc:sqlserver://db:2:3", "jdbc:sqlserver://db,1433", "jdbc:sqlserver://db/REDACT_ME",
+        "jdbc:sqlserver://u:REDACT_ME@db", "jdbc:sqlserver://db?password=REDACT_ME",
+        "jdbc:sqlserver://db\\DATA:0", "jdbc:sqlserver://db\\:1234", "jdbc:sqlserver://db\\a\\b:1",
+        "jdbc:sqlserver://db;instanceName=DEV;port=0", "jdbc:sqlserver://db;serverName=db",
+        "jdbc:sqlserver://db:1;portNumber=1", "jdbc:sqlserver://db\\TEST:1;instanceName=TEST",
+        "jdbc:sqlserver://[::1", "jdbc:sqlserver://[[::1]]", "jdbc:sqlserver://[db]:1433",
+        "jdbc:sqlserver://::1", "jdbc:sqlserver://[::1]x:1", "jdbc:sqlserver://db;hostNameInCertificate=*",
+    ] {
+        let url = source.clone()
+        url.push(";integratedSecurity=true")
+        assert safely_refused(url, .Jdbc)
+    }
+}
+
+test "separate JDBC properties and the authority can supply complementary endpoint parts only" {
+    for source in [
+        "jdbc:sqlserver://host\\DATA;portNumber=1", "jdbc:sqlserver://host:1;instanceName=DATA",
+        "jdbc:sqlserver://;instanceName=DATA;portNumber=1;serverName=host",
+        "jdbc:sqlserver://host;instanceName=DATA;portNumber=1",
+    ] {
+        let url = source.clone()
+        url.push(";integratedSecurity=true")
+        let config = parse_fixture(url, .Jdbc)?
+        assert config.host == "host" && config.port == 1 && config.instance == "DATA"
+    }
+}
+
+test "numeric properties accept only positive decimal values within their target range" {
+    for value in ["", "0", "-1", "+1", "1.5", "2147483648", "18446744074", "2147483647709551616", "∞", "REDACT_ME"] {
+        let ado = "Server=db;Integrated Security=yes;Timeout=$value"
+        let jdbc = "jdbc:sqlserver://db;integratedSecurity=true;queryTimeout=$value"
+        assert safely_refused(ado, .Ado) && safely_refused(jdbc, .Jdbc)
+    }
+    let max = parse_fixture("Server=db;Trusted_Connection=Yes;Timeout=2147483647", .Ado)?
+    assert max.connect_timeout_ms == 2_147_483_647_000
+    for value in ["0", "511", "32768", "65536", "00065537", "0x200", "5a", "+512"] {
+        let ado = "Server=db;Integrated Security=true;Packet Size=$value"
+        let jdbc = "jdbc:sqlserver://db;integratedSecurity=true;packetSize=$value"
+        assert safely_refused(ado, .Ado) && safely_refused(jdbc, .Jdbc)
+    }
+}
+
+test "connection strings enforce a byte budget before tokenizing" {
+    let ado = "Server=db;User ID=test;Password=REDACT_ME"
+    ado.push(std.text.repeat(";", 65536 - ado.len()))
+    let config = parse_fixture(ado, .Ado)?
+    assert sql_identity(config, "test", "REDACT_ME")
+    ado.push(";")
+    assert safely_refused(ado, .Ado)
+    let jdbc = "jdbc:sqlserver://db;integratedSecurity=true;applicationName="
+    jdbc.push(std.text.repeat("🙂", 64))
+    let max = parse_fixture(jdbc, .Jdbc)?
+    assert max.application_name.len() == 256
+    jdbc.push("a")
+    assert safely_refused(jdbc, .Jdbc)
+}
+
+test "only a named instance without an explicit port selects SQL Browser" {
+    let sources = [
+        "Server=tcp:host\\Data;Integrated Security=yes",
+        "jdbc:sqlserver://host\\Data;integratedSecurity=true",
+        "jdbc:sqlserver://host;instanceName=Data;integratedSecurity=true",
+        "jdbc:sqlserver://;serverName=host;instanceName=Data;integratedSecurity=true",
+    ]
+    for source in sources {
+        let syntax = if source.starts_with("Server") { ConnectionSyntax.Ado } else { ConnectionSyntax.Jdbc }
+        let config = parse_fixture(source, syntax)?
+        assert config.host == "host" && config.port == DISCOVER_INSTANCE_PORT && config.instance == "Data"
+        assert !config.multi_subnet_failover
+        let conflict = source.clone()
+        conflict.push(";MultiSubnetFailover=true")
+        assert safely_refused(conflict, syntax)
+    }
+
+    let ado = parse_fixture("Server=host\\Data,1433;Integrated Security=yes;MultiSubnetFailover=true", .Ado)?
+    let jdbc = parse_fixture("jdbc:sqlserver://host\\Data;port=1433;integratedSecurity=true;multiSubnetFailover=true", .Jdbc)?
+    assert ado.port == 1433 && jdbc.port == 1433
+    assert ado.instance == "Data" && jdbc.instance == "Data"
+    assert ado.multi_subnet_failover && jdbc.multi_subnet_failover
+}
+
+test "manual discovery requires a portable instance and a serial dial" {
+    let config = Config { host: "db", port: DISCOVER_INSTANCE_PORT, auth: .Integrated }
+    for name in ["", "A;tcp", "Ω", "A_", "abcdefghijklmnopq", "1A", "A\0B"] {
+        config.instance = name.clone()
+        assert (try validate_config(config)) is .Err(.Configuration(_))
+    }
+    config.instance = "DEV_2"
+    assert (try validate_config(config)).is_ok()
+    config.multi_subnet_failover = true
+    assert (try validate_config(config)) is .Err(.Configuration(_))
+    config.port = 1433
+    assert (try validate_config(config)).is_ok()
+}

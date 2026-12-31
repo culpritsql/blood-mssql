@@ -1,0 +1,80 @@
+// SQL Browser is an unauthenticated hint for a single endpoint. Reuse
+// only its TCP port, never the reported host, credentials or identity.
+namespace mssql
+
+priv const SQL_BROWSER_PORT: u16 = 1434
+
+priv fn unicast_v4(ip: std.sys.Ipv4Addr) -> bool {
+    let first = ip.octets()[0]
+    first > 0 && first < 224
+}
+
+priv fn browser_unicast(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(addr) => unicast_v4(addr),
+        .V6(addr) => {
+            let b = addr.octets()
+            if b[0] == 0xff || addr == std.sys.Ipv6Addr.UNSPECIFIED { return false }
+            // IPv4-mapped IPv6 destinations need the same unicast check.
+            if b[10] == 0xff && b[11] == 0xff {
+                for i in 0..10 {
+                    if b[i] != 0 { return true }
+                }
+                return unicast_v4(std.sys.Ipv4Addr.from_octets([b[12], b[13], b[14], b[15]]))
+            }
+            true
+        },
+    }
+}
+
+priv fn browser_targets(host: str, deadline: Deadline)
+    -> Vec<std.sys.SocketAddr> needs { std.sys.Dns, std.sys.Clock } fails { ErrorKind }
+{
+    checkpoint(deadline)?
+    let addresses = resolve_endpoint(host, SQL_BROWSER_PORT)?
+    let seen = Set.new<std.sys.SocketAddr>()
+    let targets: Vec<std.sys.SocketAddr> = []
+    for address in addresses {
+        if !browser_unicast(address.ip()) { fail .NoAddress }
+        if seen.insert(address) { targets.push(address) }
+    }
+    move targets
+}
+
+priv fn browser_unavailable(kind: ErrorKind) -> bool {
+    if kind is .Timeout | .NoAddress { return true }
+    let .Io(error) = kind else { return false }
+    let .Other { code } = error.kind else { return false }
+    code == std.os.ENETUNREACH || code == std.os.EHOSTUNREACH ||
+        code == std.os.ECONNREFUSED || code == std.os.EAFNOSUPPORT
+}
+
+priv fn open_named_socket(
+    host: str, instance: str, deadline: Deadline,
+) -> (std.os.Fd, u16) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let request = try { browser_request(instance)? } catch { e => fail rejected(.Configure, move e) }
+    let targets = try { browser_targets(host, deadline)? } catch { e => fail rejected(.Resolve, move e) }
+    let last = rejected(.Resolve, .NoAddress)
+    for target in targets {
+        try { checkpoint(deadline)? } catch { e => fail rejected(.Resolve, move e) }
+        let result = query_browser(target, instance, request.view_of(), deadline)?
+        let port = match move result {
+            .Ok(p) => p,
+            .Err(kind) => {
+                if !browser_unavailable(kind) { fail rejected(.Resolve, move kind) }
+                last = rejected(.Resolve, move kind)
+                continue
+            },
+        }
+        // [MC-SQLR] 3.1.5.2 binds a reply to the address family queried.
+        // A TCP refusal may try a different address with a fresh lookup.
+        let remaining = try { time_left(deadline)? } catch { e => fail rejected(.Dial, move e) }
+        let socket = try std.sys.Net.connect(target.with_port(port), .Some(socket_timeout(remaining)))
+        match move socket {
+            .Ok(fd) => return (fd, port),
+            .Err(e) => last = rejected(.Dial, io_failure(move e)),
+        }
+    }
+    try { checkpoint(deadline)? } catch { e => fail rejected(last.stage, move e) }
+    fail move last
+}

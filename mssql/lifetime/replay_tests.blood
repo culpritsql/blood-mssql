@@ -1,0 +1,225 @@
+/// Linear sockets cannot live in a verifier snapshot. Replay the entire I/O
+/// prefix on a fresh deterministic TLS pair for each edge. Sample both before
+/// the fixture intervenes and after the fixture has released its own handles.
+namespace mssql
+
+@derive(Eq)
+priv enum TransportEffect {
+    Connected, Write(Option<u64>), Interrupted(ErrorKind), Failed(Error), Idle,
+    Shutdown { error: Option<ErrorKind>, ending: Result<(), PeerError>, plaintext: Vec<u8> },
+}
+
+priv struct TransportSample {
+    priv state: Ownership,
+    priv effect: TransportEffect,
+    priv live: NetworkResources,
+    priv after: NetworkResources = .{ sockets: 0, pollers: 0 },
+    priv registered: bool = false,
+    priv queued: Option<u64> = .None,
+    priv elapsed_ns: u64 = 0,
+}
+
+// This guard bounds a failed test rendezvous. Driver deadlines use virtual time.
+priv const RENDEZVOUS_NS: u64 = 2_000_000_000
+
+priv fn single_registration() -> Option<i32> needs { std.sim.NetCtrl } {
+    let ids = std.sim.NetCtrl.live_pollers()
+    if ids.len() != 1 { return .None }
+    let fds = std.sim.NetCtrl.poll_fds(ids[0])
+    if fds.len() != 1 || !std.sim.NetCtrl.is_nonblocking(fds[0]) { return .None }
+    .Some(fds[0])
+}
+
+priv layer CancelOnWait(reached: std.sync.WaitFlag): std.sys.Poll needs { std.sys.Poll, std.sim.NetCtrl } {
+    fn wait(
+        mut p: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        if single_registration().is_none() { fail std.sys.io(.Invalid, "missing or extra poll registration") }
+        // Only the first wait is interrupted. ATTENTION cleanup uses the virtual deadline.
+        if reached.is_set() { return std.sys.Poll.wait(mut p, mut events, timeout)? }
+        events.clear()
+        reached.notify_all()
+        let wake = std.sync.WaitFlag.new()
+        defer wake.close()
+        if wake.wait_cancel(.Some(RENDEZVOUS_NS)) || !std.tasks.scope_cancelled() {
+            fail std.sys.io(.Invalid, "missing cancellation")
+        }
+        fail std.sys.io_of(std.os.EINTR, "cancelled while polling")
+    }
+    ..
+}
+
+priv fn sample_open_failure(fault: OpeningFault) -> TransportSample
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.DnsTable, std.sys.Poll, std.sys.Random, std.sys.Clock, tls.Tls,
+        std.sim.NetCtrl, std.sim.ClockCtrl,
+    }
+    fails { PeerError, tls.CertRejected, std.sys.IoError }
+{
+    let cert = simulated_certificate()?
+    defer std.mem.volatile_zero(mut cert.signing_key)
+    let error = match fault {
+        .Nonblocking => provide { RefuseNonblocking } { failed_open(cert)? },
+        .Entropy => provide { RejectRandom } { failed_open(cert)? },
+        .Poll(point) => provide { RejectPoll(point) } { failed_open(cert)? },
+        .TlsDisabled => provide { tls.Disabled } { failed_open(cert)? },
+        .Cancel | .Silent => failed_open(cert)?,
+    }
+    .{ state: .Released, effect: .Failed(move error), live: network_resources() }
+}
+
+priv fn queued_ciphertext(peer: Peer) -> u64 needs { std.sim.NetCtrl, std.sim.ClockCtrl } fails { std.sys.IoError } {
+    std.sim.NetCtrl.readable(peer.stream.borrow_fd().raw_fd(), std.sim.ClockCtrl.peek_ns())?
+}
+
+priv fn sample_request_failure(
+    move transport: Transport, mut peer: Peer, event: TransportEvent,
+) -> TransportSample needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.sim.NetCtrl, std.sim.ClockCtrl, std.test.Asserts,
+} fails { PeerError, std.sys.IoError } {
+    let c = ready_connection(move transport)
+    defer c.close()
+    let response: Result<tds.QueryResult, Error> = match event {
+        .Stall => {
+            std.sim.ClockCtrl.set_step(100_000)
+            provide { WritablePrefix(3) } { try c.simple_query("SELECT 1") }
+        }
+        .CancelWrite => provide { WritablePrefix(3) } { try c.simple_query("SELECT 1") },
+        .CancelRead | .NoAck => try c.simple_query("SELECT 1"),
+        _ => fail PeerError.Assertion("unknown request fault"),
+    }
+    let .Err(error) = move response else { fail PeerError.Assertion("unexpected query success") }
+    std.sim.ClockCtrl.set_step(0)
+    check_retired(mut c)
+    if event == .NoAck || event == .CancelRead {
+        let _ = expect_statement(mut peer, 1, 0)?
+        expect_attention(mut peer)?
+        await_abandon(mut peer)?
+    }
+    let state: Ownership = if c.is_closed() { .Released } else { .Connected }
+    .{ state, effect: .Failed(move error), live: network_resources(), queued: .Some(queued_ciphertext(peer)?) }
+}
+
+priv fn drive_output(
+    mut ch: Channel, mut peer: Peer, event: TransportEvent,
+) -> TransportEffect needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.tasks.Tasks }
+    fails { PeerError, ErrorKind }
+{
+    let sent = ch.transport.stream.sent_bytes()
+    match event {
+        .Queue => provide { WritablePrefix(1) } { .Write(try_send(mut ch.transport, "A")?) },
+        .Advance => provide { WritablePrefix(sent + 1) } { .Write(try_send(mut ch.transport, "")?) },
+        .Block => provide { WritablePrefix(sent) } { .Write(try_send(mut ch.transport, "B")?) },
+        .Expire | .Cancel => {
+            let result: Result<(), ErrorKind> = if event == .Cancel {
+                scope {
+                    std.tasks.scope_token().cancel()
+                    try send_all(mut ch, "", after_ms(1))
+                }
+            } else { try send_all(mut ch, "", .{ end_ns: 0 }) }
+            let .Err(kind) = move result else { fail PeerError.Assertion("ignored interruption") }
+            .Interrupted(move kind)
+        }
+        .Flush => {
+            let accepted = try_send(mut ch.transport, "")?
+            peer_fill(mut peer, 1)?
+            if peer.inbox.view_of() != b"A" || peer.stream.buffered_read() != 0 {
+                fail PeerError.Assertion("lost or replayed plaintext")
+            }
+            .Write(accepted)
+        }
+        _ => fail PeerError.Assertion("invalid write event"),
+    }
+}
+
+priv fn registered_stream(t: Transport) -> bool needs { std.sim.NetCtrl } {
+    single_registration() == .Some(t.stream.borrow_fd().raw_fd()) && t.stream.alpn() == .Some(TDS_ALPN)
+}
+
+priv fn sample_channel(
+    move ch: Channel, mut peer: Peer, history: [TransportEvent], event: TransportEvent,
+) -> TransportSample needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.sim.NetCtrl, std.sim.ClockCtrl, std.tasks.Tasks,
+} fails { PeerError, std.sys.IoError, ErrorKind } {
+    errdefer { let _ = release_channel(move ch, false) }
+    for previous in history { let _ = drive_output(mut ch, mut peer, previous)? }
+    if event == .Close || event == .CloseFault || event == .Abort {
+        let reason = if event == .CloseFault {
+            provide { RejectPoll(.Close) } { release_channel(move ch, true) }
+        } else { release_channel(move ch, event == .Close) }
+        let live = network_resources()
+        let ending: Result<(), PeerError> = try peer_fill(mut peer, 2)
+        let effect = TransportEffect.Shutdown { error: move reason, ending, plaintext: peer.inbox.view_of().to_vec() }
+        return .{ state: .Released, effect, live }
+    }
+    let effect: TransportEffect = if event == .Connect { .Connected } else {
+        drive_output(mut ch, mut peer, event)?
+    }
+    let state: Ownership = if has_pending_output(ch.transport) {
+        .Partial { sent: ch.transport.stream.sent_bytes(), attempts: history.len() }
+    } else if peer.inbox.is_empty() { .Connected } else { .Delivered }
+    let sample = TransportSample {
+        state, effect, live: network_resources(), queued: .Some(queued_ciphertext(peer)?),
+        registered: registered_stream(ch.transport),
+    }
+    let _ = release_channel(move ch, false)
+    sample
+}
+
+priv fn replay_transport(
+    config: PairConfig, history: [TransportEvent], event: TransportEvent,
+) -> TransportSample
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.DnsTable, std.sys.Poll, std.sys.Random, std.sys.Clock, tls.Tls,
+        std.sim.NetCtrl, std.sim.ClockCtrl, std.tasks.Tasks, std.test.Asserts,
+    }
+    fails { PeerError, tls.CertRejected, std.sys.IoError, ErrorKind }
+{
+    if event is .Fail(fault) { return sample_open_failure(fault)? }
+    if event == .Rest { return .{ state: .Released, effect: .Idle, live: network_resources() } }
+    let (transport, peer) = start_pair(config)?
+    defer close_peer(move peer)
+    if event == .Stall || event == .CancelWrite || event == .CancelRead || event == .NoAck {
+        return sample_request_failure(move transport, mut peer, event)?
+    }
+    sample_channel(open_channel(move transport), mut peer, history, event)?
+}
+
+priv fn sample_history(
+    config: PairConfig, history: [TransportEvent], event: TransportEvent,
+) -> TransportSample
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.DnsTable, std.sys.Poll, std.sys.Random, std.sys.Clock, tls.Tls,
+        std.sim.NetCtrl, std.sim.ClockCtrl, std.tasks.Tasks, std.test.Asserts,
+    }
+    fails { PeerError, tls.CertRejected, std.sys.IoError, ErrorKind }
+{
+    let sample = replay_transport(config, history, event)?
+    sample.after = network_resources()
+    sample.elapsed_ns = std.sim.ClockCtrl.peek_ns()
+    sample
+}
+
+priv fn interrupt_wait(
+    reached: view std.sync.WaitFlag, config: PairConfig, history: [TransportEvent], event: TransportEvent,
+) -> TransportSample
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.DnsTable, std.sys.Poll, std.sys.Random, std.sys.Clock, tls.Tls,
+        std.sim.NetCtrl, std.sim.ClockCtrl, std.tasks.Tasks, std.test.Asserts,
+    }
+    fails { PeerError, tls.CertRejected, std.sys.IoError, ErrorKind }
+{
+    scope {
+        let token = std.tasks.scope_token()
+        let cancel = fork {
+            let at_wait = reached.wait_timeout(RENDEZVOUS_NS)
+            if at_wait { token.cancel() }
+            at_wait
+        }
+        let sample = try {
+            provide { CancelOnWait(reached) } { sample_history(config, history, event)? }
+        } catch { e => { let _ = cancel.join_ok(); fail e } }
+        if !cancel.join_ok() { fail PeerError.Assertion("poll wait was never reached") }
+        sample
+    }
+}

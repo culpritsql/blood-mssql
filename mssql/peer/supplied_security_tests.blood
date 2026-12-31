@@ -1,0 +1,135 @@
+/// Real loopback TCP. The selected address, logical database endpoint
+/// and verified TLS identity are deliberately distinct.
+namespace mssql
+
+priv const SUPPLIED_SERVICE_PORT: u16 = 51433
+
+priv layer RequireServicePort: IntegratedSecurity needs { IntegratedSecurity } {
+    fn start(host: str, port: u16, deadline_ns: u64) -> SecurityStart fails { SecurityFailure } {
+        if port != SUPPLIED_SERVICE_PORT { fail SecurityFailure {} }
+        IntegratedSecurity.start(host, port, deadline_ns)?
+    }
+    ..
+}
+
+priv fn open_security_socket(
+    config: Config, move client: std.os.Fd, move trust: Option<tls.TrustStore>,
+) -> Conn needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, IntegratedSecurity,
+} fails { Error } {
+    if config.auth is .Integrated {
+        return match move trust {
+            .Some(roots) => connect_integrated_with_stream_roots(config, move client, move roots)?,
+            .None => connect_integrated_with_stream(config, move client)?,
+        }
+    }
+    match move trust {
+        .Some(roots) => connect_with_stream_roots(config, move client, move roots)?,
+        .None => connect_with_stream(config, move client)?,
+    }
+}
+
+priv fn check_security_socket(
+    config: Config, move client: std.os.Fd, move trust: Option<tls.TrustStore>, script: Scenario,
+) needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.test.Asserts,
+} fails { Error } {
+    let log = std.sync.Shared.new_mutex<SecurityLog>(.{})
+    defer std.sync.Shared.release_mutex<SecurityLog>(move log)
+    let flow = if script is .Security(which) { which } else { SecurityCase.Immediate }
+    let outcome = provide { TestSecurity(flow, log) } {
+        provide { RequireServicePort } {
+            try open_security_socket(config, move client, move trust)
+        }
+    }
+    let record = std.sync.Shared.with_mutex<SecurityLog, SecurityLog>(log, |mut counts: SecurityLog| { counts })
+    let integrated = config.auth is .Integrated
+    assert record.starts == (if integrated { 1u64 } else { 0u64 })
+    assert record.releases == record.starts
+    let challenged = flow is .Continue | .ProviderFailure
+    assert record.advances == (if challenged { 1u64 } else { 0u64 })
+    match move outcome {
+        .Err(e) => {
+            if script is .Open(expected) { check_open_error(e, expected) }
+            else { check_security_error(e, flow) }
+        },
+        .Ok(c) => {
+            // The peer closes as soon as the row is sent. The simulated
+            // opening peer separately synchronizes and checks close_notify.
+            defer c.close()
+            assert script is .Security(_) && (flow is .Continue | .Immediate | .Required)
+            assert c.utf8_enabled()
+            check_single_row(c.simple_query("SELECT 42 AS i")?)
+        },
+    }
+}
+
+priv fn socket_trust(
+    cert: TestAuthority, script: Scenario, source: OpeningRoots,
+) -> Option<tls.TrustStore> from {} needs { std.sys.Random, std.sys.Clock, std.sys.TlsRoots.TestControl }
+    fails { tls.CertRejected, PeerError }
+{
+    if source == .System {
+        std.sys.TlsRoots.Test.set_der([cert.root.clone()])
+        return .None
+    }
+    if script == .Open(.Untrusted) {
+        // A system fallback would trust this server.
+        std.sys.TlsRoots.Test.set_der([cert.root.clone()])
+        let other = issue_test_certificate("sql.example.test")?
+        defer std.mem.volatile_zero(mut other.signing_key)
+        return .Some(simulated_roots(other)?)
+    }
+    std.sys.TlsRoots.Test.set_error(.Denied, "unexpected system root lookup")
+    .Some(simulated_roots(cert)?)
+}
+
+priv fn supplied_loopback(script: Scenario, source: OpeningRoots) needs {
+    std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+    std.sys.TlsRoots.TestControl, tls.Tls, std.test.Asserts,
+} fails { Error, PeerError, tls.CertRejected, std.sys.IoError } {
+    let config = test_config()
+    config.port = SUPPLIED_SERVICE_PORT
+    config.certificate_name = .Some("sql.example.test")
+    config.connect_timeout_ms = 3000
+    config.request_timeout_ms = 2000
+    if script is .Security(flow) { security_config(mut config, flow) }
+    let name = if script == .Open(.WrongName) { config.host.clone() } else { "sql.example.test" }
+    let cert = issue_test_certificate(name)?
+    defer std.mem.volatile_zero(mut cert.signing_key)
+    let trust = socket_trust(cert, script, source)?
+    let listener = open_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let target = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+    let client = std.sys.Net.connect(target, .Some(socket_timeout(NS_PER_SECOND)))?
+    let started = std.sync.WaitFlag.new()
+    defer started.close()
+    let (observed, peer) = scope {
+        let worker = fork { act_as_server(listener, cert, script, started)? }
+        let call = try check_security_socket(config, move client, move trust, script)
+        (move call, worker.join())
+    }
+    if move peer is .Err(reason) { fail reason }
+    observed?
+}
+
+@tag("peer")
+@timeout(ms: 30000)
+test "supplied TCP honors certificate identity and explicit trust even with a matching system root" {
+    provide { PeerHost, std.sys.TlsRoots.Test } {
+        supplied_loopback(.Open(.WrongName), .System)?
+        supplied_loopback(.Open(.Untrusted), .Supplied)?
+    }
+}
+
+@tag("peer")
+@timeout(ms: 60000)
+test "supplied TCP binds integrated and token login to the verified service" {
+    provide { PeerHost, std.sys.TlsRoots.Test } {
+        supplied_loopback(.Security(.Continue), .System)?
+        supplied_loopback(.Security(.Immediate), .Supplied)?
+        supplied_loopback(.Security(.ProviderFailure), .Supplied)?
+        supplied_loopback(.Security(.Required), .Supplied)?
+        supplied_loopback(.Security(.Unsupported), .System)?
+    }
+}
