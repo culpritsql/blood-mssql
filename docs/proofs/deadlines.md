@@ -39,3 +39,13 @@ Fourteen LLVM goals have ten altered postconditions. These swap the two timeout 
 ~~~text
 blood run --frozen -- symbolic --jobs 1 --subject mssql.Conn.begin --subject mssql.Conn.commit --subject mssql.Conn.rollback --subject mssql.Conn.save --subject mssql.Conn.rollback_to
 ~~~
+
+## Statement preparation
+
+The [ordinary statement wrapper](../../verification/continuation/mssql.prepare_statement.cfg) uses the same checked deadline boundary. It reads the request timeout at byte 992, takes one sample through `after_ms` and passes its result unchanged. Its other [compiled region](../../verification/continuation/mssql.prepare_statement.policy.saw) computes the exact address of the connection's two-byte text policy at offset 1008. It checks all 65,536 raw settings through that same borrow. The caller passes that borrow, the original operation, connection and result slot to `prepare_request`.
+
+The two controls substitute the cleanup timeout and interchange the two policy bytes. A separate address mutation fails the alias check. Tests independently distinguish the temporary pointer and integer slots and the exact result types in the ordinary and bulk callers. These are continuation checks with prerequisites on `after_ms` and the [direct refusal check](../../verification/llvm/mssql.prepare_request.saw). They stop at request preparation. The operation must remain borrowed for the synchronous call.
+
+~~~text
+blood run --frozen -- symbolic --jobs 1 --subject mssql.prepare_statement
+~~~
