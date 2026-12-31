@@ -1,0 +1,82 @@
+// The generated defer order matters. Preserve the active answer before
+// releasing the channel, wipe the request and only then publish.
+namespace checks
+
+@derive(Copy)
+priv enum CopyExit { Absent, Setup, Send, Producer, Sent, Receive }
+
+priv struct CopyReturn {
+    priv marker: str = "",
+    priv outgoing: Option<str> = .None,
+    priv answer: str,
+}
+
+priv fn copy_return(exit: CopyExit) -> CopyReturn {
+    match exit {
+        .Absent => .{ answer: "call void @\"<absent.call>\"(ptr %arg, ptr %i23)" },
+        .Setup => .{ marker: "setup", outgoing: .Some("%i29"), answer: "call void @\"<rejected.call>\"(ptr %arg, ptr %i24)" },
+        .Send => .{ marker: "rejected", outgoing: .Some("%i30"), answer: "call void @\"<transfer.call>\"(ptr %arg, ptr %i25)" },
+        .Producer => .{ marker: "producer", outgoing: .Some("%i31"), answer: "call void @\"<producer.call>\"(ptr %arg)" },
+        .Sent => .{ marker: "complete", outgoing: .Some("%i33"), answer: "call void @\"<publish.call>\"(ptr %arg, ptr %i26)" },
+        .Receive => .{ marker: "failed", outgoing: .Some("%i32"), answer: "call void @\"<failed.call>\"(ptr %arg, ptr %i27)" },
+    }
+}
+
+priv fn copy_capture(exit: CopyExit) -> Vec<str> from {} {
+    let dispose = "  call void @$DROP_BULK_PLAN(ptr nonnull %i)"
+    let consumed = "  call void @llvm.lifetime.end.p0(i64 216, ptr nonnull %i37)"
+    match exit {
+        .Absent => [
+            dispose.clone(), "  call void @llvm.lifetime.end.p0(i64 584, ptr nonnull %i28)",
+            "  call void @\"<closed.call>\"(ptr %i23)",
+        ],
+        .Setup => [
+            "  %i124 = getelementptr inbounds nuw i8, ptr %i36, i64 8",
+            pool_copy("memcpy", "%i24", "%i124", 208),
+            "  call void @llvm.lifetime.end.p0(i64 216, ptr nonnull %i36)", dispose.clone(),
+        ],
+        .Send => [
+            "  %i156 = getelementptr inbounds nuw i8, ptr %i37, i64 8",
+            pool_copy("memcpy", "%i25", "%i156", 208),
+            consumed.clone(), dispose.clone(),
+        ],
+        .Producer => [consumed.clone(), dispose.clone()],
+        .Sent => ["  call void @\"<result.call>\"(ptr %i38, ptr %i26)"],
+        .Receive => ["  call void @\"<cause.call>\"(ptr %i38, ptr %i27)"],
+    }
+}
+
+priv fn require_request_disposal(lines: [str]) fails { Failure } {
+    if lines.len() != 20 { fail .Evidence("incomplete request cleanup") }
+    let saved = enter_shield(lines[..10])?
+    let bytes = release_value(lines[10], "getelementptr inbounds nuw i8, ptr %i15, i64 48")?
+    let _ = release_value(lines[11], "call fastcc i8 @\"$WIPE_BYTES_SYMBOL\"(ptr $bytes)")?
+    if lines[12] != "  call void @$DROP_STREAM_REQUEST(ptr nonnull %i15)" {
+        fail .Evidence("wrong owner after request wipe")
+    }
+    leave_shield(lines[13..], saved)?
+}
+
+priv fn require_copy_return(block: str, label: str, exit: CopyExit) fails { Failure } {
+    let route = copy_return(exit)
+    let ops = continuation_arm(block, label)?.split("\n")
+    let capture = copy_capture(exit)
+    if ops.len() < capture.len() { fail .Evidence("truncated bulk copy result") }
+    for i in 0..capture.len() {
+        if ops[i] != capture[i] { fail .Evidence("changed bulk copy result capture") }
+    }
+    let cursor = capture.len()
+    if route.outgoing is .Some(slot) {
+        let end = cursor + SHIELDED_BULK_CALL
+        if end > ops.len() { fail .Evidence("missing bulk channel release") }
+        let site = "mssql.release_exchange.${route.marker}"
+        require_release_handoff(ops[cursor..end], "%arg10", "%i17", slot, .{ host: "%arg14", marker: move site })?
+        cursor = end
+    }
+    if ops.len() < cursor + 2 { fail .Evidence("missing bulk copy return") }
+    let result = ops.len() - 2
+    require_request_disposal(ops[cursor..result])?
+    if ops[result] != "  ${route.answer}" || ops[result + 1] != "  br label %common.ret" {
+        fail .Evidence("wrong bulk copy publication")
+    }
+}

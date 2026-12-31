@@ -151,6 +151,59 @@ The [release](../../verification/composition/tds.BulkPacket.release.cfg) and [di
 
 The [control checker](../../tools/llvm/composition_cleanup.blood) verifies the slot passed to the wipe, the subsequent destructor call and the final return. It also checks the exact 32-byte descriptor copy and lifetime for the inlined release on discard. [ABI checks](../../tools/llvm/composition_runtime.blood) pin both callees. The runtime still owns allocation, physical erasure and deallocation. These proofs establish the handoff under successful allocation and normal runtime returns. They do not prove resource availability, physical zeroization or that every higher-level error and cancellation reaches one of these callers.
 
+## The connection owner
+
+The [compiled caller](../../verification/continuation/mssql.Conn.bulk_copy.cfg)
+has thirteen checked regions. On each call the driver computes one
+request deadline. The caller binds that value to catalog planning,
+statement preparation and row production. Entering and finishing bulk
+mode each receive the original request and the connection's separate
+cleanup timeout. The [caller checks](../../tools/llvm/continuation_bulk_copy_control.blood)
+match these operands, guards and successors as well as the full reviewed
+caller, declarations and metadata.
+
+* [Statement transfer](../../verification/continuation/mssql.Conn.bulk_copy.statement.saw)
+  checks all 104 bytes of the admitted plan and separately tracks the
+  header, type and column addresses. It covers inline lengths zero to
+  23, external lengths below 2⁴⁸, and both null and retained external
+  empty storage. A nonempty string has a leading byte outside the UTF-8
+  continuation range. No later external data is readable. This checks
+  the returned length, inline flag and both candidates for the selected
+  address. The caller builds a batch from that selection.
+* [Checkout](../../verification/continuation/mssql.Conn.bulk_copy.checkout.saw)
+  checks the request move and both channel copies for each option tag.
+  Only the presence byte of the connection changes. The absent case
+  also runs without an initialized channel payload and returns a local
+  Closed error at Send with NotSent. [Extraction](../../verification/continuation/mssql.Conn.bulk_copy.channel.saw)
+  checks the entire 576-byte channel and a separate address projection
+  including the TLS receive and transmit buffers, ALPN, message queue,
+  payload and scratch. It never grants access to the data they refer to.
+* [Cleanup](../../tools/llvm/continuation_bulk_copy_cleanup.blood)
+  checks the six post-preparation exits. Only the five with a channel
+  release one. Each release consumes the original channel before the
+  request wipe and destruction. The checker follows each shield through
+  save, saturating increment and restoration on the same thread.
+  The three row statuses keep producer failure distinct from a driver
+  error and reserve final submission for row exhaustion.
+* The [success move](../../verification/continuation/mssql.Conn.bulk_copy.result.saw)
+  and [publication](../../verification/continuation/mssql.Conn.bulk_copy.publish.saw)
+  preserve the query result, return status and submitted count across
+  release. Error moves check all 208 bytes. Separate pointer grants cover
+  the server text descriptors and each direct or nested pairing of
+  primary and cleanup details.
+
+The caller evidence combines SAW checks on extracted blocks with an
+exact control-flow check on the intervening owner instructions.
+Those instructions include copies beside drop calls, call arguments,
+branch destinations and publication order. Deadline computation, setup, the row
+loop, final submission and exchange release have their own required
+continuations. The checks assume valid result tags, returns from
+external calls and disjoint live allocations. A successful planner
+and request constructor must deliver their specified owners.
+No conclusion here establishes arbitrary catalog semantics, producer
+termination, remote execution, the recursive behavior of destructors
+or physical erasure by the runtime wipe.
+
 ## Entering bulk mode
 
 The [setup path](../../verification/continuation/mssql.enter_bulk.cfg)
