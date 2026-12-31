@@ -20,6 +20,8 @@ The [workflow](../.github/workflows/ci.yml) uses a read-only checkout and a fres
 
 The [toolchain installer](../.github/actions/toolchain/action.yml) reads the compiler version from [the workspace](../workspace.blood). Update the [archive checksums](../.github/actions/toolchain/SHA256SUMS) when changing a pinned release. Linux coverage uses the corresponding Clang profile runtime and `llvm-profdata`. The compiled proofs run on Linux and verify [Apple ARM64 IR](../verification/llvm/README.md#running-the-suite). They check the target in the compiler manifest, each module’s layout and target, and the OS error constants. This evidence covers only the selected compiler target. The [live job](#live-sql-server) accepts the Developer terms for the disposable test container only.
 
+The hosted compiled checks use [Yices 2.8.0](https://github.com/SRI-CSL/yices2/releases/tag/yices-2.8.0) alongside SAW 1.6 and Z3 5.4.1. The installer extracts only SAW from its bundle. To reproduce a solver discrepancy, check the `yices`, `solver` and `saw` version files in the report before replaying the same script and bitcode.
+
 ## Offline checks
 
 The workspace, verifier and collation generator use [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28). Keep that compiler, Git and Z3 on `PATH`. The symbolic proofs depend on the exact compiler output. Start in the repository root.
