@@ -1,6 +1,7 @@
 # Vector operations in the compiled proofs
 
-The SQL Browser parser uses the standard library to search a byte slice.
+The SQL Browser parser searches a byte slice. The UTF-16 writer packs
+variable-width encodings using a SIMD byte compression operation.
 On AArch64 the compiler emits two operations that the pinned symbolic
 executor cannot simulate. The verifier translates those instructions
 to portable LLVM and proves each definition inside the same module as
@@ -40,7 +41,9 @@ vectors, including tables other than the two constants used by the parser.
    operands, one declaration and the exact use count. The declaration may
    follow its calls. The verifier rejects aliases, unexpected references,
    extra metadata, preexisting proof symbols and changes in the call count.
-3. The translation changes the callee and supplies its definition. Original
+3. The UTF-16 writer first checks all 256 selector rows and the exact
+   low-half consumers before [filling unused lanes](symbolic-utf16.md#llvm-boundary).
+   The instruction translation changes the callee and supplies its definition. Original
    arguments, result names, uses and instruction order stay intact. The
    use permutation must remain unchanged. LLVM must assemble and
    disassemble the result identically.
@@ -58,4 +61,6 @@ vectors, including tables other than the two constants used by the parser.
 These checks rely on the Arm semantics above, LLVM's verified module and
 the symbolic executor's model of the portable instructions. They do not prove
 the compiler backend, processor, scheduler or every length of a search.
-The [browser contracts](browser.md) give the bounds for actual parser inputs.
+The [browser contracts](browser.md) give the bounds for parser inputs.
+The [compact writer](symbolic-utf16.md#compact-writer) checks the encoded
+prefix and write bounds for arbitrary admitted 16-unit blocks.

@@ -1,0 +1,71 @@
+namespace checks
+
+priv fn packing_subject() -> Contract from {} {
+    vector_reader([.{ operation: .TableLookup, calls: 4 }], contract(
+        UTF16_PACKER, .AggregateReader, 1, "before", "after",
+        [PACK_TABLE_SELECTOR], .Standard, [], .Some(PACK_PADDING_LAW),
+    ))
+}
+
+priv fn packing_example() -> str from {} {
+    let ir = "\ntarget triple = \"aarch64-apple-darwin\"\n${compress_table()}\n"
+    ir.push("${pack_entry()}2 align 64 {\n")
+    for group in 0..PACK_GROUPS { ir.push("${pack_lookup(group, false)}\n") }
+    ir.push("}\n")
+    move ir
+}
+
+test "packed lanes bind the entire mask table and four single-use low-half shuffles" {
+    let spec = packing_subject()
+    let ir = packing_example()
+    assert ir.contains("c\"\\80\\80\\80\\80\\80\\80\\80\\80\\00\\80\\80\\80\\80\\80\\80\\80")
+    assert ir.contains("\\00\\01\\02\\03\\04\\05\\06\\07\", align 8")
+    let bound = checked_pack_input(ir, spec)?
+    assert !bound.contains("poison")
+    assert bound.contains(compress_table())
+    assert bound.split("call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8").len() == 5
+    assert bound.contains("i32 29, i32 30, i32 31, i32 0, i32 0")
+    assert bound.contains("%lcmp_sr_52_3, <16 x i8> zeroinitializer, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>")
+}
+
+test "packed lanes reject changed live selectors, dead lanes, ownership and extra uses" {
+    let spec = packing_subject()
+    let ir = packing_example()
+    for (before, after) in [
+        ("pack_utf16_block", "unrelated"),
+        ("7f555e28", "8f555e28"),
+        ("dereferenceable(16)", "dereferenceable(8)"),
+        ("aarch64-apple-darwin", "other"),
+        ("\\00\\01\\02\\03\\04\\05\\06\\07\"", "\\00\\01\\02\\03\\04\\05\\06\\08\""),
+        ("%lcmp_ms_52_2, 255", "%lcmp_ms_52_2, 256"),
+        ("lshr i64 %lcmp_m64_52, 24", "lshr i64 %lcmp_m64_52, 16"),
+        ("%lcmp_lp_52_3, align 8", "%lcmp_lp_52_2, align 8"),
+        ("i32 29, i32 30, i32 31", "i32 29, i32 29, i32 31"),
+        ("%lcmp_vi_52_2, <16 x i8> %lcmp_li_52_2", "%lcmp_li_52_2, <16 x i8> %lcmp_vi_52_2"),
+        ("%lcmp_sr_52_3, <16 x i8> poison", "%lcmp_sr_52_3, <16 x i8> undef"),
+        ("%lcmp_so_52_1 =", "%lcmp_so_52_4 ="),
+    ] {
+        let changed = replace_once(ir, before, after)?
+        assert (try checked_pack_input(changed, spec)).is_err()
+    }
+    for extra in ["%lcmp_sr_52_0", "%lcmp_li_52_2", "%lcmp_vi_52_1", PACK_LUT, "poison", "define hidden void @other()"] {
+        assert (try checked_pack_input("$ir$extra", spec)).is_err()
+    }
+}
+
+test "packed lanes require their operation inventory, selector and padding law" {
+    let spec = packing_subject()
+    let valid = try require_pack_profile(spec)
+    assert valid.is_ok()
+    spec.instructions[0].calls = 3
+    assert (try require_pack_profile(spec)).is_err()
+    spec = packing_subject()
+    spec.instructions[0].operation = .PairwiseAdd
+    assert (try require_pack_profile(spec)).is_err()
+    spec = packing_subject()
+    spec.partition_law = .None
+    assert (try require_pack_profile(spec)).is_err()
+    spec = packing_subject()
+    spec.helpers.push("--glob=other")
+    assert (try require_pack_profile(spec)).is_err()
+}

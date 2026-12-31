@@ -38,11 +38,23 @@ priv fn read_utf16(mut r: std.bytes.Reader, units: u64) -> str from {} fails { E
     decode_utf16(bytes)?
 }
 
+// A SQL Server identifier fits in local storage. A strict or lossy
+// conversion of short text may also fit in Blood's inline string.
+priv const LOCAL_UTF16_UNITS: u64 = 128
+priv const INLINE_UTF8_BYTES: u64 = 23
+
 priv fn decode_utf16(bytes: [u8], invalid: InvalidText = .Reject) -> str from {} fails { Error } {
     if bytes.len() % 2 != 0 { fail .Protocol("odd UTF-16 byte length") }
     if bytes.len() > MAX_MESSAGE_BYTES { fail .Limit("UTF-16 field") }
     let count = bytes.len() / 2
-    // A SQL Server identifier fits in 256 bytes of local storage.
+    if count > INLINE_UTF8_BYTES && can_pack_utf16(bytes) {
+        let dst = Vec.filled<u8>(bytes.len(), 0)
+        let used = write_narrow_utf16(bytes, mut dst)
+        dst.truncate(used)
+        try { return dst.into_str()? } catch {
+            std.Malformed { .. } => fail Error.Protocol("invalid UTF-16 conversion")
+        }
+    }
     let local = [0u16; 128]
     if count <= local.len() {
         return decode_utf16_units(bytes, mut local[..count], invalid)?
@@ -52,13 +64,93 @@ priv fn decode_utf16(bytes: [u8], invalid: InvalidText = .Reject) -> str from {}
 }
 
 priv fn decode_utf16_units(bytes: [u8], mut units: [u16], invalid: InvalidText) -> str from {} fails { Error } {
-    for i in 0..units.len() {
+    let copied = stage_local_utf16(bytes, mut units)
+    for i in copied..units.len() {
         units[i] = std.bytes.load_u16_le(bytes, i * 2)
     }
     if invalid == .Replace { return std.utf16.utf16_to_utf8_lossy(units) }
     try { std.utf16.utf16_to_utf8_strict(units)? } catch {
         std.Malformed { .. } => fail Error.Protocol("unpaired UTF-16 surrogate")
     }
+}
+
+// Long copies already vectorize well. Explicit lanes avoid per-unit
+// work on local fields. The final block can overlap the preceding one.
+priv fn stage_local_utf16(bytes: [u8], mut units: [u16]) -> u64 {
+    let count = units.len()
+    if count < UTF16_LANES || count > LOCAL_UTF16_UNITS { return 0 }
+    let last = count - UTF16_LANES
+    let at = 0u64
+    while at < last {
+        let words = std.simd.u16x16.load(bytes, at * 2)
+        std.simd.u16x16.store_slice(words, mut units, at)
+        at += UTF16_LANES
+    }
+    let tail = std.simd.u16x16.load(bytes, last * 2)
+    std.simd.u16x16.store_slice(tail, mut units, last)
+    count
+}
+
+// When the first block is ASCII the standard converter is already fast.
+// Otherwise check every unit before allocating. Values below U+0800
+// need at most two UTF-8 bytes and cannot include a surrogate.
+priv fn can_pack_utf16(bytes: [u8]) -> bool {
+    let first = std.simd.u16x16.load(bytes, 0)
+    if !(first >= std.simd.u16x16.splat(128)).any() { return false }
+    let wide = std.simd.u16x16.splat(0x0800)
+    if (first >= wide).any() { return false }
+    let last = bytes.len() / 2 - UTF16_LANES
+    let at = UTF16_LANES
+    while at < last {
+        if (std.simd.u16x16.load(bytes, at * 2) >= wide).any() { return false }
+        at += UTF16_LANES
+    }
+    !(std.simd.u16x16.load(bytes, last * 2) >= wide).any()
+}
+
+// Store one candidate pair per input unit in little-endian byte order.
+// The low byte is always present, even for U+0000. Only a multibyte
+// unit has a nonzero high byte. Compression preserves that ordering.
+@inline
+priv fn pack_utf16_block(bytes: [u8], start: u64, mut dst: [u8], at: u64) -> u64 {
+    let words = std.simd.u16x16.load(bytes, start)
+    let wide = words >= std.simd.u16x16.splat(128)
+    let pairs = std.simd.u16x16.splat(0x80c0)
+        | (words >> std.simd.u16x16.splat(6))
+        | ((words & std.simd.u16x16.splat(63)) << std.simd.u16x16.splat(8))
+    let selected = std.simd.u16x16.select(wide, pairs, words)
+    let one = std.simd.u16x16.splat(1)
+    let tmp = [0u8; 32]
+    std.simd.u16x16.store(selected, mut tmp, 0)
+    let octets = std.simd.u8x32.load(tmp, 0)
+    std.simd.u16x16.store(selected | one, mut tmp, 0)
+    let keep = std.simd.u8x32.load(tmp, 0) != std.simd.u8x32.splat(0)
+    std.simd.u8x32.store(std.simd.u8x32.compress(octets, keep), mut dst, at)
+    let widths = std.simd.u16x16.select(wide, std.simd.u16x16.splat(2), one)
+    std.simd.u16x16.reduce_add(widths).to_u64()
+}
+
+// Each block has at least its input width available. The next store
+// may overwrite padding but never the preceding initialized prefix.
+priv fn write_narrow_utf16(bytes: [u8], mut dst: [u8]) -> u64 {
+    let count = bytes.len() / 2
+    let full = count / UTF16_LANES
+    let used = 0u64
+    for block in 0..full {
+        used += pack_utf16_block(bytes, block * (2 * UTF16_LANES), mut dst, used)
+    }
+    for i in full * UTF16_LANES..count {
+        let unit = std.bytes.load_u16_le(bytes, i * 2)
+        if unit < 128 {
+            dst[used] = unit.to_u8()
+            used += 1
+        } else {
+            dst[used] = (192 | (unit >> 6)).to_u8()
+            dst[used + 1] = (128 | (unit & 63)).to_u8()
+            used += 2
+        }
+    }
+    used
 }
 
 // RFC 2781 section 2.1. Called only for a supplementary scalar.

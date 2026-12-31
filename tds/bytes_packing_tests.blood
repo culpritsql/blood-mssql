@@ -1,0 +1,92 @@
+namespace tds
+
+// Independent byte formulas in bytes_unicode_tests.blood check the order
+// of compacted lanes. Invalid UTF-16 must still reach the selected policy.
+priv fn compare_utf16_field(units: [u16]) needs { std.test.Asserts } fails { Error } {
+    let source = Vec.with_capacity<u8>(2 * units.len() + 2)
+    source.push(0xfa)
+    for unit in units { source.push_u16_le(unit) }
+    source.push(0xfd)
+    let wire = source[1..source.len()-1]
+    let decoded = try decode_utf16(wire)
+    match try std.utf16.utf16_to_utf8_strict(units) {
+        .Ok(text) => assert decoded is .Ok(actual) && actual == text,
+        .Err(_) => assert decoded is .Err(.Protocol("unpaired UTF-16 surrogate")),
+    }
+    assert decode_utf16(wire, .Replace)? == std.utf16.utf16_to_utf8_lossy(units)
+}
+
+test "UTF-16 compact and fallback boundaries retain strict and replacement semantics" {
+    let units = Vec.filled<u16>(513, 0)
+    let cases: [u16; 8] = [0x07ff,0,0x80,0x7f,0x100,0x03bb,0x400,0x61]
+    for i in 0..units.len() { units[i] = cases[i % cases.len()] }
+    for n in 0u64..258 { compare_utf16_field(units[..n])? }
+    compare_utf16_field(units)?
+    // An ASCII prefix can defer the first wide unit beyond the probe.
+    for i in 0u64..16 { units[i] = i.to_u16() }
+    compare_utf16_field(units)?
+}
+
+test "UTF-16 narrow probe excludes late wide words and surrogate halves at every offset" {
+    let units = Vec.filled<u16>(129, 0x03bb)
+    for pos in 0..units.len() {
+        for word in [0x0800u16, 0x4e00, 0xd800, 0xdfff] {
+            units[pos] = word
+            compare_utf16_field(units)?
+        }
+        if pos + 1 < units.len() {
+            units[pos] = 0xd83d
+            units[pos + 1] = 0xde42
+            compare_utf16_field(units)?
+            units[pos + 1] = 0x03bb
+        }
+        units[pos] = 0x03bb
+    }
+}
+
+@tag("large")
+test "UTF-16 SIMD packing preserves all 65536 lane masks including zero bytes and guards" {
+    let expected = Vec.with_capacity<u8>(32)
+    let input = [0u8; 34]
+    let output = [0u8; 34]
+    output[0] = 0xaa
+    output[33] = 0x55
+    for mask in 0u64..65536 {
+        expected.truncate(0)
+        for i in 0u64..16 {
+            let code = if (mask & (1u64 << i)) == 0 { i * 8 } else { 128 + i * 127 }
+            std.bytes.store_u16_le_slice(mut input, 1 + i * 2, code.to_u16())
+            append_reference_utf8(mut expected, code)
+        }
+        let count = pack_utf16_block(input, 1, mut output, 1)
+        assert count == expected.len()
+        assert std.bytes.eq(expected.view_of(), output[1..1+count])
+        assert output[0] == 0xaa && output[33] == 0x55
+    }
+}
+
+test "UTF-16 byte writer initializes the compacted prefix across every tail width" {
+    let source = Vec.with_capacity<u8>(128)
+    let expected = Vec.with_capacity<u8>(128)
+    let empty: Vec<u8> = []
+    assert write_narrow_utf16(source, mut empty) == 0
+    let samples: [u16; 8] = [0,0x7f,0x80,0x7ff,0x3bb,0x7a,0x400,0x41]
+    for count in 0u64..64 {
+        for unit in samples {
+            let previous = expected.len()
+            source.push_u16_le(unit)
+            append_reference_utf8(mut expected, unit.to_u64())
+            let len = source.len()
+            let dst = Vec.filled<u8>(len + 2, 0xee)
+            let written = write_narrow_utf16(source, mut dst[1..len+1])
+            assert written == expected.len()
+            assert std.bytes.eq(expected.view_of(), dst[1..written+1])
+            assert dst[0] == 0xee && dst[len+1] == 0xee
+            source.truncate(len - 2)
+            expected.truncate(previous)
+        }
+        let next = samples[count % samples.len()]
+        source.push_u16_le(next)
+        append_reference_utf8(mut expected, next.to_u64())
+    }
+}
