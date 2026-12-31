@@ -1,9 +1,9 @@
-// The owner's timeout load precedes the clock effect. Both control and
-// statement requests compute one final argument before submission.
+// Every wrapper assembles the last borrowed argument before the one
+// tail call. Timed wrappers also isolate their earlier clock effect.
 namespace checks
 
 @derive(Copy)
-priv enum Submission { Control, Statement }
+priv enum Submission { Control, Statement, Query }
 
 priv struct SubmissionCalls {
     priv deadline: str,
@@ -27,27 +27,49 @@ priv fn submission_clock(lines: [str], deadline: str) -> u64 fails { Failure } {
     site
 }
 
+priv fn submission_site(lines: [str], submit: str) -> u64 fails { Failure } {
+    if lines.len() < 3 || lines[lines.len() - 1] != "  ret void" { fail .Evidence("missing submission return") }
+    let final_call = lines.len() - 2
+    let edge = "@\"$submit\"("
+    if !lines[final_call].starts_with("  call fastcc void $edge") { fail .Evidence("missing submission") }
+    for i in 0..final_call {
+        if lines[i].contains(edge) { fail .Evidence("duplicate submission") }
+    }
+    final_call
+}
+
 priv fn mark_submission_entries(ir: str, owner: str, targets: SubmissionCalls) -> str from {} fails { Failure } {
     let lines = outline_body(ir, owner)?.split("\n")
-    if lines.len() < 5 || lines[lines.len() - 1] != "  ret void" { fail .Evidence("missing submission return") }
-    let control = lines.len() - 2
+    let submit = submission_site(lines, targets.submit)?
     let sample = submission_clock(lines, targets.deadline)?
-    if sample + 1 >= control || !lines[control].starts_with("  call fastcc void @\"${targets.submit}\"(") {
-        fail .Evidence("missing submission argument")
-    }
+    if sample + 1 >= submit { fail .Evidence("missing submission argument") }
     let marked = split_after(ir, lines[sample - 1], .ClockRead)?
     marked = split_after(marked, lines[sample], .SubmissionArgument)?
-    split_after(marked, lines[control - 1], .BeforeSubmit)?
+    split_after(marked, lines[submit - 1], .BeforeSubmit)?
+}
+
+priv fn mark_query_entry(ir: str, owner: str, submit: str) -> str from {} fails { Failure } {
+    let lines = outline_body(ir, owner)?.split("\n")
+    let site = submission_site(lines, submit)?
+    if !lines[site - 1].starts_with("  store ") { fail .Evidence("missing final operation field") }
+    split_after(ir, lines[site - 1], .BeforeSubmit)?
 }
 
 priv fn split_submission_owner(dir: str, path: str, symbol: str, modules: Modules, target: Submission)
     -> str from {} needs { std.sys.Process, std.sys.Fs } fails { Failure }
 {
-    let .Ok(clock) = try modules.primary.get("mssql.after_ms") else { fail .Evidence("missing deadline owner") }
-    let name = match target { .Control => "mssql.control", .Statement => "mssql.prepare_request" }
-    let .Ok(control) = try modules.primary.get(name) else { fail .Evidence("missing submission owner") }
+    let name = match target {
+        .Control => "mssql.control",
+        .Statement => "mssql.prepare_request",
+        .Query => RUN_STATEMENT.clone(),
+    }
+    let .Ok(callee) = try modules.primary.get(name) else { fail .Evidence("missing submission owner") }
     let original = straight_owner(dir, path, before_extraction()?)?
-    let targets = SubmissionCalls { deadline: clock.symbol.clone(), submit: control.symbol.clone() }
-    let marked = mark_submission_entries(original, symbol, targets)?
+    if target is .Query {
+        return verified_outline(dir, path, mark_query_entry(original, symbol, callee.symbol)?)?
+    }
+    let .Ok(clock) = try modules.primary.get("mssql.after_ms") else { fail .Evidence("missing deadline owner") }
+    let calls = SubmissionCalls { deadline: clock.symbol.clone(), submit: callee.symbol.clone() }
+    let marked = mark_submission_entries(original, symbol, calls)?
     verified_outline(dir, path, marked)?
 }

@@ -59,10 +59,26 @@ These checks assume that preparation and execution return valid results under th
 blood run --frozen -- symbolic --jobs 1 --subject mssql.run_statement
 ~~~
 
+## Public query borrows
+
+Three caller checks build the same 48-byte operation used by the direct admission contracts. Each requires the [command classification](../../verification/llvm/mssql.operation_command.saw) proof and the statement wrapper above. The caller must pass the original result, connection and service slots to one synchronous statement call. The count API must pass through the checked RPC wrapper before extracting counts.
+
+| Caller | Checks | Active operation |
+| --- | ---: | --- |
+| [Simple query](../../verification/continuation/mssql.Conn.simple_query.operation.saw) | 3 | Tag 0 and the SQL view |
+| [Parameterized query](../../verification/continuation/mssql.Conn.query.operation.saw) | 6 | Tag 1, SQL view and values slice |
+| [Notified query](../../verification/continuation/mssql.Conn.query_with_notification.operation.saw) | 9 | Tag 7 with the notification address when arguments are absent, tag 8 with both borrows when present |
+
+Each case checks the SQL pointer and length for every inline length through 23 bytes, an external descriptor with arbitrary 64-bit length and a clear storage bit, or a null empty descriptor. A nonempty string starts on a UTF-8 scalar boundary. The external fixture supplies only that first byte. The suffix stays outside the proof.
+
+The ordinary RPC accepts a live argument address at any length through 2⁶³ − 1 under the owner's checked signed-length assumption. A notified RPC takes every length below the all-ones sentinel. Both also cover an empty slice with a null pointer. The sentinel case leaves the input pointer uninitialized and checks only active batch fields. Even a present, empty slice must produce an RPC. No value or notification payload is initialized for these checks.
+
+Controls change each operation tag. Separate tests replace argument addresses, the signed-length condition, the host or result slot and the final handoff. The proof checks descriptor construction and identity. Well-formed strings, live backing ranges through the synchronous call and ownership of the returned value are caller and callee obligations. These regions do not interpret SQL or exercise a server.
+
 ## Reproduce the checks
 
 Run from the tools directory.
 
 ~~~text
-blood run --frozen -- symbolic --jobs 1 --subject mssql.Conn.exec --subject mssql.statement_counts
+blood run --frozen -- symbolic --jobs 1 --subject mssql.Conn.exec --subject mssql.Conn.simple_query --subject mssql.Conn.query_with_notification
 ~~~
