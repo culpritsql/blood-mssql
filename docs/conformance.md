@@ -50,6 +50,7 @@ This is the design baseline for [MS-TDS revision 42.0, June 2026](https://learn.
 | D06 | 2.2.5.5.1.8 | Codec | DATE, TIME, DATETIME2 and DATETIMEOFFSET. Validate calendar bounds, scales 0–7 and offset bounds. Preserve 100 ns units. SMALLDATETIME uses minutes and DATETIME uses signed days plus 1/300-second ticks. | V P L04 |
 | D07 | 2.2.5.1.2, 2.2.5.5, 2.2.7.4 | Codec | Serialized XML and XML NULL, legacy TEXT, NTEXT and IMAGE with table metadata, UDT bytes and identity. Reject malformed, oversized and truncated lengths. | V P F L15 L16 L49–L51 |
 | D08 | 2.2.5.1.2, 2.2.5.5.4 | Codec | Preserve sql_variant metadata, payload and typed NULL. No nested variants. Check declared collations and unsupported code pages. | V P L17 L18 L31 |
+| D09 | 2.2.5.4, 2.2.5.5, 2.2.6.4, 2.2.7.11 | Codec and login | Require an explicit offer and matching feature acknowledgment for [native JSON and float32 VECTOR](proofs/native-types.md). Check JSON encoding, raw bytes and bulk conversion. Check vector headers, finite elements, dimensions 1–1,998, exact field length and NULL. Keep textual fallback distinct. | V P F L70–L72 L78 |
 
 ## Application semantics
 
@@ -69,7 +70,7 @@ Use negative tests for unsupported wire features that can be observed. Absence o
 
 * **X01** · Legacy TDS 7.x and TLS 1.2, unverified TLS, alternate transports and automatic redirection. Reject or fail the handshake without a second credential attempt.
 * **X02** · Integrated and federated token acquisition, encrypted columns, session recovery after disconnection, MARS, data classification and a built-in connection pool. Applications provide identity tokens or a service context. Never claim unsupported negotiation.
-* **X03** · Alternate metadata, native JSON or vector values, CLR object execution and unsupported nested or vendor-defined value encodings. Reject unknown types without guessing payload widths. See the [type matrix](proofs/extended-types.md) for direction-specific support.
+* **X03** · Alternate metadata, unnegotiated native JSON and VECTOR, unsupported vector layouts or element widths, CLR object execution and unsupported nested or vendor-defined value encodings. Reject unknown types without guessing payload widths. See the [type matrix](proofs/extended-types.md) for direction-specific support.
 * **X04** · Pooling, statement caching, automatic reconnect or replay, unbounded results, stored streaming cursors, nested transactions and migrations. An unsupported adapter request fails before side effects wherever the unsupported request is known locally.
 
 This inventory covers the proposed profile. It is not a claim that every optional extension or normative sentence in MS-TDS has been implemented. Review differences when the specification changes.

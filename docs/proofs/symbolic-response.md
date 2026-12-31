@@ -4,7 +4,7 @@ The [runner](../../tools/llvm/run.blood) checks emitted LLVM for the [response d
 
 The checks use SAW with path satisfiability and vacuity detection, no function overrides and no manual LLVM edits. See the [toolchain and trust boundary](../../verification/llvm/README.md) and [reader setup](symbolic-readers.md). Each function receives a legal memory layout for the fields under observation. Hidden fields are either uninitialized, opaque words or deliberately fixed. Opaque words are useful for checking preservation, but are never a claim that arbitrary pointer bits form valid Blood objects. The [shared specifications](../../verification/llvm/response.saw) state the expected type and value extents independently of the emitted instructions. A short physical fragment can have a known endpoint beyond its length. The field scanner may then wait for more bytes without rereading the prefix.
 
-These tables describe 59 functions, 143 positive partitions and 59 negative controls. The type and value window entries reuse existing coverage with shared expectation code. The totals exclude separate evidence for [reader and message arithmetic](symbolic-readers.md), [stream progress](symbolic-streams.md), [compiled response loops](response-loops.md) and [server state](reply-induction.md).
+These tables describe 60 functions, 149 positive partitions and 60 negative controls. The type and value window entries reuse existing coverage with shared expectation code. The totals exclude separate evidence for [reader and message arithmetic](symbolic-readers.md), [stream progress](symbolic-streams.md), [compiled response loops](response-loops.md) and [server state](reply-induction.md).
 
 ## Reader boundaries and dispatch
 

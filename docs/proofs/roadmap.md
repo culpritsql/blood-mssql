@@ -31,6 +31,8 @@ Keep each component open until all of its requirements have current proof artifa
 
 ## Tracking the scope
 
+The [direct contract backlog](contract-backlog.md) records which functions still need a first contract. It tracks registration separately from successful proof runs.
+
 The compiler outline and [obligation inventory](../../verification/obligations.json) define the denominator for one useful measurement. Count production functions and handwritten formatters, including private helpers in every shipping package. For each, the symbolic runner should report its requirement links, component note, direct contract path, actual proved partitions and negative controls. Publish the table only after every requested contract and control has succeeded for the same tree. Refuse missing targets, duplicate evidence, empty specifications, unreviewed sources and rows with ambiguous identifiers. Test the reconciliation separately with self-contained positive and negative examples.
 
 `proof-counts.tsv` groups source subjects by package, so that new code and gains in existing packages can be compared. Its percentages truncate at one decimal place. Count a function once even when multiple concrete instantiations need independent proofs. When comparing two full runs, match `symbol` across the status tables and count previously uncovered subjects separately from new ones.

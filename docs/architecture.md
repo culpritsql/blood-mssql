@@ -6,7 +6,7 @@ A caller can use `mssql` without Blood’s SQL abstraction. The optional `sql.Db
 
 ## Scope of the first release
 
-The first target is a direct TCP connection to SQL Server 2025 on Linux, SQL username and password authentication, verified TLS 1.3, TDS 8.0, batches, bound RPCs, multiple result sets, transactions and cancellation. The [inventory](conformance.md) specifies supported types, messages and deliberate rejections. Windows builds, Azure routing, integrated authentication, bulk copy, pooling, MARS and streaming results require their own evidence before support is advertised.
+The tested baseline uses SQL Server 2025 on Linux, SQL authentication and TDS 8.0 over verified TLS 1.3. It includes parameterized RPCs, multiple result sets, transactions, cancellation, streaming and bulk copy. The [inventory](conformance.md) specifies supported types, messages and deliberate rejections. The [roadmap](backlog.md) distinguishes working client paths from qualification on additional hosts and identity providers.
 
 [MS-TDS revision 42.0](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/) defines framing, authentication exchanges, transaction control, cancellation and result processing. The driver owns connection lifetime and the application decides when to reuse a session.
 
@@ -143,7 +143,7 @@ sequenceDiagram
 5. **Decode.** Assemble one size-limited message at a time. Parse it with a bounds-checked cursor. Keep request-local column descriptors, rows, counts and diagnostics. Require metadata before rows and account for null bitmaps. Apply validated session events in order, even while discarding rows after a server error. A terminal completion with no more results and a matching message boundary is required for reuse. EOM alone, an error token or an intermediate DONE cannot release a connection. Examine already buffered TLS records for unexpected application data before publishing. Resolve any partial record before the next send.
 6. **Return.** Move results to the caller. A result set owns one column list and its rows in ordinal order, including empty sets and duplicate column names. A typed SQL null is distinct from empty text or zero bytes. Preserve the ordinal order of statement counts and the distinction between absent `DONE_COUNT` and zero. Exclude procedure summary counts that would duplicate statement counts. Keep informational messages separate from errors.
 
-The first version buffers bounded results. This gives callers ownership of every returned value and keeps the connection free of outstanding row borrows. Streaming would need a separate lifetime and drain contract.
+Buffered queries return independently owned values under explicit limits. A callback stream borrows the connection for the call. A [pull stream](proofs/owned-stream.md) takes ownership until the caller consumes it. Both expose provisional events. A connection can be reused only after terminal completion or a successful bounded drain.
 
 ## Resource ownership
 
