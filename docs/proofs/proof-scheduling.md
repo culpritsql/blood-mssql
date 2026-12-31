@@ -101,6 +101,7 @@ The external clock includes startup and publication.
 | `4323180` (revision `34e929a`) | 10 | 616 | 3,206 | 978 | 23m27.18s | 23m30.82s |
 | `8a46537` (revision `59b5ac3`) | 10 | 635 | 3,312 | 1,027 | 23m05.63s | 23m09.49s |
 | `42d1620` (revision `73f86c6`) | 10 | 677 | 3,562 | 1,161 | 45m09.89s | 45m21.77s |
+| `bcfc6b0` (revision `1c00e4c`) | 10 | 698 | 3,807 | 1,254 | 32m00.80s | 32m05.30s |
 
 The first run started 1,403 SAW processes. The second started 834.
 Running a changed expectation in an isolated scope inside the same
@@ -161,7 +162,7 @@ continuation and five allocation goals. It also checked 65 partition
 laws. The 1,170 proof transcripts exclude the declaration preflight.
 All 607 previously covered subjects retained their direct contracts.
 Thirty-three existing subjects and three of the eight new subjects gained
-one. The remaining [164 gaps](contract-backlog.md) are in the client.
+one. That left 164 gaps in the client.
 
 The external clock exceeded the target by 35m22s. Reported CPU time rose
 2.5% to 6,088.13 seconds. The ratio of reported CPU time to elapsed time
@@ -169,6 +170,19 @@ fell from 4.28 to 2.24 on the shared machine. These figures do not include
 all solver descendants. The longest single job, `tds.scan_output`, took
 21m22s, compared with 1m32s in the preceding run. A change in the cost
 of the proof cannot be inferred from these elapsed times alone.
+
+The eighth run checked 2,896 direct, 376 loop, 117 composition, 409
+continuation, five allocation and four [vector instruction](vector-instructions.md)
+goals. It also checked 67 partition laws. Twenty more existing client
+subjects gained a first direct contract. All [144 remaining gaps](contract-backlog.md)
+are in the client. The external clock exceeded the target by 22m05s.
+Reported CPU time fell by 40.02 seconds to 6,048.11 seconds, while the
+ratio of reported CPU time to elapsed time rose to 3.14.
+
+Three command contracts in that run provided only 40 bytes for an input
+whose compiler interface requires 48. A passing transcript cannot validate
+that assumption. Revision `7f073a1` corrected the allocation and the three
+contracts passed focused replay. The eighth timing predates that correction.
 
 ## Acceptance
 

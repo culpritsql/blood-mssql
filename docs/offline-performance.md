@@ -228,6 +228,9 @@ time gives the average number of busy cores attributed to this run.
 | Checkout error paths and benchmark validation at `8eb3c2f` | 913 | 650 | 275 | 2,431.59 | 3.25 | 12m29s |
 | Browser and transport at `34e929a` | 916 | 653 | 286 | 2,439.45 | 8.08 | 5m02s |
 | Pool and channel contracts at `59b5ac3` | 916 | 653 | 286 | 2,158.47 | 6.50 | 5m32s |
+| Cleanup failures (tree `ae2ea83`) | 918 | 654 | 294 | 2,443.63 | 3.48 | 11m43s |
+| Additional protocol checks (tree `c01eefb`) | 918 | 654 | 294 | 2,485.74 | 3.35 | 12m23s |
+| Command and transaction contracts at `1c00e4c` | 918 | 654 | 294 | 2,116.08 | 5.22 | 6m45s |
 
 The two pool runs executed exactly 5,588,932,304 VM instructions each.
 All 650 test names and 755 case counts matched. The run at `8eb3c2f`
@@ -246,6 +249,15 @@ started. Each of the 653 VM tests used exactly the same number of
 instructions and cases as at `34e929a`. The longest VM group took 250.8
 seconds. Reported CPU time fell by 280.98 seconds across the entire
 suite, while elapsed time rose by 30.36 seconds.
+
+The last three completed runs used exactly 5,620,317,060 VM instructions
+across the same 759 cases. Their slowest VM groups took 487.9, 537.3 and
+295.8 seconds. Between the last two runs, the thread sanitizer exceeded
+the 600-second process limit at `73f86c6`. That incomplete run is excluded
+from the table. The isolated sanitizer replay passed in 208.38 seconds.
+The full suite at `1c00e4c` passed with the original limit, all 918 tests
+in each native mode, 450 tool tests and 317 solver obligations. The
+variation in elapsed time includes concurrent activity on the same host.
 
 ## Measuring work inside a test
 
