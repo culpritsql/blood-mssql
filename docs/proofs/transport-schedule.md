@@ -275,10 +275,12 @@ metadata describing the status tags.
   success regions choose exactly between returning the payload and
   requesting input. A complete raw-slot check includes the end-of-message
   byte on packets and untouched bytes outside the result. A typed check
-  separately tracks the backing address and all three descriptor words
-  through the moves. A third check supplies only the absent tag, leaving
-  the inactive payload unreadable. The emitted destructor is confined to
-  the dispatch and remains unresolved. Neither valid tag can invoke it.
+  follows the address and length of a packet view and all three words
+  of an owned message descriptor. A third check supplies only the
+  absent tag, leaving the inactive payload unreadable. The packet
+  wrapper rejects any drop of borrowed storage. The owned wrapper
+  retains its unresolved destructor only on the dispatch branch.
+  Neither valid tag can invoke that destructor.
 * Only an absent payload can reach input supply, using the same channel,
   deadline and service argument. A supply failure returns its cause,
   including an independent check on the address of an I/O diagnostic.

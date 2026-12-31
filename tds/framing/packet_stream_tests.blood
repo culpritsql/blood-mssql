@@ -64,3 +64,64 @@ test "W02 every partial prefix holds the selected packet mode until EOM" {
         }
     }
 }
+
+// The input queue already owns every received byte. No body allocation,
+// including a temporary buffer, is needed to return a checked view.
+@budget(max_heap_allocs: 0, runtime: true)
+priv fn borrow_packet(mut r: MessageReader, size: u16) -> Option<ResponsePacketView> from { r } fails { Error } {
+    r.next_packet_view(size)?
+}
+
+test "W02 borrowed packets expose only complete bodies through every pair of cuts" {
+    let count = PACKET_EXAMPLE.len()
+    for a in 0..(count + 1) {
+        for b in a..(count + 1) {
+            let r = MessageReader.new()
+            let observed = 0u64
+            let start = 0u64
+            for end in [a, b, count] {
+                r.push(PACKET_EXAMPLE[start..end])?
+                start = end
+                let expected = if end < 9 { 0u64 } else if end < 17 { 1u64 } else if end < count { 2u64 } else { 3u64 }
+                loop {
+                    let size = if observed < 2 { 512u16 } else { 4096u16 }
+                    let .Some(packet) = borrow_packet(mut r, size)? else { break }
+                    assert observed < expected
+                    assert packet.eom == (observed != 0)
+                    if observed == 1 { assert packet.payload.is_empty() }
+                    else { assert packet.payload == [if observed == 0 { 0x31u8 } else { 0x32u8 }] }
+                    observed += 1
+                }
+                assert observed == expected
+            }
+            r.finish()?
+        }
+    }
+}
+
+test "W02 borrowed and owned packet reads share a pin without sharing an allocation" {
+    let r = MessageReader.new()
+    r.push(PACKET_EXAMPLE[..6])?
+    assert r.next_packet_view(512)?.is_none()
+    assert (try r.next_packet(4096)) is .Err(.Value("packet size changed within one message"))
+    assert (try r.next(512)) is .Err(.Value("reader mode changed within one message"))
+    r.push(PACKET_EXAMPLE[6..10])?
+    let .Some(first) = r.next_packet(512)? else { fail Error.Protocol("missing owned packet") }
+    assert !first.eom
+    assert r.next_packet_view(512)?.is_none()
+    r.push(PACKET_EXAMPLE[10..])?
+    assert r.next_packet_view(512)? is .Some(last) && last.eom && last.payload.is_empty()
+    assert r.next(4096)? is .Some(tail) && tail.view_of() == [0x32u8]
+    r.finish()?
+    assert first.payload.view_of() == [0x31u8]
+}
+
+test "W01 W02 a borrowed maximum packet preserves every byte with no payload allocation" {
+    let body = Vec.from_fn<u8>(MAX_PACKET_SIZE.to_u64() - PACKET_HEADER_BYTES, |i| ((i * 3) % 251).to_u8())
+    let wire = frame(.Response, body, MAX_PACKET_SIZE)?
+    let r = MessageReader.new()
+    r.push(wire)?
+    let .Some(packet) = borrow_packet(mut r, MAX_PACKET_SIZE)? else { fail Error.Protocol("missing packet") }
+    assert packet.eom && packet.payload == body.view_of()
+    r.finish()?
+}

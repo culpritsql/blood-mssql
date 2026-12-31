@@ -77,9 +77,10 @@ let verify_unsigned bits decode = verify_reader (do {
 
 // A single arbitrary packet step. Select classes before execution to
 // keep disjoint memory writes and errors on separate paths.
-// extract selects next_packet. Only a successful complete packet transfers
-// the old payload allocation to the caller. A stalled packet does no I/O.
-let packet_step extract deliver settingsFault which = verify_reader (do {
+// Delivery 0 assembles a message, 1 returns the owned payload and 2
+// lends the body directly from the input queue. Both packet APIs must
+// preserve the same streaming pin across incomplete headers and bodies.
+let packet_case extract deliver borrow atZero skip settingsFault which = verify_reader (do {
     used <- llvm_fresh_var "queue_size" (llvm_int 64);
     cursor <- llvm_fresh_var "head" (llvm_int 64);
     cap <- llvm_fresh_var "payload_capacity" (llvm_int 64);
@@ -87,13 +88,16 @@ let packet_step extract deliver settingsFault which = verify_reader (do {
     oldPin <- llvm_fresh_var "old_pin" (llvm_int 16);
     oldMode <- llvm_fresh_var "old_mode" (llvm_int 8);
     size <- llvm_fresh_var "negotiated" (llvm_int 16);
-    mode <- llvm_fresh_var "streaming" (llvm_int 1);
-    if extract then llvm_precond {{ mode == 1 }} else return ();
+    delivery <- llvm_fresh_var "delivery" (llvm_int 8);
+    llvm_precond {{ delivery <= 2 }};
+    let selected = if borrow then {{ 2 : [8] }} else {{ 1 : [8] }};
+    if extract then llvm_precond {{ delivery == selected }} else return ();
+    if atZero then llvm_precond {{ cursor == 0 }} else return ();
     llvm_precond {{ (cursor <= used) && (used <= 17043528) && (oldMode <= 1) }};
     llvm_precond {{ (prior <= 16777216) && (prior <= cap) && (cap <= 0x7fffffffffffffff) }};
     wire <- llvm_fresh_cryptol_var "wire" {| Array [64] [8] |};
     prefix <- llvm_fresh_cryptol_var "prefix" {| Array [64] [8] |};
-    let octet = {{ (zero : [7]) # mode }};
+    let octet = {{ (if delivery == 0 then 0 else 1) : [8] }};
     let legal = {{ (size >= 512) && (size <= 32767)
                 && ((oldPin == 0) || ((oldPin == size) && (oldMode == octet))) }};
     let span = {{ used - cursor }};
@@ -102,7 +106,7 @@ let packet_step extract deliver settingsFault which = verify_reader (do {
     let final = {{ (flags && 1) != 0 }};
     let valid = {{ (arrayLookup wire cursor == 4) && ((flags && 0x1a) == 0)
                    && (count <= ((zero : [48]) # size)) && ((count > 8) || ((count == 8) && final)) }};
-    let tooLarge = {{ (mode == 0) && (prior + count > 16777224) }};
+    let tooLarge = {{ (delivery == 0) && (prior + count > 16777224) }};
     let path = {{ (if ~legal then 0 else if span == 0 then 1
         else if span < 8 then 2 else if ~valid then 3
         else if tooLarge then 4 else if span < count then 5
@@ -110,7 +114,7 @@ let packet_step extract deliver settingsFault which = verify_reader (do {
     llvm_precond {{ path == which }};
     let pulled = {{ which >= 6 }};
     let done = {{ pulled && final }};
-    let newSize = {{ if pulled then prior + count - 8 else prior }};
+    let newSize = {{ if pulled && (delivery != 2) then prior + count - 8 else prior }};
     llvm_precond {{ newSize <= cap }};
     let newHead = {{ if pulled then cursor + count else cursor }};
     let nextPin = {{ if done then 0 else if legal && (span > 0) then size else oldPin }};
@@ -131,9 +135,9 @@ let packet_step extract deliver settingsFault which = verify_reader (do {
     ]);
     out <- result_buffer 6;
     let assembled = llvm_struct_value [memory, llvm_term cap, llvm_term cap, llvm_term newSize];
-    let expected = {{ if which >= 7 then arrayCopy prefix prior wire (cursor + 8) (count - 8) else prefix }};
+    let expected = {{ if (which >= 7) && (delivery != 2) then arrayCopy prefix prior wire (cursor + 8) (count - 8) else prefix }};
     if extract then llvm_execute_func [out,r,llvm_term size]
-        else llvm_execute_func [out,r,llvm_term size,llvm_term mode];
+        else llvm_execute_func [out,r,llvm_term size,llvm_term delivery];
     result_tag out {{ (if failure then 1 else 0) : [8] }};
     let inner = llvm_cast_pointer (llvm_elem out 1) (llvm_int 8);
     let present = {{ (if pulled then 1 else 0) : [8] }};
@@ -141,17 +145,39 @@ let packet_step extract deliver settingsFault which = verify_reader (do {
     llvm_points_to inner (llvm_term {{ if failure then fault else value }});
     let zero64 = llvm_term {{ 0 : [64] }};
     let cleared = llvm_struct_value [llvm_null,zero64,zero64,zero64];
-    let held = if deliver then cleared else assembled;
-    if deliver then do {
+    let transfer = if borrow then false else deliver;
+    let held = if transfer then cleared else assembled;
+    if transfer then do {
         llvm_points_to (llvm_cast_pointer (llvm_elem (llvm_elem out 1) 1) bytes) assembled;
         llvm_points_to (llvm_cast_pointer (llvm_elem (llvm_elem out 1) 5) (llvm_int 8))
             (llvm_term {{ (if final then 1 else 0) : [8] }});
+    } else return ();
+    let inspect = if borrow then deliver else false;
+    if inspect then do {
+        let start = {{ cursor + skip }};
+        let n = {{ count - 8 }};
+        let slot i = llvm_elem (llvm_elem out 1) i;
+        loan <- llvm_fresh_pointer (llvm_int 8);
+        llvm_points_to_at_type (slot 1) (llvm_pointer (llvm_int 8)) loan;
+        llvm_points_to (slot 2) (llvm_term n);
+        llvm_points_to_at_type (slot 3) (llvm_int 8) (llvm_term {{ (if final then 1 else 0) : [8] }});
+        let exact = {{ arrayCopy (arrayConstant (0:[8])) 0 wire start n }};
+        llvm_points_to_array_prefix loan exact n;
+        if atZero then do {
+            let origin = llvm_cast_pointer data (llvm_array 9 (llvm_int 8));
+            llvm_equal loan (llvm_elem origin 8);
+        } else return ();
     } else return ();
     llvm_points_to r (llvm_struct_value [
         queue,held,llvm_term newHead,llvm_term nextPin,llvm_term nextMode
     ]);
     llvm_points_to_array_prefix memory expected cap;
+    llvm_points_to_array_prefix data wire used;
 });
+
+let packet_step extract deliver settingsFault which =
+    packet_case extract deliver false false {{ 8 : [64] }} settingsFault which;
+
 
 // One private packet allocation, retained through every non-final send.
 // A pending borrowed packet is always full. Number is a byte modulo 256.

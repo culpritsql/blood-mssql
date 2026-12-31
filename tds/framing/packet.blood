@@ -142,15 +142,27 @@ pub struct ResponsePacket {
     pub eom: bool,
 }
 
+/// A single validated payload borrowed from the input queue.
+/// Use the owned ResponsePacket when the bytes must outlive the next read.
+@derive(Copy)
+pub struct ResponsePacketView {
+    pub payload: [u8],
+    pub eom: bool,
+}
+
+@derive(Copy)
+priv enum PacketDelivery { Message, Packet, View }
+
 @derive(Copy)
 priv enum PacketProgress { Incomplete, Continuation, Final }
 
 // Pin the mode and size even for a partial header. A consumer that has
 // observed a prefix cannot pass a suffix to a different message decoder.
 priv fn MessageReader.consume_packet(
-    mut r: MessageReader, packet_size: u16, streaming: bool,
+    mut r: MessageReader, packet_size: u16, delivery: PacketDelivery,
 ) -> PacketProgress fails { Error } {
     check_packet_size(packet_size)?
+    let streaming = !(delivery is .Message)
     if r.packet_size != 0 {
         if packet_size != r.packet_size { fail .Value("packet size changed within one message") }
         if streaming != r.streaming { fail .Value("reader mode changed within one message") }
@@ -165,7 +177,7 @@ priv fn MessageReader.consume_packet(
         fail .Limit("response message")
     }
     if data.len() < header.length { return .Incomplete }
-    r.payload.push_bytes(data[PACKET_HEADER_BYTES..header.length])
+    if !(delivery is .View) { r.payload.push_bytes(data[PACKET_HEADER_BYTES..header.length]) }
     r.head += header.length
     if !header.eom { return .Continuation }
     r.packet_size = 0
@@ -177,12 +189,23 @@ priv fn MessageReader.take_payload(mut r: MessageReader) -> std.bytes.Bytes from
     std.mem.replace(mut r.payload, std.bytes.Bytes.new())
 }
 
+/// Borrow one complete payload until the next reader mutation. The
+/// receiver enforces its own message limit.
+pub fn MessageReader.next_packet_view(
+    mut r: MessageReader, packet_size: u16,
+) -> Option<ResponsePacketView> from { r } fails { Error } {
+    let start = r.head
+    let progress = r.consume_packet(packet_size, .View)?
+    if progress is .Incomplete { return .None }
+    .Some(.{ payload: r.queue.view_range(start + PACKET_HEADER_BYTES, r.head), eom: progress is .Final })
+}
+
 /// Consume one complete packet without assembling a message. The receiver
 /// must enforce its own message bound, as ReplyStream does for query replies.
 pub fn MessageReader.next_packet(
     mut r: MessageReader, packet_size: u16,
 ) -> Option<ResponsePacket> fails { Error } {
-    let progress = r.consume_packet(packet_size, true)?
+    let progress = r.consume_packet(packet_size, .Packet)?
     if progress is .Incomplete { return .None }
     .Some(.{ payload: r.take_payload(), eom: progress is .Final })
 }
@@ -191,7 +214,7 @@ pub fn MessageReader.next_packet(
 /// Any following message stays queued, unparsed, for the next call.
 pub fn MessageReader.next(mut r: MessageReader, packet_size: u16) -> Option<std.bytes.Bytes> fails { Error } {
     loop {
-        match r.consume_packet(packet_size, false)? {
+        match r.consume_packet(packet_size, .Message)? {
             .Incomplete => return .None,
             .Continuation => (),
             .Final => return .Some(r.take_payload()),
