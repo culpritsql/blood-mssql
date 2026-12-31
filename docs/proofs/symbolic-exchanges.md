@@ -4,7 +4,7 @@ A returned host operation can change whether a result is safe to deliver. These 
 
 | Evidence | Targets | Positive SAW obligations | Altered postconditions with witnesses |
 | --- | ---: | ---: | ---: |
-| [Direct function contracts](../../tools/llvm/targets/exchanges.blood) | 15 | 23 | 15 |
+| [Direct function contracts](../../tools/llvm/targets/exchanges.blood) | 15 | 25 | 17 |
 | [Returned effects](../../tools/llvm/continuation.blood) | 27 regions in 10 callers | 42 | 27 |
 
 The first row counts registrations in the exchange module. The second includes the [pull reader](owned-stream.md), whose direct contract belongs to the client module. Five callers have both a direct proof on a restricted path and a post-effect proof. A successful post-effect proof makes no claim that every path through its caller has been verified.
@@ -16,7 +16,7 @@ The domains quantify over every assignment of the admitted input bits. Layouts a
 | [Stream cursor](../../mssql/connection/stream_cursor.blood) and [attention](../../mssql/connection/attention.blood) | Quantification and result |
 | --- | --- |
 | [open_cursor](../../verification/llvm/mssql.open_cursor.saw) | All five reply kinds and both text policies independently. No output contract, or a present empty one for a non-RPC. Check rejection stage and code, or initial grammar, policies, phase, stop flag, queue and EOM. Box allocation for an accepted named RPC has a separate [composition](../../verification/composition/tds.ReplyStream.for_procedure.cfg). |
-| [pull_reply](../../verification/llvm/mssql.pull_reply.saw) and [next_fragment](../../verification/llvm/mssql.next_fragment.saw) | Three contracts each on the first byte, a stopped decoder and a diagnostic. Check failure precedence and retention through the actual caller, with the correct absence representation on success. No raw delivery state is initialized for this check. |
+| [pull_reply](../../verification/llvm/mssql.pull_reply.saw) and [next_fragment](../../verification/llvm/mssql.next_fragment.saw) | Four checks each on the first byte, a stopped decoder, a diagnostic and a complete DONE. Check failure precedence and retention through the actual caller, with the correct absence representation on success. Only the DONE case supplies raw delivery state. |
 | [raw_fragment](../../verification/llvm/mssql.raw_fragment.saw) and [raw_cell](../../verification/llvm/mssql.raw_cell.saw) | Every raw phase, 64-bit total and padding, all metadata and end-of-set shapes described below, and every non-singleton row size in the compiler's 48-bit length range. Preserve the byte total and padding. Return the absent-vector sentinel, distinct from an empty payload. |
 | [cursor_error](../../verification/llvm/mssql.cursor_error.saw) | Each reply kind, with or without a saved diagnostic with static strings. Preserve the six cause words, the twelve diagnostic words, stage and outcome. |
 | [finish_cursor](../../verification/llvm/mssql.finish_cursor.saw) | Both EOM values, independent caller and decoder kinds in the four stream grammars and every terminal image described below. Missing EOM wins. A complete valid stream returns its exact reply with no procedure outputs. A failed finish selects the expected wire error and preserves the diagnosis. |
@@ -31,6 +31,10 @@ The [shared terminal image](../../verification/llvm/response.saw) has all four d
 ### Delivery boundaries
 
 The [decoder cases](../../verification/llvm/response.saw) run independently on each caller and on the decoder entries. The first uses zero or one queued byte with no pending row or named output. The second compares all 480 bytes of a stopped stream, including its original diagnostic and wire failure with inline or static strings. The diagnostic case admits every declared 16-bit length and every prefix through the next tag for one INFO or ERROR with empty names and text. It checks cursor progress, quota, storage for zero or one prior INFO with spare capacity, and the first error retained after a subsequent failure.
+
+The fourth case starts with a Query in either Batch or InProcedure and a pending one-column set in any nonempty row phase. The column vector is static and empty row storage has no owner. The wire descriptor address is opaque. There is one spare set slot and one spare count slot. The command, 64-bit row count and MORE, INXACT and COUNT flags vary independently. The checks observe whether a count was recorded, the cleared pending set, the next phase and queue position, and the number of closed sets.
+
+The typed caller returns EndSet before inspecting an optional zero byte after DONE. The raw caller consumes EndSet, preserving the byte total and completing only from Reading. Each other raw phase becomes Invalid and stops event publication. The second decoder iteration sees an empty queue or rejects the zero byte. It retains Unsupported after MORE and Protocol after a final DONE. The extra controls check these two distinct transitions by changing EndSet to Row or Complete to Reading. Each control puts the changed check first and keeps both calls in the script.
 
 A static metadata vector can enter Reading only from Awaiting with a single Text, Binary, LegacyText, NText, Image or Json column. Only its three SQL type bytes are initialized in the singleton case. EndSet completes Reading. A row of any other arity, an out-of-order event or an unsupported column invalidates delivery. The [byte sink](../../mssql/connection/raw.blood) still needs proofs for owned vector release, transfer of a singleton payload, repeated calls across packets and user callbacks.
 

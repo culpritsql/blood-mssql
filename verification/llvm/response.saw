@@ -1083,3 +1083,80 @@ let absent_bytes sentinel = do {
     let empty = llvm_term {{ 0 : [64] }};
     llvm_return (llvm_struct_value [empty,empty,llvm_term sentinel]);
 };
+
+// A preallocated streaming query with one pending, statically backed
+// column. The reply retains no rows. The caller has room for a set and
+// a statement count. The optional final byte is an invalid next tag.
+let completed_set raw = do {
+    status <- llvm_fresh_var "flags" (llvm_int 16);
+    command <- llvm_fresh_var "command" (llvm_int 16);
+    rows <- llvm_fresh_var "rows" (llvm_int 64);
+    extra <- llvm_fresh_var "trailer" (llvm_int 1);
+    llvm_precond {{ (status && 0xffea) == 0 }};
+    let more = {{ (status && 1) != 0 }};
+    let counted = {{ (status && 16) != 0 }};
+    let count = {{ (if counted then 1 else 0) : [64] }};
+    let reported = {{ [count,if counted then rows else 0] }};
+    let bytes = {{ [0xfd] # reverse (split status : [2][8]) # reverse (split command : [2][8])
+                 # reverse (split rows : [8][8]) # [0] }};
+    let trailing = {{ extra == 1 }};
+    let len = {{ (if trailing then 14 else 13) : [64] }};
+    received <- llvm_fresh_var "received" (llvm_int 64);
+    closed <- llvm_fresh_var "closed" (llvm_int 64);
+    phase <- llvm_fresh_var "phase" (llvm_int 8);
+    pending <- llvm_fresh_var "pending" (llvm_int 8);
+    policy <- llvm_fresh_var "decoding" (llvm_array 4 (llvm_int 8));
+    llvm_precond {{ (phase <= 1) && (pending >= 1) && (pending <= 3) && (closed < 256) }};
+    llvm_precond {{ (policy@0 <= 1) && (policy@1 <= 1) && (policy@2 <= 2) && (policy@3 <= 1) }};
+    llvm_precond {{ (received >= len) && (received <= 2^^30) }};
+    let word = llvm_int 64;
+    let vec = llvm_struct_type [llvm_pointer word,word,word];
+    let one ptr n = llvm_struct_value [ptr,llvm_term n,llvm_term {{ 1 : [64] }}];
+    let queueType = llvm_struct_type [llvm_pointer (llvm_int 8),word,word,word];
+    let octets = llvm_array 8 (llvm_int 8);
+    stream <- llvm_alloc (llvm_struct_type [
+        llvm_array 12 word,vec,vec,llvm_array 7 word,octets,llvm_array 8 word,
+        llvm_array 3 word,octets,llvm_array 3 word,octets,llvm_array 5 word,
+        llvm_int 8,llvm_array 4 word,queueType,llvm_array 4 word
+    ]);
+    let field n = llvm_elem stream n;
+    spare <- llvm_fresh_var "old count slot" word;
+    slot <- llvm_alloc (llvm_array 8 word);
+    counts <- llvm_alloc word;
+    llvm_points_to counts (llvm_term spare);
+    source <- llvm_alloc_readonly (llvm_array 14 (llvm_int 8));
+    llvm_points_to source (llvm_term bytes);
+    let extent = llvm_term {{ 14 : [64] }};
+    let queue = llvm_struct_value [llvm_elem source 0,extent,extent,llvm_term len];
+    columns <- llvm_fresh_var "column address" word;
+    wire <- llvm_fresh_var "wire address" word;
+    llvm_points_to (field 0) (llvm_term {{ zero : [12][64] }});
+    llvm_points_to (field 1) (one (llvm_elem slot 0) {{ 0 : [64] }});
+    llvm_points_to (field 2) (one counts {{ 0 : [64] }});
+    llvm_points_to (field 3) (llvm_term {{ zero : [7][64] }});
+    llvm_points_to (field 4) (llvm_term {{ zero : [8][8] }});
+    llvm_points_to (field 5) (llvm_term {{ [columns,1,0,0,0,0,0,0] }});
+    llvm_points_to (field 6) (llvm_term {{ [wire,1,1] }});
+    llvm_points_to (field 7) (llvm_term {{ [pending] # zero : [8][8] }});
+    llvm_points_to (field 8) (llvm_term {{ zero : [3][64] }});
+    llvm_points_to (field 9) (llvm_term {{ policy # [1,phase,0,raw] }});
+    llvm_points_to (field 10) (llvm_term {{ zero : [5][64] }});
+    llvm_points_to (field 11) (llvm_term {{ 0 : [8] }});
+    llvm_points_to (field 13) queue;
+    llvm_points_to (field 14) (llvm_term {{ [0,0,received,closed] }});
+    let observe discard stopped = do {
+        llvm_points_to (field 0) (llvm_term {{ zero : [12][64] }});
+        llvm_points_to (field 1) (one (llvm_elem slot 0) {{ 0 : [64] }});
+        llvm_points_to (field 2) (one counts count);
+        llvm_points_to counts (llvm_term {{ if counted then rows else spare }});
+        llvm_points_to (field 4) (llvm_term {{ zero : [8][8] }});
+        llvm_points_to (field 5) (llvm_term {{ zero : [8][64] }});
+        llvm_points_to (field 6) (llvm_term {{ [wire,0,1] }});
+        llvm_points_to_at_type (field 7) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+        llvm_points_to (field 9) (llvm_term {{ policy # [1,if more then 0 else 3,discard,raw] }});
+        llvm_points_to (field 11) (llvm_term stopped);
+        llvm_points_to (field 13) queue;
+        llvm_points_to (field 14) (llvm_term {{ [0,13,received,closed + 1] }});
+    };
+    return (stream,reported,trailing,more,observe);
+};
