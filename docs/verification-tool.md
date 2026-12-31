@@ -38,7 +38,7 @@ For a smaller development check, select registered sources with `mutations --sou
 | `quick`, `verify` | Git, the pinned Blood toolchain and Z3. `verify` also needs the native runtimes for all five guard and sanitizer modes. Every default native mode must select the same declarations, IDs and case counts. The VM inventory must equal the complement of the `host`, `large`, `peer` and `fault` tags. |
 | `coverage` | Clang, its profile runtime and matching `llvm-profdata`. On macOS use the Xcode command line tools. On Linux expose the matching `llvm-profdata` on PATH. The tool builds `checks.instrument.main` as a private compiler launcher. The first run always uses a fresh compiler cache. |
 | `symbolic` | [SAW and LLVM requirements](../verification/llvm/README.md). Invokes the tools directly. A malformed transcript, missed partition, compiler error, unknown result, timeout or unrelated failure cannot satisfy the check. |
-| `live` | Docker, OpenSSL and prior acceptance of the SQL Server Developer terms. Use the [live commands](testing.md#live-sql-server). Add [`--measure-pool`](pool-performance.md) to record raw timings and validated summaries. No credentials or existing database are required. |
+| `live` | Docker, OpenSSL and prior acceptance of the SQL Server Developer terms. Use the [live commands](testing.md#live-sql-server). Add [`--measure-pool`](pool-performance.md) or [`--measure-rows`](row-performance.md) to record raw timings and validated summaries. No credentials or existing database are required. |
 
 ## Public installation checks
 
