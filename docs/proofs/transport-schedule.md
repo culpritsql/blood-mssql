@@ -212,6 +212,47 @@ claim of eventual progress, delivery or recovery of an uncertain send.
 [Control tests](../../tools/llvm/continuation_transfer_tests.blood)
 substitute wrong cursors, deadlines, checkpoint branches and loop inputs.
 
+## Request admission and send outcome
+
+At [`send_request`](../../verification/continuation/mssql.send_request.cfg)
+the [wrapper checks](../../tools/llvm/continuation_request_control.blood)
+follow both successors of every effect. A request must pass the first
+checkpoint, a quiet-channel wait, a second checkpoint and the session's
+`Start` transition before exposing its frame. All three deadline checks
+and the transfer use byte 80 of the original request. A successful
+transfer alone permits `Flushed`. Its success is the sole ordinary
+return. The schedule requires both the wait and transfer continuations
+and the compiled session decisions.
+
+* A failure through `Start` is `NotSent` at stage `Send`. The
+  [idle failure](../../verification/continuation/mssql.send_request.idle.saw)
+  checks the real retirement on every input phase and pin tag in the
+  session model. It marks the session closed, clears the pin and
+  descriptor, and preserves every other bit. The first checkpoint has no session argument
+  in its [refusal region](../../verification/continuation/mssql.send_request.early.saw).
+* The [frame view](../../verification/continuation/mssql.send_request.view.saw)
+  checks the embedded descriptor at byte 48. For all logical lengths
+  through a positive visible extent below 2⁴⁸, transfer receives the
+  original pointer and logical length. An empty extent with null storage
+  selects the runtime's empty buffer. Payloads, physical capacity and
+  the remaining request fields are unreadable to the region. The caller
+  supplies the session's packet size and the same channel and host.
+* Errors in transfer or `Flushed` become
+  [`Unknown` at `Send`](../../verification/continuation/mssql.send_request.uncertain.saw).
+  The [cause checks](../../verification/llvm/exchanges.saw)
+  preserve every bit of each six-word cause and separately keep a true
+  pointer at each possible diagnostic position. The result carries no
+  server or cleanup diagnostic at this boundary.
+
+Each region rejects an altered postcondition. The
+[wrapper tests](../../tools/llvm/continuation_request_tests.blood)
+substitute deadlines, branch targets, events, byte counts, storage
+addresses and status layouts. These checks assume disjoint valid
+owners, a stable immutable request, well-formed status tags and
+returning host effects. They establish the caller's decisions,
+independently of how many bytes reached the peer or whether it
+executed a command.
+
 ## Channel readers
 
 The [packet](../../verification/continuation/mssql.read_packet.cfg) and
