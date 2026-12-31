@@ -1,0 +1,180 @@
+/// The parameter loop stops at the first rejection. Its only persistent
+/// resource is a UTF-8 and binary copy allowance shared across arguments.
+namespace mssql.sql
+
+@derive(Copy, Eq, Show)
+priv enum Argument {
+    Bit, Minimum, Real, Empty, Ascii, Binary, Euro, Emoji, Excess, Null, Extension, Nonfinite, Idle,
+}
+
+priv fn argument_source(arg: Argument) -> sql.Val {
+    match arg {
+        .Bit => .Bool(true),
+        .Minimum => .Int(std.i64.MIN),
+        .Real => .Real(1.25),
+        .Empty => .Text(""),
+        .Ascii => .Text("a"),
+        .Binary => .Bytes([0, 0xff]),
+        .Euro => .Text("€"),
+        .Emoji => .Text("😀"),
+        .Excess => .Bytes([1, 2, 3, 4, 5]),
+        .Null | .Idle => .Null,
+        .Extension => .Ext { dialect: .Postgres, tag: 23, binary: true, bytes: [0] },
+        .Nonfinite => .Real(std.f64.INFINITY),
+    }
+}
+
+priv fn accepted_argument(arg: Argument) -> Option<tds.Value> {
+    match arg {
+        .Bit => .Some(.Bit(true)),
+        .Minimum => .Some(.BigInt(-9_223_372_036_854_775_808)),
+        .Real => .Some(.Float(1.25)),
+        .Empty => .Some(.Text("")),
+        .Ascii => .Some(.Text("a")),
+        .Binary => .Some(.Binary([0, 255])),
+        .Euro => .Some(.Text("€")),
+        .Emoji => .Some(.Text("😀")),
+        .Excess | .Null | .Extension | .Nonfinite | .Idle => .None,
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct CopyState {
+    priv spent: u64 = 0,
+    priv attempts: u64 = 0,
+    priv failed: bool = false,
+}
+
+priv const COPY_ALLOWANCE: u64 = 4
+priv const COPY_ATTEMPTS: u64 = 3
+
+priv fn expected_charge(arg: Argument) -> Option<u64> {
+    match arg {
+        .Bit | .Minimum | .Real | .Empty => .Some(0),
+        .Ascii => .Some(1),
+        .Binary => .Some(2),
+        .Euro => .Some(3),
+        .Emoji => .Some(4),
+        .Excess => .Some(5),
+        .Null | .Extension | .Nonfinite | .Idle => .None,
+    }
+}
+
+@derive(Copy)
+priv struct CopyRules {}
+
+impl verify.Named<Argument> for CopyRules {
+    fn action_name(_spec: Self, arg: Argument) -> str { std.text.show(arg) }
+}
+
+impl verify.Model<CopyState, Argument> for CopyRules {
+    fn init(_spec: Self, mut out: Vec<CopyState>) { out.push(.{}) }
+
+    fn actions(_spec: Self, _s: CopyState, mut out: Vec<Argument>) {
+        for arg in [
+            Argument.Bit, .Minimum, .Real, .Empty, .Ascii, .Binary, .Euro,
+            .Emoji, .Excess, .Null, .Extension, .Nonfinite, .Idle,
+        ] { out.push(arg) }
+    }
+
+    fn step(_spec: Self, s: CopyState, arg: Argument) -> Option<CopyState> {
+        if s.failed || s.attempts == COPY_ATTEMPTS { return if arg == .Idle { .Some(s) } else { .None } }
+        if arg == .Idle { return .None }
+        let attempts = s.attempts + 1
+        if expected_charge(arg) is .Some(cost) && s.spent + cost <= COPY_ALLOWANCE {
+            return .Some(.{ spent: s.spent + cost, attempts })
+        }
+        .Some(.{ attempts, failed: true, ..s })
+    }
+
+    fn check(_spec: Self, s: CopyState, mut broken: Vec<verify.FailureId>) {
+        if s.spent > COPY_ALLOWANCE || s.attempts > COPY_ATTEMPTS || (s.failed && s.attempts == 0) {
+            broken.push(verify.FailureId.invariant("allowance", .Custom("invalid copy budget")))
+        }
+    }
+}
+
+impl verify.Temporal<CopyState, Argument, bool, bool> for CopyRules {
+    fn holds(_spec: Self, _pred: bool, s: CopyState) -> bool { s.failed || s.attempts == COPY_ATTEMPTS }
+    fn properties(_spec: Self, mut props: Vec<verify.Property<bool>>, mut _fair: Vec<verify.Fairness<bool>>) {
+        props.push(.EventuallyAlways { pred: true })
+    }
+}
+
+@derive(Copy, Eq)
+priv struct CopySnapshot {
+    priv remaining: u64 = COPY_ALLOWANCE,
+    priv attempts: u64 = 0,
+    priv failed: bool = false,
+}
+
+priv struct CopyProbe {
+    priv current: CopySnapshot = .{},
+    priv result: Option<Result<tds.Value, sql.Error>> = .None,
+    priv reset_budget: bool = false,
+}
+
+impl verify.Snapshot<CopySnapshot> for CopyProbe {
+    fn save(probe: Self) -> CopySnapshot { probe.current }
+    fn restore(mut probe: Self, move saved: CopySnapshot) { probe.current = saved }
+}
+
+impl verify.Sut<CopyState, Argument> for CopyProbe {
+    fn reset(mut probe: Self) { probe.current = CopySnapshot {} }
+    fn observe(probe: Self) -> CopyState {
+        .{
+            spent: COPY_ALLOWANCE - probe.current.remaining,
+            attempts: probe.current.attempts, failed: probe.current.failed,
+        }
+    }
+
+    fn apply(mut probe: Self, arg: Argument) fails { verify.Refused } {
+        probe.result = .None
+        if probe.current.failed || probe.current.attempts == COPY_ATTEMPTS {
+            if arg == .Idle { return }
+            fail verify.Refused {}
+        }
+        if arg == .Idle { fail verify.Refused {} }
+        if probe.reset_budget { probe.current.remaining = COPY_ALLOWANCE }
+        let result = try parameter(argument_source(arg), mut probe.current.remaining)
+        probe.current.failed = result.is_err()
+        probe.current.attempts += 1
+        probe.result = .Some(move result)
+    }
+}
+
+priv fn copy_result(s: CopyState, arg: Argument, probe: CopyProbe) -> bool {
+    if arg == .Idle { return probe.result.is_none() }
+    if expected_charge(arg) is .Some(cost) && s.spent + cost <= COPY_ALLOWANCE {
+        let .Some(.Ok(value)) = probe.result else { return false }
+        return accepted_argument(arg) == .Some(value.clone())
+    }
+    probe.result == .Some(.Err(.Usage))
+}
+
+test "three argument sequences share a four byte allowance and stop at the first rejected value" {
+    let spec = verify.spec<CopyRules, CopyState, Argument>(CopyRules {})
+    let graph = spec.try_explore(name: "parameter copies", deadlock: true)
+    graph.verdict.assert_proved()
+    assert graph.space.is_exhausted()
+    assert graph.verdict is .Proved { stats: .Graph { states: 27, edges: 148, depth: 4, folded: 0, .. } }
+    let states: Vec<CopyState> = []
+    for i in 0..graph.space.states_len() {
+        let assert .Some(state) = graph.space.get_cloned(i)
+        states.push(state)
+    }
+    assert states.contains(.{ spent: 4, attempts: 3 })
+    assert states.contains(.{ spent: 4, attempts: 3, failed: true })
+    spec.try_liveness(graph.space, name: "finite arguments").assert_proved()
+    let probe = CopyProbe {}
+    spec.try_conform(graph.space, mut probe, name: "parameter").assert_proved()
+    let result = spec.try_refine_out(
+        graph.space, mut probe, .{ name: "typed values" },
+        { state: CopyState => state }, copy_result,
+    )
+    result.assert_proved()
+    assert result is .Proved { stats: .Graph { states: 27, edges: 148, depth: 3, .. } }
+    let wrong = CopyProbe { reset_budget: true }
+    let detected = spec.try_conform(graph.space, mut wrong, name: "independent budgets")
+    verify.breaks("forgot earlier copies", detected, kind: .Some(.ConformDrift)).assert_caught()
+}

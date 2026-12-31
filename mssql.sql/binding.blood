@@ -1,0 +1,125 @@
+namespace mssql.sql
+
+// At most three UTF-8 bytes fit in a UTF-16 code unit. Bound adapter-owned
+// storage before copying. The driver validates the exact encoded RPC size.
+priv const MAX_INPUT_BYTES: u64 = tds.MAX_MESSAGE_BYTES / 2 * 3
+
+@derive(Copy, Eq)
+priv enum MarkerStyle { Unset, Sequential, Indexed }
+
+@derive(Eq)
+priv struct Slots {
+    priv used: Vec<bool>,
+    priv referenced: u64 = 0,
+    priv style: MarkerStyle = .Unset,
+}
+
+priv fn claim_slot(mut slots: Slots, requested: Option<u64>) -> u64 fails { sql.Error } {
+    let style: MarkerStyle = if requested.is_none() { .Sequential } else { .Indexed }
+    if slots.style != .Unset && slots.style != style { fail .Usage }
+    let index = requested ?? (slots.referenced + 1)
+    if index == 0 || index > slots.used.len() { fail .Usage }
+    slots.style = style
+    if !slots.used[index - 1] {
+        slots.used[index - 1] = true
+        slots.referenced += 1
+    }
+    index
+}
+
+priv fn require_all_slots(slots: Slots) fails { sql.Error } {
+    if slots.referenced != slots.used.len() { fail .Usage }
+}
+
+priv fn end_of_digits(text: str, start: u64) -> u64 {
+    let end = start
+    while end < text.len() && std.text.is_ascii_digit(text.byte(end)) { end += 1 }
+    end
+}
+
+priv fn variable_char(byte: u8) -> bool {
+    std.text.is_ascii_alnum(byte) || byte == '_' || byte == '@' || byte == '#' || byte == '$' || byte >= 128
+}
+
+// SQL Server compares variable names using the instance collation. A non-ASCII
+// prefix, digit or combining mark could match a generated ASCII name there.
+// Refuse ambiguous spellings. An ASCII suffix such as @P1name stays distinct.
+priv fn may_shadow_parameter(text: str, at: u64) -> bool {
+    if text.len() - at < 2 { return false }
+    let prefix = text.byte(at + 1)
+    if prefix >= 128 { return true }
+    if prefix != 'P' && prefix != 'p' { return false }
+    let end = end_of_digits(text, at + 2)
+    if end < text.len() && text.byte(end) >= 128 { return true }
+    if end == at + 2 { return false }
+    end == text.len() || !variable_char(text.byte(end))
+}
+
+// A marker is sequential when it has no digits. An explicit index is
+// positive and never exceeds the SQL Server parameter limit.
+@derive(Copy, Eq)
+priv struct Marker {
+    priv end: u64,
+    priv index: Option<u64>,
+}
+
+// The lexer identified a question mark in SQL code at this offset.
+priv fn read_marker(text: str, at: u64) -> Marker fails { sql.Error } {
+    if at > 0 && variable_char(text.byte(at - 1)) { fail .Usage }
+    let end = at + 1
+    let index = 0u64
+    while end < text.len() {
+        let byte = text.byte(end)
+        if !std.text.is_ascii_digit(byte) {
+            if variable_char(byte) || byte == '?' { fail .Usage }
+            break
+        }
+        // Reject a leading zero and stop at the first out-of-range digit.
+        // Each multiplication starts with an index at most MAX_PARAMETERS.
+        index = index * 10 + (byte - '0').to_u64()
+        if index == 0 || index > tds.MAX_PARAMETERS { fail .Usage }
+        end += 1
+    }
+    .{ end, index: if index == 0 { .None } else { .Some(index) } }
+}
+
+priv fn append_sql(mut out: str, part: str) fails { sql.Error } {
+    if part.len() > MAX_INPUT_BYTES - out.len() { fail .Usage }
+    out.push(part)
+}
+
+// Slice only at ASCII marker boundaries. Quoted and commented bytes, including
+// their original line endings, pass through without normalization.
+priv fn rewrite(text: str, count: u64) -> str from {} fails { sql.Error } {
+    if count > tds.MAX_PARAMETERS || text.len() > MAX_INPUT_BYTES { fail .Usage }
+    let slots = Slots { used: Vec.filled<bool>(count, false) }
+    let lexer = Lexer {}
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let byte = text.byte(i)
+        if byte == 0 { fail .Usage }
+        let next = if i + 1 < text.len() { text.byte(i + 1) } else { 0 }
+        match lex(mut lexer, i, byte, next) {
+            .Byte => i += 1,
+            .Pair => i += 2,
+            .Variable => {
+                if count > 0 && may_shadow_parameter(text, i) { fail .Usage }
+                i += 1
+            },
+            .Placeholder => {
+                let marker = read_marker(text, i)?
+                let slot = claim_slot(mut slots, marker.index)?
+                append_sql(mut out, text[start..i])?
+                append_sql(mut out, "@P$slot")?
+                start = marker.end
+                i = marker.end
+            },
+        }
+    }
+    finish_lexing(lexer)?
+    require_all_slots(slots)?
+    append_sql(mut out, text[start..text.len()])?
+    move out
+}

@@ -1,0 +1,106 @@
+/// Cover every legal result cardinality and width. Name resolution uses
+/// distinct algorithms on either side of sixteen available columns.
+namespace mssql.sql
+
+test "exactly one set converts across all legal set counts even for empty results" {
+    let source = tds.QueryResult {}
+    assert tds.MAX_RESULT_SETS == 256
+    for count in 0u64..=256 {
+        let actual = try single_set(source.clone())
+        if count == 1 {
+            let assert .Ok(rows) = actual
+            assert rows.columns == ["column0"] && rows.items.is_empty()
+        } else { assert actual == .Err(.Decode) }
+        if count < 256 { source.sets.push(.{ columns: [result_column("column$count", .Text)] }) }
+    }
+}
+
+@tag("large")
+@timeout(ms: 30000)
+test "every width through 4096 preserves all ordinal values and rejects both neighboring sizes" {
+    assert tds.MAX_COLUMNS == 4096
+    let cells: Vec<tds.Value> = []
+    for width in 1u64..=4096 {
+        cells.push(.BigInt(width.to_i64()))
+        let assert .Ok(row) = try record(cells.clone(), width)
+        assert row.vals.len() == width
+        for ordinal in 0..width {
+            assert row.vals[ordinal] is .Int(value) && value == ordinal.to_i64() + 1
+        }
+        if width > 1 { assert (try record(cells.clone(), width - 1)) == .Err(.Decode) }
+        if width < 4096 { assert (try record(cells.clone(), width + 1)) == .Err(.Decode) }
+    }
+}
+
+priv fn check_projection(names: [str]) needs { std.test.Asserts } {
+    let source = tds.RowSet { columns: [], rows: [[], []] }
+    let ids = 0u64
+    let labels = 0u64
+    let expected_id = 0i32
+    let expected_label = ""
+    for i in 0..names.len() {
+        let name = names[i]
+        if name == "label" {
+            labels += 1
+            expected_label = "name$i"
+            source.columns.push(result_column(name, .Text))
+            source.rows[0].push(.Text(expected_label.clone()))
+            source.rows[1].push(.Null(.Text))
+        } else {
+            let number = (i + 1).to_i32()
+            if name == "Id" {
+                ids += 1
+                expected_id = number
+            }
+            source.columns.push(result_column(name, .Int))
+            source.rows[0].push(.Int(number))
+            source.rows[1].push(.Int(-number))
+        }
+    }
+    let assert .Ok(rows) = try single_set(tds.QueryResult { sets: [source] })
+    assert rows.columns == names
+    let actual = try typed_rows<Selected>(rows)
+    if ids == 1 && labels == 1 {
+        let expected: Vec<Selected> = [
+            Selected { id: expected_id, label: .Some(expected_label) },
+            Selected { id: -expected_id, label: .None },
+        ]
+        assert actual == .Ok(move expected)
+    } else { assert actual == .Err(.Decode) }
+}
+
+test "all short column name lists check missing and ambiguous labels on both resolver paths" {
+    let alphabet = ["Id", "id", "label", "unused"]
+    let combinations = 1u64
+    let checked = 0u64
+    for length in 1u64..=5 {
+        combinations *= 4
+        for word in 0..combinations {
+            let names: Vec<str> = []
+            let code = word
+            for _ in 0..length {
+                names.push(alphabet[code % 4].clone())
+                code /= 4
+            }
+            check_projection(names)
+            checked += 1
+            if length == 5 {
+                for width in [16u64, 17u64] {
+                    while names.len() < width { names.push("unused") }
+                    check_projection(names)
+                    checked += 1
+                }
+            }
+        }
+    }
+    assert checked == 3412
+}
+
+test "maximum width resolves opposite end labels and detects a late duplicate" {
+    let names = Vec.filled<str>(4096, "unused")
+    names[0] = "label"
+    names[4095] = "Id"
+    check_projection(names)
+    names[4094] = "label"
+    check_projection(names)
+}

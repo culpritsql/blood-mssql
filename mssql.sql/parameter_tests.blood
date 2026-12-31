@@ -1,0 +1,93 @@
+/// Binding owns a UTF-8/binary copy allowance. The downstream RPC encoder
+/// separately checks the wire size after UTF-16 conversion and framing.
+namespace mssql.sql
+
+test "stock dialect extensions reject every isolated tag byte without spending input capacity" {
+    let checked = 0u64
+    for dialect in [sql.Dialect.Sqlite, .Postgres, .Mysql, .Duckdb] {
+        for binary in [true, false] {
+            for offset in [0u64, 8u64, 16u64, 24u64] {
+                for octet in 0u64..256 {
+                    let value = sql.ext(dialect, (octet << offset).to_u32(), binary, [0, 0xff])
+                    let remaining = 17u64
+                    assert (try parameter(value, mut remaining)) == .Err(.Usage)
+                    assert remaining == 17
+                    checked += 1
+                }
+            }
+        }
+    }
+    assert checked == 8192
+}
+
+test "unsupported arguments reject the whole statement at any of four positions" {
+    let forbidden: Vec<sql.Val> = [
+        .Null, .Ext { dialect: .Mysql, tag: std.u32.MAX, binary: false, bytes: [] },
+        .Real(std.f64.NAN), .Real(std.f64.INFINITY), .Real(std.f64.NEG_INFINITY),
+    ]
+    for bad in forbidden {
+        for position in 0u64..4 {
+            let args: Vec<sql.Val> = [.Text("Δ"), .Bytes([0, 1, 2]), .Text("😀"), .Bytes([0xff])]
+            args[position] = bad.clone()
+            assert (try bind("SELECT ?, ?, ?, ?", args)) is .Err(Error { code: .Usage, driver: .None })
+        }
+    }
+}
+
+test "UTF8 and binary lengths through 256 cross every allowance through 256" {
+    let maximum = 256u64
+    let octets: Vec<u8> = []
+    for length in 0u64..=maximum {
+        let text = std.text.repeat("€", length / 3)
+        text.push(std.text.repeat("\0", length % 3))
+        assert text.len() == length && octets.len() == length
+        let args: [sql.Val; 2] = [.Text(text), .Bytes(octets.clone())]
+        for arg in args {
+            // The payload length is the first passing allowance.
+            for allowance in 0u64..length {
+                let remaining = allowance
+                let actual = try parameter(arg, mut remaining)
+                assert actual is .Err(.Usage)
+                assert remaining == allowance
+            }
+            for allowance in length..=maximum {
+                let remaining = allowance
+                let assert .Ok(encoded) = try parameter(arg, mut remaining)
+                assert remaining == allowance - length
+                let assert .Ok(decoded) = try sql_value(move encoded)
+                if arg is .Text(original) {
+                    let assert .Text(restored) = decoded
+                    assert restored == original
+                } else {
+                    let assert .Bytes(restored) = decoded
+                    assert std.bytes.eq(restored, octets)
+                }
+            }
+        }
+        if length < maximum { octets.push(length.to_u8()) }
+    }
+}
+
+@tag("large")
+test "rewritten SQL shares the exact 24 MiB copy allowance with binary capped at 16 MiB" {
+    let total = 25_165_824u64
+    let binary_limit = 16_777_216u64
+    let output = "SELECT @P1, @P2"
+    let text_bytes = total - binary_limit - output.len()
+    let args: Vec<sql.Val> = [
+        .Bytes(Vec.filled<u8>(binary_limit, 0xff)), .Text(std.text.repeat("a", text_bytes)),
+    ]
+    let accepted = bind("SELECT ?, ?", args)?
+    assert accepted.text == output && accepted.params.len() == 2
+    args[1] = .Text(std.text.repeat("a", text_bytes + 1))
+    assert (try bind("SELECT ?, ?", args)) is .Err(Error { code: .Usage, driver: .None })
+    args.clear()
+    let assert .Binary(bytes) = accepted.params[0]
+    let assert .Text(text) = accepted.params[1]
+    assert bytes.len() == binary_limit && bytes[0] == 255 && bytes[binary_limit - 1] == 255
+    assert text.len() == text_bytes && text.byte(0) == 'a' && text.byte(text_bytes - 1) == 'a'
+    let remaining = total
+    let oversized = sql.Val.Bytes(Vec.filled<u8>(binary_limit + 1, 0))
+    assert (try parameter(oversized, mut remaining)) == .Err(.Usage)
+    assert remaining == total
+}

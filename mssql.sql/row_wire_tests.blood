@@ -1,0 +1,60 @@
+/// Decode an independently assembled response into portable and typed rows.
+/// The projection order differs from the field order in Selected.
+namespace mssql.sql
+
+priv fn projection_body(compressed: bool, nulls: u8, empty: bool, id: i64) -> Vec<u8> {
+    let body: Vec<u8> = [
+        0x81, 2, 0,
+        0, 0, 0, 0, 1, 0, 0xe7, 8, 0, 0x09, 0x04, 0, 0, 0, // nullable NVARCHAR(4)
+        5, 'l', 0, 'a', 0, 'b', 0, 'e', 0, 'l', 0,
+        0, 0, 0, 0, 1, 0, 0x26, 8, 2, 'I', 0, 'd', 0,        // nullable BIGINT
+    ]
+    if compressed { body.push_bytes([0xd2, nulls]) }
+    else { body.push(0xd1) }
+    if (nulls & 1) != 0 {
+        if !compressed { body.push_u16_le(0xffff) }
+    } else if empty { body.push_u16_le(0) }
+    else { body.push_bytes([8, 0, 'A', 0, 0, 0, 0x3d, 0xd8, 0, 0xde]) }
+    if (nulls & 2) != 0 {
+        if !compressed { body.push(0) }
+    } else {
+        body.push(8)
+        body.push_u64_le(id.to_u64())
+    }
+    body.push(0xfd)
+    body.push_u32_le(0)
+    body.push_u64_le(0)
+    move body
+}
+
+priv fn check_wire_projection(compressed: bool, nulls: u8, empty: bool, id: i64) needs { std.test.Asserts } {
+    let body = projection_body(compressed, nulls, empty, id)
+    let assert .Ok(reply) = try tds.decode_reply(body, .Query)
+    let assert .Ok(rows) = try single_set(move reply.result)
+    body.clear()
+    let text = if empty { "" } else { "A\0😀" }
+    let label: sql.Val = if (nulls & 1) != 0 { .Null } else { .Text(text.clone()) }
+    let required = (nulls & 2) == 0
+    let number: sql.Val = if required { .Int(id) } else { .Null }
+    assert rows.columns == ["label", "Id"] && rows.items.len() == 1
+    assert rows.items[0].vals == [label, number]
+    let typed = try typed_rows<Selected>(rows)
+    if required && id >= -2_147_483_648 && id <= 2_147_483_647 {
+        let expected = Selected { id: id.to_i32(), label: if (nulls & 1) != 0 { .None } else { .Some(text) } }
+        let assert .Ok(values) = typed
+        assert values == [expected]
+    } else { assert typed == .Err(.Decode) }
+}
+
+test "ROW and NBCROW preserve every null combination before checked typed integer decoding" {
+    let numbers: [i64; 9] = [
+        std.i64.MIN, -2_147_483_649, -2_147_483_648, -1, 0, 1, 2_147_483_647, 2_147_483_648, std.i64.MAX,
+    ]
+    for compressed in [false, true] {
+        for mask in 0u64..4 {
+            for empty in [true, false] {
+                for id in numbers { check_wire_projection(compressed, mask.to_u8(), empty, id) }
+            }
+        }
+    }
+}

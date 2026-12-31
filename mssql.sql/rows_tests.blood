@@ -1,0 +1,107 @@
+namespace mssql.sql
+
+@derive(Eq, sql.Row)
+priv struct Selected {
+    @sql.Row(column: "Id")
+    priv id: i32,
+    priv label: Option<str>,
+}
+
+priv fn result_column(name: str, kind: tds.SqlType) -> tds.Column {
+    tds.Column { name: name.clone(), sql_type: kind, nullable: true }
+}
+
+priv fn selected_fixture() -> tds.RowSet {
+    tds.RowSet {
+        columns: [result_column("label", .Text), result_column("Id", .Int), result_column("flag", .Bit)],
+        rows: [[tds.Value.Text("α😀"), .Int(8), .Bit(true)], [tds.Value.Null(.Text), .Int(-9), .Bit(false)]],
+    }
+}
+
+test "all supported result types preserve values and signed integer boundaries" {
+    let source: Vec<tds.Value> = [
+        .Bit(false), .TinyInt(255), .SmallInt(std.i16.MIN), .Int(std.i32.MAX),
+        .BigInt(std.i64.MIN), .BigInt(std.i64.MAX), .Real(3.125), .Float(-1.25),
+        .Text("λ😀\0"), .Text(""), .Binary([0xff, 0x80, 0]), .Binary([]),
+        .Xml("<x/>"), .Json("[1,2]"), .LegacyText("£"), .NText("λ😀"), .Image([0x00, 0xff]),
+        .Null(.Guid), .Null(.Text), .Null(.Int),
+    ]
+    let expected: Vec<sql.Val> = [
+        .Bool(false), .Int(255), .Int(-32768), .Int(2147483647),
+        .Int(std.i64.MIN), .Int(std.i64.MAX), .Real(3.125), .Real(-1.25),
+        .Text("λ😀\0"), .Text(""), .Bytes([0xff, 0x80, 0]), .Bytes([]),
+        .Text("<x/>"), .Text("[1,2]"), .Text("£"), .Text("λ😀"), .Bytes([0x00, 0xff]),
+        .Null, .Null, .Null,
+    ]
+    assert record(move source, expected.len())?.vals == expected
+}
+
+test "unsupported exact values fail Decode without precision or timezone loss" {
+    let unsupported: Vec<tds.Value> = [
+        .Decimal(tds.Decimal { lo: 9007199254740993, precision: 38, scale: 18 }),
+        .Guid(std.Uuid.nil()), .SmallMoney(1), .Money(1), .Date(1),
+        .Time { ticks: 1, scale: 7 }, .DateTime2 { days: 1, ticks: 1, scale: 7 },
+        .DateTimeOffset { days: 1, ticks: 1, scale: 7, offset_minutes: -180 },
+        .SmallDateTime { days: 1, minutes: 0 }, .DateTime { days: -1, ticks: 0 },
+    ]
+    for value in move unsupported { assert (try sql_value(move value)) is .Err(.Decode) }
+}
+
+test "one result set keeps ordinal labels while typed decoding resolves names once" {
+    let source = tds.QueryResult { sets: [selected_fixture()], counts: [3] }
+    let rows = single_set(move source)?
+    assert rows.columns == ["label", "Id", "flag"]
+    assert rows.items[1].vals == [sql.Val.Null, .Int(-9), .Bool(false)]
+    assert typed_rows<Selected>(rows)? == [
+        Selected { id: 8, label: .Some("α😀") },
+        Selected { id: -9, label: .None },
+    ]
+}
+
+test "an empty set retains metadata and can decode as an empty typed result" {
+    let set = selected_fixture()
+    set.rows.clear()
+    let rows = single_set(tds.QueryResult { sets: [set] })?
+    assert rows.columns == ["label", "Id", "flag"]
+    assert typed_rows<Selected>(rows)?.is_empty()
+}
+
+test "shape mismatches and ambiguous requested names are decode errors" {
+    assert (try single_set(tds.QueryResult {})) is .Err(.Decode)
+    let multiple = tds.QueryResult { sets: [selected_fixture(), selected_fixture()] }
+    assert (try single_set(move multiple)) is .Err(.Decode)
+    let malformed = selected_fixture()
+    malformed.rows.push([tds.Value.Int(1)])
+    assert (try single_set(tds.QueryResult { sets: [malformed] })) is .Err(.Decode)
+    let rows = single_set(tds.QueryResult { sets: [selected_fixture()] })?
+    rows.columns[2] = "Id"
+    assert (try typed_rows<Selected>(rows)) is .Err(.Decode)
+    rows.columns[1] = "unused"
+    assert (try typed_rows<Selected>(rows)) is .Err(.Decode)
+    rows.columns[1] = "missing"
+    rows.columns[2] = "unused"
+    assert (try typed_rows<Selected>(rows)) is .Err(.Decode)
+}
+
+test "affected count needs at least one reported count and a signed sum" {
+    let highest = std.i64.MAX.to_u64()
+    assert affected([0])? == 0
+    assert affected([1, 0, 3])? == 4
+    assert affected([highest - 1, 1])? == std.i64.MAX
+    assert (try affected([])) is .Err(.Decode)
+    assert (try affected([highest, 1])) is .Err(.Decode)
+    assert (try affected([std.u64.MAX])) is .Err(.Decode)
+}
+
+@tag("seed")
+test "input and output mapping preserves all generated native scalars and byte sequences" (seed: u64) {
+    verify.property(seed: seed, trials: 32) { mut tape =>
+        let values: Vec<sql.Val> = [
+            .Bool(tape.bool()), .Int(tape.draw<i64>()), .Real(tape.draw<i32>().to_f64() / 4.0),
+            .Bytes(tape.bytes(128)), .Text(tape.utf8(128)),
+        ]
+        let .Ok(statement) = try bind("SELECT ?, ?, ?, ?, ?", values) else { return false }
+        let .Ok(row) = try record(move statement.params, values.len()) else { return false }
+        row.vals == values
+    }
+}

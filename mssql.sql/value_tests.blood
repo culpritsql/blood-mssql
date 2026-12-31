@@ -1,0 +1,141 @@
+/// The wire codec and portable SQL package have different value domains.
+/// Cover every logical type, including every legal precision and scale.
+namespace mssql.sql
+
+priv fn logical_types() -> Vec<tds.SqlType> fails { tds.Error } {
+    let types: Vec<tds.SqlType> = [
+        .Bit, .TinyInt, .SmallInt, .Int, .BigInt, .Real, .Float, .Text, .Binary,
+        .Guid, .Date, .SmallMoney, .Money, .SmallDateTime, .DateTime,
+        .Xml, .Json, .Image, .LegacyText, .NText, .Udt, .Variant,
+    ]
+    for s in 0u64..8 {
+        types.push(.Time(s.to_u8()))
+        types.push(.DateTime2(s.to_u8()))
+        types.push(.DateTimeOffset(s.to_u8()))
+    }
+    for p in 1u64..=38 {
+        for s in 0u64..=p { types.push(.Decimal { precision: p.to_u8(), scale: s.to_u8() }) }
+    }
+    for n in 1u64..=tds.MAX_VECTOR_DIMENSIONS.to_u64() { types.push(tds.SqlType.vector(n.to_u16())?) }
+    move types
+}
+
+priv fn exact_witness(kind: tds.SqlType) -> Option<tds.Value> {
+    match kind {
+        .Guid => .Some(.Guid(std.Uuid.nil())),
+        .Decimal { precision, scale } => .Some(.Decimal(.{ precision, scale, lo: 1, negative: true })),
+        .Date => .Some(.Date(3_652_058)),
+        .Time(scale) => .Some(.Time { ticks: 0, scale }),
+        .DateTime2(scale) => .Some(.DateTime2 { days: 0, ticks: 0, scale }),
+        .DateTimeOffset(scale) => .Some(.DateTimeOffset { days: 1, ticks: 0, scale, offset_minutes: -840 }),
+        .SmallMoney => .Some(.SmallMoney(std.i32.MIN)),
+        .Money => .Some(.Money(std.i64.MAX)),
+        .SmallDateTime => .Some(.SmallDateTime { days: 65_535, minutes: 1_439 }),
+        .DateTime => .Some(.DateTime { days: -53_690, ticks: 0 }),
+        .Udt => .Some(.Udt([1, 2, 3])),
+        .Variant => .Some(.Variant { base: std.Box.new(tds.Value.Int(42)), tag: 0x38, max_bytes: 0, collation: .None }),
+        .Vector(n) => .Some(.Vector(Vec.filled<f32>(n.get().to_u64(), 1.0))),
+        .Xml | .Json | .LegacyText | .NText | .Image => .None,
+        .Bit | .TinyInt | .SmallInt | .Int | .BigInt | .Real | .Float | .Text | .Binary => .None,
+    }
+}
+
+test "all 2823 logical types admit NULL and exact-only values reject the whole result after a good row" {
+    let types = logical_types()?
+    assert types.len() == 2_823
+    let failures = 0u64
+    for kind in types {
+        let set = tds.RowSet { columns: [result_column("c", kind)], rows: [[.Null(kind)]] }
+        let rows = single_set(tds.QueryResult { sets: [set.clone()] })?
+        assert rows.items.len() == 1 && rows.items[0].vals == [sql.Val.Null]
+        if exact_witness(kind) is .Some(witness) {
+            set.rows.push([witness.clone()])
+            assert (try single_set(tds.QueryResult { sets: [set] })) == .Err(.Decode)
+            failures += 1
+        }
+    }
+    assert failures == 2_809
+}
+
+test "every tiny and small integer and both words of INT widen with the original sign" {
+    for n in 0u64..65_536 {
+        let signed = n.to_i64() - 32_768
+        if n < 256 { assert sql_value(.TinyInt(n.to_u8()))? == .Int(n.to_i64()) }
+        assert sql_value(.SmallInt(signed.to_i16()))? == .Int(signed)
+        for word in [signed * 65_536 + 37, -65_536 + n.to_i64()] {
+            assert sql_value(.Int(word.to_i32()))? == .Int(word)
+        }
+    }
+}
+
+test "every BIGINT bit and its complement preserve precision in both directions" {
+    for i in 0u64..64 {
+        let power = 1u64 << i
+        for bits in [power, std.u64.MAX - power] {
+            let n = bits.to_i64()
+            let remaining = 0u64
+            assert parameter(.Int(n), mut remaining)? == .BigInt(n)
+            assert sql_value(.BigInt(n))? == .Int(n)
+            assert remaining == 0
+        }
+    }
+}
+
+priv fn widened_ieee(sign: u64, exponent: u64, fraction: u64) -> u64 {
+    let sign_bit = sign << 63
+    if exponent == 0 && fraction == 0 { return sign_bit }
+    let normal = 1u64 << 23
+    let biased = exponent + 896
+    let mantissa = fraction
+    if exponent == 0 {
+        biased = 897
+        while mantissa < normal {
+            mantissa *= 2
+            biased -= 1
+        }
+        mantissa -= normal
+    }
+    sign_bit + (biased << 52) + (mantissa << 29)
+}
+
+test "all finite REAL exponents widen to binary64 with exact mantissa and signed zero" {
+    for sign in 0u64..2 {
+        for e in 0u64..255 {
+            for fraction in [0u64, 1u64, 0x40_0000u64, 0x7f_ffffu64] {
+                let source = ((sign << 31) + (e << 23) + fraction).to_u32()
+                let assert .Real(actual) = sql_value(.Real(std.f32.from_bits(source)))?
+                assert actual.to_bits() == widened_ieee(sign, e, fraction)
+            }
+        }
+    }
+}
+
+@derive(Copy, sql.Row)
+priv struct ExactReal {
+    priv amount: f64,
+}
+
+test "every SQL FLOAT exponent passes finite binary64 bits to an f64 destination or rejects the input" {
+    let set = tds.RowSet { columns: [result_column("amount", .Float)] }
+    let expected: Vec<u64> = []
+    let remaining = 0u64
+    for sign in 0u64..2 {
+        for e in 0u64..2048 {
+            for f in [0u64, 1u64, 0x8_0000_0000_0000u64, 0xf_ffff_ffff_ffffu64] {
+                let bits = (sign << 63) + (e << 52) + f
+                let arg = try parameter(.Real(std.f64.from_bits(bits)), mut remaining)
+                if e == 2047 { assert arg == .Err(.Usage) }
+                else {
+                    let assert .Ok(.Float(value)) = arg
+                    assert value.to_bits() == bits
+                    expected.push(bits)
+                    set.rows.push([tds.Value.Float(value)])
+                }
+            }
+        }
+    }
+    let rows = single_set(tds.QueryResult { sets: [set] })?
+    let converted = typed_rows<ExactReal>(rows)?
+    assert remaining == 0 && converted.len() == 16_376
+    for i in 0..converted.len() { assert converted[i].amount.to_bits() == expected[i] }
+}

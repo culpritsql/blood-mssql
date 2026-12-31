@@ -1,0 +1,141 @@
+/// Two distinct values suffice to expose wrong ordering, accidental reuse,
+/// mixed syntax, missing arguments and repeated numeric references.
+namespace mssql.sql
+
+@derive(Copy, Eq, Hash)
+priv enum Assignment { Empty, First, Both, OnlyOne, OnlyTwo, Indexed, Complete }
+
+@derive(Copy, Eq, Show)
+priv enum Mark { Next, One, Two, Zero, Padded, Outside, Overflow, End, Rest }
+
+@derive(Copy)
+priv struct SlotRules {}
+
+impl verify.Named<Mark> for SlotRules {
+    fn action_name(_m: Self, action: Mark) -> str { std.text.show(action) }
+}
+
+impl verify.Model<Assignment, Mark> for SlotRules {
+    fn init(_m: Self, mut out: Vec<Assignment>) { out.push(.Empty) }
+
+    fn actions(_m: Self, _s: Assignment, mut out: Vec<Mark>) {
+        let options: [Mark; 9] = [.Next, .One, .Two, .Zero, .Padded, .Outside, .Overflow, .End, .Rest]
+        for option in options { out.push(option) }
+    }
+
+    fn step(_m: Self, s: Assignment, a: Mark) -> Option<Assignment> {
+        match (s, a) {
+            (.Empty, .Next) => .Some(.First),
+            (.First, .Next) => .Some(.Both),
+            (.Empty, .One) | (.OnlyOne, .One) => .Some(.OnlyOne),
+            (.Empty, .Two) | (.OnlyTwo, .Two) => .Some(.OnlyTwo),
+            (.OnlyOne, .Two) | (.OnlyTwo, .One) | (.Indexed, .One) | (.Indexed, .Two) => .Some(.Indexed),
+            (.Both, .End) | (.Indexed, .End) | (.Complete, .Rest) => .Some(.Complete),
+            _ => .None,
+        }
+    }
+}
+
+priv fn suffix(mark: Mark) -> str {
+    match mark {
+        .One => "1",
+        .Two => "2",
+        .Zero => "0",
+        .Padded => "01",
+        .Outside => "3",
+        .Overflow => "18446744073709551616",
+        .Next | .End | .Rest => "",
+    }
+}
+
+@derive(Eq)
+priv struct SlotSnapshot {
+    priv slots: Slots = .{ used: [false, false] },
+    priv done: bool = false,
+}
+
+priv struct SlotDriver {
+    priv snapshot: SlotSnapshot = .{},
+    priv emitted: Option<u64> = .None,
+    priv swap: bool = false,
+}
+
+impl verify.Snapshot<SlotSnapshot> for SlotDriver {
+    fn save(sut: Self) -> SlotSnapshot { sut.snapshot.clone() }
+    fn restore(mut sut: Self, move saved: SlotSnapshot) {
+        sut.snapshot = move saved
+        sut.emitted = .None
+    }
+}
+
+impl verify.Sut<Assignment, Mark> for SlotDriver {
+    fn reset(mut sut: Self) {
+        sut.snapshot = SlotSnapshot {}
+        sut.emitted = .None
+    }
+
+    fn apply(mut sut: Self, a: Mark) fails { verify.Refused } {
+        sut.emitted = .None
+        if sut.snapshot.done {
+            if a == .Rest { return }
+            fail verify.Refused {}
+        }
+        if a == .Rest { fail verify.Refused {} }
+        if a == .End {
+            if (try require_all_slots(sut.snapshot.slots)).is_err() { fail verify.Refused {} }
+            sut.snapshot.done = true
+            return
+        }
+        let .Ok(slot) = try assign_marker(mut sut.snapshot.slots, suffix(a)) else { fail verify.Refused {} }
+        sut.emitted = .Some(if sut.swap && slot == 2 { 1 } else { slot })
+    }
+
+    fn observe(sut: Self) -> Assignment {
+        if sut.snapshot.done { return .Complete }
+        let slots = sut.snapshot.slots
+        match slots.style {
+            .Unset => .Empty,
+            .Sequential => if slots.referenced == 1 { .First } else { .Both },
+            .Indexed => {
+                if slots.used[0] && slots.used[1] { return .Indexed }
+                if slots.used[0] { .OnlyOne } else { .OnlyTwo }
+            },
+        }
+    }
+}
+
+priv fn expected_slot(s: Assignment, a: Mark) -> Option<u64> {
+    match a {
+        .One => .Some(1),
+        .Two => .Some(2),
+        .Next => .Some(if s == .Empty { 1 } else { 2 }),
+        _ => .None,
+    }
+}
+
+test "all two-slot assignments and rejections conform and emit the requested argument" {
+    let spec = verify.spec<SlotRules, Assignment, Mark>(SlotRules {})
+    let graph = spec.try_explore(.{ name: "marker identity", deadlock: true })
+    graph.verdict.assert_proved()
+    if graph.verdict is .Proved { stats: .Graph { states, edges, depth, .. } } {
+        assert states == 7 && edges == 13 && depth == 4
+    }
+    let sut = SlotDriver {}
+    spec.try_conform(graph.space, mut sut, .{ name: "slot assignment" }).assert_proved()
+    for mutation in [false, true] {
+        sut.swap = mutation
+        let proof = spec.try_refine_out(
+            graph.space, mut sut, .{ name: "emitted argument index" },
+            { observed: Assignment => observed },
+            { s: Assignment, a: Mark, code: SlotDriver => code.emitted == expected_slot(s, a) },
+        )
+        if mutation {
+            verify.breaks("aliasing parameter 2", proof, kind: .Some(.ConformOutput)).assert_caught()
+        } else {
+            proof.assert_proved()
+            if proof is .Proved { stats: .Graph { states, edges, depth, .. } } {
+                assert states == 8 && edges == 14 && depth == 3
+            }
+        }
+    }
+}

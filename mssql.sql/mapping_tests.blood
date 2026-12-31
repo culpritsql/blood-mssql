@@ -1,0 +1,132 @@
+/// Portable error policy. Keep the table independent of the driver's message
+/// language and of the order in which the implementation checks causes.
+namespace mssql.sql
+
+priv const DRIVER_STAGES: [mssql.Stage; 13] = [
+    .Configure, .Trust, .Resolve, .Dial, .Handshake, .Prelogin, .Login,
+    .Bind, .Send, .Receive, .Attention, .Transaction, .Result,
+]
+
+priv const DRIVER_OUTCOMES: [mssql.Outcome; 3] = [.NotSent, .Unknown, .Completed]
+
+@derive(Copy)
+priv struct NumberMapping {
+    priv number: u32,
+    priv code: sql.Error,
+}
+
+priv const SQL_CODES: [NumberMapping; 8] = [
+    .{ number: 515, code: .Constraint },
+    .{ number: 547, code: .Constraint },
+    .{ number: 1205, code: .Busy },
+    .{ number: 1222, code: .Timeout },
+    .{ number: 2601, code: .UniqueViolation },
+    .{ number: 2627, code: .UniqueViolation },
+    .{ number: 18456, code: .Connection },
+    .{ number: 50000, code: .Internal },
+]
+
+test "every low word SQL error and every high word over a duplicate key number retain full identity" {
+    // Advance through the independent, sorted fixture once. Consuming every
+    // entry also checks that no number was duplicated or listed out of order.
+    let next = 0u64
+    for word in 0u64..65_536 {
+        let expected = sql.Error.Internal
+        if next < SQL_CODES.len() && SQL_CODES[next].number == word {
+            expected = SQL_CODES[next].code
+            next += 1
+        }
+        assert map_error(server_failure(word.to_u32())) == expected
+        if word > 0 {
+            let extended = (word * 65_536 + 2627).to_u32()
+            assert map_error(server_failure(extended)) == .Internal
+        }
+    }
+    assert next == SQL_CODES.len()
+}
+
+priv fn mapped_message(number: u32, severity: u8, state: u8) -> tds.ServerMessage {
+    .{
+        number, severity, state, line: std.u32.MAX,
+        message: "private-message", server: "private-server", procedure: "private-procedure",
+    }
+}
+
+test "all driver stages outcomes severity bytes and mapped numbers honor connection failure precedence" {
+    for stage in DRIVER_STAGES {
+        for outcome in DRIVER_OUTCOMES {
+            let error = mssql.Error { stage, kind: .Server, outcome }
+            let classifiable = stage != .Login && outcome != .Unknown
+            assert map_error(error) == (if classifiable { sql.Error.Internal } else { sql.Error.Connection })
+            for sample in SQL_CODES {
+                for n in 0u64..256 {
+                    error.server = .Some(mapped_message(sample.number, n.to_u8(), (255 - n).to_u8()))
+                    let expected = if classifiable && n < 20 { sample.code } else { sql.Error.Connection }
+                    assert map_error(error) == expected
+                }
+            }
+        }
+    }
+}
+
+priv struct CauseMapping {
+    priv kind: mssql.ErrorKind,
+    priv code: sql.Error = .Connection,
+}
+
+priv fn nonserver_causes() -> Vec<CauseMapping> {
+    [
+        .{ kind: .Configuration("private-config"), code: .Usage },
+        .{ kind: .Dns(.NotFound { host: "private-name" }) },
+        .{ kind: .NoAddress },
+        .{ kind: .Random },
+        .{ kind: .Io(std.sys.io(.Invalid, "private-path")) },
+        .{ kind: .Tls(.Disabled) },
+        .{ kind: .Tls(.Io { fault: std.sys.io(.Invalid, "private-tls-path") }) },
+        .{ kind: .EndOfStream },
+        .{ kind: .Alpn },
+        .{ kind: .Authentication },
+        .{ kind: .Routed(.{ host: "private-host", port: 1433 }) },
+        .{ kind: .NoProgress },
+        .{ kind: .Wire(.Protocol("private-protocol")) },
+        .{ kind: .Wire(.Unsupported("private-feature")) },
+        .{ kind: .Wire(.Limit("private-limit")) },
+        .{ kind: .Wire(.Value("private-value")) },
+        .{ kind: .Timeout, code: .Timeout },
+        .{ kind: .Cancelled, code: .Timeout },
+        .{ kind: .Transaction("private-transaction"), code: .Transaction },
+        .{ kind: .Shape("private-shape"), code: .Decode },
+        .{ kind: .Closed },
+        .{ kind: .StatementBusy, code: .Busy },
+    ]
+}
+
+priv fn require_cause(error: mssql.Error, expected: sql.Error) needs { std.test.Asserts } {
+    let mapped = driver_error(error.clone())
+    assert mapped.code == expected
+    assert mapped.driver == .Some(error.clone())
+    let number = if error.server.is_some() { " #2627" } else { "" }
+    let display = "SQL Server adapter $expected at ${error.stage}$number (${error.outcome})"
+    assert std.text.show(mapped) == display
+}
+
+test "every non-server cause retains details without exposing diagnostic or cleanup text" {
+    let cases = nonserver_causes()
+    assert cases.len() == 22
+    for sample in cases {
+        for stage in DRIVER_STAGES {
+            let local = stage == .Bind && sample.kind is .Wire(_)
+            let expected = if local { sql.Error.Usage } else { sample.code }
+            for outcome in DRIVER_OUTCOMES {
+                let error = mssql.Error { stage, outcome, kind: sample.kind.clone() }
+                for diagnostic in [false, true] {
+                    if diagnostic { error.server = .Some(mapped_message(2627, 16, 1)) }
+                    error.cleanup = .None
+                    require_cause(error, expected)
+                    error.cleanup = .Some(.Shape("private-cleanup"))
+                    require_cause(error, expected)
+                }
+            }
+        }
+    }
+}

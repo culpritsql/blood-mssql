@@ -1,0 +1,138 @@
+namespace mssql.sql
+
+test "repeated and reordered placeholders preserve parameter identity and values" {
+    let text = "Robert'); DROP TABLE should_stay_data;--\0😀"
+    let statement = bind("SELECT ?2, ?1, ?2", [sql.int(-1), sql.text(text)])?
+    assert statement.text == "SELECT @P2, @P1, @P2"
+    assert statement.params == [tds.Value.BigInt(-1), .Text(text)]
+    assert rewrite("VALUES (?,?), (?,?)", 4)? == "VALUES (@P1,@P2), (@P3,@P4)"
+    assert rewrite("UPDATE t SET v=? OUTPUT INSERTED.v WHERE id=?", 2)? ==
+        "UPDATE t SET v=@P1 OUTPUT INSERTED.v WHERE id=@P2"
+}
+
+test "strings quoted identifiers and nested comments are byte-preserving" {
+    let source = "SELECT N'λ ?1 '' @P1', \"a\"\"?\", [id]]?], ? /* ? /* ? */ ? */ -- ?\r\n, ?"
+    assert rewrite(source, 2)? == "SELECT N'λ ?1 '' @P1', \"a\"\"?\", [id]]?], @P1 /* ? /* ? */ ? */ -- ?\r\n, @P2"
+    assert rewrite("SELECT -- ?\r? -- ?\n, ? -- ?2", 2)? == "SELECT -- ?\r@P1 -- ?\n, @P2 -- ?2"
+    assert rewrite("SELECT 'a\\', ? /*'*/", 1)? == "SELECT 'a\\', @P1 /*'*/"
+    assert rewrite("SELECT 1-- ?", 0)? == "SELECT 1-- ?"
+    assert rewrite("SELECT * FROM [a]]b] WHERE x=?/*?*/+?;", 2)? == "SELECT * FROM [a]]b] WHERE x=@P1/*?*/+@P2;"
+}
+
+test "invalid indices missing parameters mixed modes and token collisions are refused" {
+    for invalid in [
+        "?", "?0", "?01", "?3", "?1", "?2", "?1, ?", "?, ?2", "?, ?, ?",
+        "?18446744073709551616", "?18446744073709551615", "??", "?1?2", "id?, ?", "?, ?a",
+        "?1x, ?2", "?, ?λ", "?, ?\0", "@P1, ?, ?", "?, ?, @p2", "?, @P2 + ?", "?, ? -- \n@p1",
+    ] {
+        assert (try rewrite(invalid, 2)) is .Err(.Usage)
+    }
+    assert (try rewrite("SELECT ?", 0)) is .Err(.Usage)
+    assert (try rewrite("SELECT 1", 1)) is .Err(.Usage)
+    assert (try rewrite("SELECT @P1", 1)) is .Err(.Usage)
+    assert (try rewrite("SELECT ?", tds.MAX_PARAMETERS + 1)) is .Err(.Usage)
+    assert rewrite("DECLARE @P1 int; SELECT @P1", 0)? == "DECLARE @P1 int; SELECT @P1"
+    assert rewrite("SELECT @P1suffix, @p, @@ROWCOUNT, ?", 1)? == "SELECT @P1suffix, @p, @@ROWCOUNT, @P1"
+}
+
+test "unterminated quoted sections report the opening byte offset" {
+    for unterminated in ["'", "'''", "[?]]", "\"x\"\"", "/* /* */", "/* unterminated"] {
+        let source = "λ $unterminated"
+        assert (try rewrite(source, 0)) is .Err(.Syntax { at: 3 })
+    }
+}
+
+test "ambiguous Unicode variables cannot collide with generated parameter names" {
+    for sql in ["SELECT @Ｐ1, ?", "SELECT @P１, ?", "SELECT @ṕ1, ?", "SELECT @P1́, ?"] {
+        assert (try rewrite(sql, 1)) is .Err(.Usage)
+    }
+    assert rewrite("SELECT N'@Ｐ1', [@P１], @P1name, @@ROWCOUNT, ?", 1)? ==
+        "SELECT N'@Ｐ1', [@P１], @P1name, @@ROWCOUNT, @P1"
+    assert rewrite("SELECT @Ｐ1, @P１", 0)? == "SELECT @Ｐ1, @P１"
+}
+
+test "all supported input types are bound without SQL interpolation" {
+    let params: Vec<sql.Val> = [
+        .Bool(true), .Int(std.i64.MIN), .Real(3.125), .Text("hi\0😀"), .Bytes([0, 0xff]), .Text(""), .Bytes([]),
+    ]
+    let statement = bind("SELECT ?, ?, ?, ?, ?, ?, ?", params)?
+    assert statement.text == "SELECT @P1, @P2, @P3, @P4, @P5, @P6, @P7"
+    assert statement.params == [
+        tds.Value.Bit(true), .BigInt(std.i64.MIN), .Float(3.125), .Text("hi\0😀"), .Binary([0, 0xff]), .Text(""), .Binary([]),
+    ]
+    assert (try bind("SELECT ?", [sql.null()])) is .Err(Error { code: .Usage, driver: .None })
+    let extension = sql.ext(.Postgres, 23, true, [1, 0, 0, 0])
+    assert (try bind("SELECT ?", [extension])) is .Err(Error { code: .Usage, driver: .None })
+}
+
+test "binding accepts the maximum RPC slots and rejects one additional placeholder" {
+    let source = "SELECT ?"
+    for _ in 1..tds.MAX_PARAMETERS { source.push(", ?") }
+    let rewritten = rewrite(source, tds.MAX_PARAMETERS)?
+    assert rewritten.starts_with("SELECT @P1, @P2, @P3")
+    assert rewritten.ends_with(", @P2097, @P2098")
+    source.push(", ?")
+    assert (try rewrite(source, tds.MAX_PARAMETERS)) is .Err(.Usage)
+    assert (try rewrite(source, tds.MAX_PARAMETERS + 1)) is .Err(.Usage)
+}
+
+test "nonfinite inputs and oversized copies are refused before binding" {
+    for number in [std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY] {
+        assert (try bind("SELECT ?", [sql.real(number)])) is .Err(Error { code: .Usage, driver: .None })
+    }
+    let remaining: u64 = 3
+    assert parameter(.Text("λ"), mut remaining)? == .Text("λ")
+    assert remaining == 1
+    assert (try parameter(.Bytes([0, 1]), mut remaining)) is .Err(.Usage)
+    assert remaining == 1
+    assert parameter(.Bytes([0]), mut remaining)? == .Binary([0])
+    assert remaining == 0
+    assert (try parameter(.Text("x"), mut remaining)) is .Err(.Usage)
+}
+
+test "deeply nested comments require every closing pair without recursion" {
+    let count: u64 = 8192
+    let comments = std.text.repeat("/*", count)
+    comments.push("? @P1")
+    comments.push(std.text.repeat("*/", count - 1))
+    assert (try rewrite(comments, 0)) is .Err(.Syntax { at: 0 })
+    comments.push("*/")
+    assert rewrite("$comments ?", 1)? == "$comments @P1"
+}
+
+priv fn inert_fragment(mut tape: std.Tape) -> str {
+    let contents = tape.utf8(48).replace("\0", "")
+    match tape.pick(5) {
+        0 => {
+            let quoted = contents.replace("'", "''")
+            "N'$quoted ?1 @p1'"
+        },
+        1 => {
+            let quoted = contents.replace("\"", "\"\"")
+            "\"$quoted ?2 @P2\""
+        },
+        2 => {
+            let quoted = contents.replace("]", "]]")
+            "[$quoted ? @P1]"
+        },
+        3 => "/* ? /* @P2 */ λ ?1 */",
+        _ => "-- ? @p1\r\n",
+    }
+}
+
+@tag("seed")
+test "generated indexed statements preserve Unicode and opaque lexical regions" (seed: u64) {
+    verify.property(seed: seed, trials: 32) { mut tape =>
+        let count = tape.pick(6) + 1
+        let repetitions = tape.pick(8)
+        let text = "SELECT"
+        let expected = "SELECT"
+        for i in 0..(count + repetitions) {
+            let index = if i < count { count - i } else { tape.pick(count) + 1 }
+            let inert = inert_fragment(mut tape)
+            text.push(" $inert, ?$index")
+            expected.push(" $inert, @P$index")
+        }
+        (try rewrite(text, count)) == .Ok(move expected)
+    }
+}
