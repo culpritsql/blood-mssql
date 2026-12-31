@@ -11,7 +11,32 @@ The [four direct goals](../../verification/llvm/mssql.statement_counts.saw) cros
 
 Both outcomes allow arbitrary static message and set descriptors. Their capacity fields are zero, so the real drop functions can return without touching heap storage. Arbitrary address words in these descriptors test the absence of payload reads. They do not establish that each descriptor is constructible through a public API.
 
-The two checked counterexamples swap the returned count length and capacity or leave a stale count length in the consumed owner. The [pooled execution fixture](../../mssql/fault/pool_session_tests.blood) separately exercises counts and a completed shape failure over a scripted connection. Reproduce the compiled check from the tools directory.
+The two checked counterexamples swap the returned count length and capacity or leave a stale count length in the consumed owner. The [pooled execution fixture](../../mssql/fault/pool_session_tests.blood) separately exercises counts and a completed shape failure over a scripted connection.
+
+## Disposal across heap-backed results
+
+The runner performs six additional [continuation checks](../../verification/continuation/mssql.statement_counts.cfg). These separate the vector transfers from effects on heap storage. Each region uses actual compiled blocks. The runner reverses the four inserted unconditional block boundaries and compares the canonical module with the original. It also checks the loaded owner, call targets, declarations, multiplicities, operands, branch destinations and stack lifetimes against the reviewed control flow.
+
+1. The message destructor receives the descriptor at byte 48. The first region clears exactly those three words and records whether the set length is zero, for every set length below 2⁴⁸.
+2. The set destructor receives the descriptor at byte zero. The second region clears exactly that descriptor, preserves the other words and returns the saved decision for either value of the bit.
+3. On rejection the capacity region returns the count descriptor address, the original capacity and the exact zero-capacity test. Only positive capacity reaches the sized free. The caller loads the backing pointer from that descriptor and passes its integer address, the saved capacity and element width eight.
+4. Both rejection paths clear the three count words, including when the count length is zero. The other words stay unchanged.
+5. The error region returns the same active shape error fields as the direct check.
+6. Only the successful path transfers all three count words to the active result and clears the source count header. It bypasses the free.
+
+Each descriptor region accepts an arbitrary ten-word input image subject only to the stated set-length bound where it reads that length. The six required counterexamples change the empty test, saved decision, capacity guard, source clear, error outcome and returned descriptor order, respectively.
+
+### Assumptions at each effect
+
+* The three descriptors refer to valid, disjoint storage under the vector ABI. Any owned allocation covers its capacity and each initialized element is valid.
+* The message and set destructors take unconditional responsibility for their own live elements and allocations. They retain no pointer into the source record and do not alter other descriptors, the saved decision or status. The runtime must dispose of each live element and release each owned allocation exactly once. The emitted row-set destructor calls `__blood_schedule_drop` with a copied descriptor when capacity is positive. Its eventual disposal can outlive the caller's descriptor.
+* For a positive capacity, the loaded address denotes the original count allocation. The caller check follows its exact pointer-to-integer operand. The runtime must accept that representation and free the allocation exactly once without retaining the descriptor or accessing unrelated storage.
+
+These obligations remain assumptions about the allocator, provenance and destructor bodies. The component checks establish call placement and the transitions around those calls. Only the direct check follows a typed count pointer through the entire function.
+
+## Reproduce both checks
+
+Run from the tools directory.
 
 ~~~text
 blood run --frozen -- symbolic --jobs 1 --subject mssql.statement_counts

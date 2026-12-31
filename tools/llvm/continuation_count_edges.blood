@@ -1,0 +1,80 @@
+// The message destructor must precede the set count test. Its result
+// must survive the set destructor and reach exactly one disposition.
+namespace checks
+
+priv struct CountDecision {
+    priv descriptor: str,
+    priv capacity: str,
+    priv kind: str,
+    priv publish: str,
+    priv reject: str,
+}
+
+priv fn count_decision(entry: str) -> CountDecision from {} fails { Failure } {
+    let lines = entry.split("\n")
+    if lines.len() != 13 { fail .Evidence("wrong count decision length") }
+    let capacity = release_value(lines[0], "alloca i64, align 8")?
+    let descriptor = release_value(lines[1], "alloca ptr, align 8")?
+    let scratch = release_value(lines[2], "alloca i1, align 1")?
+    let kind = release_value(lines[3], "getelementptr inbounds nuw i8, ptr %arg, i64 160")?
+    let messages = release_value(lines[4], "getelementptr inbounds nuw i8, ptr %arg1, i64 48")?
+    if lines[5] != "  call void @$DROP_MESSAGES(ptr nonnull $messages)" ||
+        lines[7] != "  call void @\"<messages.call>\"(ptr $messages, ptr %arg1, ptr $scratch)" ||
+        lines[10] != "  call void @$DROP_SETS_SYMBOL(ptr nonnull %arg1)" {
+        fail .Evidence("incorrect message or set disposal")
+    }
+    check_projection_lifetime(lines[6..7], "start", [scratch.clone()])?
+    let empty = release_value(lines[8], "load i1, ptr $scratch, align 1")?
+    check_projection_lifetime(lines[9..10], "end", [scratch.clone()])?
+    let choice = release_value(lines[11], "call i1 @\"<sets.call>\"(ptr %arg1, i1 $empty)")?
+    let (publish, reject) = status_edges(lines[12], choice, false)?
+    .{ descriptor: move descriptor, capacity: move capacity, kind: move kind, publish: move publish, reject: move reject }
+}
+
+priv struct CountRelease {
+    priv descriptor: str,
+    priv capacity: str,
+    priv clear: str,
+    priv release: str,
+}
+
+priv fn count_release(block: str, decision: CountDecision) -> CountRelease from {} fails { Failure } {
+    let lines = continuation_arm(block, decision.reject)?.split("\n")
+    if lines.len() != 8 { fail .Evidence("incomplete count storage guard") }
+    let slots = [decision.descriptor.clone(), decision.capacity.clone()]
+    check_projection_lifetime(lines[..2], "start", slots)?
+    let arguments = "ptr %arg1, ptr ${decision.descriptor}, ptr ${decision.capacity}"
+    let skip = release_value(lines[2], "call i1 @\"<capacity.call>\"($arguments)")?
+    let descriptor = release_value(lines[3], "load ptr, ptr ${decision.descriptor}, align 8")?
+    let capacity = release_value(lines[4], "load i64, ptr ${decision.capacity}, align 8")?
+    check_projection_lifetime(lines[5..7], "end", slots)?
+    let (clear, release) = status_edges(lines[7], skip, false)?
+    .{ descriptor: move descriptor, capacity: move capacity, clear: move clear, release: move release }
+}
+
+priv fn require_count_free(block: str, storage: CountRelease) fails { Failure } {
+    let lines = continuation_arm(block, storage.release)?.split("\n")
+    if lines.len() != 4 || lines[3] != "  br label %${storage.clear}" { fail .Evidence("wrong count cleanup path") }
+    let data = release_value(lines[0], "load ptr, ptr ${storage.descriptor}, align 8")?
+    let bits = release_value(lines[1], "ptrtoint ptr $data to i64")?
+    let allocation = BufferAllocation { address: move bits, room: storage.capacity.clone() }
+    require_sized_release(lines[2], RELEASE_COUNTS, allocation, 8, false)?
+}
+
+priv fn require_count_edges(block: str) fails { Failure } {
+    let parts = block.split("\n\n")
+    if parts.len() != 6 { fail .Evidence("unexpected count cleanup paths") }
+    let decision = count_decision(parts[0])?
+    let storage = count_release(block, decision)?
+    require_count_free(block, storage)?
+    require_stream_arm(block, storage.clear, [
+        "call void @\"<cleared.call>\"(ptr ${storage.descriptor})",
+        "call void @\"<shape.call>\"(ptr ${decision.kind}, ptr %arg)",
+        "br label %common.ret",
+    ])?
+    require_stream_arm(block, decision.publish, [
+        "call void @\"<publish.call>\"(ptr %arg, ptr %arg1)",
+        "br label %common.ret",
+    ])?
+    require_stream_arm(block, "common.ret", ["ret void"])?
+}
