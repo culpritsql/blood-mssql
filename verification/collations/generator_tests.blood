@@ -1,0 +1,113 @@
+namespace collations
+
+priv fn fixture(text: str) -> Records from {} {
+    Records { data: std.bytes.of_str(text) }
+}
+
+test "only pinned bytes can enter the mapping parser" {
+    assert (try authenticate("CP932.TXT", [0x41])) == .Err(.Input("SHA-256 mismatch for CP932.TXT"))
+    assert (try authenticate("extra.txt", [])) == .Err(.Input("unlisted source extra.txt"))
+    for id in DOUBLE_BYTE_PAGES {
+        assert digest("CP$id.TXT")?.len() == 64
+        assert digest("bestfit$id.txt")?.len() == 64
+    }
+    for id in SINGLE_BYTE_PAGES { assert digest("CP$id.TXT")?.len() == 64 }
+    assert digest("LICENSE-UNICODE.txt")?.len() == 64
+}
+
+test "raw comments, CRLF and a final DOS EOF byte do not become mapping fields" {
+    let records = fixture("# skip\r\n0x81\t0x9f ;")
+    for octet in [0x81u8, 0x40, 13, 10, 0x1a] { records.data.push(octet) }
+    assert pair(mut records)? == (129u64, 159u64)
+    assert next_fields(mut records)?.is_empty()
+    let broken = Records { data: [0x80] }
+    assert (try next_fields(mut broken)) is .Err(.Input(_))
+}
+
+test "malformed widths, overflows and trailing characters cannot truncate a code point" {
+    for field in ["", "0", "0x", "0x1z", "0x10000", "0x10000000000000000"] {
+        assert (try word(field)) is .Err(.Input(_))
+    }
+    for record in ["MBTABLE 257", "MBTABLE 1\n0x100 0x100", "MBTABLE 1\n0x80 0xd800",
+                   "MBTABLE 2\n0x80 0x100\n0x80 0x101", "MBTABLE 1\n0x81 0", "MBTABLE 1\n0x81 0x0"] {
+        let records = fixture(record)
+        let slots = Vec.filled<u32>(256, UNASSIGNED)
+        assert (try read_lead(mut records, mut slots, 0)) is .Err(.Input(_))
+    }
+}
+
+test "lead ranges must be ordered, available and distinct from single-byte codes" {
+    for (ranges, expected) in [
+        ("0x81 0x80", "invalid lead-byte range"),
+        ("0x81 0x100", "invalid lead-byte range"),
+        ("0x80 0x80\nDBCSTABLE 0", "single byte also used as lead"),
+        ("0x81 0x81\nDBCSTABLE 1", "expected two fields"),
+        ("0x81 0x81\nDBCSTABLE 0\n0x81 0x81\nDBCSTABLE 0", "invalid lead-byte range"),
+    ] {
+        let text = "MBTABLE 1\n0x80 0x80\nDBCSRANGE 2\n$ranges"
+        let records = fixture(text)
+        let page = CodePage {}
+        assert (try read_decoder(mut records, mut page.decode)) == .Err(.Input(expected.clone()))
+    }
+}
+
+priv fn ascii_source() -> str {
+    let text = "CODEPAGE 932\nCPINFO 2 0x3f 0x30fb\nMBTABLE 128\n"
+    for i in 0u64..128 {
+        let code = std.enc.hex_str([i.to_u8()])
+        text.push("0x$code 0x00$code\n")
+    }
+    move text
+}
+
+test "the canonical reverse mapping retains aliases and discards best fit" {
+    let source = ascii_source()
+    let records = fixture(source)
+    let _ = header(mut records, "CODEPAGE", 2)?
+    let _ = header(mut records, "CPINFO", 4)?
+    let _ = header(mut records, "MBTABLE", 2)?
+    let standard = read_standard(mut records, 65536)?
+    source.push("DBCSRANGE 1\n0x81 0x81\nDBCSTABLE 2\n0x40 0x4e00\n0x41 0x4e00\nWCTABLE 130\n")
+    for i in 0u64..128 {
+        let code = std.enc.hex_str([i.to_u8()])
+        source.push("0x00$code 0x00$code\n")
+    }
+    source.push("0x4e00 0x8141\n0x00a5 0x005c\nENDCODEPAGE\n")
+    let windows = fixture(source)
+    let page = read_windows(mut windows, 932, standard)?
+    assert page.decode[0x8140] == 0x4e00 && page.decode[0x8141] == 0x4e00
+    assert page.encode[0x4e00] == 0x8141 && page.encode[0xa5] == UNASSIGNED
+    assert page_row(page.decode, 0x81).len() == 1024
+    assert page_row(page.encode, 0x4e)[0..4] == "8141"
+    assert page_row(page.encode, 0x40).is_empty()
+    standard[0x8140] = 0x4e01
+    assert (try check_page(page, standard)) is .Err(.Input(_))
+    standard[0x8140] = 0x4e00
+    page.encode[0x4e00] = UNASSIGNED
+    assert (try check_page(page, standard)) is .Err(.Input(_))
+}
+
+test "the reverse index preserves the first and last scalar in a block and reuses the same row" {
+    let source = Vec.filled<u32>(256, UNASSIGNED)
+    source[128] = 128
+    source[190] = 191
+    source[191] = 192
+    source[255] = 0x3fff
+    let index = reverse_page(source)?
+    assert index.len() == 256 + 3 * 64
+    assert index[0] == 0 && index[1] == 0 && index[2] == 4 && index[3] == 5 && index[255] == 6
+    assert index[256] == 128 && index[257] == 0 && index[319] == 190
+    assert index[320] == 191 && index[447] == 255
+}
+
+test "a repeated scalar or ASCII alias cannot silently pick one spelling on output" {
+    let source = Vec.filled<u32>(256, UNASSIGNED)
+    assert (try reverse_page(source[..255])) is .Err(.Input(_))
+    for scalar in [0u32, 127, 0x4000, 0xd800, 0xffff] {
+        source[128] = scalar
+        assert (try reverse_page(source)) is .Err(.Input(_))
+    }
+    source[128] = 0x20ac
+    source[255] = 0x20ac
+    assert (try reverse_page(source)) == .Err(.Input("repeated single-byte scalar 8364"))
+}

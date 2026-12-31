@@ -1,0 +1,140 @@
+/// A reviewed scope for each production function. File and declaration
+/// identities are both significant. A move requires revisiting the scope.
+namespace checks
+
+@derive(std.Json)
+priv struct ObligationGroup {
+    priv source: str,
+    priv members: str,
+    priv requirements: str,
+    priv note: str,
+    priv scope: str,
+}
+
+// Blood 0.0.28 does not emit a calls edge through Show.show dispatch.
+@derive(std.Json)
+priv struct FormatterWitness {
+    priv source: str,
+    priv symbol: str,
+    priv requirements: str,
+    priv note: str,
+    priv path: str,
+    priv name: str,
+}
+
+@derive(std.Json)
+priv struct Obligations {
+    priv groups: Vec<ObligationGroup>,
+    priv formatters: Vec<FormatterWitness>,
+}
+
+@derive(std.Json)
+priv struct Declaration {
+    priv file: str,
+    priv kind: str,
+    priv name: str,
+    priv sig: str,
+}
+
+priv struct Reviewed {
+    priv functions: Vec<str> = [],
+    priv group_of: Map<str, u64> = Map.new<str, u64>(),
+    priv formatters: Vec<str> = [],
+}
+
+priv fn check_note_name(note: str) fails { Failure } {
+    if note.is_empty() { fail .Evidence("empty proof note") }
+    for i in 0..note.len() {
+        let c = note.byte(i)
+        if c != '-' && !std.text.is_ascii_lower(c) { fail .Evidence("invalid proof note") }
+    }
+}
+
+priv fn check_scope(requirements: str, note: str, inventory: str) fails { Failure } {
+    check_note_name(note)?
+    for id in requirements.split(" ") {
+        if id.len() != 3 || !inventory.contains("| $id |") { fail .Evidence("unknown requirement $id") }
+    }
+}
+
+priv fn expected_functions(plan: Obligations, inventory: str) -> Reviewed from {} fails { Failure } {
+    let reviewed = Reviewed {}
+    for i in 0..plan.groups.len() {
+        let group = plan.groups[i]
+        check_scope(group.requirements, group.note, inventory)?
+        let .Ok(path) = try std.text.split_once(group.source, "/") else { fail .Evidence("unqualified source") }
+        if !(path.before is "tds" | "mssql" | "mssql.sql") || group.scope.is_empty() || group.members.is_empty() {
+            fail .Evidence("unscoped production file ${group.source}")
+        }
+        for member in group.members.split(" ") {
+            let symbol = "${path.before}.$member"
+            if member.is_empty() || reviewed.group_of.contains(symbol) { fail .Evidence("duplicate or empty member $symbol") }
+            reviewed.group_of.insert(symbol, i)
+        }
+    }
+    for item in plan.formatters { check_scope(item.requirements, item.note, inventory)? }
+    move reviewed
+}
+
+priv fn check_outline(plan: Obligations, inventory: str, outline: [Declaration]) -> Reviewed from {} fails { Failure } {
+    let reviewed = expected_functions(plan, inventory)?
+    for decl in outline {
+        if decl.file.ends_with("_tests.blood") { continue }
+        match decl.kind {
+            "fn" => {
+                let .Ok(at) = try reviewed.group_of.get(decl.name) else {
+                    fail .Evidence("no reviewed scope for ${decl.name}")
+                }
+                if plan.groups[at].source != decl.file || reviewed.functions.contains(decl.name) {
+                    fail .Evidence("moved or repeated function ${decl.name}")
+                }
+                reviewed.functions.push(decl.name.clone())
+            }
+            "impl" => {
+                if decl.sig.starts_with("impl Eq for ") || decl.sig.starts_with("impl Show for ") ||
+                    decl.sig.starts_with("impl Hash for ") { continue }
+                if !decl.sig.starts_with("impl std.Show for ") || reviewed.formatters.contains(decl.name) {
+                    fail .Evidence("unreviewed or duplicate implementation ${decl.name}")
+                }
+                let matches = 0u64
+                for item in plan.formatters {
+                    if item.symbol == decl.name && decl.file == item.source { matches += 1 }
+                }
+                if matches != 1 { fail .Evidence("expected one explicit witness for ${decl.name}") }
+                reviewed.formatters.push(decl.name.clone())
+            }
+            "service" => {
+                if decl.file != "mssql/connection/integrated.blood" || decl.name != "mssql.IntegratedSecurity" ||
+                    decl.sig != "pub service mssql.IntegratedSecurity" {
+                    fail .Evidence("unreviewed security provider boundary")
+                }
+            }
+            "struct" | "enum" | "const" => (),
+            _ => fail .Evidence("unclassified declaration ${decl.name}"),
+        }
+    }
+    if reviewed.functions.is_empty() || reviewed.group_of.len() != reviewed.functions.len() ||
+        reviewed.formatters.len() != plan.formatters.len() {
+        fail .Evidence("empty or incomplete compiler outline, or stale verification inventory")
+    }
+    move reviewed
+}
+
+priv fn read_obligations(root: str) -> Obligations from {} needs { std.sys.Fs } fails { Failure } {
+    let raw = read_text("$root/verification/obligations.json")?
+    let .Ok(plan) = try std.json.decode<Obligations>(raw) else { fail .Evidence("invalid obligation inventory") }
+    let notes = Vec.new<str>()
+    for group in plan.groups {
+        if !notes.contains(group.note) { notes.push(group.note.clone()) }
+    }
+    for item in plan.formatters {
+        if !notes.contains(item.note) { notes.push(item.note.clone()) }
+    }
+    for note in notes {
+        check_note_name(note)?
+        if !read_text("$root/docs/proofs/$note.md")?.starts_with("# ") {
+            fail .Evidence("missing proof note $note")
+        }
+    }
+    move plan
+}

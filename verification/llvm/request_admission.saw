@@ -1,0 +1,530 @@
+// RequestOptions stores the collation option, JSON and VECTOR acknowledgements
+// and the Unicode policy. Inactive collation bytes stay arbitrary.
+let binding_fields = do {
+    fields <- llvm_fresh_var "request_options" (llvm_array 9 (llvm_int 8));
+    llvm_precond {{ (fields@0 < 2) && (fields@6 < 2) && (fields@7 < 2) && (fields@8 < 2) }};
+    options <- llvm_alloc_readonly (llvm_array 9 (llvm_int 8));
+    llvm_points_to options (llvm_term fields);
+    return (options, fields);
+};
+let request_bindings = do {
+    (options, _) <- binding_fields;
+    return options;
+};
+let native_bindings = do {
+    features <- llvm_fresh_var "native" (llvm_array 2 (llvm_int 8));
+    llvm_precond {{ (features@0 < 2) && (features@1 < 2) }};
+    native <- llvm_alloc_readonly (llvm_array 2 (llvm_int 8));
+    llvm_points_to native (llvm_term features);
+    return native;
+};
+
+// This guard intentionally leaves the pointer word unreadable.
+// Any external marker, including the borrowed form, selects the length.
+let oversized_text limit = do {
+    n <- llvm_fresh_var "bytes" (llvm_int 64);
+    marker <- llvm_fresh_var "marker" (llvm_int 64);
+    llvm_precond {{ (n > limit) && (n <= 0x7fffffffffffffff) && (take `{3} marker != 4) }};
+    text <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    llvm_points_to (llvm_elem text 1) (llvm_term n);
+    llvm_points_to (llvm_elem text 2) (llvm_term marker);
+    return text;
+};
+
+// Require the static error descriptor and all message bytes. The
+// inactive result padding is deliberately left unobserved.
+let request_error out category count expected = do {
+    result_tag out {{ 1 : [8] }};
+    let payload = llvm_elem out 1;
+    llvm_points_to_at_type payload (llvm_int 8) (llvm_term category);
+    message <- llvm_fresh_pointer (llvm_int 8);
+    llvm_points_to_at_type (llvm_elem payload 1) (llvm_pointer (llvm_int 8)) message;
+    llvm_points_to (llvm_elem payload 2) (llvm_term {{ `count : [64] }});
+    llvm_points_to (llvm_elem payload 3) (llvm_term {{ 0 : [64] }});
+    llvm_points_to (llvm_cast_pointer message (llvm_array count (llvm_int 8))) (llvm_term expected);
+};
+
+// ASCII predicates for the short search and trim branches. Only the
+// active prefix can decide the outcome in either string representation.
+let request_ascii small n = do {
+    ascii <- llvm_fresh_var "ascii" (llvm_array 15 (llvm_int 7));
+    let bytes = {{ [ (0 : [1]) # b | b <- ascii ] }};
+    let invalid = {{ or [ (i < n) && (b == 0) | b <- bytes | i <- [0 .. 14] ] }};
+    let blank = {{ and [ (i >= n) || elem b [9,10,12,13,32] | b <- bytes | i <- [0 .. 14] ] }};
+    let memory = {{ arrayRangeUpdate (arrayConstant (0 : [8])) 0 bytes : Array [64] [8] }};
+    text <- if small then symbolic_string true memory n else do {
+        data <- llvm_alloc_readonly (llvm_array 15 (llvm_int 8));
+        llvm_points_to data (llvm_term bytes);
+        column_view (llvm_elem data 0) n;
+    };
+    return (text, n, invalid, blank);
+};
+
+let short_request small = do {
+    n <- llvm_fresh_var "len" (llvm_int 64);
+    llvm_precond {{ n <= 15 }};
+    request_ascii small n;
+};
+
+// A planner and its public encoder must stop at the same admission
+// boundary. The argument vector and raw pointers start unreadable.
+let excess_arity refuse maximum stride width message = verify_reader (do {
+    count <- llvm_fresh_var "count" (llvm_int 64);
+    llvm_precond {{ (count > maximum) && (count <= 0x7fffffffffffffff / stride) }};
+    text <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    refuse text count {{ 2 : [8] }} width message;
+});
+let oversized_request refuse maximum limit width message = verify_reader (do {
+    count <- llvm_fresh_var "count" (llvm_int 64);
+    llvm_precond {{ count <= maximum }};
+    text <- oversized_text limit;
+    refuse text count {{ 2 : [8] }} width message;
+});
+let rpc_refusals refuse arity_error = do {
+    let maximum = {{ 2098 : [64] }};
+    arity <- excess_arity refuse maximum {{ 32 : [64] }} 29 arity_error;
+    bytes_limit <- oversized_request refuse maximum {{ 25165824 : [64] }} 14 {{"text parameter"}};
+    let nul_statement small = verify_reader (do {
+        (text, _, invalid, _) <- short_request small;
+        llvm_precond invalid;
+        count <- llvm_fresh_var "count" (llvm_int 64);
+        llvm_precond {{ count <= maximum }};
+        refuse text count {{ 3 : [8] }} 20 {{"NUL in SQL statement"}};
+    });
+    inline_null <- nul_statement true;
+    external_null <- nul_statement false;
+    return ();
+};
+let procedure_refusals refuse arity_error = do {
+    let maximum = {{ 2100 : [64] }};
+    arity <- excess_arity refuse maximum {{ 128 : [64] }} 25 arity_error;
+    bytes_limit <- oversized_request refuse maximum {{ 1569 : [64] }} 14 {{"procedure name"}};
+    let invalid_name small = verify_reader (do {
+        (text, _, invalid, blank) <- request_ascii small {{ 4 : [64] }};
+        llvm_precond {{ blank || invalid }};
+        count <- llvm_fresh_var "count" (llvm_int 64);
+        llvm_precond {{ count <= maximum }};
+        refuse text count {{ 3 : [8] }} 22 {{"invalid procedure name"}};
+    });
+    inline_invalid <- invalid_name true;
+    external_invalid <- invalid_name false;
+    return ();
+};
+
+// A capacity-zero vector owns no backing allocation.
+let request_empty_vector fields index = do {
+    let region = llvm_cast_pointer (llvm_elem fields index) (llvm_array 3 (llvm_int 64));
+    llvm_points_to_at_type (llvm_elem region 0) (llvm_pointer (llvm_int 8)) llvm_null;
+    llvm_points_to (llvm_elem region 1) (llvm_term {{ 0 : [64] }});
+    llvm_points_to (llvm_elem region 2) (llvm_term {{ 0 : [64] }});
+};
+
+// The name begins at byte eight for each ProcedureParam variant.
+// No other part of the selected payload is initialized.
+let parameter_name_storage embedded n memory = do {
+    param <- llvm_alloc_readonly (llvm_struct_type [llvm_int 8, llvm_array 15 (llvm_int 64)]);
+    tag <- llvm_fresh_var "tag" (llvm_int 8);
+    llvm_precond {{ tag < 3 }};
+    llvm_points_to (llvm_elem param 0) (llvm_term tag);
+    let field = llvm_elem param 1;
+    // Taking the view requires a UTF-8 scalar boundary at offset zero.
+    llvm_precond {{ (n == 0) || (take `{2} (arrayLookup memory 0) != 2) }};
+    source <- if embedded then do {
+        llvm_precond {{ n <= 23 }};
+        let marker = {{ (4 : [3]) # drop `{59} n }};
+        let bytes = {{ [arrayLookup memory i | i <- [0 .. 22]] # [marker] }};
+        llvm_points_to (llvm_cast_pointer field (llvm_array 24 (llvm_int 8))) (llvm_term bytes);
+        return (llvm_cast_pointer field (llvm_int 8));
+    } else do {
+        marker <- llvm_fresh_var "marker" (llvm_int 64);
+        llvm_precond {{ (n <= 0x7fffffffffffffff) && (take `{3} marker != 4) }};
+        data <- llvm_symbolic_alloc true 1 n;
+        llvm_points_to_array_prefix data memory n;
+        let text = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64];
+        llvm_points_to (llvm_cast_pointer field text) (llvm_struct_value [data, llvm_term n, llvm_term marker]);
+        return data;
+    };
+    return (param, tag, source);
+};
+
+let request_parameter embedded n memory = do {
+    (param, tag, _) <- parameter_name_storage embedded n memory;
+    return (param, tag);
+};
+
+// A table consumes three independent allowances. The row charger reads
+// and updates only the byte count. Shape validation owns rows and cells.
+let procedure_budget = do {
+    used <- llvm_fresh_var "bytes" (llvm_int 64);
+    rows <- llvm_fresh_var "rows" (llvm_int 64);
+    cells <- llvm_fresh_var "cells" (llvm_int 64);
+    llvm_precond {{ (used <= 16777216) && (rows <= 100000) && (cells <= 1000000) }};
+    budget <- llvm_alloc (llvm_array 3 (llvm_int 64));
+    llvm_points_to budget (llvm_term {{ [used, rows, cells] }});
+    return (budget, used, rows, cells);
+};
+
+// Only the budget may change before a parameter is fully admitted.
+// Treat the untouched part as opaque words, including both descriptors.
+let argument_preflight = do {
+    words <- llvm_fresh_var "plan" (llvm_array 11 (llvm_int 64));
+    let used = {{ words@7 }};
+    llvm_precond {{ used <= 16777216 }};
+    plan <- llvm_alloc (llvm_array 11 (llvm_int 64));
+    llvm_points_to plan (llvm_term words);
+    return (plan, words, used);
+};
+
+// A table traversal at any legal column, with arbitrary inactive
+// entries. Select canonical scalar descriptors whose TYPE_INFO is
+// two bytes and whose typed NULL is one byte. Both writers take the
+// same nominal type and metadata, including a time scale when active.
+let tvp_typed_column = do {
+    width <- llvm_fresh_var "columns" (llvm_int 64);
+    index <- llvm_fresh_var "column" (llvm_int 64);
+    llvm_precond {{ (index < width) && (width <= 1024) }};
+    kind <- llvm_fresh_var "kind" (llvm_int 8);
+    scale <- llvm_fresh_var "scale" (llvm_int 8);
+    let timed = {{ (kind >= 12) && (kind <= 14) }};
+    llvm_precond {{ (kind <= 6) || (kind == 9) || ((kind >= 12) && (kind <= 18)) }};
+    llvm_precond {{ ~timed || (scale <= 7) }};
+    let sql = {{ [kind,if timed then scale else 0,0] : [3][8] }};
+    (_, _, tag, amount, wire) <- rpc_layout sql {{ 0 : [16] }};
+    let extra = {{ if timed then scale else drop `{8} amount }};
+    let size = {{ 16 * width }};
+    prior <- llvm_fresh_cryptol_var "types" {| Array [64] [8] |};
+    types <- llvm_symbolic_alloc true 4 size;
+    llvm_points_to_array_prefix types {{ arrayRangeUpdate prior (16 * index) wire }} size;
+    workspace <- llvm_alloc_readonly (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64]);
+    llvm_points_to_at_type (llvm_elem workspace 0) (llvm_pointer (llvm_int 8)) types;
+    llvm_points_to (llvm_elem workspace 1) (llvm_term width);
+    return (width, index, workspace, sql, tag, extra);
+};
+
+// Decide whether an allocated table workspace needs retirement from
+// just its capacity. Allow every bit pattern, including zero.
+let retiring_table_types = do {
+    room <- llvm_fresh_var "allocation" (llvm_int 64);
+    workspace <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    llvm_points_to (llvm_elem workspace 2) (llvm_term room);
+    capacity <- llvm_alloc (llvm_int 64);
+    return (workspace, room, capacity);
+};
+
+// Admission fixes the amount charged before the allocator is entered.
+// Check the complete record as opaque words, including both vectors.
+let charged_plan count words charged = do {
+    outcome <- result_buffer count;
+    llvm_points_to (llvm_elem outcome 1) (llvm_term words);
+    copy <- llvm_alloc (llvm_array count (llvm_int 64));
+    price <- llvm_alloc (llvm_int 64);
+    llvm_execute_func [outcome, copy, price];
+    llvm_return (llvm_term {{ [charged == 0] }});
+    llvm_points_to copy (llvm_term words);
+    llvm_points_to price (llvm_term charged);
+};
+
+// A failed plan transfers its diagnostic without entering the writer.
+let planner_fault given destination category = do {
+    fault <- llvm_fresh_var "fault" (llvm_array 4 (llvm_int 64));
+    outcome <- result_buffer given;
+    llvm_points_to_at_type (llvm_elem outcome 1) (llvm_array 4 (llvm_int 64)) (llvm_term fault);
+    out <- result_buffer destination;
+    llvm_execute_func [out, outcome];
+    result_tag out category;
+    llvm_points_to_at_type (llvm_elem out 1) (llvm_array 4 (llvm_int 64)) (llvm_term fault);
+};
+
+let request_storage = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64];
+let request_payload data granted physical used = llvm_struct_value [
+    data, llvm_term granted, llvm_term physical, llvm_term used
+];
+
+// A fresh allocation may provide more room than the requested budget.
+// Keep all bytes initially unreadable. Supply only the prefix required
+// for the header, even when the owner will later append arguments.
+let request_destination bytes maximum = do {
+    granted <- llvm_fresh_var "budget" (llvm_int 64);
+    room <- llvm_fresh_var "capacity" (llvm_int 64);
+    llvm_precond {{ (granted >= `bytes) && (granted <= 16777216) }};
+    llvm_precond {{ (room >= granted) && (room <= 0x7fffffffffffffff) }};
+    arguments <- llvm_fresh_var "arguments" (llvm_int 64);
+    llvm_precond {{ arguments <= maximum }};
+    id <- llvm_fresh_var "descriptor" (llvm_int 64);
+    let little = {{ reverse (split id : [8][8]) }};
+    let prefix = {{ [22,0,0,0,18,0,0,0,2,0] # little # [1,0,0,0] }};
+    bytes_out <- llvm_alloc (llvm_array bytes (llvm_int 8));
+    buf <- llvm_alloc request_storage;
+    return (buf, bytes_out, granted, room, arguments, id, prefix);
+};
+
+let completed_payload = do {
+    amount <- llvm_fresh_var "requested" (llvm_int 64);
+    room <- llvm_fresh_var "capacity" (llvm_int 64);
+    llvm_precond {{ (amount > 0) && (amount <= 16777216) && (amount <= room) }};
+    data <- llvm_symbolic_alloc false 1 amount;
+    buf <- llvm_alloc request_storage;
+    let fields = request_payload data amount room amount;
+    llvm_points_to buf fields;
+    return (buf, fields);
+};
+
+// No named arguments. The statement travels first, followed by an
+// empty declaration parameter. Each NVARCHAR(4000) costs eight type
+// bytes, two length bytes, and two RPC argument header bytes.
+let rpc_text_layout fields index bytes = do {
+    let region = llvm_cast_pointer (llvm_elem fields index) (llvm_array 10 (llvm_int 64));
+    (_, _, _, _, wire) <- rpc_layout {{ [7,0,0] : [3][8] }} {{ 8000 : [16] }};
+    llvm_points_to_at_type (llvm_elem region 0) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    llvm_points_to (llvm_elem region 5) (llvm_term bytes);
+    llvm_points_to (llvm_elem region 6) (llvm_term {{ bytes + 2 }});
+    llvm_points_to (llvm_elem region 7) (llvm_term {{ bytes + 10 }});
+    llvm_points_to_at_type (llvm_elem region 8) (llvm_array 16 (llvm_int 8)) (llvm_term wire);
+};
+
+// The grants for the first two positional arguments are proved
+// separately. Keep every other named or procedural slot arbitrary.
+let active_slot count index stride bytes = do {
+    let size = {{ count * stride }};
+    raw <- llvm_fresh_cryptol_var "slots" {| Array [64] [8] |};
+    slots <- llvm_symbolic_alloc true 8 size;
+    llvm_precond {{ arrayRangeLookup raw (stride * index) == bytes }};
+    llvm_points_to_array_prefix slots raw size;
+    return slots;
+};
+
+let null_int_layout = do {
+    (_, _, _, _, wire) <- rpc_layout {{ [3,0,0] : [3][8] }} {{ 0 : [16] }};
+    let pad = {{ zero : [7][8] }};
+    let cell = {{ (zero : [48][8]) # [1] # pad # [3] # pad # wire }};
+    let value = {{ (zero : [8][8]) # [3] # (zero : [23][8]) }};
+    return (wire, cell, value);
+};
+
+// A procedure always records argument layouts. The output map is empty
+// until the first output. Once prepared it tracks the same ordinals.
+let procedure_frame plan slots arguments allocated n slots_room args_room outputs used rows cells units = do {
+    llvm_points_to_at_type (llvm_elem plan 0) (llvm_pointer (llvm_int 8)) slots;
+    let marked = if allocated then n else {{ 0 : [64] }};
+    llvm_points_to (llvm_elem plan 1) (llvm_term marked);
+    llvm_points_to (llvm_elem plan 2) (llvm_term slots_room);
+    llvm_points_to (llvm_elem plan 3) (llvm_term outputs);
+    llvm_points_to_at_type (llvm_elem plan 4) (llvm_pointer (llvm_int 8)) arguments;
+    llvm_points_to (llvm_elem plan 5) (llvm_term n);
+    llvm_points_to (llvm_elem plan 6) (llvm_term args_room);
+    llvm_points_to (llvm_elem plan 7) (llvm_term used);
+    llvm_points_to (llvm_elem plan 8) (llvm_term rows);
+    llvm_points_to (llvm_elem plan 9) (llvm_term cells);
+    llvm_points_to_at_type (llvm_elem plan 10) (llvm_int 16) (llvm_term units);
+};
+
+let active_procedure first allocated = do {
+    n <- llvm_fresh_var "arguments" (llvm_int 64);
+    index <- llvm_fresh_var "index" (llvm_int 64);
+    slots_room <- llvm_fresh_var "slot_capacity" (llvm_int 64);
+    args_room <- llvm_fresh_var "argument_capacity" (llvm_int 64);
+    outputs <- llvm_fresh_var "outputs" (llvm_int 64);
+    used <- llvm_fresh_var "used" (llvm_int 64);
+    rows <- llvm_fresh_var "rows" (llvm_int 64);
+    cells <- llvm_fresh_var "cells" (llvm_int 64);
+    units <- llvm_fresh_var "units" (llvm_int 16);
+    llvm_precond {{ (outputs <= index) && (index < n) && (n <= 2100) }};
+    llvm_precond {{ n <= args_room }};
+    if allocated then llvm_precond {{ n <= slots_room }}
+    else llvm_precond {{ (slots_room == 0) && (outputs == 0) }};
+    llvm_precond {{ (used <= 16777216) && (rows <= 100000) && (cells <= 1000000) }};
+    llvm_precond {{ (units >= 1) && (units <= 523) }};
+    plan <- llvm_alloc (llvm_array 11 (llvm_int 64));
+    (slots, arguments) <- if first then do {
+        llvm_precond {{ (n == 1) && (index == 0) }};
+        slot <- if allocated then llvm_alloc (llvm_array 8 (llvm_int 64)) else return llvm_null;
+        argument <- llvm_alloc (llvm_array 11 (llvm_int 64));
+        return (slot, argument);
+    } else do {
+        records <- if allocated then llvm_symbolic_alloc false 8 {{ 64 * n }} else return llvm_null;
+        entries <- llvm_symbolic_alloc false 8 {{ 88 * n }};
+        return (records, entries);
+    };
+    let frame count mapped charged = procedure_frame plan slots arguments allocated count
+        slots_room args_room mapped charged rows cells units;
+    frame index outputs used;
+    return (plan, n, index, slots, arguments, outputs, used, frame);
+};
+
+// Choose canonical decimal digits and reconstruct their ordinal by
+// place value independently of the runtime's string formatter.
+let rpc_ordinal digits = do {
+    count <- llvm_fresh_var "count" (llvm_int 64);
+    ascii <- llvm_fresh_var "digits" (llvm_array digits (llvm_int 8));
+    llvm_precond {{ and [ (x >= 48) && (x <= 57) | x <- ascii ] && (ascii@0 != 48) }};
+    let padding = {{ zero : [4 - digits][8] }};
+    let d = {{ padding # [x - 48 | x <- ascii] }};
+    let numbers = {{ [ (zero : [56]) # x | x <- d ] }};
+    let number = {{ 1000 * numbers@0 + 100 * numbers@1 + 10 * numbers@2 + numbers@3 }};
+    index <- llvm_fresh_var "index" (llvm_int 64);
+    llvm_precond {{ index + 1 == number }};
+    llvm_precond {{ (index < count) && (count <= 2098) }};
+    let label = {{ [64,80] # ascii }};
+    return (count, index, label);
+};
+
+// The signature is first in both a prepared statement and its execution
+// plan input. Only its arity is initialized. Value storage is unreadable.
+let mismatched_arity words = do {
+    count <- llvm_fresh_var "count" (llvm_int 64);
+    arity <- llvm_fresh_var "declared" (llvm_int 64);
+    llvm_precond {{ (arity <= 2098) && (count != arity) && (count < 0x0400000000000000) }};
+    input <- llvm_alloc_readonly (llvm_array words (llvm_int 64));
+    llvm_points_to (llvm_elem input 1) (llvm_term arity);
+    params <- llvm_symbolic_alloc true 8 {{ count * 32 }};
+    return (input, params, count);
+};
+
+// A decoded PREPARE reply with one output and either no result set or
+// one set. Row contents, vector allocations, diagnostic strings and other
+// fields are not furnished to the handle reader. Only its inputs exist.
+let prepare_completion = do {
+    sets <- llvm_fresh_var "metadata_sets" (llvm_int 64);
+    rows <- llvm_fresh_var "rows" (llvm_int 64);
+    ordinal <- llvm_fresh_var "ordinal" (llvm_int 16);
+    middle <- llvm_fresh_var "name_bytes_or_length" (llvm_int 64);
+    layout <- llvm_fresh_var "name_layout" (llvm_int 64);
+    sql <- llvm_fresh_var "logical_type" (llvm_int 8);
+    tag <- llvm_fresh_var "value_tag" (llvm_int 8);
+    id <- llvm_fresh_var "handle" (llvm_int 32);
+    let inline = {{ (layout >= 0x8000000000000000) && (layout < 0xa000000000000000) }};
+    let name = {{ if inline then ((layout >> 56) && 31) else middle }};
+    llvm_precond {{ (sets <= 1) && (rows < 0x0001000000000000) && (sql < 27) && (tag < 28) }};
+    llvm_precond {{ if inline then name <= 23 else name <= 0x7fffffffffffffff }};
+    set <- llvm_alloc_readonly (llvm_array 8 (llvm_int 64));
+    llvm_points_to (llvm_elem set 4) (llvm_term rows);
+    output <- llvm_alloc_readonly (llvm_array 12 (llvm_int 64));
+    let bytes = llvm_cast_pointer output (llvm_array 96 (llvm_int 8));
+    llvm_points_to (llvm_elem output 1) (llvm_term middle);
+    llvm_points_to (llvm_elem output 2) (llvm_term layout);
+    llvm_points_to (llvm_elem bytes 52) (llvm_term sql);
+    llvm_points_to (llvm_elem bytes 56) (llvm_term tag);
+    llvm_points_to (llvm_cast_pointer (llvm_elem output 8) (llvm_int 32)) (llvm_term id);
+    llvm_points_to (llvm_cast_pointer (llvm_elem output 11) (llvm_int 16)) (llvm_term ordinal);
+    reply <- llvm_alloc_readonly (llvm_array 13 (llvm_int 64));
+    llvm_points_to_at_type (llvm_elem reply 0) (llvm_pointer (llvm_int 8)) (llvm_cast_pointer set (llvm_int 8));
+    llvm_points_to (llvm_elem reply 1) (llvm_term sets);
+    llvm_points_to (llvm_elem reply 9) (llvm_term {{ 1 : [64] }});
+    llvm_points_to_at_type (llvm_elem reply 10) (llvm_pointer (llvm_int 8)) (llvm_cast_pointer output (llvm_int 8));
+    llvm_points_to (llvm_elem reply 11) (llvm_term {{ 1 : [64] }});
+    let valid = {{ ((sets == 0) || (rows == 0)) && (ordinal == 0) && (name == 0) &&
+                   (sql == 3) && (tag == 4) && (id > 0) && (id < 0x80000000) }};
+    return (reply, valid, id);
+};
+
+// SQLBatch and sp_prepare share the same admission policy. No input
+// beyond the statement may influence the byte-budget or NUL rejection.
+let reject_statement refuse oversized_error = do {
+    oversized <- verify_reader (do {
+        sql <- oversized_text {{ 25165824 : [64] }};
+        refuse sql {{ 2 : [8] }} 14 oversized_error;
+    });
+    let nul_statement small = verify_reader (do {
+        (sql, _, invalid, _) <- short_request small;
+        llvm_precond invalid;
+        refuse sql {{ 3 : [8] }} 20 {{"NUL in SQL statement"}};
+    });
+    inline_null <- nul_statement true;
+    external_null <- nul_statement false;
+    return ();
+};
+
+// A notification precedes ordinary request admission. Uninitialized fields
+// here deliberately detect reading beyond a rejected user ID or options.
+let notification_input = llvm_alloc_readonly (llvm_struct_type [
+    llvm_array 3 (llvm_int 64), llvm_array 3 (llvm_int 64),
+    llvm_struct_type [llvm_int 8, llvm_int 32]
+]);
+let notification_byte field = do {
+    b <- llvm_fresh_var "notification_ascii" (llvm_int 8);
+    llvm_precond {{ (0 < b) && (b < 128) }};
+    llvm_points_to_at_type field (llvm_array 24 (llvm_int 8))
+        (llvm_term {{ [b] # (zero : [22][8]) # [0x81] }});
+};
+let notification_fields valid_packet valid_timer = do {
+    notice <- notification_input;
+    notification_byte (llvm_elem notice 0);
+    notification_byte (llvm_elem notice 1);
+    packet <- llvm_fresh_var "packet_size" (llvm_int 16);
+    tag <- llvm_fresh_var "timeout_tag" (llvm_int 8);
+    seconds <- llvm_fresh_var "seconds" (llvm_int 32);
+    let timer = llvm_elem notice 2;
+    let in_range = {{ (512 <= packet) && (packet <= 32767) }};
+    llvm_precond {{ in_range == valid_packet }};
+    llvm_precond {{ tag < 2 }};
+    llvm_precond {{ valid_packet ==> (((tag == 0) || (seconds >$ 0)) == valid_timer) }};
+    llvm_points_to (llvm_elem timer 0) (llvm_term tag);
+    llvm_conditional_points_to {{ in_range && (tag == 1) }} (llvm_elem timer 1) (llvm_term seconds);
+    return (notice, packet);
+};
+
+let reject_notification_field refuse lengths empty_error options = do {
+    let bad_field = do {
+        notice <- notification_input;
+        if options then notification_byte (llvm_elem notice 0) else return ();
+        let field = llvm_elem notice (if options then 1 else 0);
+        packet <- llvm_fresh_var "packet_size" (llvm_int 16);
+        return (notice, field, packet);
+    };
+    empty_field <- verify_reader (do {
+        (notice, field, packet) <- bad_field;
+        marker <- llvm_fresh_var "empty_marker" (llvm_int 64);
+        llvm_precond {{ (take `{3} marker != 4) || (take `{8} marker == 0x80) }};
+        llvm_points_to (llvm_elem field 1) (llvm_term {{ 0 : [64] }});
+        llvm_points_to (llvm_elem field 2) (llvm_term marker);
+        refuse notice packet {{ 3 : [8] }} 24 empty_error;
+    });
+    too_long <- verify_reader (do {
+        (notice, field, packet) <- bad_field;
+        n <- llvm_fresh_var "bytes" (llvm_int 64);
+        marker <- llvm_fresh_var "marker" (llvm_int 64);
+        let limit = if options then {{ 98301 : [64] }} else {{ 6000 : [64] }};
+        llvm_precond {{ (n > limit) && (n <= 0x7fffffffffffffff) && (take `{3} marker != 4) }};
+        llvm_points_to (llvm_elem field 1) (llvm_term n);
+        llvm_points_to (llvm_elem field 2) (llvm_term marker);
+        refuse notice packet {{ 2 : [8] }} 18 {{"notification field"}};
+    });
+    let field_nul small = verify_reader (do {
+        (notice, field, packet) <- bad_field;
+        n <- llvm_fresh_var "length" (llvm_int 64);
+        let (inline_limit, external_limit) = lengths;
+        let limit = if small then inline_limit else external_limit;
+        llvm_precond {{ n <= limit }};
+        data <- llvm_fresh_cryptol_var "field_bytes" {| Array [64] [8] |};
+        let prefix = {{ arrayRangeLookup data 0 : [31][8] }};
+        llvm_precond {{ or [(i < n) && (b == 0) | b <- prefix | i <- [0 .. 30]] }};
+        if small then do {
+            let tag = {{ (4 : [3]) # (drop `{59} n) }};
+            llvm_points_to_at_type field (llvm_array 24 (llvm_int 8))
+                (llvm_term {{ (take `{23} prefix) # [tag] }});
+        } else do {
+            ptr <- llvm_symbolic_alloc true 1 n;
+            llvm_points_to_array_prefix ptr data n;
+            llvm_points_to_at_type (llvm_elem field 0) (llvm_pointer (llvm_int 8)) ptr;
+            llvm_points_to (llvm_elem field 1) (llvm_term n);
+            llvm_points_to (llvm_elem field 2) (llvm_term {{ 0 : [64] }});
+        };
+        refuse notice packet {{ 3 : [8] }} 25 {{"NUL in notification field"}};
+    });
+    inline_null <- field_nul true;
+    external_null <- field_nul false;
+    return ();
+};
+let reject_notification refuse lengths empty_error = do {
+    reject_notification_field refuse lengths empty_error false;
+    reject_notification_field refuse lengths empty_error true;
+    bad_packet <- verify_reader (do {
+        (notice, packet) <- notification_fields {{ False }} {{ True }};
+        refuse notice packet {{ 3 : [8] }} 33 {{"packet size outside the TDS range"}};
+    });
+    bad_timeout <- verify_reader (do {
+        (notice, packet) <- notification_fields {{ True }} {{ False }};
+        refuse notice packet {{ 3 : [8] }} 20 {{"notification timeout"}};
+    });
+    return ();
+};

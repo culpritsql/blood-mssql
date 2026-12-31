@@ -1,0 +1,65 @@
+// Reuse the canonical UTF-8 scalar and both Blood str layouts. The
+// width counts UTF-8 bytes while units counts 16-bit code units.
+let column_scalar small width = do {
+    (view, scalar, encoded) <- one_code_point small width;
+    let units = {{ (if scalar < 65536 then 1 else 2) : [64] }};
+    return (view, {{ scalar != 0 }}, units, encoded);
+};
+
+let column_view src size = do {
+    view <- llvm_alloc_readonly (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64]);
+    llvm_points_to view (llvm_struct_value [src, llvm_term size, llvm_term {{0 : [64]}}]);
+    return view;
+};
+
+let column_empty = do {
+    view <- column_view llvm_null {{0 : [64]}};
+    return (view, {{True}}, {{0 : [64]}}, {{zero : [4][8]}});
+};
+
+// The outer guard rejects every external length above three bytes
+// per admitted UTF-16 unit. It must not depend on any input byte.
+let column_oversize = do {
+    size <- llvm_fresh_var "size" (llvm_int 64);
+    llvm_precond {{ (size > 384) && (size < 0x8000000000000000) }};
+    src <- llvm_symbolic_alloc true 1 size;
+    view <- column_view src size;
+    return (view, {{False}}, {{0 : [64]}}, {{zero : [4][8]}});
+};
+
+// Every external ASCII string up to the std.text short-search cutoff.
+// A NUL may appear anywhere. Inactive bytes can have any value.
+let column_short_ascii = do {
+    bytes <- llvm_fresh_cryptol_var "ascii" {| [15][8] |};
+    size <- llvm_fresh_var "size" (llvm_int 64);
+    llvm_precond {{ (size > 0) && (size < 16) }};
+    let indexes = {{ [0..14] : [15][64] }};
+    llvm_precond {{ and [ (i >= size) || (bytes@i < 128) | i <- indexes ] }};
+    let valid = {{ and [ (i >= size) || (bytes@i != 0) | i <- indexes ] }};
+    src <- llvm_alloc_readonly (llvm_array 15 (llvm_int 8));
+    llvm_points_to src (llvm_term bytes);
+    view <- column_view src size;
+    return (view, valid, size, {{zero : [4][8]}});
+};
+
+let column_points check = do {
+    inline <- for [1,2,3,4] (\k -> check (column_scalar true {{ `k : [8] }}));
+    external <- for [1,2,3,4] (\k -> check (column_scalar false {{ `k : [8] }}));
+    empty <- check column_empty;
+    return ();
+};
+// The oversized branch always returns Error. Its inactive success
+// bytes need not be initialized and must never be loaded.
+let column_sizes check = do {
+    points <- column_points (check true);
+    oversize <- check false column_oversize;
+    short_ascii <- check true column_short_ascii;
+    return ();
+};
+
+let column_result out valid = do {
+    result_tag out {{ (if valid then 0 else 1) : [8] }};
+    let payload = llvm_elem (llvm_elem out 1) 0;
+    llvm_conditional_points_to_at_type {{~valid}} payload (llvm_int 8) (llvm_term {{3 : [8]}});
+    return payload;
+};

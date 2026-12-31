@@ -1,0 +1,132 @@
+namespace checks
+
+test "proof groups preserve every target, goal, label and local scope" {
+    let a = contract("tds.a", .Reader, 1, "x", "y")
+    let b = contract("tds.b", .Reader, 5, "x", "y", [], .Standard, [2, 3])
+    let jobs = definition_jobs([a.clone(), b.clone()])?
+    assert jobs.len() == 3
+    assert jobs[0] == DefinitionJob { contract_index: 0, group: 0 }
+    assert jobs[1] == DefinitionJob { contract_index: 1, group: 0 }
+    assert jobs[2] == DefinitionJob { contract_index: 1, group: 1 }
+    assert group_label(a, 0) == "tds.a"
+    assert group_label(b, 0) == "tds.b.part-1"
+    assert group_label(b, 1) == "tds.b.part-2"
+    let source = "let x = 1;\n// proof group\nfirst;\n// proof group\nsecond;"
+    assert group_source(a, "single;", 0)? == "single;"
+    assert group_source(b, source, 0)? == "let x = 1;\nfirst;\n"
+    assert group_source(b, source, 1)? == "let x = 1;\nsecond;\n"
+    let commented = "let x = 1;\n// proof group\nfirst; // end\n// proof group\nsecond;\n"
+    assert group_source(b, commented, 0)? == "let x = 1;\nfirst; // end\n"
+    assert group_source(b, commented, 1)? == "let x = 1;\nsecond;\n"
+    assert (try group_source(a, source, 0)).is_err()
+    assert (try group_source(a, source, 1)).is_err()
+    assert (try group_source(b, source, 2)).is_err()
+}
+
+test "empty, missing, redundant or overstated groups cannot reduce proof coverage" {
+    let spec = contract("tds.g", .Packet, 5, "x", "y", [], .Standard, [2, 3])
+    let mark = PROOF_GROUP_BOUNDARY
+    for invalid in [
+        "", "one", "let x = 1;${mark}first;", " ${mark}first;${mark}second;",
+        "let x = 1;${mark}  ${mark}second;", "let x = 1;${mark}a;${mark}b;${mark}c;",
+    ] {
+        assert (try group_source(spec, invalid, 0)).is_err()
+    }
+    spec.groups = [5]
+    assert (try definition_jobs([spec.clone()])).is_err()
+    for counts in [[2u64, 2], [3, 3], [0, 5], [5, 0], [1, 0xffff_ffff_ffff_ffff]] {
+        spec.groups = counts.to_vec()
+        assert (try definition_jobs([spec.clone()])).is_err()
+    }
+    spec.groups = []
+    spec.goals = 0
+    assert (try definition_jobs([spec.clone()])).is_err()
+}
+
+test "each wrong postcondition has fresh bindings and an independent failure scope" {
+    assert proof_script("positive", [])? == "positive"
+    let script = proof_script("positive", ["bad", "rank"])?
+    assert script.starts_with("do {\npositive\nreturn ();\n};\n")
+    assert script.contains("print \"BLOOD_CONTROL_1\";\nfails (do {\nbad\n")
+    assert script.contains("print \"BLOOD_CONTROL_2\";\nfails (do {\nrank\n")
+    assert script.ends_with("print \"BLOOD_CONTROL_END\";\n")
+    assert (try proof_script("pass", ["pass"])).is_err()
+    assert (try proof_script("pass", [" "])).is_err()
+    assert (try proof_script("pass", ["bad", "bad"])).is_err()
+    assert (try proof_script("pass", ["x", "y", "z"])).is_err()
+}
+
+test "the LOGIN7 registry requires the offer partition for every credential layout and token width" {
+    let profiles = 0u64
+    for spec in opening_contracts() {
+        let expected = match spec.name {
+            "tds.write_login7" => 7u64,
+            "tds.login_features" => 5u64,
+            _ => 0u64,
+        }
+        if expected == 0 { continue }
+        assert spec.groups.len() == expected
+        for group in 0..expected {
+            let concrete = spec.name == "tds.login_features" || group < 2
+            assert spec.groups[group] == (if concrete { 8u64 } else { 4u64 })
+            assert partition_label(spec, group) == .Some("login.feature_partition.part-${group + 1}")
+        }
+        profiles += expected
+    }
+    assert profiles == 12
+}
+
+priv fn assert_dispatch(specs: [Contract], target: str, law: str, expected: [u64])
+    needs { std.test.Asserts }
+{
+    let matches = 0u64
+    for spec in specs {
+        if spec.name != target { continue }
+        matches += 1
+        assert partition_count(spec) == expected.len()
+        if spec.groups.is_empty() {
+            assert expected.len() == 1 && spec.goals == expected[0]
+        } else {
+            assert spec.groups.len() == expected.len()
+            for group in 0..expected.len() { assert spec.groups[group] == expected[group] }
+        }
+        for group in 0..expected.len() {
+            assert partition_label(spec, group) == .Some("$law.part-${group + 1}")
+        }
+    }
+    assert matches == 1
+}
+
+test "decimal settings cover every inline and external storage tag" {
+    let specs = configuration_contracts()
+    assert_dispatch(specs, "mssql.setting_number", "mssql.setting_number_storage", [4])
+    assert_dispatch(specs, "mssql.timeout_setting", "mssql.timeout_setting_storage", [4])
+}
+
+test "scalar checks retain their fixed, precision and clock partition verdicts" {
+    assert_dispatch(scalars_contracts(), "tds.read_scalar", "scalar.raw_dispatch", [42])
+    assert_dispatch(scalars_contracts(), "tds.checked_scalar", "scalar.checked_dispatch",
+        [14, 7, 7, 7, 6, 6, 6, 6, 6, 6, 6, 9])
+    assert_dispatch(variants_contracts(), "tds.read_variant_data", "scalar.variant_dispatch",
+        [17, 16, 16, 16, 16])
+    assert_dispatch(parameters_contracts(), "tds.plan_parameter", "parameter.plan_dispatch",
+        [8, 8, 8, 9, 9, 9, 10, 11])
+}
+
+test "partition laws are tracked separately from compiled postconditions and observers" {
+    let selected = grouped_selection()
+    let modules = Modules { directory: "" }
+    for spec in selected.contracts {
+        modules.primary.insert(spec.name.clone(), Definition { symbol: "owner", shard: "unit" })
+    }
+    assert direct_evidence(selected.contracts, modules)?.partitions == 0
+    selected.contracts[0].partition_law = .Some("tds.fields")
+    selected.contracts[1].partition_law = .Some("tds.offset")
+    selected.contracts[2].return_shape = .Some(.Pair)
+    let report = direct_evidence(selected.contracts, modules)?
+    assert report.partitions == 3 && report.total == 6
+    assert report.table.contains("tds.read_feature_ack\towner\tunit\tExtraction.Reader\t4\t1\t-\t2\t-\n")
+    assert report.table.contains("tds.observe_ack\towner\tunit\tExtraction.Reader\t1\t1\ttds.read_feature_ack\t1\t-\n")
+    assert report.table.ends_with("tds.unrelated\towner\tunit\tExtraction.Direct\t1\t1\t-\t0\tReturnShape.Pair\n")
+    assert !report.proved.contains("tds.observe_ack")
+}

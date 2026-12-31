@@ -1,0 +1,103 @@
+// SAW 1.6 cannot check symbolic memcmp. Outline only the block that
+// tests its result for zero and keep that full module for inspection.
+// An unimplemented call in the isolated unit aborts symbolic execution.
+namespace checks
+
+priv fn lookup_edge(line: str, decision: str) fails { Failure } {
+    let edge = composition_operation(line)?
+    if !line.starts_with("  br ") { fail .Evidence("unexpected comparison terminator") }
+    let jump = "br label "
+    if edge.starts_with(jump) && local_value(edge[jump.len()..]) { return }
+    let split = "br i1 $decision, label "
+    if !edge.starts_with(split) { fail .Evidence("unexpected comparison edge") }
+    let .Ok(paths) = try std.text.split_once(edge[split.len()..], ", label ") else {
+        fail .Evidence("missing comparison successor")
+    }
+    if !local_value(paths.before) || !local_value(paths.after) || paths.before == paths.after {
+        fail .Evidence("invalid comparison successors")
+    }
+}
+
+priv fn check_lookup_comparison(call: str, check: str, edge: str) fails { Failure } {
+    let op = composition_operation(call)?
+    let .Ok(args) = try std.text.split_once(strip_terminator(op, ")")?, ", i64 ") else {
+        fail .Evidence("missing comparison length")
+    }
+    let ranges = region_inputs(args.before, "call i32 @memcmp(ptr ", 2)?
+    if !local_value(args.after) || ranges.contains(args.after) { fail .Evidence("invalid comparison length") }
+    let result = release_value(call, op)?
+    let decision = release_value(check, "icmp eq i32 $result, 0")?
+    lookup_edge(edge, decision)?
+}
+
+// Require the *entire* block to consist of one comparison, its zero test
+// and a branch. No loads, stores or opaque instructions can be hidden.
+priv fn lookup_block(ir: str, owner: str) -> str from {} fails { Failure } {
+    let lines = observed_loop(ir, owner, [])?.split("\n")
+    let name = ""
+    for i in 0..lines.len() {
+        if !lines[i].contains("@memcmp(") { continue }
+        if !name.is_empty() || i < 2 || i + 3 >= lines.len() || !lines[i-2].is_empty() || !lines[i+3].is_empty() {
+            fail .Evidence("expected one isolated comparison")
+        }
+        let .Ok(label) = try std.text.split_once(lines[i-1], ":") else {
+            fail .Evidence("missing comparison label")
+        }
+        if !has_block_label(lines[i-1], label.before) || !local_value("%${label.before}") {
+            fail .Evidence("invalid comparison label")
+        }
+        check_lookup_comparison(lines[i], lines[i+1], lines[i+2])?
+        name = move label.before
+    }
+    if name.is_empty() { fail .Evidence("missing lookup comparison") }
+    move name
+}
+
+// Removing memcmp may renumber unrelated attribute groups. Extract the
+// owner alone from *both* units to obtain the same numbering, and compare
+// all remaining bytes including declarations, data layout and attributes.
+priv struct LookupUnit {
+    priv text: str,
+    priv caller: str,
+}
+
+priv fn inspect_lookup(dir: str, file: str, owner: str) -> LookupUnit from {} needs { std.sys.Process } fails { Failure } {
+    let ir = run(dir, ["llvm-extract", "--func=$owner", "-S", file.clone(), "-o", "-"])?
+    let .Ok(module) = try std.text.split_once(ir, "\n") else { fail .Evidence("empty lookup owner") }
+    if module.before != "; ModuleID = '$file'" { fail .Evidence("unexpected lookup module") }
+    let text = run(dir, ["opt", "-passes=verify", "-S", file.clone(), "-o", "-"])?
+    LookupUnit { text, caller: move module.after }
+}
+
+priv fn check_lookup_unit(before: LookupUnit, after: LookupUnit, owner: str, helper: str) fails { Failure } {
+    if before.caller != after.caller { fail .Evidence("lookup caller changed") }
+    let token = "@\"$helper\"("
+    let body = observed_loop(before.text, helper, [])?
+    let _ = replace_once(body, "call i32 @memcmp(", "<comparison>(")?
+    let entry = observed_loop(after.text, owner, [])?
+    if after.text.split(token).len() != 3 { fail .Evidence("expected one comparison call and declaration") }
+    let signature = if entry.contains(" = call i1 $token") {
+        "i1 ${token}ptr, ptr, i64)"
+    } else if entry.contains("\n  call void $token") {
+        "void ${token}ptr, ptr, i64, ptr)"
+    } else { fail .Evidence("missing direct comparison call") }
+    require_declaration(after.text, "declare hidden $signature #", "")?
+}
+
+priv fn isolate_lookup_comparison(dir: str, name: str, owner: str)
+    needs { std.sys.Fs, std.sys.Process } fails { Failure }
+{
+    let original = run(dir, ["opt", "-passes=verify", "-S", "$name.bc", "-o", "-"])?
+    let block = lookup_block(original, owner)?
+    let helper = "$owner.$block"
+    if original.contains("@\"$helper\"") { fail .Evidence("preexisting comparison helper") }
+    write_text("$dir/$name.blocks", "$owner $block\n")?
+    let _ = run(dir, [
+        "opt", "-passes=extract-blocks", "-extract-blocks-file=$name.blocks",
+        "$name.bc", "-o", "$name.outlined.bc",
+    ])?
+    let before = inspect_lookup(dir, "$name.outlined.bc", owner)?
+    let _ = run(dir, ["llvm-extract", "--delete", "--func=$helper", "$name.outlined.bc", "-o", "$name.bc"])?
+    let after = inspect_lookup(dir, "$name.bc", owner)?
+    check_lookup_unit(before, after, owner, helper)?
+}

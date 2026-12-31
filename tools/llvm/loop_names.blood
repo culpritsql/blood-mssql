@@ -1,0 +1,117 @@
+// llvm-link may retain a different name for the same structural type
+// and renumber colliding constants across shards. Keep the type graph
+// and literal contents intact. No instruction or operand is dropped.
+namespace checks
+
+priv const LAYOUT_DIGITS: u64 = 32
+priv const STRING_DIGITS: u64 = 64
+priv const STRING_PREFIX: str = "@.qstr_"
+
+priv fn identifier_byte(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == '-' || c == '$'
+}
+
+priv fn generated_name(token: str) -> Option<str> from {} {
+    let literal = token.starts_with(STRING_PREFIX)
+    if !literal && !token.starts_with("%S_") && !token.starts_with("%E_") { return .None }
+    let start = if literal { STRING_PREFIX.len() } else { 3u64 }
+    let end = start + (if literal { STRING_DIGITS } else { LAYOUT_DIGITS })
+    if token.len() < end { return .None }
+    for i in start..end {
+        let c = token.byte(i)
+        if !std.text.is_ascii_digit(c) && !(c >= 'a' && c <= 'f') { return .None }
+    }
+    if token.len() > end {
+        if token.byte(end) != '.' || token.len() == end + 1 { return .None }
+        for i in (end + 1)..token.len() {
+            if !std.text.is_ascii_digit(token.byte(i)) { return .None }
+        }
+    }
+    .Some(token[..end].clone())
+}
+
+priv struct LinkedNames {
+    priv layouts: Map<str, str> = Map.new<str, str>(),
+    priv spellings: Map<str, str> = Map.new<str, str>(),
+    priv literals: Vec<str> = [],
+}
+
+// Bind each layout to its declaration position. Replace every use with
+// the same index, including forward references in other declarations.
+priv fn declared_names(control: str) -> LinkedNames from {} fails { Failure } {
+    let names = LinkedNames {}
+    for line in control.split("\n") {
+        if !line.starts_with("%") { break }
+        let .Ok(pair) = try std.text.split_once(line, " = type ") else { break }
+        let token = pair.before
+        if generated_name(token).is_none() { continue }
+        if names.layouts.contains(token) { fail .Evidence("duplicate loop layout") }
+        let kind = if token.starts_with("%S_") { "struct" } else { "enum" }
+        let index = names.layouts.len()
+        names.layouts.insert(token.clone(), "%<$kind.$index>")
+    }
+    move names
+}
+
+priv fn LinkedNames.record(mut names: LinkedNames, stable: str, move actual: str) from {} fails { Failure } {
+    if (try names.spellings.get(stable)) is .Ok(prior) {
+        if prior != actual { fail .Evidence("ambiguous linked name $stable") }
+        return
+    }
+    names.spellings.insert(stable.clone(), move actual)
+    if stable.starts_with(STRING_PREFIX) { names.literals.push(stable.clone()) }
+}
+
+// Constants are looked up by the spelling used at the call site. No
+// replacement is allowed inside the quoted bytes of a constant.
+priv fn literal_definition(ir: str, actual: str) -> str from {} fails { Failure } {
+    let body: Option<str> = .None
+    let prefix = "$actual = "
+    for line in ir.split("\n") {
+        if !line.starts_with(prefix) { continue }
+        if body.is_some() { fail .Evidence("duplicate loop literal") }
+        body = .Some(line[actual.len()..].clone())
+    }
+    let .Some(value) = move body else { fail .Evidence("missing loop literal") }
+    value
+}
+
+priv fn linked_control(ir: str, control: str) -> str from {} fails { Failure } {
+    let names = declared_names(control)?
+    let out = ""
+    let copied = 0u64
+    let pos = 0u64
+    let quoted = false
+    while pos < control.len() {
+        let start = pos
+        let c = control.byte(pos)
+        pos += 1
+        if c == '"' { quoted = !quoted }
+        if quoted || (c != '%' && c != '@') { continue }
+        while pos < control.len() && identifier_byte(control.byte(pos)) { pos += 1 }
+        let token = control[start..pos]
+        let stable = if c == '%' {
+            let .Ok(layout) = try names.layouts.get(token) else { continue }
+            layout.clone()
+        } else {
+            let digest = if token.starts_with(ANONYMOUS_PREFIX) {
+                anonymous_label(token)?
+            } else {
+                let .Some(literal) = generated_name(token) else { continue }
+                move literal
+            }
+            names.record(digest, token.clone())?
+            move digest
+        }
+        out.push(control[copied..start])
+        out.push(stable)
+        copied = pos
+    }
+    out.push(control[copied..])
+    for stable in names.literals {
+        let .Ok(actual) = try names.spellings.get(stable) else { fail .Evidence("unbound loop literal") }
+        let definition = literal_definition(ir, actual)?
+        out.push("$stable$definition\n")
+    }
+    move out
+}

@@ -1,0 +1,123 @@
+/// Source review supplements the compiler map. Match complete identifiers and
+/// punctuation across whitespace, and do not interpret comments as operations.
+namespace checks
+
+priv struct SourceWindow {
+    priv prior: str = "",
+    priv last: str = "",
+}
+
+priv fn source_violation(path: str, tokens: SourceWindow, token: str) -> Option<str> {
+    let last = tokens.last
+    let prior = tokens.prior
+    if token is "assert" | "panic" | "unsafe" | "extern" ||
+        (last == "@" && token is "overflow" | "ffi") ||
+        (prior == "." && last == "unwrap" && token == "(") {
+        return .Some("unreviewed trap or unsafe operation")
+    }
+    if token == ":" && last is "allow_ffi" | "allow_callbacks" {
+        return .Some("unexpected native capability")
+    }
+    let host = (prior == "std" && last == "." && token is "sys" | "tasks" | "os" | "sync") ||
+        (last == "tls" && token == ".")
+    if path.starts_with("tds/") && (host || (last == "mssql" && token == ".")) {
+        return .Some("non-protocol dependency")
+    }
+    if path.starts_with("mssql/session/") && host {
+        return .Some("session state machine uses host services")
+    }
+    if (path.starts_with("mssql/transport/") || path.starts_with("mssql/browser/")) && ((last == "tds" && token == ".") || token == "Config") {
+        return .Some("transport reads protocol or credential state")
+    }
+    let settings = path.starts_with("mssql/configuration/")
+    if settings && (host || token is "Session" | "Conn" | "Channel" | "Tx") {
+        return .Some("connection string parser depends on a live session or host")
+    }
+    // Config and Session share two field names. The parser is restricted to
+    // value types by the compiler dependency graph and the rule above.
+    if settings && last is "packet_size" | "database" { return .None }
+    if path.starts_with("mssql/") && !path.starts_with("mssql/session/") && prior == "." && token == "=" &&
+        last is "phase" | "transaction" | "packet_size" | "database" | "language" | "collation" {
+        return .Some("session state changed outside the session module")
+    }
+    .None
+}
+
+priv fn source_word(byte: u8) -> bool {
+    std.text.is_ascii_alnum(byte) || byte == '_' || byte >= 128
+}
+
+priv fn source_token_end(line: str, start: u64) -> u64 {
+    let byte = line.byte(start)
+    let end = start + 1
+    if source_word(byte) {
+        while end < line.len() && source_word(line.byte(end)) { end += 1 }
+    } else if byte == '=' && end < line.len() && line.byte(end) == '=' {
+        end += 1
+    }
+    end
+}
+
+// A quote shields literal text and slash pairs. Expressions inside strings
+// are executable. Each brace records whether it returns to a string.
+priv fn literal_end(line: str, start: u64, quote: u8, mut braces: Vec<bool>) -> u64 {
+    let at = start
+    while at < line.len() {
+        let byte = line.byte(at)
+        at += 1
+        if byte == quote || at == line.len() { break }
+        if byte == '\\' { at += 1; continue }
+        if quote == '"' && byte == '$' && line.byte(at) == '{' {
+            braces.push(true)
+            return at + 1
+        }
+    }
+    at
+}
+
+priv fn review_text(path: str, source: str) fails { Failure } {
+    let tokens = SourceWindow {}
+    let braces: Vec<bool> = []
+    let number = 0u64
+    for line in source.split("\n") {
+        number += 1
+        let at = 0u64
+        while at < line.len() {
+            let byte = line.byte(at)
+            if std.text.is_ascii_space(byte) { at += 1; continue }
+            if byte == '/' && at + 1 < line.len() && line.byte(at + 1) == '/' { break }
+            if byte == '{' && !braces.is_empty() { braces.push(false) }
+            let resume = byte == '}' && !braces.is_empty() && (try braces.pop()) is .Ok(true)
+            if byte == '"' || byte == '\'' || resume {
+                let quote = if resume { '"' } else { byte }
+                at = literal_end(line, at + 1, quote, mut braces)
+                tokens = SourceWindow {}
+                continue
+            }
+            let end = source_token_end(line, at)
+            let token = line[at..end]
+            if source_violation(path, tokens, token) is .Some(reason) {
+                fail .Evidence("$path:$number $reason")
+            }
+            tokens.prior = std.mem.replace(mut tokens.last, token.clone())
+            at = end
+        }
+    }
+}
+
+priv fn review_sources(root: str, relative: str) needs { std.sys.Fs } fails { Failure } {
+    let directory = try { std.sys.Fs.list_lossless("$root/$relative")? } catch {
+        _ => fail Failure.Action("cannot list $relative")
+    }
+    if !directory.invalid.is_empty() { fail .Evidence("non-UTF-8 source name in $relative") }
+    for entry in directory.entries {
+        let path = "$relative/${entry.name}"
+        match entry.kind {
+            .Dir => review_sources(root, path)?,
+            .File => if path.ends_with(".blood") && !path.ends_with("_tests.blood") {
+                review_text(path, read_text("$root/$path")?)?
+            }
+            _ => fail .Evidence("unexpected source entry $path"),
+        }
+    }
+}

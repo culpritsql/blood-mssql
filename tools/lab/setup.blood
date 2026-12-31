@@ -1,0 +1,153 @@
+/// The engine, observer and readback use the image's own sqlcmd. All traffic
+/// goes through its strict certificate checks, including readiness probes.
+namespace checks
+
+priv const SQL_CONFIG: str = "/var/opt/mssql/mssql.conf"
+priv const SQL_CERTS: str = "/var/opt/mssql"
+priv const SQL_CA: str = "/usr/local/share/ca-certificates/blood-lab.crt"
+priv const SQL_READY_NS: u64 = 180_000_000_000
+priv const PROBE_NS: u64 = 15_000_000_000
+
+priv fn install_certificates(lab: Lab, id: str)
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    write_text("${lab.dir}/mssql.conf", std.text.join([
+        "[network]", "tlscert = $SQL_CERTS/server.crt", "tlskey = $SQL_CERTS/server.key",
+        "forceencryption = 1", "forcestrict = 1", "",
+    ], "\n"))?
+    // docker cp into a stopped container gives root:root ownership. The
+    // pinned image runs as mssql in group 0. No permission for other users.
+    let _ = run(lab.dir, ["chmod", "640", "server.key", "server.crt", "mssql.conf"])?
+    let _ = docker(lab, ["cp", "server.key", "$id:$SQL_CERTS/server.key"])?
+    remove_key("${lab.dir}/server.key")?
+    let _ = docker(lab, ["cp", "server.crt", "$id:$SQL_CERTS/server.crt"])?
+    let _ = docker(lab, ["cp", "mssql.conf", "$id:$SQL_CONFIG"])?
+    let _ = docker(lab, ["cp", "root.crt", "$id:$SQL_CA"])?
+}
+
+priv fn start_engine(lab: Lab, id: str)
+    needs { std.sys.Env, std.sys.Process } fails { Failure }
+{
+    let _ = docker(lab, ["start", id.clone()])?
+    let _ = docker(lab, [
+        "exec", "-u", "root", id.clone(), "chown", "mssql", "$SQL_CERTS/server.crt", "$SQL_CERTS/server.key", SQL_CONFIG,
+    ])?
+    let _ = docker(lab, [
+        "exec", "-u", "root", id.clone(), "chmod", "600", "$SQL_CERTS/server.crt", "$SQL_CERTS/server.key", SQL_CONFIG,
+    ])?
+    let _ = docker(lab, ["exec", "-u", "root", id.clone(), "chmod", "644", SQL_CA])?
+}
+
+@derive(Copy)
+priv enum SqlJob { Probe, Create, Setup, Observe, AwaitObserver, Readback, Provider }
+
+priv fn sql_command(lab: Lab, id: str, job: SqlJob) -> std.sys.Command from {}
+    needs { std.sys.Env } fails { Failure }
+{
+    let cli: Vec<str> = ["exec", "--env", "SQLCMDPASSWORD"]
+    let vars: Vec<str> = ["SQLCMDPASSWORD=${lab.admin.expose()}"]
+    if job is .Create {
+        cli.append_move(["--env", "BLOOD_TEST_PASSWORD"])
+        vars.push("BLOOD_TEST_PASSWORD=${lab.app.expose()}")
+    }
+    if job is .Observe { cli.push("--detach") }
+    cli.append_move([
+        id.clone(), "/opt/mssql-tools18/bin/sqlcmd", "-S", "tcp:localhost,1433", "-U", "sa",
+        "-Ns", "-b", "-r1", "-l", "4", "-t", "450", "-h", "-1", "-W",
+    ])
+    match job {
+        .Probe => cli.append_move(["-Q", "SET NOCOUNT ON; SELECT 1"]),
+        .Create => cli.append_move(["-i", "/tmp/create.sql"]),
+        .Setup => cli.append_move(["-i", "/tmp/setup.sql"]),
+        .Observe => cli.append_move(["-i", "/tmp/observer.sql"]),
+        .AwaitObserver => cli.append_move(["-i", "/tmp/ready.sql"]),
+        .Readback => cli.append_move(["-i", "/tmp/readback.sql"]),
+        .Provider => cli.append_move([
+            "-Q", "IF NOT EXISTS(SELECT 1 FROM blood_lab.dbo.effects WHERE id=112) THROW 51008,'Provider commit was lost',1",
+        ]),
+    }
+    docker_command(lab, cli.view_of(), vars.view_of())?
+}
+
+priv fn await_probe(lab: Lab, id: str, move probe: std.sys.Command, expected: str, deadline: u64)
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Failure }
+{
+    loop {
+        if std.tasks.scope_cancelled() { fail .Action("cancelled while awaiting SQL Server") }
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail .Action("SQL Server never passed the strict TLS readiness query") }
+        probe.timeout_ns = std.num.min(PROBE_NS, deadline - now)
+        let result = execute(probe)?
+        if result.status == .Code(0) && result.stdout.trim() == expected { return }
+        if owned_container(lab)? == .None { fail .Action("server container exited before readiness") }
+        std.sys.Clock.sleep(std.time.seconds(1))
+    }
+}
+
+priv fn wait_ready(lab: Lab, id: str)
+    needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Failure }
+{
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), SQL_READY_NS)
+    // Keep certificate-store updates separate from early engine initialization.
+    let started = docker_command(lab, ["exec", id.clone(), "test", "-s", "/var/opt/mssql/log/errorlog"], [])?
+    await_probe(lab, id, move started, "", deadline)?
+    let _ = docker(lab, ["exec", "-u", "root", id.clone(), "update-ca-certificates"])?
+    await_probe(lab, id, sql_command(lab, id, .Probe)?, "1", deadline)?
+}
+
+// Never forward process output. Only a strictly parsed numeric SQL Server
+// message identifier may leave the child process on an error path.
+priv fn sql_diagnostic(stderr: str) -> str from {} {
+    for line in stderr.split("\n") {
+        if !line.starts_with("Msg ") { continue }
+        let .Ok(fields) = try std.text.split_once(line[4..], ",") else { continue }
+        let parsed: Option<u32> = try std.num.parse_u32(fields.before)
+        let .Some(code) = parsed else { continue }
+        if code > 0 && code <= 2147483647 && fields.before == "$code" { return " (SQL Server #$code)" }
+    }
+    ""
+}
+
+priv fn run_sql(lab: Lab, id: str, job: SqlJob, step: str) -> str from {}
+    needs { std.sys.Env, std.sys.Process } fails { Failure }
+{
+    let output = execute(sql_command(lab, id, job)?)?
+    if output.status != .Code(0) {
+        let detail = sql_diagnostic(output.stderr)
+        fail .Action("strict sqlcmd failed during $step with ${output.status}$detail")
+    }
+    move output.stdout
+}
+
+priv fn initialize_lab(ctx: Context, lab: Lab, id: str) -> u16
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Failure }
+{
+    install_certificates(lab, id)?
+    for name in ["create.sql", "setup.sql", "observer.sql", "ready.sql", "readback.sql"] {
+        let _ = docker(lab, ["cp", "${ctx.root}/tests/sql/$name", "$id:/tmp/$name"])?
+    }
+    start_engine(lab, id)?
+    let port = local_port(docker(lab, ["port", id.clone(), "1433/tcp"])?)?
+    wait_ready(lab, id)?
+    let _ = run_sql(lab, id, .Create, "database creation")?
+    let setup = run_sql(lab, id, .Setup, "schema and seed data")?
+    if !setup.contains("17.") || !setup.contains("Developer Edition") {
+        fail .Evidence("unrecognized SQL Server 2025 Developer build")
+    }
+    write_text("${ctx.reports}/server", "$SERVER_IMAGE\n$setup")?
+    say("Authenticated to the disposable SQL Server 2025 Developer instance over strict TLS")?
+    let _ = run_sql(lab, id, .Observe, "observer start")?
+    let ready = run_sql(lab, id, .AwaitObserver, "observer readiness")?
+    if !ready.trim().ends_with("blood-observer-ready") { fail .Evidence("missing observer readiness signal") }
+    port
+}
+
+priv fn readback(ctx: Context, lab: Lab, id: str, provider: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure }
+{
+    let observations = run_sql(lab, id, .Readback, "observer, session and durability checks")?
+    if !observations.trim().ends_with("blood-lab-confirmed") { fail .Evidence("missing SQL confirmation") }
+    if provider { let _ = run_sql(lab, id, .Provider, "provider commit readback")? }
+    write_text("${ctx.reports}/observer", observations)?
+    say("Observer confirmed encrypted TDS 8.0, all expected interruptions, durable effects and no remaining app sessions")?
+}

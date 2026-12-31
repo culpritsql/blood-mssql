@@ -1,0 +1,73 @@
+namespace checks
+
+priv fn run_task(opts: Options, scratch: str, started: u64) -> CheckedTree from {}
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { Failure }
+{
+    let ctx = open_context(opts, scratch)?
+    let tree = begin_snapshot(ctx)?
+    let wall = std.sys.Clock.wall().ns
+    let invocation = "task\tprovider\tstart_unix_ns\n${opts.task}\t${opts.provider}\t$wall\n"
+    write_text("${ctx.reports}/invocation.tsv", invocation)?
+    if !opts.focus.is_empty() {
+        let selection = "task\ttarget\n"
+        for target in opts.focus { selection.push("${opts.task}\t$target\n") }
+        write_text("${ctx.reports}/focus.tsv", selection)?
+    }
+    let ready = std.sys.Clock.now()
+    perform(ctx, opts)?
+    let checked = std.sys.Clock.now()
+    confirm_snapshot(ctx, tree)?
+    let reports = if opts.reports.is_some() { Option.Some(ctx.reports.clone()) } else { Option<str>.None }
+    CheckedTree { tree, reports, focused: !opts.focus.is_empty(), started, ready, checked, confirmed: std.sys.Clock.now() }
+}
+
+priv fn workspace_directory(task: Task) -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    // Blood 0.0.28 does not accept a file:// Git URL containing a space.
+    let temp = std.r#test.tmp_root()?
+    if (task is .Consumers | .Verify) && temp.contains(" ") {
+        return std.r#test.TempDir.new_in("/tmp", "blood-mssql")?
+    }
+    std.r#test.TempDir.new_in(temp, "blood-mssql")?
+}
+
+priv fn run_checks(args: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
+    let opts = parse_options(args)?
+    if opts.task == .Help { return say(usage())? }
+    if opts.task == .Live && std.sys.Env.var("ACCEPT_EULA") != .Some("Y") {
+        fail .Usage("Review the Microsoft SQL Server Developer license before setting ACCEPT_EULA=Y")
+    }
+    let started = std.sys.Clock.now()
+    let dir = try { workspace_directory(opts.task)? } catch {
+        _ => fail .Action("cannot create private workspace"),
+    }
+    let result = try run_task(opts, dir.path(), started)
+    let cleanup = try close_workspace(move dir)
+    match move result {
+        .Err(reason) => combine_results(.Err(move reason), cleanup)?,
+        .Ok(record) => {
+            complete_run(record, cleanup, std.sys.Clock.now())?
+            let label = "${opts.task}"
+            if !opts.focus.is_empty() { label.push(" for ${std.text.join(opts.focus, ", ")}") }
+            say("$label passed on source tree ${record.tree}")?
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        try {
+            run_checks(args.view_of())?
+            0u8
+        } catch {
+            Failure.Usage(message) => {
+                std.sys.Stdio.eprintln("$message\n${usage()}")
+                2u8
+            }
+            failure => {
+                std.sys.Stdio.eprintln(std.text.show(failure))
+                1u8
+            }
+        }
+    }
+}

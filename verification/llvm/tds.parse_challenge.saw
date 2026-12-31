@@ -1,0 +1,66 @@
+// MS-TDS 2.2.7.22. The input is an exact-length immutable TDS response.
+// Empty or non-SSPI input is separate from a truncated SSPI token.
+set_path_sat_solver "z3";
+enable_what4_eval;
+let challenge_input = do {
+    size <- llvm_fresh_var "size" (llvm_int 64);
+    llvm_precond {{ size <= 0x7fffffffffffffff }};
+    bytes <- llvm_fresh_cryptol_var "bytes" {| Array [64] [8] |};
+    data <- llvm_symbolic_alloc true 1 size;
+    llvm_points_to_array_prefix data bytes size;
+    let present = {{ (size > 0) && (arrayLookup bytes 0 == 0xed) }};
+    let count = {{ (0 : [48]) # (arrayLookup bytes 2) # (arrayLookup bytes 1) }};
+    let full = {{ present && (size >= 3 + count) }};
+    return (size, bytes, data, present, count, full);
+};
+
+classification <- verify_reader (do {
+    (size, bytes, data, present, count, full) <- challenge_input;
+    out <- result_buffer 5;
+    llvm_execute_func [out, data, llvm_term size];
+    llvm_points_to_array_prefix data bytes size;
+    result_tag out {{ (if present && ~full then 1 else 0) : [8] }};
+    let body = llvm_elem out 1;
+    let variant = llvm_cast_pointer (llvm_elem body 0) (llvm_int 8);
+    // Option.None and Error.Protocol both use tag zero.
+    llvm_points_to variant (llvm_term {{ (if full then 1 else 0) : [8] }});
+    llvm_conditional_points_to full (llvm_elem body 2) (llvm_term count);
+    llvm_conditional_points_to full (llvm_elem body 4) (llvm_term {{ size - 3 - count }});
+});
+
+// A complete payload starts at offset 3. Bind both pointers from the
+// same result and compare their entire ranges, including empty slices.
+contents <- verify_reader (do {
+    (size, bytes, data, present, count, full) <- challenge_input;
+    llvm_precond full;
+    out <- result_buffer 5;
+    llvm_execute_func [out, data, llvm_term size];
+    let body = llvm_elem out 1;
+    token <- llvm_fresh_pointer (llvm_int 8);
+    suffix <- llvm_fresh_pointer (llvm_int 8);
+    llvm_points_to_at_type (llvm_elem body 1) (llvm_pointer (llvm_int 8)) token;
+    llvm_points_to_at_type (llvm_elem body 3) (llvm_pointer (llvm_int 8)) suffix;
+    let start = llvm_elem (llvm_cast_pointer data (llvm_array 4 (llvm_int 8))) 3;
+    llvm_equal token start;
+    let end = {{ 3 + count }};
+    let remaining = {{ size - end }};
+    let expected = {{ arrayCopy (arrayConstant (0 : [8])) 0 bytes 3 count }};
+    let trailing = {{ arrayCopy (arrayConstant (0 : [8])) 0 bytes end remaining }};
+    llvm_points_to_array_prefix token expected count;
+    llvm_points_to_array_prefix suffix trailing remaining;
+});
+
+// A zero-length token consumes only its header. The payload pointer
+// and the next token pointer then coincide, even at end of message.
+coincident <- verify_reader (do {
+    (size, bytes, data, present, count, full) <- challenge_input;
+    llvm_precond {{ full && (count == 0) }};
+    out <- result_buffer 5;
+    llvm_execute_func [out, data, llvm_term size];
+    let body = llvm_elem out 1;
+    token <- llvm_fresh_pointer (llvm_int 8);
+    suffix <- llvm_fresh_pointer (llvm_int 8);
+    llvm_points_to_at_type (llvm_elem body 1) (llvm_pointer (llvm_int 8)) token;
+    llvm_points_to_at_type (llvm_elem body 3) (llvm_pointer (llvm_int 8)) suffix;
+    llvm_equal suffix token;
+});

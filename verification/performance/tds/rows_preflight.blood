@@ -1,0 +1,170 @@
+// Benchmark preflight only. Check every ordinal before entering Bencher.
+// A sum alone cannot detect exchanged rows or an exchange of two fields.
+namespace tds
+
+priv const ROW_DONE_BYTES: u64 = 13
+
+priv fn expected_row_width(shape: RowLoad) -> u64 {
+    if shape == .Wide { 16 } else { 8 }
+}
+
+priv fn row_column_type(shape: RowLoad, col: u64) -> (SqlType, ColumnDescriptor) {
+    if shape == .Temporal {
+        let widths: [u32; 8] = [3, 3, 3, 4, 4, 5, 5, 5]
+        return (.Time(col.to_u8()), .{ tag: 0x29, flags: 1, max_bytes: widths[col] })
+    }
+    if shape == .Mixed && col % 4 == 2 {
+        return (.Text, .{ tag: 0xe7, flags: 1, max_bytes: 64, collation: .Some([9, 4, 208, 0, 52]) })
+    }
+    if shape == .Mixed && col % 4 == 3 { return (.Binary, .{ tag: 0xa5, flags: 1, max_bytes: 64 }) }
+    let tag = if shape is .Fixed | .Wide { 0x38u8 } else { 0x26u8 }
+    (.Int, .{ tag, flags: 1, max_bytes: 4 })
+}
+
+priv fn exact_row_columns(shape: RowLoad, columns: [Column]) -> bool {
+    if columns.len() != expected_row_width(shape) { return false }
+    for i in 0..columns.len() {
+        let column = columns[i]
+        if column.name.len() != 1 || column.name.byte(0) != "abcdefghijklmnop".byte(i) { return false }
+        let (kind, descriptor) = row_column_type(shape, i)
+        if !column.nullable || column.sql_type != kind || column.descriptor != descriptor || column.extra.is_some() {
+            return false
+        }
+    }
+    true
+}
+
+// Enumerate NULL positions independently of the generated bitmap.
+priv fn expected_row_null(row: u64, col: u64) -> bool {
+    match row % 4 {
+        0 => col % 2 == 1,
+        1 => col < 2 || col == 4,
+        _ => col == 3 || col == 6,
+    }
+}
+
+// Compute ticks from whole seconds and a position on the 100 ns grid.
+// The generator writes a count of the scale's physical units.
+priv fn expected_row_ticks(row: u64, col: u64) -> u64 {
+    let ticks_per_unit: [u64; 8] = [10000000, 1000000, 100000, 10000, 1000, 100, 10, 1]
+    let fraction = ((row * 4719 + col * 7) * ticks_per_unit[col]) % 10000000
+    (row * 3 + col) * 10000000 + fraction
+}
+
+priv fn exact_row_value(shape: RowLoad, row: u64, col: u64, value: Value) -> bool {
+    if shape == .Temporal {
+        return value is .Time { ticks, scale } && scale.to_u64() == col && ticks == expected_row_ticks(row, col)
+    }
+    if shape is .Bitmap | .Nullable && expected_row_null(row, col) { return value is .Null(.Int) }
+    if shape == .Mixed && col % 4 == 2 { return value == .Text("Inû/") }
+    if shape == .Mixed && col % 4 == 3 {
+        let n = row + col
+        return value is .Binary(b) && b.len() == 4 && b[0].to_u64() == n % 256
+            && b[1].to_u64() == n / 256 && b[2] == 0 && b[3] == 0
+    }
+    value is .Int(n) && n >= 0 && n.to_u64() == row * 33 + col
+}
+
+priv fn exact_row_values(shape: RowLoad, row: u64, values: [Value]) -> bool {
+    if values.len() != expected_row_width(shape) { return false }
+    for i in 0..values.len() {
+        if !exact_row_value(shape, row, i, values[i]) { return false }
+    }
+    true
+}
+
+priv fn exact_row_terminal(reply: Reply, rows: u64, ack: bool) -> bool {
+    let expected = QueryResult {}
+    if !ack { expected.counts.push(rows) }
+    !reply.failed && !reply.fatal && reply.server_error.is_none() && !reply.login_ack
+        && reply.attention_ack == ack && reply.result == expected && reply.changes.is_empty()
+}
+
+priv fn exact_buffered_rows(shape: RowLoad, rows: u64, data: [u8]) -> bool fails { ReplyFailure } {
+    let reply = decode_reply_detailed(data, .Query)?
+    let sets = std.mem.take(mut reply.result.sets)
+    if sets.len() != 1 || sets[0].rows.len() != rows || sets[0].row_count != .Some(rows) { return false }
+    if !exact_row_terminal(reply, rows, false) || !exact_row_columns(shape, sets[0].columns) { return false }
+    for i in 0..rows {
+        if !exact_row_values(shape, i, sets[0].rows[i]) { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum RowCheckPhase { Metadata, Values, Ended }
+
+@derive(Copy)
+priv struct RowProgress {
+    priv shape: RowLoad,
+    priv total: u64,
+    priv seen: u64 = 0,
+    priv phase: RowCheckPhase = .Metadata,
+}
+
+priv fn accept_row_event(mut p: RowProgress, move event: ReplyEvent) -> bool {
+    match move event {
+        .Metadata(columns) => {
+            if p.phase != .Metadata || !exact_row_columns(p.shape, columns) { return false }
+            p.phase = .Values
+        },
+        .Row(values) => {
+            if p.phase != .Values || p.seen >= p.total || !exact_row_values(p.shape, p.seen, values) { return false }
+            p.seen += 1
+        },
+        .EndSet(count) => {
+            if p.phase != .Values || p.seen != p.total || count != .Some(p.total) { return false }
+            p.phase = .Ended
+        },
+    }
+    true
+}
+
+priv fn check_row_fragments(mut stream: ReplyStream, mut progress: RowProgress, data: [u8], chunk: u64)
+    -> bool fails { ReplyFailure }
+{
+    if chunk == 0 { return false }
+    let pos = 0u64
+    while pos < data.len() {
+        let end = if data.len() - pos > chunk { pos + chunk } else { data.len() }
+        stream.push(data[pos..end])?
+        pos = end
+        while stream.next()? is .Some(event) {
+            if !accept_row_event(mut progress, move event) { return false }
+        }
+    }
+    true
+}
+
+priv fn exact_stream_rows(shape: RowLoad, rows: u64, outcome: RowOutcome, chunk: u64, data: [u8])
+    -> bool fails { ReplyFailure }
+{
+    let stream = ReplyStream.new(.Query)?
+    let progress = RowProgress { shape, total: rows }
+    let cut = if outcome == .Cancel { data.len() - ROW_DONE_BYTES } else { data.len() }
+    if !check_row_fragments(mut stream, mut progress, data[0..cut], chunk)? { return false }
+    if outcome == .Cancel {
+        // Delay the interrupt until the last provisional row has been checked.
+        stream.interrupt()?
+        if !check_row_fragments(mut stream, mut progress, data[cut..], chunk)? { return false }
+    }
+    let expected: RowCheckPhase = if outcome == .Complete { .Ended } else { .Values }
+    if progress.phase != expected || progress.seen != rows { return false }
+    if outcome == .Truncated {
+        return (try stream.finish()) is .Err(err) && err.server.is_none()
+            && err.cause == .Protocol("truncated response token")
+    }
+    exact_row_terminal(stream.finish()?, rows, outcome == .Cancel)
+}
+
+/// Validate one immutable sample outside calibration and timing. For cancelled
+/// and truncated replies the buffered decoder withholds all rows, so also
+/// check their ordered contents through the incremental decoder.
+pub fn row_preflight(shape: RowLoad, count: u64, outcome: RowOutcome, chunk: u64, fixture: RowFixture) -> bool {
+    let data = fixture.body.view_of()
+    if data.len() < ROW_DONE_BYTES || fixture.digest == 0 { return false }
+    if row_checksum(data, chunk, outcome) != fixture.digest { return false }
+    if chunk == 0 && outcome == .Complete { return (try exact_buffered_rows(shape, count, data)) is .Ok(true) }
+    let bytes = if chunk == 0 { DEFAULT_PACKET_SIZE.to_u64() - PACKET_HEADER_BYTES } else { chunk }
+    (try exact_stream_rows(shape, count, outcome, bytes, data)) is .Ok(true)
+}

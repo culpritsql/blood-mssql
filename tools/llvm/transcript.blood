@@ -1,0 +1,147 @@
+namespace checks
+
+priv const SIDE_CONDITIONS: str = "Symbolic simulation completed with side conditions."
+priv const COUNTEREXAMPLE: str = "----------Counterexample----------\n"
+priv const TRACE: str = "\n----------------------------------\n== Anticipated failure message ==\nStack trace:\n"
+priv const CONTROL_MARKER: str = "BLOOD_CONTROL_"
+priv const CONTROL_END: str = "END"
+priv const YICES_CALL: str = "Calling Yices to check sat"
+
+priv struct ProofExpectation {
+    priv file: str,
+    priv symbol: str,
+    priv goals: u64,
+    priv controls: u64 = 0,
+    priv yices: bool = false,
+    priv partition_law: Option<str> = .None,
+}
+
+priv fn expect_llvm_line(lines: [str], mut at: u64, expected: str) fails { Failure } {
+    if at >= lines.len() || lines[at] != expected {
+        fail .Evidence("incomplete or unexpected symbolic transcript at $expected")
+    }
+    at += 1
+}
+
+priv fn yices_queries(lines: [str], mut at: u64) fails { Failure } {
+    while at < lines.len() && lines[at] == YICES_CALL {
+        at += 1
+        expect_llvm_line(lines, mut at, "Running check sat")?
+    }
+}
+
+priv fn check_simulation(lines: [str], mut at: u64, proof: ProofExpectation) fails { Failure } {
+    expect_llvm_line(lines, mut at, "Verifying ${proof.symbol}...")?
+    if proof.yices { yices_queries(lines, mut at)? }
+    expect_llvm_line(lines, mut at, "Simulating ${proof.symbol}...")?
+    if at < lines.len() && lines[at] == SIDE_CONDITIONS { at += 1 }
+    expect_llvm_line(lines, mut at, "Checking proof obligations ${proof.symbol}...")?
+    if proof.yices { yices_queries(lines, mut at)? }
+}
+
+// SAW attributes contracts run inside "for" to its method-spec builtin.
+// In that case the source location is available in the stack trace.
+priv fn counterexample_location(line: str, file: str, symbol: str) -> bool {
+    if line == "Subgoal failed: $symbol internal: error: in _SAW_LLVM_withMethodSpec (in builtin)" { return true }
+    let prefix = "Subgoal failed: $symbol $file:"
+    if !line.starts_with(prefix) { return false }
+    let .Ok(location) = try std.text.split_once(line[prefix.len()..], ": error: in ") else { return false }
+    proof_coordinate(location.before) && match location.after {
+        "llvm_points_to" | "llvm_points_to_array_prefix" | "_SAW_LLVM_withMethodSpec" | "llvm_postcond" => true,
+        _ => false,
+    }
+}
+
+// A literal comparison prints two nonempty terms. Only their two
+// headings begin with uppercase text at column zero in the pinned SAW
+// format. A second verdict or diagnostic cannot replace either term.
+priv fn literal_terms(lines: [str]) -> bool {
+    if lines.len() < 4 || lines[0].trim() != "Expected term:" { return false }
+    let actual = false
+    let content = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.trim().is_empty() { continue }
+        if line == "Actual term:" {
+            if actual || !content { return false }
+            actual = true
+            content = false
+            continue
+        }
+        let first = line.byte(0)
+        if first >= 'A' && first <= 'Z' { return false }
+        content = true
+    }
+    actual && content
+}
+
+priv fn counterexample_property(location: str, verdict: str, terms: [str]) -> bool {
+    if location.ends_with(": error: in llvm_postcond") { return verdict == "postcondition" && terms.is_empty() }
+    verdict == "Literal equality postcondition" && literal_terms(terms)
+}
+
+priv fn control_solver(line: str, yices: bool) -> str from {} fails { Failure } {
+    let .Ok(goal) = try std.text.split_once(line, ". Provers used: ") else { fail .Evidence("missing prover") }
+    let prefix = "Goal size "
+    if !goal.before.starts_with(prefix) || !decimal_id(goal.before[prefix.len()..]) {
+        fail .Evidence("malformed proof size")
+    }
+    match (yices, goal.after) {
+        (true, "W4 ->yices") => "w4_unint_yices",
+        (false, "SBV->Z3") => "z3",
+        (false, "W4 ->z3") => "w4",
+        _ => fail .Evidence("wrong prover in counterexample"),
+    }
+}
+
+priv fn check_positive(text: str, proof: ProofExpectation) fails { Failure } {
+    let lines = text.split("\n")
+    let at = 0u64
+    expect_llvm_line(lines, mut at, "Loading file \"${proof.file}\"")?
+    for _ in 0..proof.goals {
+        check_simulation(lines, mut at, proof)?
+        expect_llvm_line(lines, mut at, "Proof succeeded! ${proof.symbol}")?
+    }
+    // A partitioned domain can carry an exact coverage law. Require
+    // SAW's own ProofResult after the last LLVM success in this process.
+    if proof.partition_law is .Some(law) {
+        expect_llvm_line(lines, mut at, "BLOOD_PARTITION $law")?
+        expect_llvm_line(lines, mut at, "Valid")?
+    }
+    if at != lines.len() { fail .Evidence("extra symbolic verdicts for ${proof.symbol}") }
+}
+
+// Every control must fail on its first partition. "fails" alone would
+// accept any SAW error, including a broken specification or a missing solver.
+priv fn check_control(text: str, index: u64, proof: ProofExpectation) fails { Failure } {
+    let .Ok(counter) = try std.text.split_once(text, COUNTEREXAMPLE) else {
+        fail .Evidence("no counterexample for ${proof.symbol}")
+    }
+    let .Ok(trace) = try std.text.split_once(counter.after, TRACE) else { fail .Evidence("incomplete counterexample") }
+    let report = counter.before.trim()
+    let lines = report.split("\n")
+    let at = 0u64
+    expect_llvm_line(lines, mut at, "$index")?
+    check_simulation(lines, mut at, proof)?
+    if at + 2 >= lines.len() || !counterexample_location(lines[at], proof.file, proof.symbol) ||
+        !counterexample_property(lines[at], lines[at + 1], lines[at + 2..lines.len() - 1]) {
+        fail .Evidence("wrong failure for ${proof.file}")
+    }
+    let prover = control_solver(lines[lines.len() - 1], proof.yices)?
+    if !counterexample_model(trace.before) || !counterexample_stack(trace.after, proof.file, prover) {
+        fail .Evidence("invalid counterexample model or stack for ${proof.file}")
+    }
+}
+
+priv fn check_symbolic_result(out: std.sys.Output, proof: ProofExpectation) fails { Failure } {
+    if proof.controls > 2 || out.timed_out || out.status != (std.sys.Exit.Code { code: 0 }) || !out.stderr.is_empty() || proof.goals == 0 {
+        fail .Evidence("unexpected result for ${proof.file}")
+    }
+    let parts = out.stdout.trim().split("\n$CONTROL_MARKER")
+    let count = if proof.controls == 0 { 1u64 } else { proof.controls + 2 }
+    if parts.len() != count || (proof.controls > 0 && parts[count - 1] != CONTROL_END) {
+        fail .Evidence("wrong number of symbolic controls for ${proof.file}")
+    }
+    check_positive(parts[0], proof)?
+    for i in 0..proof.controls { check_control(parts[i + 1].trim(), i + 1, proof)? }
+}

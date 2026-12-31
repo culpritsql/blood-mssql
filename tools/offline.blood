@@ -1,0 +1,185 @@
+/// All expensive offline checks share one worker limit. Start the longer
+/// suites first so changes still waiting for a compiler can fill gaps.
+namespace checks
+
+priv const DEFAULT_CHECK_WORKERS: u64 = 7
+priv const MAX_CHECK_WORKERS: u64 = 12
+
+priv struct OfflineSuite {
+    priv label: str,
+    priv selection: Vec<str> = [],
+    priv options: Vec<str>,
+    priv backend: DevCompiler = .Default,
+}
+
+priv enum OfflineJob {
+    Tests(OfflineSuite),
+    Adapter,
+    Tooling,
+    Proofs,
+    Ownership(bool),
+    ConsumerBuild(PackageFixture),
+    Dialect,
+    Preflight,
+    Mutations(MutationGroup),
+}
+
+priv struct OfflinePlan {
+    priv jobs: Vec<OfflineJob>,
+    priv env: Vec<str>,
+    priv store: Option<str> = .None,
+    priv compilers: CompilerLimits = .{},
+    priv audit: bool = false,
+}
+
+priv fn extended_suites() -> Vec<OfflineSuite> {
+    let suites: Vec<OfflineSuite> = [
+        .{ label: "tsan", options: ["--engine", "native", "--tsan"] },
+        .{ label: "guard=underflow", options: ["--engine", "native", "--guard=underflow"] },
+    ]
+    for mode in ["release", "asan", "guard", "ubsan"] {
+        suites.push(.{ label: mode.clone(), options: ["--engine", "native", "--$mode"] })
+    }
+    suites.append_move([
+        // Cross-check every test in both native backends before using the
+        // LLVM fingerprints as controls for mutations and seed ranges.
+        .{ label: "native-llvm", options: ["--engine", "native", "--dev"], backend: .Llvm },
+        .{ label: "seeds", selection: ["--tag", "seed,fuzz"], options: ["--engine", "native", "--seeds", "0:$SEED_CASES"], backend: .Llvm },
+        .{ label: "fuzz", selection: ["--tag", "fuzz"], options: ["--fuzz", "$FUZZ_CASES"] },
+    ])
+    move suites
+}
+
+priv fn offline_workers(limit: Option<u64>, width: u64) -> u64 fails { Failure } {
+    let count = limit ?? DEFAULT_CHECK_WORKERS
+    if count == 0 || count > MAX_CHECK_WORKERS { fail .Usage("expected 1 to $MAX_CHECK_WORKERS workers") }
+    std.num.min(count, std.num.max(1u64, width))
+}
+
+priv fn job_label(plan: OfflinePlan, index: u64) -> str from {} {
+    match plan.jobs[index] {
+        .Tests(suite) => suite.label.clone(),
+        .Adapter => "adapter",
+        .Tooling => "tools",
+        .Proofs => "proofs",
+        .Ownership(_) => "ownership",
+        .ConsumerBuild(project) => "consumer-${consumer_name(project.kind)}",
+        .Dialect => "dialect",
+        .Preflight => "preflight",
+        .Mutations(group) => group.label.clone(),
+    }
+}
+
+// Release independent compiler stores before the worker takes its next job.
+priv fn run_job(ctx: Context, plan: OfflinePlan, index: u64, batch: Batch, mut audit: Option<AuditInputs>)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { Failure }
+{
+    let private_tests = plan.store.is_none() && plan.jobs[index] is .Tests(_)
+    if private_tests || plan.jobs[index] is .Mutations(_) | .Adapter | .Dialect | .Preflight | .Ownership(_) {
+        let dir = try { std.r#test.TempDir.new_in(ctx.scratch, "job")? } catch {
+            _ => fail .Action("cannot create job workspace"),
+        }
+        let local = ctx.clone()
+        local.scratch = dir.path().clone()
+        let result = try execute_job(local, plan, index, batch, mut audit)
+        return combine_results(move result, try close_workspace(move dir))?
+    }
+    execute_job(ctx, plan, index, batch, mut audit)?
+}
+
+priv fn execute_job(ctx: Context, plan: OfflinePlan, index: u64, batch: Batch, mut audit: Option<AuditInputs>)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { Failure }
+{
+    match plan.jobs[index] {
+        .Tests(job) => execute_suite(ctx, plan, job)?,
+        .Adapter => {
+            check_adapter(ctx, false, plan.env)?
+            audit = .Some(prepare_audit(ctx)?)
+        },
+        .Tooling => check_tools(ctx, plan.env)?,
+        .Proofs => check_proofs(ctx, plan.env)?,
+        .Ownership(provider) => refusals(ctx, provider)?,
+        .ConsumerBuild(fixture) => check_consumer(ctx, fixture)?,
+        .Dialect => check_adapter(ctx, true, plan.env)?,
+        .Preflight => check_preflight(ctx, true, plan.env)?,
+        .Mutations(group) => check_group(ctx, compiler_environment(plan, .Llvm), group, batch)?,
+    }
+}
+
+priv struct JobResult {
+    priv start: u64,
+    priv end: u64,
+    priv failure: Option<Failure>,
+    priv audit: Option<AuditInputs> = .None,
+}
+
+priv fn check_jobs(ctx: Context, plan: OfflinePlan, workers: u64)
+    needs { std.tasks.Tasks, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Failure }
+    requires workers > 0
+{
+    let count = plan.jobs.len()
+    let batch = Batch { label: "offline", count }
+    let start = std.sys.Clock.now()
+    let limit = std.num.min(workers, count)
+    let jobs = if count == 1 { "job" } else { "jobs" }
+    let pool = if limit == 1 { "worker" } else { "workers" }
+    say("Checking $count $jobs with up to $limit $pool")?
+    let results = std.tasks.for_n_bounded<JobResult>(count, workers) { i =>
+        let begin = std.sys.Clock.now()
+        let audit = Option<AuditInputs>.None
+        let failure = attempt(batch) { try run_job(ctx, plan, i, batch, mut audit) }
+        JobResult { start: begin, end: std.sys.Clock.now(), failure: move failure, audit: move audit }
+    }
+    let failures: Vec<Option<Failure>> = Vec.with_capacity(count)
+    for i in 0..results.len() {
+        let issue = match results[i].failure {
+            .None => Option<Failure>.None,
+            .Some(reason) => Option.Some(Failure.Action("${job_label(plan, i)} failed with $reason")),
+        }
+        failures.push(move issue)
+    }
+    finish_batch(batch, failures)?
+    write_text("${ctx.reports}/jobs.tsv", job_timings(plan, results, start)?)?
+    finish_caller_audit(ctx, plan, results)?
+}
+
+priv fn job_timings(plan: OfflinePlan, results: [JobResult], start: u64) -> str from {} fails { Failure } {
+    if results.len() != plan.jobs.len() { fail .Evidence("Missing job timing") }
+    let table = "check\tstart_ns\tduration_ns\n"
+    for i in 0..results.len() {
+        let job = results[i]
+        if job.start < start || job.end < job.start { fail .Evidence("offline clock went backwards") }
+        table.push("${job_label(plan, i)}\t${job.start - start}\t${job.end - job.start}\n")
+    }
+    move table
+}
+
+// Only planning and evidence validation are serial. Each job owns its
+// compiler state. Put short checks after the more expensive groups so
+// workers can take them as soon as they finish a group.
+priv fn offline_jobs(ctx: Context, options: Options, workers: u64) -> Vec<OfflineJob> from {}
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Failure }
+{
+    let jobs: Vec<OfflineJob> = []
+    let task = options.task
+    let edits = if task is .Quick | .Verify | .Mutations {
+        let selected = selected_mutations(options.focus)?
+        check_mutation_targets(ctx.root, selected)?
+        move selected
+    } else { Vec.new<Mutation>() }
+    if audits_functions(task) { jobs.push(native_job()) }
+    if task == .Verify {
+        for vm in plan_vm(ctx, workers)? { jobs.push(.Tests(vm.clone())) }
+        for suite in extended_suites() { jobs.push(.Tests(suite.clone())) }
+        jobs.push(.Dialect)
+    }
+    if task is .Verify | .Mutations {
+        for group in group_mutations(edits, workers)? { jobs.push(.Mutations(group.clone())) }
+    }
+    if task is .Verify | .Consumers {
+        for project in package_fixtures(ctx)? { jobs.push(.ConsumerBuild(project.clone())) }
+    }
+    if task == .Verify { jobs.push(.Preflight) }
+    jobs.append_move(companion_jobs(task))
+    move jobs
+}

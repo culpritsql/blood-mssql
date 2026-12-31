@@ -1,0 +1,87 @@
+set_path_sat_solver "yices";
+
+let octet = llvm_int 8;
+let pair = llvm_struct_type [llvm_pointer octet, llvm_int 64];
+let login_text_field field compact = do {
+    (p, len) <- checked_text field compact;
+    return (llvm_struct_value [p, llvm_term len]);
+};
+// Match the computed pointer first. An inline view has a symbolic
+// offset until LLVM's storage-tag branch is discharged by the solver.
+let borrowed place expected = do {
+    pointer <- llvm_fresh_pointer octet;
+    len <- llvm_fresh_var "size" (llvm_int 64);
+    let observed = llvm_struct_value [pointer, llvm_term len];
+    llvm_points_to place observed;
+    llvm_equal observed expected;
+};
+let login sql token user host database application client = verify_yices (do {
+    let code = if sql then {{ 0 : [8] }} else if token then {{ 1 : [8] }} else {{ 2 : [8] }};
+    config <- llvm_alloc_readonly (llvm_array 30 (llvm_int 64));
+    let field i = llvm_elem config i;
+    llvm_points_to (llvm_cast_pointer config octet) (llvm_term code);
+    let zero = llvm_struct_value [llvm_null, llvm_term {{ 0 : [64] }}];
+    name <- if sql then login_text_field (field 1) user else return zero;
+    server <- login_text_field (field 7) host;
+    db <- login_text_field (field 10) database;
+    app <- login_text_field (field 13) application;
+    client_name <- login_text_field (field 16) client;
+    size <- llvm_fresh_var "size" (llvm_int 16);
+    flags <- llvm_fresh_var "flags" (llvm_int 5);
+    let read = {{ (0 : [7]) # [flags@0] }};
+    let utf8 = {{ (0 : [7]) # [flags@1] }};
+    let echo = {{ (0 : [7]) # [flags@2] }};
+    let options = llvm_array 240 octet;
+    let input i = llvm_elem (llvm_cast_pointer config options) i;
+    llvm_points_to (llvm_cast_pointer (input 226) (llvm_int 16)) (llvm_term size);
+    let accepted = {{ (zero : [7]) # [flags@4] # (zero : [7]) # [flags@3] }};
+    llvm_points_to (llvm_cast_pointer (input 230) (llvm_int 16)) (llvm_term accepted);
+    llvm_points_to (input 232) (llvm_term read);
+    llvm_points_to (input 234) (llvm_term utf8);
+    initial <- llvm_alloc_readonly octet;
+    count <- llvm_fresh_var "initial" (llvm_int 64);
+    // The compiler emits llvm.assume(count <= 2^63-1) for a slice.
+    llvm_precond {{ ~count@0 }};
+    out <- llvm_alloc (llvm_array 13 (llvm_int 64));
+    let byte i = llvm_elem (llvm_cast_pointer out (llvm_array 104 octet)) i;
+    let view i = llvm_cast_pointer (llvm_elem out i) pair;
+    let secret i = llvm_cast_pointer (llvm_elem out i) (llvm_pointer (llvm_int 64));
+    llvm_execute_func [out, config, initial, llvm_term count, llvm_term {{ [flags@2] }}];
+    llvm_points_to (byte 0) (llvm_term code);
+    if sql then do {
+        borrowed (view 1) name;
+        llvm_points_to (secret 3) (field 4);
+    } else if token then do {
+        llvm_points_to (secret 1) (field 1);
+        llvm_points_to (byte 16) (llvm_term echo);
+    } else borrowed (view 1) (llvm_struct_value [initial, llvm_term count]);
+    borrowed (view 4) server;
+    borrowed (view 6) db;
+    borrowed (view 8) app;
+    borrowed (view 10) client_name;
+    llvm_points_to (llvm_cast_pointer (byte 96) (llvm_int 16)) (llvm_term size);
+    llvm_points_to (llvm_cast_pointer (byte 98) (llvm_int 16)) (llvm_term accepted);
+    llvm_points_to (byte 100) (llvm_term read);
+    llvm_points_to (byte 101) (llvm_term {{ 1 : [8] }});
+    llvm_points_to (byte 102) (llvm_term utf8);
+});
+// SQL needs two username forms. The other mechanisms do not read a
+// username. Each of the four independent name fields doubles the cases.
+let variants host database app client = do {
+    sql <- login true false false host database app client;
+    short_user <- login true false true host database app client;
+    token <- login false true false host database app client;
+    integrated <- login false false false host database app client;
+    return ();
+};
+// Every name independently uses either storage form.
+let forms = [false, true];
+let remain host db = for forms (\app -> for forms (\client -> variants host db app client));
+// proof group
+external_names <- remain false false;
+// proof group
+inline_db <- remain false true;
+// proof group
+inline_server <- remain true false;
+// proof group
+inline_names <- remain true true;

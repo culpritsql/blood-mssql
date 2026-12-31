@@ -1,0 +1,124 @@
+/// A mutant counts only when the exact, uncached test passes on the baseline
+/// and fails by the intended assertion after a single change to production.
+namespace checks
+
+// A returned error, panic or assertion from another fixture cannot serve as
+// the witness. Line numbers may change as tests evolve.
+priv fn expected_assertion(detail: str, prefix: str) -> bool {
+    let .Ok(rest) = try detail.strip_prefix(prefix) else { return false }
+    let .Ok(parts) = try rest.split_once(")\n") else { return false }
+    let line = parts.before
+    if line.is_empty() || line.byte(0) == '0' { return false }
+    for i in 0..line.len() {
+        if !std.text.is_ascii_digit(line.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn mutation_verdict(edit: Mutation, output: std.sys.Output) -> TestReport from {} fails { Failure } {
+    let report = checked_run(output, false)?
+    require_mode(report, .{ engine: "native" })?
+    if report.scope != "Reaching" || report.head == report.evaluated {
+        fail .Evidence("Expected a changed checkout for ${edit.name}")
+    }
+    if report.picked != 1 { fail .Evidence("Expected one changed test for ${edit.name}") }
+    let choice = report.choices[0]
+    check_witness(edit, choice)?
+    let .Some(observed) = choice.observation else { fail .Evidence("Missing mutant observation") }
+    if !expected_assertion(observed.detail, edit.assertion) {
+        fail .Evidence("The expected assertion did not fail for ${edit.name}")
+    }
+    move report
+}
+
+priv fn run_mutation_test(ctx: Context, env: [str], dir: str, edit: Mutation, control: MutationControl)
+    needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    let prefix = evidence_prefix(ctx, "mutation-${edit.name}-mutant")?
+    let selection: Vec<str> = [
+        edit.test_file.clone(), "-k", edit.test_name.clone(), "--exact", "--offline", "--db", "$dir.store",
+    ]
+    let listing = test_args(selection, [], true)
+    let plan = checked_list(capture_in(env, dir, "$prefix.list.json", listing, CHILD_TIMEOUT_NS)?)?
+    let args = test_args(selection, ["--engine", "native"], false)
+    let output = capture_in(env, dir, "$prefix.json", args, SUITE_TIMEOUT_NS)?
+    let report = mutation_verdict(edit, output)?
+    compare_inventory(plan, report)?
+    compare_mutation_runs(control, report)?
+}
+
+priv fn apply_mutation(source: str, edit: Mutation) -> str from {} fails { Failure } {
+    try { replace_once(source, edit.original, edit.replacement)? } catch {
+        Failure.Evidence(detail) => fail Failure.Evidence("Cannot apply ${edit.name} ($detail)"),
+        e => fail e,
+    }
+}
+
+// Report names must be disjoint before workers can acquire those paths.
+priv fn require_unique_mutations(edits: [Mutation]) fails { Failure } {
+    if edits.is_empty() { fail .Evidence("Empty mutation inventory") }
+    let names = Map.new<str, bool>()
+    for edit in edits {
+        if edit.name.is_empty() || names.contains(edit.name) { fail .Evidence("Invalid mutation name") }
+        names.insert(edit.name.clone(), true)
+    }
+}
+
+// Diagnose stale edits before compiling any of the paired test runs.
+// The actual mutation is reapplied to the immutable staged control.
+priv fn selected_mutations(focus: [str]) -> Vec<Mutation> from {} fails { Failure } {
+    let edits = production_mutants()
+    require_unique_mutations(edits)?
+    if focus.is_empty() { return move edits }
+    let matched = Map.new<str, bool>()
+    let chosen: Vec<Mutation> = []
+    for edit in edits {
+        if !requested(focus, edit.source) { continue }
+        matched.insert(edit.source.clone(), true)
+        chosen.push(edit.clone())
+    }
+    for source in focus {
+        if !matched.contains(source) { fail .Usage("no registered mutations for $source") }
+    }
+    move chosen
+}
+
+priv fn check_mutation_targets(root: str, edits: [Mutation]) needs { std.sys.Fs } fails { Failure } {
+    for edit in edits {
+        let _ = apply_mutation(read_text("$root/${edit.source}")?, edit)?
+    }
+}
+
+// The edit and the repair belong to the same worker. Restore even when the
+// write was partial, the compiler failed or the test process timed out.
+priv fn restore_control(path: str, original: str) needs { std.sys.Fs } fails { Failure } {
+    write_text(path, original)?
+    if read_text(path)? != original { fail .Evidence("Could not restore mutation control") }
+}
+
+priv fn check_edit(path: str, original: str, edit: Mutation, run: || -> Result<(), Failure> from {})
+    needs { std.sys.Fs } fails { Failure }
+{
+    if read_text(path)? != original { fail .Evidence("Previous mutation left changed source") }
+    let replacement = apply_mutation(original, edit)?
+    let result: Result<(), Failure> = match try write_text(path, replacement) {
+        .Ok(()) => run(),
+        .Err(reason) => .Err(reason),
+    }
+    combine_results(move result, try restore_control(path, original))?
+}
+
+priv fn check_variant(ctx: Context, env: [str], dir: str, edit: Mutation, control: MutationControl)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Failure }
+{
+    let original = read_text("${ctx.root}/${edit.source}")?
+    try {
+        check_edit("$dir/${edit.source}", original, edit) {
+            try run_mutation_test(ctx, env, dir, edit, control)
+        }?
+    } catch {
+        Failure.Evidence(detail) => fail Failure.Evidence("Mutant ${edit.name} failed ($detail)"),
+        e => fail e,
+    }
+    say("Caught ${edit.name} in ${edit.test_name}")?
+}

@@ -1,0 +1,92 @@
+namespace checks
+
+priv const CLEAN_DIGEST: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+priv const REFUSED_DIGEST: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+priv const CLOSE_TWICE: str = "[access] rejected use_after_move: moved (mssql.sql:mssql.sql.misuse_twice) at mssql.sql/ownership.blood:7:5 (expr 4)"
+priv const CLOSE_TX: str = "[check] rejected dot_call: missing method (mssql.sql.misuse_close_tx) at mssql.sql/ownership.blood:8:5 (expr 0)"
+
+priv fn clean_check() -> CheckReport {
+    CheckReport {
+        route: "query-v2", stage: "check", ok: true, head: CLEAN_DIGEST, evaluated: CLEAN_DIGEST,
+        packages: ["mssql", "mssql.sql"], diagnostics: [],
+    }
+}
+
+priv fn refused_check() -> CheckReport {
+    let report = clean_check()
+    report.ok = false
+    report.evaluated = REFUSED_DIGEST
+    report.diagnostics = [CLOSE_TX, CLOSE_TWICE]
+    report
+}
+
+priv fn refusal_pair() -> Vec<Refusal> {
+    [
+        .{ name: "misuse_twice", rule: "use_after_move" },
+        .{ name: "misuse_close_tx", rule: "dot_call" },
+    ]
+}
+
+test "compiler proof requires a complete check of one unambiguous source revision" {
+    let raw = std.json.encode(clean_check())
+    assert (try check_report(raw)) is .Ok(_)
+    for altered in [
+        "", "{}", "$raw!", raw[0..raw.len() - 1].clone(),
+        raw.replace("query-v2", "query-v1"), raw.replace("check", "test"),
+        raw.replace(CLEAN_DIGEST, "wrong"), raw.replace("mssql.sql", "mssql"),
+        raw.replace("true", "false"), raw.replace("\"evaluated\"", "\"staged\""),
+    ] {
+        assert (try check_report(altered)) is .Err(.Evidence(_))
+    }
+    let stale = clean_check()
+    stale.evaluated = REFUSED_DIGEST
+    assert (try check_report(std.json.encode(stale))) is .Err(.Evidence(_))
+}
+
+test "refusal annotations identify exactly one named function each" {
+    let one = "// expect use_after_move\npriv fn misuse_twice() {}\n"
+    let two = "// expect dot_call\npriv fn misuse_close_tx() {}\n"
+    let .Ok(items) = try refusal_expectations("$one$two") else { assert false; return }
+    assert items == refusal_pair()
+    for source in [
+        "", "// expect", "// expect drop", "// expect bad rule\npriv fn misuse_drop() {}",
+        "// expect first\n$one", "// expect first\nlet unrelated = 1\n$one",
+        "priv fn misuse_no_annotation() {}", "$one$one",
+        "// expect rule\npriv fn misuse_() {}", "// expect rule\npriv fn misuse_wrong",
+    ] {
+        assert (try refusal_expectations(source)) is .Err(.Evidence(_))
+    }
+}
+
+test "a compiler excerpt or a similar name cannot impersonate a refusal heading" {
+    let item = Refusal { name: "misuse_close_tx", rule: "dot_call" }
+    assert refusal_matches("$CLOSE_TX\nsource text", item)
+    for heading in [
+        CLOSE_TX.replace("dot_call", "other_rule"), CLOSE_TX.replace("close_tx", "close_tx_more"),
+        CLOSE_TX.replace("mssql.sql/ownership", "mssql.sql/other"), CLOSE_TX.replace("[check]", "[load]"),
+        "unrelated\n$CLOSE_TX", "$CLOSE_TWICE\n$CLOSE_TX", "$CLOSE_TX (mssql.sql.misuse_other) at mssql.sql/ownership.blood:1",
+    ] {
+        assert !refusal_matches(heading, item)
+    }
+}
+
+test "refusal proof requires compiler exit one, no stale result, no missing or extra diagnostic" {
+    let baseline = clean_check()
+    let expected = refusal_pair()
+    let raw = std.json.encode(refused_check())
+    assert (try verify_refusals(baseline, .Code(1), raw, expected.view_of())) is .Ok(_)
+    for status in [std.sys.Exit.Code(0), .Code(2), .Code(130)] {
+        assert (try verify_refusals(baseline, status, raw, expected.view_of())) is .Err(.Evidence(_))
+    }
+    for altered in [
+        "{}", std.json.encode(baseline), raw.replace(CLEAN_DIGEST, REFUSED_DIGEST),
+        raw.replace(REFUSED_DIGEST, CLEAN_DIGEST), raw.replace(CLOSE_TX, CLOSE_TWICE),
+        raw.replace("dot_call", "syntax_error"), raw.replace("\"mssql\"", "\"other\""),
+    ] {
+        assert (try verify_refusals(baseline, .Code(1), altered, expected.view_of())) is .Err(.Evidence(_))
+    }
+    let extra = refused_check()
+    extra.diagnostics.push("unrelated failure")
+    assert (try verify_refusals(baseline, .Code(1), std.json.encode(extra), expected.view_of())) is .Err(.Evidence(_))
+    assert (try verify_refusals(baseline, .Code(1), raw, expected[0..1])) is .Err(.Evidence(_))
+}

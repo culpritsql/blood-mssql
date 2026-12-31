@@ -1,0 +1,115 @@
+namespace checks
+
+priv fn checkpoint_graph(result: bool) -> str {
+    let owner = "define hidden void @\"<SUBJECT>\"() {\nbb:\n"
+    let gate = if result {
+        "  %targetBlock = call i16 @\"<admit.call>\"()\n  %admit = icmp eq i16 %targetBlock, 1\n  br i1 %admit, label %bb4, label %common.ret\n\nbb4:\n  %delay = load i64, ptr %arg\n"
+    } else { "" }
+    let effect = "  call fastcc void @\"<mssql.checkpoint.effect>\"(ptr sret(%2) align 8 %slot, i64 %delay)\n"
+    let tag = "  %tag = load i8, ptr %slot, align 1, !range !0, !noundef !1\n  %bit = trunc nuw i8 %tag to i1\n"
+    let guard = "  %ok = icmp eq i1 %bit, false\n  br i1 %ok, label %ready, label %failed, !prof !2\n\n"
+    let success = if result { "  call void @\"<ready.call>\"(ptr %slot, ptr %arg)" }
+        else { "  call void @llvm.lifetime.end.p0(i64 56, ptr nonnull %slot)" }
+    let failure = "  call void @\"<failed.call>\"(ptr %slot, ptr %scratch, ptr %owner)"
+    "$owner$gate$effect$tag${guard}ready:\n$success\n  br label %common.ret\n\nfailed:\n$failure\n  br label %common.ret\n\ncommon.ret:\n  ret void\n}\n"
+}
+
+test "only status zero can enter the ready continuation for the same effect" {
+    for spec in [cursor_check(), result_check()] {
+        let control = checkpoint_graph(spec.boundary == .ResultCheck)
+        require_continuation_edges(spec, control)?
+        for bad in [
+            replace_once(control, "icmp eq i1 %bit", "icmp ne i1 %bit")?,
+            replace_once(control, "%bit, false", "%bit, true")?,
+            replace_once(control, "i8 %tag to", "i8 %stale to")?,
+            replace_once(control, "i8, ptr %slot", "i8, ptr %stale")?,
+            replace_once(control, "br i1 %ok", "br i1 %bit")?,
+            replace_once(control, "%ready, label %failed", "%failed, label %ready")?,
+            replace_once(control, "ptr %slot, ptr %scratch", "ptr %stale, ptr %scratch")?,
+            replace_once(control, "sret(%2)", "sret(%1)")?,
+            replace_once(control, "bb:\n", "bb:\n  call void @\"extra\"()\n")?,
+            replace_once(control, "bb:\n", "bb:\n  call void %indirect()\n")?,
+        ] {
+            assert (try require_continuation_edges(spec, bad)).is_err()
+        }
+    }
+}
+
+test "a rejected or failed reply must bypass the post-completion host check" {
+    let spec = result_check()
+    let control = checkpoint_graph(true)
+    for bad in [
+        replace_once(control, "targetBlock, 1", "targetBlock, 2")?,
+        replace_once(control, "icmp eq i16", "icmp ne i16")?,
+        replace_once(control, "label %bb4, label %common.ret", "label %common.ret, label %bb4")?,
+        replace_once(control, "<ready.call>", "<failed.call>")?,
+        replace_once(control, "<admit.call>", "<mssql.checkpoint.effect>")?,
+    ] {
+        assert (try require_continuation_edges(spec, bad)).is_err()
+    }
+    spec.regions[1].name = "failed"
+    assert (try check_continuation_roles(spec)).is_err()
+}
+
+test "the opaque call is source bound and cannot escape into a proved region" {
+    let name = "mssql.checkpoint"
+    let declaration = "declare hidden fastcc void @\"stop\"(ptr noalias nonnull sret(%2) align 8 dereferenceable(56), i64 noundef) #2"
+    let prefix = "define hidden fastcc void @\"owner\"() {\n"
+    let call = "  call fastcc void @\"stop\"(ptr %out, i64 %limit)"
+    let ir = "$prefix$call\n}\n$declaration\n"
+    require_effect_abi(ir, name, "stop", .CursorCheck)?
+    require_opaque_call(ir, "owner", "stop")?
+    assert (try require_effect_abi("$ir$declaration", name, "stop", .CursorCheck)).is_err()
+    assert (try require_effect_abi(ir, name, "other", .CursorCheck)).is_err()
+    assert (try require_effect_abi(replace_once(ir, "(56)", "(8)")?, name, "stop", .CursorCheck)).is_err()
+    assert (try require_opaque_call(declaration, "owner", "stop")).is_err()
+    assert (try require_opaque_call(ir, "other", "stop")).is_err()
+    assert (try require_opaque_call("$ir$prefix$call\n}", "owner", "stop")).is_err()
+    assert (try require_opaque_call("${ir}define internal void @\"part\"() {\n$call\n}", "owner", "stop")).is_err()
+}
+
+test "all post-effect regions require their own completed direct prerequisites" {
+    let specs = continuation_proofs()
+    check_continuation_plan(llvm_contracts(), specs)?
+    for spec in mut specs {
+        let checked = Map.new<str, bool>()
+        let names = continuation_sources(spec)
+        for name in names {
+            assert (try require_continuation_sources(spec, checked)).is_err()
+            checked.insert(name.clone(), true)
+        }
+        require_continuation_sources(spec, checked)?
+        check_continuation_roles(spec)?
+        spec.subject = "mssql.rejected"
+        assert (try check_continuation_roles(spec)).is_err()
+    }
+}
+
+priv fn drain_graph() -> str {
+    let entry = "define hidden void @\"<SUBJECT>\"() {\nbb:\n  %stop = call i1 @\"<admit.call>\"(ptr %arg5, i8 %kind)\n  br i1 %stop, label %common.ret, label %read"
+    let read = "read:\n  call fastcc void @\"<mssql.next_event.effect>\"(ptr sret(%0) align 8 %slot, ptr %arg4, ptr %arg5)\n"
+    let tag = "  %tag = load i8, ptr %slot, align 1, !range !0, !noundef !1\n  %bit = trunc nuw i8 %tag to i1\n"
+    let guard = "  %ok = icmp eq i1 %bit, false\n  br i1 %ok, label %test, label %failed, !prof !2"
+    let advance = "test:\n  %more = call i1 @\"<advance.call>\"(ptr %slot, ptr %scratch)\n  br i1 %more, label %read, label %finish"
+    let raised = "failed:\n  call void @\"<failed.call>\"(ptr %arg, ptr %slot, ptr %arg5)\n  br label %common.ret"
+    let complete = "finish:\n  %done = call i1 @\"<finish.call>\"(ptr %arg5, ptr %scratch)\n  br label %common.ret"
+    "$entry\n\n$read$tag$guard\n\n$advance\n\n$raised\n\n$complete\n\ncommon.ret:\n  ret void\n}\n"
+}
+
+test "only a returned event may repeat a shielded drain" {
+    let control = drain_graph()
+    let spec = drain_event()
+    require_continuation_edges(spec, control)?
+    for bad in [
+        replace_once(control, "i1 %stop,", "i1 %ok,")?,
+        replace_once(control, "label %test, label %failed", "label %failed, label %test")?,
+        replace_once(control, "label %read, label %finish", "label %finish, label %read")?,
+        replace_once(control, "label %read, label %finish", "label %test, label %finish")?,
+        replace_once(control, "i1 %more,", "i1 %stop,")?,
+        replace_once(control, "ptr %slot, ptr %scratch", "ptr %other, ptr %scratch")?,
+        replace_once(control, "ptr %arg, ptr %slot", "ptr %arg, ptr %arg5")?,
+        replace_once(control, "ptr %arg5, ptr %scratch", "ptr %arg4, ptr %scratch")?,
+    ] {
+        assert (try require_continuation_edges(spec, bad)).is_err()
+    }
+}

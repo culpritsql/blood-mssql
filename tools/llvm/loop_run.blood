@@ -1,0 +1,106 @@
+// Split the backedge before outlining one iteration. Keep the owner,
+// the outlined functions and retained dependencies in a single module.
+namespace checks
+
+priv fn extract_iteration(
+    modules: Modules, results: str, spec: LoopProof, body: Definition,
+) -> str from {} needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let _ = loop_symbols(spec, body.symbol)?
+    let path = "$results/${spec.subject}.loop"
+    let blocks = ""
+    for part in spec.regions { blocks.push("${body.symbol} ${part.blocks}\n") }
+    write_text("$path.blocks", blocks)?
+    let args: Vec<str> = ["llvm-extract", "--func=${body.symbol}"]
+    if spec.reserved_output { args.push("--func=$BYTES_CAPACITY_SYMBOL") }
+    args.append_move(retained_helpers(spec.helpers))
+    args.append_move(["-o", "$path.linked.bc", LINKED_IR])
+    let _ = run(modules.directory, args)?
+    let prepared = iteration_module(spec, modules, body.symbol, path)?
+    let options: Vec<str> = ["opt", iteration_passes(spec), "-extract-blocks-file=$path.blocks"]
+    if spec.final_inlining == .ReaderBudget { add_inline_threshold(mut options, READER_INLINE_THRESHOLD) }
+    let text = spec.normalization == .Utf16Reader
+    if text || splits_cold_helpers(spec.normalization) { options.push("-hotcoldsplit-threshold=0") }
+    let buffered = spec.normalization == .BufferedHelpers
+    let linked = if spec.reserved_output { "$path.complete.bc" } else { "$path.bc" }
+    let output = if text || buffered { "$path.outlined.bc" } else { linked.clone() }
+    options.append_move([prepared, "-o", output])
+    let _ = run(modules.directory, options)?
+    if text { inline_utf16_regions(modules.directory, body.symbol, path)? }
+    if buffered { link_buffer_regions(modules.directory, body.symbol, path)? }
+    let _ = run(modules.directory, ["opt", "-S", "-passes=verify", linked, "-o", "$path.ll"])?
+    read_text("$path.ll")?
+}
+
+@derive(Copy, Eq)
+priv enum RegionOwner { Loop, Composition, Continuation }
+
+priv fn prove_fragment(
+    batch: Batch, session: ProofRun, shared: SawLibrary, part: LoopRegion, target: str, subject: str, owner: RegionOwner,
+    rank: Option<LoopMutation> = .None,
+) needs { std.sys.Fs, std.sys.Process } fails { Failure, ProofStopped } {
+    check_proof_launch(batch)?
+    let stem = "$subject.${part.name}"
+    let (name, source_path, module) = match owner {
+        .Loop => (stem.clone(), "loops/$stem", "$subject.loop.bc"),
+        .Composition => ("composition.$stem", "composition/$stem", "$subject.fragments.bc"),
+        .Continuation => ("continuation.$stem", "continuation/$stem", "$subject.fragments.bc"),
+    }
+    let source = read_text("${session.root}/verification/$source_path.saw")?
+    let controls: Vec<str> = [replace_once(source, part.transition.expected, part.transition.incorrect)?]
+    if rank is .Some(change) {
+        controls.push(replace_once(source, change.expected, change.incorrect)?)
+    }
+    let script = proof_script(source, controls)?
+    let selected = needed_helpers(shared, script)
+    let preamble = "m <- llvm_load_module \"$module\";\nlet target = \"$target\";\n$selected\n"
+    require_comparison_free(session.directory, module, target)?
+    run_symbolic_file(batch, session, name, target, part.goals, "$preamble$script", controls.len())?
+}
+
+priv fn has_rank_control(owner: RegionOwner, part: LoopRegion) -> bool {
+    owner == .Loop && part.name == "step"
+}
+
+priv fn prove_region(
+    batch: Batch, session: ProofRun, shared: SawLibrary, spec: LoopProof, part: LoopRegion, target: str,
+) needs { std.sys.Fs, std.sys.Process } fails { Failure, ProofStopped } {
+    let rank: Option<LoopMutation> = if has_rank_control(.Loop, part) { .Some(spec.rank.clone()) } else { .None }
+    prove_fragment(batch, session, shared, part, target, spec.subject, .Loop, rank)?
+}
+
+// Own extraction exactly once. This job contributes no proof evidence.
+// The dependent proof rechecks the wrapper against proved callees.
+priv fn prepare_iteration(modules: Modules, session: ProofRun, spec: LoopProof)
+    needs { std.sys.Fs, std.sys.Process } fails { Failure }
+{
+    let .Ok(body) = try modules.primary.get(spec.subject) else { fail .Evidence("missing loop target") }
+    let cfg = read_text("${session.root}/verification/loops/${spec.subject}.cfg")?
+    let reviewed = bind_call_symbols(spec.calls, cfg, modules)?
+    let ir = extract_iteration(modules, session.directory, spec, body)?
+    let _ = require_loop_control(ir, reviewed, spec, body.symbol)?
+    if spec.reserved_output { require_reservation_owner(ir, reviewed)? }
+}
+
+priv fn prove_iteration(
+    batch: Batch, modules: Modules, session: ProofRun, shared: SawLibrary, spec: LoopProof, reviewed: str,
+) -> RegionEvidence from {} needs { std.sys.Fs, std.sys.Process } fails { Failure, ProofStopped } {
+    let .Ok(body) = try modules.primary.get(spec.subject) else { fail Failure.Evidence("missing loop target") }
+    let ir = read_text("${session.directory}/${spec.subject}.loop.ll")?
+    let names = require_loop_control(ir, reviewed, spec, body.symbol)?
+    if spec.reserved_output {
+        require_reservation_owner(ir, reviewed)?
+        let path = "${session.directory}/${spec.subject}.loop"
+        extract_reserved_loop(modules.directory, path, body.symbol, names)?
+    }
+    for i in 0..names.len() {
+        let part = spec.regions[i]
+        prove_region(batch, session, shared, spec, part, names[i])?
+    }
+    .{ symbol: body.symbol.clone(), targets: move names }
+}
+
+priv fn require_loop_source(checked: Map<str, bool>, subject: str) fails { Failure } {
+    if !((try checked.get(subject)) is .Ok(true)) {
+        fail .Evidence("loop without a verified caller or direct contract for $subject")
+    }
+}

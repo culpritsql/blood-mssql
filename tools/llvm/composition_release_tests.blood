@@ -1,0 +1,86 @@
+namespace checks
+
+// Deliberately use local names and labels different from the real CFG.
+// The control checker follows the operands before the exact IR match.
+priv fn release_wrapper() -> str {
+    let result = "ptr noalias nonnull sret(%0) align 8 dereferenceable(72) %out"
+    let source = "ptr noalias nonnull align 8 dereferenceable(80) %input"
+    let owner = "define hidden fastcc void @\"<SUBJECT>\"($result, $source) #9 {\nbb:\n"
+    let remove = "  %targetBlock = call i1 @\"<remove.call>\"(ptr %input, ptr %rest, ptr %stage, ptr %temp, ptr %value, ptr %tmp, ptr %store)\n"
+    let guard = "  br i1 %targetBlock, label %bb91, label %bb30\n\nbb30: ; preds = %bb\n"
+    let src = "  %src = getelementptr inbounds nuw i8, ptr %value, i64 7\n"
+    let dst = "  %dst = getelementptr inbounds nuw i8, ptr %stage, i64 7\n"
+    let ptr = "ptr noundef nonnull align 1 dereferenceable(64)"
+    let copy = "  call void @llvm.memcpy.p0.p0.i64($ptr %dst, $ptr %src, i64 64, i1 false), !noalias !12\n"
+    let join = "  br label %bb91\n\nbb91: ; preds = %bb, %bb30\n  %tag = phi i8 [ 0, %bb30 ], [ 1, %bb ]\n"
+    let end = "  call void @llvm.lifetime.end.p0(i64 71, ptr nonnull %value)\n"
+    let drop = "  call void @<runtime.call>(ptr nonnull %rest), !noalias !12\n"
+    let start = "  call void @llvm.lifetime.start.p0(i64 -1, ptr %status)\n"
+    let publish = "  call void @\"<publish.call>\"(ptr %status, ptr %temp, ptr %out, ptr %rest, ptr %stage, i8 %tag)\n"
+    "$owner$remove$guard$src$dst$copy$join$end$drop$start$publish  ret void\n}\n"
+}
+
+test "release is reachable from both arms with the untouched vector and checked tag" {
+    let spec = consumed_result_sets()
+    let control = release_wrapper()
+    require_composition_edges(spec, control)?
+    for bad in [
+        replace_once(control, "bb:\n", "bb:\n  call void @other()\n")?,
+        replace_once(control, "ptr %input, ptr %rest", "ptr %other, ptr %rest")?,
+        replace_once(control, "ptr %out, ptr %rest", "ptr %other, ptr %rest")?,
+        replace_once(control, "dereferenceable(72)", "dereferenceable(64)")?,
+        replace_once(control, "call i1", "call i8")?,
+        replace_once(control, "%targetBlock =", "%unknown =")?,
+        replace_once(control, "ptr %tmp, ptr %store", "ptr %tmp, ptr %tmp")?,
+        replace_once(control, "%bb91, label %bb30", "%bb30, label %bb91")?,
+        replace_once(control, "bb30:", "bb40:")?,
+        replace_once(control, "br label %bb91", "br label %bb30")?,
+        replace_once(control, "ptr %stage, i64 7", "ptr %stage, i64 0")?,
+        replace_once(control, "ptr %value, i64 7", "ptr %rest, i64 7")?,
+        replace_once(control, "i64 64,", "i64 63,")?,
+        replace_once(control, "%src, i64 64", "%dst, i64 64")?,
+        replace_once(control, "[ 0, %bb30 ]", "[ 1, %bb30 ]")?,
+        replace_once(control, "ptr nonnull %rest", "ptr nonnull %value")?,
+        replace_once(control, "@<runtime.call>", "@other")?,
+        replace_once(control, "<remove.call>", "<publish.call>")?,
+        replace_once(control, "i8 %tag)", "i8 1)")?,
+        replace_once(control, "ptr %out, ptr %rest", "ptr %input, ptr %rest")?,
+        replace_once(control, "  ret void", "  br label %bb")?,
+    ] {
+        assert (try require_composition_edges(spec, bad)).is_err()
+    }
+    spec.success_code = .Some(0)
+    assert (try require_composition_edges(spec, control)).is_err()
+    spec.success_code = .None
+    spec.propagate_admission = true
+    assert (try require_composition_edges(spec, control)).is_err()
+    assert (try composition_passes(spec)).is_err()
+    spec.propagate_admission = false
+    spec.subject = "tds.QueryResult.into_row"
+    assert (try require_composition_edges(spec, control)).is_err()
+}
+
+test "release binds the verified owner and the exact generated vector destructor ABI" {
+    let spec = consumed_result_sets()
+    let modules = Modules { directory: "" }
+    let control = release_wrapper()
+    let checked = Map.new<str, bool>()
+    assert (try bind_composition(spec, control, modules, checked, [])).is_err()
+    checked.insert(spec.subject.clone(), true)
+    let bound = bind_composition(spec, control, modules, checked, [])?
+    assert bound == replace_once(control, "<runtime.call>", DROP_SETS_SYMBOL)?
+    let header = "${runtime_declaration(.DropSets)?} #7"
+    require_runtime_declaration(header, .DropSets)?
+    for bad in [
+        "", "$header\n$header", "$header align 64",
+        replace_once(header, " #7", " #x")?,
+        replace_once(header, "ptr nonnull", "ptr")?,
+        replace_once(header, "void @", "fastcc void @")?,
+        replace_once(header, DROP_SETS_SYMBOL, "other")?,
+    ] {
+        assert (try require_runtime_declaration(bad, .DropSets)).is_err()
+    }
+    assert composition_passes(spec)?.contains("simplifycfg<sink-common-insts>")
+    assert composition_passes(batch_reservation())? == composition_passes(bulk_reservation())?
+    assert composition_passes(procedure_stream_allocation())? == COMPOSITION_PASSES
+}

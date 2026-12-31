@@ -1,0 +1,131 @@
+// The wrapper removes one set, copies it only on success, and releases
+// exactly the vector left by the verified removal. The common return
+// calls the verified publisher with the original presence decision.
+namespace checks
+
+priv struct ReleaseStorage {
+    priv input: str,
+    priv remaining: str,
+    priv staging: str,
+    priv scratch: str,
+    priv first: str,
+}
+
+priv fn region_inputs(line: str, prefix: str, expected: u64) -> Vec<str> from {} fails { Failure } {
+    if !line.starts_with(prefix) { fail .Evidence("wrong release region call") }
+    let names = line[prefix.len()..].clone().split(", ptr ")
+    if names.len() != expected { fail .Evidence("wrong release argument count") }
+    let seen: Vec<str> = []
+    for name in names {
+        if !local_value(name) || seen.contains(name) { fail .Evidence("invalid or aliased release argument") }
+        seen.push(name.clone())
+    }
+    move seen
+}
+
+priv fn removal_inputs(line: str) -> Vec<str> from {} fails { Failure } {
+    let prefix = "  %targetBlock = call i1 @\"<remove.call>\"(ptr "
+    region_inputs(strip_terminator(line, ")")?, prefix, 7)?
+}
+
+priv fn release_setup(entry: [str]) -> ReleaseStorage from {} fails { Failure } {
+    if entry.len() < 2 { fail .Evidence("incomplete release setup") }
+    for i in 0..(entry.len() - 2) {
+        let op = composition_operation(entry[i])?
+        if !op.starts_with("alloca ") && !op.starts_with("call void @llvm.lifetime.start.p0(") {
+            fail .Evidence("unexpected operation before removal")
+        }
+    }
+    let inputs = removal_inputs(entry[entry.len() - 2])?
+    .{
+        input: inputs[0].clone(), remaining: inputs[1].clone(), staging: inputs[2].clone(),
+        scratch: inputs[3].clone(), first: inputs[4].clone(),
+    }
+}
+
+priv fn release_edge(line: str, decision: str = "%targetBlock") -> (str, str) from {} fails { Failure } {
+    let branch = "  br i1 $decision, label %"
+    if !line.starts_with(branch) { fail .Evidence("missing removal decision") }
+    let .Ok(paths) = try std.text.split_once(line[branch.len()..], ", label %") else {
+        fail .Evidence("malformed removal decision")
+    }
+    for name in [paths.before.clone(), paths.after.clone()] {
+        if !name.starts_with("bb") || name.len == 2 || !local_value("%$name") {
+            fail .Evidence("invalid release label")
+        }
+    }
+    if paths.before == paths.after { fail .Evidence("missing conditional copy") }
+    (move paths.before, move paths.after)
+}
+
+priv fn release_value(line: str, instruction: str) -> str from {} fails { Failure } {
+    if composition_operation(line)? != instruction { fail .Evidence("unexpected release operand") }
+    let .Ok(parts) = try std.text.split_once(line[2..], " = ") else { fail .Evidence("missing release result") }
+    move parts.before
+}
+
+priv fn release_call(line: str, expected: str) fails { Failure } {
+    let prefix = "$expected, !noalias !"
+    if !line.starts_with(prefix) || line.len() == prefix.len() { fail .Evidence("unexpected release call") }
+    for i in prefix.len()..line.len() {
+        if !std.text.is_ascii_digit(line.byte(i)) { fail .Evidence("invalid release metadata") }
+    }
+}
+
+priv fn transfer_set(lines: [str], copy: str, finish: str, slots: ReleaseStorage) fails { Failure } {
+    if lines.len() != 5 || !has_block_label(lines[0], copy) || lines[4] != "  br label %$finish" {
+        fail .Evidence("expected a single forward copy path")
+    }
+    let address = "getelementptr inbounds nuw i8, ptr"
+    let source = release_value(lines[1], "$address ${slots.first}, i64 7")?
+    let dest = release_value(lines[2], "$address ${slots.staging}, i64 7")?
+    let ptr = "ptr noundef nonnull align 1 dereferenceable(64)"
+    release_call(lines[3], "  call void @llvm.memcpy.p0.p0.i64($ptr $dest, $ptr $source, i64 64, i1 false)")?
+}
+
+priv fn release_and_publish(lines: [str], copy: str, finish: str, slots: ReleaseStorage) -> str from {} fails { Failure } {
+    if lines.len() != 7 || !has_block_label(lines[0], finish) || lines[6] != "  ret void" {
+        fail .Evidence("expected a single release and return")
+    }
+    let flag = release_value(lines[1], "phi i8 [ 0, %$copy ], [ 1, %bb ]")?
+    if lines[2] != "  call void @llvm.lifetime.end.p0(i64 71, ptr nonnull ${slots.first})" {
+        fail .Evidence("wrong transferred storage")
+    }
+    release_call(lines[3], "  call void @<runtime.call>(ptr nonnull ${slots.remaining})")?
+    let output = strip_terminator(lines[5], ", i8 $flag)")?
+    let inputs = region_inputs(output, "  call void @\"<publish.call>\"(ptr ", 5)?
+    if lines[4] != "  call void @llvm.lifetime.start.p0(i64 -1, ptr ${inputs[0]})" ||
+        inputs[1] != slots.scratch || inputs[2] == slots.input || inputs[3] != slots.remaining ||
+        inputs[4] != slots.staging {
+        fail .Evidence("mismatched publication storage")
+    }
+    inputs[2].clone()
+}
+
+priv fn require_result_owner(reviewed: str, input: str, output: str) fails { Failure } {
+    let owner = "define hidden fastcc void @\"<SUBJECT>\"("
+    let result = "ptr noalias nonnull sret(%0) align 8 dereferenceable(72) $output"
+    let source = "ptr noalias nonnull align 8 dereferenceable(80) $input"
+    if !reviewed.contains("$owner$result, $source) #") {
+        fail .Evidence("release disconnected from caller storage")
+    }
+}
+
+priv fn require_release_edges(spec: CompositionProof, reviewed: str) fails { Failure } {
+    if spec.success_code.is_some() || spec.propagate_admission ||
+        spec.regions.len() != 2 || spec.regions[0].name != "remove" ||
+        spec.regions[1].name != "publish" || spec.regions[0].split_header || !spec.regions[1].split_header {
+        fail .Evidence("unexpected release profile")
+    }
+    if spec.boundary == .DropRows { return require_row_edges(spec, reviewed)? }
+    if spec.subject != RESULT_SET_CALL || !spec.calls.is_empty() { fail .Evidence("unexpected set dependency") }
+    let body = composition_body(reviewed)?
+    let blocks = body.split("\n\n")
+    if blocks.len() != 3 { fail .Evidence("invalid conditional release") }
+    let entry = blocks[0].split("\n")
+    let storage = release_setup(entry)?
+    let (finish, copy) = release_edge(entry[entry.len() - 1])?
+    transfer_set(blocks[1].split("\n"), copy, finish, storage)?
+    let output = release_and_publish(blocks[2].split("\n"), copy, finish, storage)?
+    require_result_owner(reviewed, storage.input, output)?
+}

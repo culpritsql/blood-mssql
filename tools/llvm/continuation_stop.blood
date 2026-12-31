@@ -1,0 +1,124 @@
+// The first error leaves the read owner, passes through the interruption
+// handler, and is returned with the released connection.
+namespace checks
+
+priv const DROP_STREAM_REQUEST: str = "__blood_drop_t_99bc380f15eda3442537070660a13fbd"
+
+priv fn interrupt_pull() -> ContinuationProof {
+    .{
+        subject: "mssql.interrupt_query", boundary: .PullStop,
+        helpers: [],
+        regions: [
+            LoopRegion {
+                name: "unpack", blocks: "bb15", goals: 2,
+                transition: .{
+                    expected: "drop `{199} raw",
+                    incorrect: "drop `{198} raw",
+                },
+            },
+            LoopRegion {
+                name: "choose", blocks: "bb24;bb26;bb29;bb31;bb34;bb35;bb36;bb37;bb40;bb41;bb42;bb27", goals: 3,
+                transition: .{
+                    expected: "[state != 2]",
+                    incorrect: "[state == 0]",
+                },
+            },
+            LoopRegion {
+                name: "publish", blocks: "bb54", goals: 2,
+                transition: .{
+                    expected: "out 1) (llvm_term original)",
+                    incorrect: "out 1) (llvm_term {{ zero : [26][64] }})",
+                },
+            },
+        ],
+    }
+}
+
+priv struct InterruptSlots {
+    priv owner: str,
+    priv request: str,
+    priv channel: str,
+    priv cursor: str,
+    priv progress: str,
+    priv cause: str,
+    priv result: str,
+    priv kind: str,
+    priv scratch: str,
+    priv sent_cursor: str,
+    priv stopped: str,
+    priv sent_channel: str,
+}
+
+// Each field has one separate stack location. LLVM verifies the layout,
+// while this check connects the roles across the outlined operations.
+priv fn interrupt_slots(lines: [str]) -> InterruptSlots from {} fails { Failure } {
+    let layouts = ["%12", "%0", "%39", "%13", "%29", "%2", "%9", "%9", "%11", "%2", "%29", "%9", "%13"]
+    if lines.len() != 18 { fail .Evidence("wrong interruption entry") }
+    let slots: Vec<str> = []
+    for i in 0..layouts.len() {
+        let name = release_value(lines[i], "alloca ${layouts[i]}, align 8")?
+        if slots.contains(name) || (name is "%arg" | "%arg1" | "%arg2") {
+            fail .Evidence("aliased interruption slots")
+        }
+        slots.push(move name)
+    }
+    let base = slots[0]
+    let s = InterruptSlots {
+        owner: slots[1].clone(), request: slots[2].clone(), channel: slots[3].clone(),
+        cursor: slots[4].clone(), progress: slots[5].clone(), cause: slots[6].clone(),
+        result: slots[7].clone(), kind: slots[8].clone(), scratch: slots[9].clone(),
+        sent_cursor: slots[10].clone(), stopped: slots[11].clone(), sent_channel: slots[12].clone(),
+    }
+    let moved = "ptr $base, ptr %arg1, ptr ${s.owner}, ptr ${s.request}, ptr ${s.channel}, ptr ${s.cursor}, ptr ${s.progress}"
+    let decision = "ptr ${s.scratch}, ptr ${s.progress}, ptr ${s.cause}"
+    let stream = "ptr noundef nonnull align 8 dereferenceable(2392) $base"
+    if lines[13] != "  call void @llvm.memset.p0.i64($stream, i8 0, i64 2392, i1 false)" ||
+        lines[14] != "  call void @\"<unpack.call>\"($moved)" ||
+        lines[15] != "  call void @llvm.lifetime.start.p0(i64 -1, ptr ${s.scratch})"
+    {
+        fail .Evidence("wrong stream field handoff")
+    }
+    let _ = release_value(lines[16], "call i1 @\"<choose.call>\"($decision)")?
+    move s
+}
+
+priv fn require_new_cancellation(body: str, s: InterruptSlots, join: str) fails { Failure } {
+    let args = "ptr sret(%9) align 8 ${s.cause}, ptr ${s.cursor}, ptr ${s.kind}"
+    let lines = body.split("\n")
+    if lines.len() != 5 ||
+        lines[0] != "  call void @llvm.lifetime.start.p0(i64 48, ptr nonnull ${s.kind})" ||
+        lines[1] != "  store i8 14, ptr ${s.kind}, align 1" ||
+        lines[2] != "  call fastcc void @\"<mssql.cursor_error.effect>\"($args)" ||
+        lines[3] != "  call void @llvm.lifetime.end.p0(i64 48, ptr nonnull ${s.kind})" ||
+        lines[4] != "  br label %$join"
+    {
+        fail .Evidence("expected cursor cancellation before cleanup")
+    }
+}
+
+priv fn require_interrupt_return(body: str, s: InterruptSlots) fails { Failure } {
+    let lines = body.split("\n")
+    if lines.len() != 28 { fail .Evidence("wrong interruption return sequence") }
+    let target = "ptr sret(%9) align 8 ${s.stopped}, ptr ${s.owner}, ptr ${s.channel}, ptr ${s.request}"
+    let inputs = "ptr ${s.sent_cursor}, ptr ${s.cause}, ptr %arg2"
+    require_slot_transfer(lines[..4], s.sent_cursor, s.cursor, 488)?
+    if lines[2] != "  call fastcc void @\"<mssql.stop_delivery.effect>\"($target, $inputs)" ||
+        lines[4] != "  call void @$DROP_STREAM_REQUEST(ptr nonnull ${s.request})"
+    {
+        fail .Evidence("wrong interrupted request or first error")
+    }
+    require_release_handoff(lines[5..26], s.owner, s.channel, s.sent_channel)?
+    let result = "ptr ${s.result}, ptr ${s.stopped}, ptr %arg, ptr ${s.owner}"
+    if lines[26] != "  call void @\"<publish.call>\"($result)" || lines[27] != "  ret void" {
+        fail .Evidence("wrong interrupted connection or result")
+    }
+}
+
+priv fn require_interrupt_edges(block: str) fails { Failure } {
+    let parts = block.split("\n\n")
+    if parts.len() != 3 { fail .Evidence("unexpected interruption control flow") }
+    let slots = interrupt_slots(parts[0].split("\n"))?
+    let (fresh, saved) = continuation_branch(block, "choose", slots.scratch)?
+    require_new_cancellation(continuation_arm(block, fresh)?, slots, saved)?
+    require_interrupt_return(continuation_arm(block, saved)?, slots)?
+}

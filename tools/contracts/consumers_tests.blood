@@ -1,0 +1,152 @@
+namespace checks
+
+priv const FIXTURE_REV: str = "0123456789abcdef0123456789abcdef01234567"
+priv const SOURCE_HASH: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+priv const TLS_HASH: str = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
+
+priv fn codec_lock() -> LockReport {
+    LockReport {
+        ok: true, command: "lock", frozen: false, count: 1,
+        deps: [.{ name: "tds", path: "tds", hash: "blake3:$SOURCE_HASH", rev: FIXTURE_REV,
+            allow_ffi: false, c_sources: 0, libs: 0 }],
+    }
+}
+
+priv fn upstream_lock() -> LockReport {
+    LockReport {
+        ok: true, command: "lock", frozen: true, count: 1,
+        deps: [.{ name: "tls", path: "pkg/tls", hash: "blake3:$TLS_HASH", rev: FIXTURE_REV,
+            allow_ffi: false, c_sources: 0, libs: 0 }],
+    }
+}
+
+priv fn consumer_fixture() -> PackageFixture {
+    PackageFixture {
+        kind: .Codec, root: "/isolated", env: [], url: "file:///isolated/repo", revision: FIXTURE_REV, upstream: upstream_lock(),
+    }
+}
+
+priv fn codec_info() -> CachedDependency {
+    CachedDependency {
+        ok: true, command: "info", name: "tds", test_only: false, allow_ffi: false,
+        cached: true, cache_path: "/isolated/packages/$SOURCE_HASH",
+        source: .{ kind: "git", url: "file:///isolated/repo", commit: FIXTURE_REV, path: "tds", hash: "blake3:$SOURCE_HASH" },
+    }
+}
+
+test "consumer fixture URLs must be absolute, representable as literals and accepted by the package manager" {
+    assert (try fixture_url("/tmp/private.one/fixture")) is .Ok("file:///tmp/private.one/fixture")
+    for path in ["relative", "//remote/check", "/a b", "/a%20b", "/a?b", "/a#b", "/a\tb", "/a\"b", "/a\\b"] {
+        assert (try fixture_url(path)) is .Err(.Action(_))
+    }
+}
+
+test "direct and transitive manifests exercise different paths to the driver" {
+    let url = "file:///isolated/repo"
+    let codec = consumer_manifest(.Codec, url)
+    assert codec.contains("caps: []") && codec.contains("name: \"tds\"") && !codec.contains("grants:")
+    assert !codec.contains(".Blood") && !codec.contains("mssql")
+    let driver = consumer_manifest(.Driver, url)
+    assert driver.contains("name: \"mssql\"") && !driver.contains("mssql.sql")
+    let adapter = consumer_manifest(.Adapter, url)
+    assert adapter.contains("via: [\"mssql.sql\", \"mssql\", \"tls.io\"]")
+    assert !adapter.contains("name: \"mssql\"") && !adapter.contains("name: \"tds\"")
+    let combined = consumer_manifest(.Combined, url)
+    for name in ["tds", "mssql", "mssql.sql"] {
+        assert combined.contains("name: \"$name\", source: .Git { url: \"$url\", tag: \"v0.1.0\", path: \"$name\"")
+    }
+    assert combined.contains("via: [\"mssql\", \"tls.io\"]")
+}
+
+test "lock metadata must be complete, unambiguous and free of native privileges" {
+    let raw = std.json.encode(codec_lock())
+    assert (try lock_report(raw, false)) is .Ok(_)
+    assert (try lock_report(raw, true)) is .Err(.Evidence(_))
+    for altered in [
+        "", "{}", raw.replace("lock", "info"), raw.replace("\"count\":1", "\"count\":2"),
+        raw.replace("blake3:", "bad:"), raw.replace(FIXTURE_REV, "v1"), raw.replace(SOURCE_HASH, "1234"),
+        raw.replace("allow_ffi\":false", "allow_ffi\":true"), raw.replace("c_sources\":0", "c_sources\":1"),
+        raw.replace("libs\":0", "libs\":1"),
+    ] {
+        assert (try lock_report(altered, false)) is .Err(.Evidence(_))
+    }
+    let duplicate = codec_lock()
+    duplicate.count = 2
+    duplicate.deps.push(upstream_lock().deps[0].clone())
+    duplicate.deps[1].hash = duplicate.deps[0].hash.clone()
+    assert (try lock_report(std.json.encode(duplicate), false)) is .Err(.Evidence(_))
+    duplicate.deps[1].hash = "blake3:$TLS_HASH"
+    duplicate.deps[1].name = "tds"
+    assert (try lock_report(std.json.encode(duplicate), false)) is .Err(.Evidence(_))
+}
+
+test "consumer graph and compilation exclude test dependencies, callbacks and omitted packages" {
+    let lock = codec_lock()
+    let raw = std.json.encode(lock)
+    assert (try consumer_lock(.Codec, raw, "Lock {}")) is .Ok(_)
+    assert (try consumer_lock(.Driver, raw, "Lock {}")) is .Err(.Evidence(_))
+    assert (try consumer_lock(.Codec, raw, "allow_callbacks: [x]")) is .Err(.Evidence(_))
+    assert (try consumer_lock(.Codec, raw.replace("tds", "verify"), "Lock {}")) is .Err(.Evidence(_))
+    let check = clean_check()
+    check.packages = ["consumer", "tds"]
+    assert (try consumer_build(lock, check)) is .Ok(_)
+    check.packages = ["consumer", "verify"]
+    assert (try consumer_build(lock, check)) is .Err(.Evidence(_))
+    check.packages = ["tds"]
+    assert (try consumer_build(lock, check)) is .Err(.Evidence(_))
+}
+
+test "a dependency must come from this tag's commit and this invocation's cache" {
+    let fixture = consumer_fixture()
+    let dep = codec_lock().deps[0].clone()
+    let raw = std.json.encode(codec_info())
+    assert (try check_package(fixture, dep, raw)) is .Ok(_)
+    for altered in [
+        "{}", raw.replace("/repo", "/other"), raw.replace("/packages", "/shared"),
+        raw.replace(FIXTURE_REV, "old"), raw.replace("blake3:", "different:"), raw.replace("git", "workspace"),
+        raw.replace("cached\":true", "cached\":false"), raw.replace("test_only\":false", "test_only\":true"),
+        raw.replace("allow_ffi\":false", "allow_ffi\":true"), raw.replace("path\":\"tds", "path\":\"elsewhere"),
+    ] {
+        assert (try check_package(fixture, dep, altered)) is .Err(.Evidence(_))
+    }
+    fixture.revision = "different"
+    assert (try check_package(fixture, dep, raw)) is .Err(.Evidence(_))
+}
+
+test "upstream identities must match the checkout's frozen lock too" {
+    let fixture = consumer_fixture()
+    let dep = upstream_lock().deps[0].clone()
+    let source = CachedSource {
+        kind: "git", url: "https://github.com/anomalyco/blood.git", commit: FIXTURE_REV,
+        path: "pkg/tls", hash: "blake3:$TLS_HASH",
+    }
+    assert (try check_origin(fixture, dep, source)) is .Ok(_)
+    source.url = "file:///isolated/repo"
+    assert (try check_origin(fixture, dep, source)) is .Err(.Evidence(_))
+    source.url = "https://github.com/anomalyco/blood.git"
+    fixture.upstream.deps[0].hash = "blake3:$SOURCE_HASH"
+    assert (try check_origin(fixture, dep, source)) is .Err(.Evidence(_))
+}
+
+test "parallel consumers read one revision and have separate compiler and package roots" {
+    provide { std.sys.Host } {
+        let url = "file:///isolated/blood-mssql"
+        let projects = consumer_projects("/isolated", url, FIXTURE_REV, upstream_lock())?
+        assert projects.len() == 4
+        let paths: Vec<str> = []
+        for project in projects {
+            assert project.revision == FIXTURE_REV && project.url == url
+            assert project.root == "/isolated/${consumer_name(project.kind)}"
+            assert !paths.contains(project.root)
+            paths.push(project.root.clone())
+            let count = 0u64
+            for entry in project.env {
+                if entry.starts_with("BLOOD_PKG_CACHE=") {
+                    assert entry == "BLOOD_PKG_CACHE=${project.root}/packages"
+                    count += 1
+                }
+            }
+            assert count == 1
+        }
+    }
+}

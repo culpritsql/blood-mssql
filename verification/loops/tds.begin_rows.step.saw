@@ -1,0 +1,66 @@
+// At a full fixed-width record, the pending column and wire lengths
+// equal the same index and each allocation covers the whole width.
+// A rejected record publishes no slot. The next-column rank decreases
+// only on a successful return, with at least eight bytes per slot left.
+set_path_sat_solver "z3";
+enable_what4_eval;
+rule <- verify_reader (do {
+    (reader, source, len, pos, memory) <- new_reader;
+    width <- llvm_fresh_var "width" (llvm_int 64);
+    col <- llvm_fresh_var "column" (llvm_int 64);
+    columnCap <- llvm_fresh_var "columnCapacity" (llvm_int 64);
+    wireCap <- llvm_fresh_var "wireCapacity" (llvm_int 64);
+    let room = {{ \i p -> (i <= width) && (p <= len) && (len - p >= 8 * (width - i)) }};
+    llvm_precond {{ (col < width) && (width <= 4096) && room col pos }};
+    llvm_precond {{ (columnCap >= width) && (columnCap <= 0x01ffffffffffffff)
+                    && (wireCap >= width) && (wireCap <= 0x07ffffffffffffff) }};
+
+    let record = {{ arrayRangeLookup memory pos : [8][8] }};
+    let user = {{ join (reverse (take `{4} record)) }};
+    let flags = {{ record@5 # record@4 }};
+    let tag = {{ record@6 }};
+    let name = {{ (zero : [56]) # record@7 }};
+    let invalid = {{ ((flags && 0x10c0) != 0) || ((flags && 12) == 12) }};
+    let unsupported = {{ ~invalid && ((flags && 0x0c00) != 0) }};
+    let peek = {{ ~(invalid || unsupported) }};
+    let fixed = {{ foldl (\found t -> found || (t == tag)) False [0x28,0x30,0x32,0x34,0x38,0x3a,0x3b,0x3c,0x3d,0x3e,0x7a,0x7f] }};
+    llvm_precond {{ ~peek || fixed }};
+    let typed = {{ peek && ((flags && 0x0100) == 0) }};
+    let named = {{ typed && ((user == 0) || (user > 255)) }};
+    llvm_precond {{ ~named || (name == 0) || (len - pos - 8 < 2 * name) }};
+    let ok = {{ named && (name == 0) }};
+    let cursor = {{ pos + (if named then 8 else if typed then 7 else 6) }};
+    let next = {{ col + 1 }};
+    let stored = {{ if ok then next else col }};
+
+    let vector = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64];
+    decoder <- llvm_alloc (llvm_struct_type [
+        llvm_array 26 (llvm_int 64),vector,llvm_array 5 (llvm_int 64),vector,llvm_array 5 (llvm_int 64)
+    ]);
+    columns <- llvm_symbolic_alloc false 8 {{ 56 * columnCap }};
+    wire <- llvm_symbolic_alloc false 8 {{ 16 * wireCap }};
+    features <- llvm_fresh_var "features" (llvm_int 16);
+    llvm_precond {{ (take `{8} features <= 1) && (drop `{8} features <= 2) }};
+    let metadata count = do {
+        llvm_points_to (llvm_elem (llvm_elem decoder 4) 4)
+            (llvm_term {{ (zero : [24]) # (1 : [8]) # features # (zero : [16]) }});
+        llvm_points_to (llvm_elem decoder 1) (llvm_struct_value [columns,llvm_term count,llvm_term columnCap]);
+        llvm_points_to (llvm_elem decoder 3) (llvm_struct_value [wire,llvm_term count,llvm_term wireCap]);
+        llvm_points_to_at_type (llvm_elem (llvm_elem decoder 4) 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+    };
+    metadata col;
+    out <- result_buffer 4;
+    scratch <- result_buffer 4;
+    saved <- llvm_alloc (llvm_int 64);
+    llvm_execute_func [out,scratch,llvm_term col,decoder,reader,saved];
+    llvm_return (llvm_term {{ [~ok] }});
+    llvm_points_to saved (llvm_term next);
+    llvm_conditional_points_to {{ ~ok }} (llvm_elem out 0) (llvm_term {{ 1 : [8] }});
+    llvm_conditional_points_to_at_type {{ ~ok }} (llvm_elem out 1) (llvm_int 8)
+        (llvm_term {{ (if unsupported then 1 else 0) : [8] }});
+    reader_progress reader source len cursor;
+    llvm_points_to_array_prefix source memory len;
+    metadata stored;
+    llvm_postcond {{ ~ok || (room next cursor && (cursor - pos == 8)) }};
+    llvm_postcond {{ ~ok || ((width - next + 1 == width - col) && (width - next < width - col)) }};
+});

@@ -1,0 +1,167 @@
+// LOGIN7 short text writers. The input is empty or one scalar, in
+// inline or external storage. The private destination has room for
+// the encoding and a completed fixed header.
+// scalar_encodings admits exactly one canonical scalar of the requested
+// width. Only four-byte UTF-8 needs a surrogate pair. The equivalence to
+// counting by scalar value is checked in login.scalar_width.
+let login_scalar_bytes width = {{ if width == 4 then 4 else 2 : [64] }};
+
+let login_text_input empty small width = if empty then do {
+    compact <- llvm_fresh_var "inline" (llvm_int 1);
+    view <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    let image = {{ [0, 0, compact # (0 : [63])] : [3][64] }};
+    llvm_points_to view (llvm_term image);
+    return (view, {{ 0 : [64] }}, {{ zero : [4][8] }});
+} else do {
+    (view, _, utf16) <- one_code_point small width;
+    return (view, login_scalar_bytes width, utf16);
+};
+
+let login_text_buffer size = do {
+    (buf, data, memory, room, used) <- scalar_destination size;
+    llvm_precond {{ (used >= 94) && (used <= 65535) && (room <= 131071) }};
+    return (buf, data, memory, room, used);
+};
+
+let login_text_result memory used slot size count octets = do {
+    let offset = {{ reverse (split (drop `{48} used) : [2][8]) }};
+    let units = {{ reverse (split (drop `{48} count) : [2][8]) }};
+    let appended = {{ if size == 0 then memory else if size == 4 then arrayRangeUpdate memory used octets
+                      else arrayRangeUpdate memory used (take `{2} octets) }};
+    return {{ arrayRangeUpdate appended slot (offset # units) }};
+};
+
+let login_text_cases check = do {
+    inline1 <- check false true {{ 1 : [8] }};
+    inline2 <- check false true {{ 2 : [8] }};
+    inline3 <- check false true {{ 3 : [8] }};
+    inline4 <- check false true {{ 4 : [8] }};
+    external1 <- check false false {{ 1 : [8] }};
+    external2 <- check false false {{ 2 : [8] }};
+    external3 <- check false false {{ 3 : [8] }};
+    external4 <- check false false {{ 4 : [8] }};
+    empty_field <- check true false {{ 0 : [8] }};
+    return ();
+};
+
+let set_offers login guarded readable utf json vector = do {
+    let flag i = llvm_elem (llvm_cast_pointer login (llvm_array 104 (llvm_int 8))) i;
+    if guarded then llvm_conditional_points_to readable (flag 98) (llvm_term json)
+    else llvm_points_to (flag 98) (llvm_term json);
+    if guarded then llvm_conditional_points_to readable (flag 99) (llvm_term vector)
+    else llvm_points_to (flag 99) (llvm_term vector);
+    if guarded then llvm_conditional_points_to readable (flag 102) (llvm_term utf)
+    else llvm_points_to (flag 102) (llvm_term utf);
+    return (utf, json, vector);
+};
+
+// Layout of the public, validated LOGIN7 feature choices. There is no
+// permission to consult a feature byte on an earlier credential failure.
+let offered_capabilities login guarded readable = do {
+    utf <- llvm_fresh_var "utf" (llvm_int 8);
+    json <- llvm_fresh_var "json" (llvm_int 8);
+    vector <- llvm_fresh_var "vector" (llvm_int 8);
+    llvm_precond {{ (utf < 2) && (json < 2) && (vector < 2) }};
+    set_offers login guarded readable utf json vector;
+};
+
+// UTF-8, JSON and VECTOR occupy the high, middle and low mask bits.
+let offer_flags = {{ \(mask:[3]) -> [if b then (1 : [8]) else 0 | b <- mask] }};
+let offer_group = {{ \(mask:[3]) (n:[8]) -> sum (offer_flags mask) == n }};
+
+// Each completed LLVM proof returns its eight membership bits and its
+// record count. Check exact coverage, valid flag order and wire width
+// independently of the selected partition strategy.
+let prove_offer_groups certificate completed = do {
+    let expected = {{ [0,1,1,2,1,2,2,3] : [8][8] }};
+    let hits = {{ \(m:[3]) -> sum [if row.0@m then (1 : Integer) else 0 | row <- completed] }};
+    let masks = {{ \(m:[3]) ->
+        and [x < 2 | x <- offer_flags m] &&
+        ([x@7 | x <- offer_flags m] == m) &&
+        (hits m == 1) &&
+        and [or row.0 && (~(row.0@m) || (row.1 == expected@m)) | row <- completed] }};
+    let (profile, law) = certificate masks;
+    prove_partition (str_concat "login.feature_partition.part-" (show profile)) law;
+};
+
+// For variable append positions a concrete mask keeps the byte offsets
+// simple. For shorter profiles only counts one and two admit multiple
+// masks. A count of zero implies 000 and a count of three implies 111.
+// The partition law checks that this mapping covers all eight masks.
+let verify_offer_groups by_count certificate check = do {
+    let labels = if by_count then [0,1,2,3] else [0,1,2,3,4,5,6,7];
+    checked <- for labels (\key -> do {
+        let label = {{ `key : [3] }};
+        let shared = if by_count then eval_bool {{ (label == 1) || (label == 2) }} else false;
+        let exact = if by_count then {{ if label == 3 then 7 else label }} else label;
+        let count = if by_count then {{ `key : [8] }} else {{ sum (offer_flags exact) }};
+        let admitted = if shared then {{ \(m:[3]) -> offer_group m count }} else {{ \(m:[3]) -> m == exact }};
+        contract <- verify_reader (do {
+            login <- llvm_alloc_readonly (llvm_array 13 (llvm_int 64));
+            mask <- if shared then llvm_fresh_var "offer_mask" (llvm_int 3) else return exact;
+            llvm_precond {{ admitted mask }};
+            let flags = {{ offer_flags mask }};
+            (utf, json, vector) <- set_offers login false {{ True }} {{ flags@0 }} {{ flags@1 }} {{ flags@2 }};
+            let bytes = {{ 6 * ((0 : [56]) # count) }};
+            check login bytes utf json vector;
+        });
+        return {{ ([admitted m | m <- ([0..7] : [8][3])], count) }};
+    });
+    prove_offer_groups certificate (list_term checked);
+};
+
+let mask_profile number masks = (number, masks);
+let verify_by_count number = verify_offer_groups true (mask_profile number);
+let verify_by_mask number = verify_offer_groups false (mask_profile number);
+
+let offered_bytes utf json vector = {{ 6 * ((0 : [56]) # (utf + json + vector)) }};
+
+// All three capability records have one-octet bodies. This independent
+// wire oracle includes the terminator but excludes the earlier FEDAUTH.
+let offered_suffix data start utf json vector = do {
+    let utf8 = {{ if utf == 1 then arrayRangeUpdate data start [10,1,0,0,0,1] else data }};
+    let after_text = {{ if utf == 1 then start + 6 else start }};
+    let documents = {{ if json == 1 then arrayRangeUpdate utf8 after_text [13,1,0,0,0,1] else utf8 }};
+    let after_json = {{ if json == 1 then after_text + 6 else after_text }};
+    let vectors = {{ if vector == 1 then arrayRangeUpdate documents after_json [14,1,0,0,0,1] else documents }};
+    let end = {{ if vector == 1 then after_json + 6 else after_json }};
+    return {{ arrayUpdate vectors end 255 }};
+};
+
+// A LoginExtensions record has an opaque route, four requested flags,
+// JSON/VECTOR admissions, the token marker, FEDAUTH and optional UTF-8.
+// The decoder can offer or accept these independently.
+let acknowledgement_state = do {
+    route <- llvm_fresh_var "route" (llvm_array 5 (llvm_int 64));
+    fields <- llvm_fresh_var "fields" (llvm_array 16 (llvm_int 8));
+    llvm_precond {{ and [x < 2 | x <- take `{8} fields] && (fields@8 <= 2) }};
+    state <- llvm_alloc (llvm_struct_type [llvm_array 5 (llvm_int 64), llvm_array 16 (llvm_int 8)]);
+    llvm_points_to state (llvm_struct_value [llvm_term route, llvm_term fields]);
+    return (state, route, fields);
+};
+
+let acknowledgement_entry fields len pos memory limit = do {
+    let exists = {{ pos < len }};
+    let id = {{ arrayLookup memory pos }};
+    let ended = {{ exists && (id == 255) }};
+    let sized = {{ ~ended && (len >= pos + 5) }};
+    let size = {{ join (reverse (arrayRangeLookup memory (pos + 1) : [4][8])) }};
+    let fed = {{ sized && (id == 2) && (fields@2 == 1) && (fields@7 == 0) && (size == 0) }};
+    let flag = {{ sized && (size == 1) && (len >= pos + 6) }};
+    let text = {{ flag && (id == 10) && (fields@3 == 1) && (fields@8 == 2) }};
+    let json = {{ flag && (id == 13) && (fields@0 == 1) && (fields@4 == 0) }};
+    let vector = {{ flag && (id == 14) && (fields@1 == 1) && (fields@5 == 0) }};
+    let utf8 = {{ arrayLookup memory (pos + 5) }};
+    let supported = {{ text && (utf8 < limit) }};
+    let version = {{ utf8 == 1 }};
+    let accepted = {{ fed || supported || ((json || vector) && version) }};
+    let next = {{ if ~exists then pos else if text || json || vector then pos + 6
+                  else if sized then pos + 5 else pos + 1 }};
+    let seen = {{ (fields@7 == 1) || (fields@8 != 2) || (fields@4 == 1) || (fields@5 == 1) }};
+    let valid = {{ ended && seen && ((fields@8 != 2) || (fields@3 == 0)) }};
+    let final = {{ take `{4} fields # [
+        if json && version then 1 else fields@4, if vector && version then 1 else fields@5,
+        1, if fed then 1 else fields@7, if supported then utf8 else fields@8
+    ] # drop `{9} fields }};
+    return (next, accepted, valid, final);
+};

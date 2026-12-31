@@ -1,0 +1,111 @@
+/// Index SAW's shared, ordered helper definitions once per run. Selection
+/// only removes unused declarations. It never rewrites a proof body, a
+/// solver option, an LLVM module or the order of retained definitions.
+namespace checks
+
+priv struct SawDefinition {
+    priv text: str,
+    priv dependencies: Vec<u64>,
+}
+
+priv struct SawLibrary {
+    priv names: Map<str, u64> = Map.new<str, u64>(),
+    priv definitions: Vec<SawDefinition> = [],
+    priv directives: str = "",
+}
+
+priv fn helper_name_byte(byte: u8) -> bool {
+    std.text.is_ascii_alnum(byte) || byte == '_'
+}
+
+// References in comments, literals and local bindings may retain an extra
+// helper. Every actual reference is still included, and SAW checks scope.
+priv fn helper_references(names: Map<str, u64>, text: str) -> Vec<u64> from {} {
+    let uses: Vec<u64> = []
+    let pos = 0u64
+    while pos < text.len() {
+        if !helper_name_byte(text.byte(pos)) { pos += 1; continue }
+        let start = pos
+        while pos < text.len() && helper_name_byte(text.byte(pos)) { pos += 1 }
+        if (try names.get(text[start..pos])) is .Ok(index) && !uses.contains(index) {
+            uses.push(index)
+        }
+    }
+    move uses
+}
+
+priv fn register_helper(mut library: SawLibrary, move body: str) fails { Failure } {
+    let .Ok(fields) = try std.text.split_once(body[4..], " ") else { fail .Evidence("missing SAW helper name") }
+    let name = fields.before
+    if name.is_empty() || library.names.contains(name) { fail .Evidence("empty or duplicate SAW helper $name") }
+    for i in 0..name.len() {
+        if !helper_name_byte(name.byte(i)) { fail .Evidence("invalid SAW helper name") }
+    }
+    let uses = helper_references(library.names, body)
+    library.names.insert(name.clone(), library.definitions.len())
+    library.definitions.push(.{ text: move body, dependencies: move uses })
+}
+
+priv fn saw_library(text: str) -> SawLibrary from {} fails { Failure } {
+    let library = SawLibrary {}
+    let body = ""
+    for line in text.split("\n") {
+        if line.starts_with("//") || line.trim().is_empty() { continue }
+        let helper = line.starts_with("let ")
+        let directive = line == "enable_experimental;"
+        if (helper || directive) && !body.is_empty() {
+            register_helper(mut library, move body)?
+            body = ""
+        }
+        if directive {
+            library.directives.push("$line\n")
+            continue
+        }
+        if !helper && (body.is_empty() || helper_name_byte(line.byte(0))) {
+            fail .Evidence("unrecognized top-level SAW statement")
+        }
+        body.push("$line\n")
+    }
+    if !body.is_empty() { register_helper(mut library, move body)? }
+    move library
+}
+
+priv fn needed_helpers(library: SawLibrary, source: str) -> str from {} {
+    let selected = Vec.filled<bool>(library.definitions.len(), false)
+    for index in helper_references(library.names, source) { selected[index] = true }
+    // A shared definition can depend only on earlier declarations.
+    let remaining = selected.len()
+    while remaining > 0 {
+        remaining -= 1
+        if !selected[remaining] { continue }
+        for prior in library.definitions[remaining].dependencies { selected[prior] = true }
+    }
+    let result = library.directives.clone()
+    for i in 0..selected.len() {
+        if selected[i] { result.push(library.definitions[i].text) }
+    }
+    move result
+}
+
+// Scope-check the entire library once, including definitions that no
+// selected script needs. The wrapper is typechecked without executing a
+// proof or assuming any theorem about m or target.
+priv fn declaration_check(library: SawLibrary) -> str from {} {
+    let source = "${library.directives}let validate_library m target = do {\n"
+    for helper in library.definitions { source.push(helper.text) }
+    source.push("return ();\n};\n")
+    move source
+}
+
+priv fn check_declarations(session: ProofRun, library: SawLibrary)
+    needs { std.sys.Fs, std.sys.Process } fails { Failure }
+{
+    let file = "declarations.saw"
+    write_text("${session.directory}/$file", declaration_check(library))?
+    let cmd = symbolic_command(session, file)?
+    let out = execute(cmd)?
+    write_text("${session.directory}/declarations.log", out.stdout)?
+    if out.status != .Code(0) || !out.stderr.is_empty() || out.stdout.trim() != "Loading file \"$file\"" {
+        fail .Evidence("invalid SAW helper library")
+    }
+}

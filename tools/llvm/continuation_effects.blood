@@ -1,0 +1,110 @@
+// Every opaque effect must be a unique, source-bound direct call in
+// the reviewed caller and a declaration everywhere else in the module.
+namespace checks
+
+// An opaque function can have several compiled specializations. Each
+// selected edge must point directly to one registered definition. The
+// caller body, its ABI and the number of calls are checked independently.
+priv fn effect_symbol(ir: str, owner: str, name: str, modules: Modules) -> str from {} fails { Failure } {
+    let caller = "@\"$owner\"("
+    let selected = ""
+    let inside = false
+    for line in ir.split("\n") {
+        if line.starts_with("define ") { inside = line.contains(caller) }
+        if line == "}" { inside = false }
+        if !inside || !line.contains(" call fastcc ") || line.contains(";") { continue }
+        let .Ok(global) = try std.text.split_once(line, "@\"") else { continue }
+        if global.before.contains("(") || global.before.contains("@") { continue }
+        let .Ok(callee) = try std.text.split_once(global.after, "\"(") else { continue }
+        let symbol = callee.before
+        if source_symbol(symbol) != .Some(name.clone()) { continue }
+        if !modules.effects.contains(symbol) { fail .Evidence("unindexed effect $name") }
+        if !selected.is_empty() && selected != symbol { fail .Evidence("ambiguous effect $name") }
+        selected = symbol.clone()
+    }
+    if selected.is_empty() { fail .Evidence("missing effect $name") }
+    move selected
+}
+
+priv fn require_effect_abi(ir: str, name: str, symbol: str, boundary: ReturnBoundary) fails { Failure } {
+    let fast = "declare hidden fastcc"
+    let output = "ptr noalias nonnull sret"
+    let slot = "ptr noalias nonnull align 8 dereferenceable"
+    let borrowed = "ptr noalias nonnull readonly align 8"
+    let target = "@\"$symbol\""
+    if name == "mssql.checkpoint" {
+        return require_declaration(ir, "$fast void $target($output(%2) align 8 dereferenceable(56), i64 noundef) #", "")?
+    }
+    if name == "mssql.after_ms" {
+        return require_declaration(ir, "$fast noundef i64 $target(i64 noundef) #", "")?
+    }
+    if name == "mssql.next_event" {
+        let record = match boundary {
+            .DrainEvent => "%0",
+            .PullEvent => "%5",
+            _ => fail .Evidence("unexpected event caller"),
+        }
+        let head = "$fast void $target($output($record) align 8 dereferenceable(216), $slot(576), $slot(488)"
+        return require_declaration(ir, "$head, i16 noundef, i64 noundef, $borrowed dereferenceable(8)) #", "")?
+    }
+    if name != "mssql.interrupt_request" {
+        return require_handoff_abi(ir, name, target)?
+    }
+    let head = "$fast void $target($output(%1) align 8 dereferenceable(56), $slot(576), $slot(80)"
+    let inputs = "$borrowed, i64 noundef, $slot(496), $slot(208), $borrowed dereferenceable(8)"
+    require_declaration(ir, "$head, $inputs) #", " align 64")?
+}
+
+priv fn require_opaque_call(ir: str, owner: str, symbol: str) fails { Failure } {
+    require_effect_count(ir, owner, symbol, 1)?
+}
+
+priv fn require_effect_count(ir: str, owner: str, symbol: str, count: u64) fails { Failure } {
+    let caller = "@\"$owner\"("
+    let effect = "@\"$symbol\""
+    let inside = false
+    let found = 0u64
+    for line in ir.split("\n") {
+        if line.starts_with("define ") { inside = line.contains(caller) }
+        if line == "}" { inside = false }
+        if !line.contains(effect) || line.starts_with("declare ") { continue }
+        if found == count || !inside || !line.contains(" call fastcc ") {
+            fail .Evidence("effect must remain outside proved regions")
+        }
+        let _ = replace_once(line, effect, "")?
+        found += 1
+    }
+    if count == 0 || found != count { fail .Evidence("missing opaque call") }
+}
+
+priv fn bind_continuation(
+    ir: str, reviewed: str, spec: ContinuationProof, owner: str, modules: Modules, checked: Map<str, bool>,
+) -> str from {} fails { Failure } {
+    require_continuation_edges(spec, reviewed)?
+    if spec.boundary == .Attention {
+        return bind_attention(ir, reviewed, spec, owner, modules, checked)?
+    }
+    let bound = reviewed.clone()
+    if spec.boundary == .Release {
+        let edges: Vec<LoopCall> = [.{ subject: "mssql.retire" }]
+        bound = bind_verified_calls(spec.subject, edges, reviewed, modules, checked, [])?
+        let .Ok(retire) = try modules.primary.get("mssql.retire") else { fail .Evidence("missing retirement") }
+        require_retirement_abi(ir, retire.symbol)?
+        require_opaque_call(ir, owner, retire.symbol)?
+    }
+    if spec.boundary == .Shutdown { require_drop_error_abi(ir)? }
+    if spec.boundary == .PullStop {
+        require_declaration(ir, "declare hidden void @$DROP_STREAM_REQUEST(ptr nonnull captures(none)) #", "")?
+    }
+    for name in opaque_calls(spec) {
+        let symbol = effect_symbol(ir, owner, name, modules)?
+        if spec.boundary == .PullStop {
+            let .Ok(primary) = try modules.primary.get(name) else { fail .Evidence("unproved interruption edge") }
+            if symbol != primary.symbol { fail .Evidence("different interruption specialization") }
+        }
+        require_effect_abi(ir, name, symbol, spec.boundary)?
+        require_opaque_call(ir, owner, symbol)?
+        bound = replace_once(bound, "<$name.effect>", symbol)?
+    }
+    move bound
+}

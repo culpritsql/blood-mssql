@@ -1,0 +1,112 @@
+// Branch checks precede symbol substitution. The two read sites and the
+// two deadline checks must stay distinct even though each pair resolves
+// to one emitted function.
+namespace checks
+
+priv fn attention_dispatch(block: str) -> (str, str) from {} fails { Failure } {
+    let owner = "  %targetBlock = call i16 @\"<admit.call>\"("
+    let .Ok(entry) = try std.text.split_once(block, owner) else { fail .Evidence("missing ATTENTION admission") }
+    let .Ok(default) = try std.text.split_once(entry.after, "  switch i16 %targetBlock, label %") else {
+        fail .Evidence("missing ATTENTION decision")
+    }
+    let cases = " [\n    i16 0, label %common.ret\n    i16 1, label %"
+    let .Ok(paths) = try std.text.split_once(default.after, cases) else { fail .Evidence("changed ATTENTION cases") }
+    let .Ok(send) = try std.text.split_once(paths.after, "\n  ]\n") else { fail .Evidence("missing ATTENTION branch") }
+    if !local_value("%${paths.before}") || !local_value("%${send.before}") || paths.before == send.before {
+        fail .Evidence("invalid ATTENTION destinations")
+    }
+    (move paths.before, move send.before)
+}
+
+priv fn attention_status(arm: str, site: str, receive: bool = false) -> (str, str, str) from {} fails { Failure } {
+    let record = if receive { "%10" } else { "%0" }
+    let prefix = "  call fastcc void @\"<$site.effect>\"(ptr sret($record) align 8 "
+    let .Ok(call) = try std.text.split_once(arm, prefix) else { fail .Evidence("wrong ATTENTION site $site") }
+    let .Ok(status) = try std.text.split_once(call.after, ", ") else { fail .Evidence("missing ATTENTION status") }
+    if !local_value(status.before) { fail .Evidence("invalid ATTENTION status slot") }
+    let result = call.after.clone()
+    if receive {
+        let .Ok(args) = try std.text.split_once(result, "\n") else { fail .Evidence("missing read lifetime") }
+        let .Ok(input) = try std.text.split_once(args.before, "i64 %arg17, ptr ") else { fail .Evidence("wrong read deadline") }
+        let .Ok(cursor) = try std.text.split_once(input.after, ", ptr %arg19, ptr %arg20)") else {
+            fail .Evidence("wrong recovery error or host")
+        }
+        let end = "  call void @llvm.lifetime.end.p0(i64 496, ptr nonnull ${cursor.before})"
+        if !local_value(cursor.before) || !args.after.starts_with("$end\n") { fail .Evidence("wrong moved cursor") }
+        result = move args.after
+        if site == "mssql.interrupted_reply.held" {
+            result = result[(end.len() + 1)..].clone()
+            if !result.starts_with("  call void @$DROP_REPLY_PLAN(") { fail .Evidence("missing held plan disposal") }
+        }
+    }
+    let (ready, failed) = status_arms(result, status.before)?
+    (move status.before, move ready, move failed)
+}
+
+priv fn attention_return(block: str, label: str, tag: u8) fails { Failure } {
+    let arm = continuation_arm(block, label)?
+    if !arm.contains("  store i8 $tag, ptr %arg, align 1") || !arm.ends_with("\n  br label %common.ret") {
+        fail .Evidence("wrong ATTENTION outcome")
+    }
+}
+
+priv fn attention_failure(block: str, label: str) fails { Failure } {
+    let arm = continuation_arm(block, label)?
+    let .Ok(guard) = try std.text.split_once(arm, "  br i1 ") else { fail .Evidence("missing cursor disposal guard") }
+    let .Ok(value) = try std.text.split_once(guard.after, ", ") else { fail .Evidence("missing disposal value") }
+    let (drop, join) = status_edges("  br i1 ${guard.after}", value.before, false)?
+    let release = "  call void @$DROP_CURSOR(ptr nonnull %arg18)\n  br label %$join"
+    if continuation_arm(block, drop)? != release { fail .Evidence("missing cursor disposal") }
+    attention_return(block, join, 1)?
+}
+
+priv fn require_held_edges(block: str, label: str) fails { Failure } {
+    let held = continuation_arm(block, label)?
+    let (result, complete, error) = attention_status(held, "mssql.interrupted_reply.held", true)?
+    attention_return(block, error, 1)?
+    let (reject, accept) = continuation_branch(continuation_arm(block, complete)?, "held", result)?
+    attention_return(block, reject, 1)?
+    let close = continuation_arm(block, accept)?
+    let .Ok(mark) = try std.text.split_once(close, "call fastcc i8 @\"<mssql.withhold_result.call>\"(ptr %arg15,") else {
+        fail .Evidence("missing withheld terminal result")
+    }
+    let .Ok(outcome) = try std.text.split_once(mark.after, "  store i8 2, ptr ") else { fail .Evidence("missing completed outcome") }
+    let .Ok(slot) = try std.text.split_once(outcome.after, ", align 1\n") else { fail .Evidence("missing outcome slot") }
+    if !local_value(slot.before) || !outcome.before.ends_with("  ${slot.before} = getelementptr inbounds nuw i8, ptr %arg19, i64 201\n") {
+        fail .Evidence("wrong interrupted outcome")
+    }
+    let (_, ready, failed) = attention_status(slot.after, "mssql.checkpoint.held")?
+    attention_return(block, ready, 0)?
+    attention_return(block, failed, 1)?
+}
+
+priv fn require_attention_loop(block: str, head: str) fails { Failure } {
+    let (stop, read) = continuation_branch(continuation_arm(block, head)?, "select", "%arg15")?
+    let arm = continuation_arm(block, read)?
+    if !arm.contains("  call fastcc void @\"<cursor.take>\"(") { fail .Evidence("missing cursor transfer") }
+    let (result, apply, error) = attention_status(arm, "mssql.interrupted_reply.attention", true)?
+    attention_failure(block, error)?
+    let (reject, repeat) = continuation_branch(continuation_arm(block, apply)?, "apply", result)?
+    attention_failure(block, reject)?
+    if !continuation_arm(block, repeat)?.ends_with("\n  br label %$head") { fail .Evidence("wrong ATTENTION backedge") }
+    let (_, done, failed) = attention_status(continuation_arm(block, stop)?, "mssql.require_boundary")?
+    attention_return(block, failed, 1)?
+    let last = "  call fastcc void @\"<mssql.checkpoint.attention.effect>\"(ptr sret(%0) align 8 %arg, i64 %arg17)"
+    if !continuation_arm(block, done)?.ends_with("$last\n  br label %common.ret") {
+        fail .Evidence("wrong late ATTENTION checkpoint")
+    }
+}
+
+priv fn require_attention_edges(block: str) fails { Failure } {
+    let (held, start) = attention_dispatch(block)?
+    require_held_edges(block, held)?
+    let gate = continuation_arm(block, start)?
+    let (reject, send) = continuation_branch(gate, "start", "%i32")?
+    attention_failure(block, reject)?
+    let (_, sent, failed) = attention_status(continuation_arm(block, send)?, "mssql.send_attention")?
+    attention_failure(block, failed)?
+    let .Ok(head) = try std.text.split_once(continuation_arm(block, sent)?, "  br label %") else {
+        fail .Evidence("missing ATTENTION loop")
+    }
+    require_attention_loop(block, head.after)?
+}

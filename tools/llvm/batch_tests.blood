@@ -1,0 +1,81 @@
+namespace checks
+
+test "proof batches require all results and choose failures in registry order" {
+    let a = Failure.Evidence("first")
+    let b = Failure.Action("second")
+    let done: Option<Failure> = .None
+    require_complete_batch([done.clone(), done.clone()], 2, false)?
+    assert (try require_complete_batch([], 0, false)).is_err()
+    assert (try require_complete_batch([done.clone()], 2, false)).is_err()
+    assert (try require_complete_batch([done.clone()], 1, true)).is_err()
+    assert (try require_complete_batch([done.clone(), .Some(a.clone()), .Some(b)], 3, true)) == .Err(a)
+}
+
+@tag("host")
+test "a proof batch joins missing targets and reports prior cancellation without launching a solver" {
+    let run = ProofRun { root: "", directory: "", env: [] }
+    let modules = Modules { directory: "" }
+    let selected = ProofSelection { contracts: llvm_contracts() }
+    let workspace = ProofWorkspace { run: move run, modules: move modules, shared: .{} }
+    let plan = proof_plan(selected)?
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let missing = try verify_contracts(workspace, selected, plan)
+        assert missing is .Err(.Evidence("missing LLVM function"))
+        scope {
+            std.tasks.scope_token().cancel()
+            let stopped = try verify_contracts(workspace, selected, plan)
+            assert stopped is .Err(.Action("proof batch cancelled"))
+        }
+        let again = try verify_contracts(workspace, selected, plan)
+        assert again is .Err(.Evidence("missing LLVM function"))
+    }
+}
+
+priv fn complete_test_proof(pool: ProofPool, plan: [ProofNode], mut result: ProofResult) fails { Failure } {
+    let .Some(id) = claim_ready_proof(pool, plan)? else { return }
+    result.id = .Some(id)
+    complete_proof_job(pool, plan, id)?
+}
+
+@tag("host")
+@timeout(ms: 10000)
+test "proof workers release every dependent once across a fork and a join" {
+    let selection = grouped_selection()
+    let plan = proof_plan(selection)?
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for workers in [1u64, 2, 6] {
+            let pool = proof_pool(plan)?
+            let results = std.tasks.for_n_bounded<ProofResult>(plan.len(), workers) { _ =>
+                let result = ProofResult {}
+                let issue = attempt(pool.batch) { try complete_test_proof(pool, plan, mut result) }
+                result.failure = move issue
+                move result
+            }
+            let final = std.sync.Mutex.into_inner(move pool.queue)
+            check_proof_results(pool.batch, results)?
+            assert final.ready.is_empty()
+            for state in final.states { assert state == .Finished }
+        }
+    }
+}
+
+@tag("host")
+@timeout(ms: 10000)
+test "a waiting proof worker observes a stopped batch and a cancelled scope without a permit" {
+    let plan: Vec<ProofNode> = []
+    append_proof(mut plan, .Prepare(0), 1)?
+    append_proof(mut plan, .Outline(0), 1, [0])?
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pool = proof_pool(plan)?
+        assert (try claim_ready_proof(pool, plan)) == .Ok(.Some(0))
+        scope {
+            std.tasks.scope_token().cancel()
+            assert (try claim_ready_proof(pool, plan)) == .Err(.Action("proof batch cancelled"))
+        }
+        let failure = attempt(pool.batch) { .Err(.Evidence("prerequisite failed")) }
+        assert failure == .Some(.Evidence("prerequisite failed"))
+        assert (try claim_ready_proof(pool, plan)) == .Ok(.None)
+        let final = std.sync.Mutex.into_inner(move pool.queue)
+        assert final.ready.is_empty() && final.states == [.Running, .Waiting(1)]
+    }
+}

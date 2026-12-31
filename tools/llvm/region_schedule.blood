@@ -1,0 +1,87 @@
+/// The queue dispatches a caller only after all of its direct contracts,
+/// supporting loops, release operations and continuations have passed.
+namespace checks
+
+priv struct CompletedRegions {
+    priv checked: Map<str, bool> = Map.new<str, bool>(),
+    priv loops: Vec<str> = [],
+    priv releases: Vec<str> = [],
+    priv continuations: Vec<str> = [],
+}
+
+priv fn completed_parents(
+    selected: ProofSelection, plan: [ProofNode], id: u64,
+) -> CompletedRegions from {} fails { Failure } {
+    let .Outline(active) = plan[id].job else { fail .Evidence("expected an outlined job") }
+    let prior = CompletedRegions {}
+    let prepared = false
+    for parent in plan[id].requires_jobs {
+        match plan[parent].job {
+            .Verify(part) => prior.checked.insert(contract_subject(selected.contracts[part.contract_index]), true),
+            .Outline(index) => record_regions(mut prior, selected.regions[index]),
+            .PrepareLoop(index) => {
+                if index != active || prepared { fail .Evidence("incorrect loop preparation") }
+                prepared = true
+            },
+            .Prepare(_) => fail .Evidence("module preparation is not proof evidence"),
+        }
+    }
+    if prepared != (selected.regions[active] is .Loop(_)) { fail .Evidence("unmatched loop preparation") }
+    move prior
+}
+
+priv fn prove_outlined(
+    batch: Batch, work: ProofWorkspace, prior: CompletedRegions, item: OutlinedProof, mut verified: RegionEvidence,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, ProofStopped } {
+    let source = "${work.run.root}/verification"
+    match item {
+        .Loop(spec) => {
+            require_loop_source(prior.checked, spec.subject)?
+            let cfg = read_text("$source/loops/${spec.subject}.cfg")?
+            let bound = bind_loop_calls(spec, cfg, work.modules, prior.checked, prior.loops)?
+            verified = prove_iteration(batch, work.modules, work.run, work.shared, spec, bound)?
+            say("${spec.subject} loop transition and rank passed")?
+        },
+        .Composition(spec) => {
+            let cfg = read_text("$source/composition/${spec.subject}.cfg")?
+            let bound = bind_composition(spec, cfg, work.modules, prior.checked, prior.loops, prior.releases)?
+            verified = prove_composition(batch, work.modules, work.run, work.shared, spec, bound)?
+            say("${spec.subject} composition regions passed")?
+        },
+        .Continuation(spec) => {
+            require_prior_continuations(spec, prior.continuations)?
+            require_continuation_sources(spec, prior.checked)?
+            let cfg = read_text("$source/continuation/${spec.subject}.cfg")?
+            verified = prove_continuation(batch, work.modules, work.run, work.shared, spec, cfg, prior.checked)?
+            say("${spec.subject} continuation regions passed")?
+        },
+    }
+    check_region_evidence(item, verified)?
+}
+
+priv fn record_regions(mut done: CompletedRegions, proof: OutlinedProof) {
+    match proof {
+        .Loop(spec) => done.loops.push(spec.subject.clone()),
+        .Composition(spec) => {
+            if releases_vector(spec.boundary) { done.releases.push(spec.subject.clone()) }
+        },
+        .Continuation(spec) => done.continuations.push(spec.subject.clone()),
+    }
+}
+
+priv fn write_regions(reports: str, specs: [OutlinedProof], plan: [ProofNode], results: [ProofResult])
+    needs { std.sys.Fs } fails { Failure }
+{
+    let proofs = Map.new<str, RegionEvidence>()
+    for result in results {
+        let .Some(id) = result.id else { fail .Evidence("missing region dispatch") }
+        let .Outline(index) = plan[id].job else { continue }
+        let item = specs[index]
+        check_region_evidence(item, result.proof)?
+        proofs.insert(outline_subject(item), result.proof.clone())
+    }
+    let tables = region_tables(specs, proofs)?
+    write_text("$reports/loops.tsv", tables.loops)?
+    write_text("$reports/composition.tsv", tables.composition)?
+    write_text("$reports/continuation.tsv", tables.continuation)?
+}

@@ -1,0 +1,71 @@
+enable_what4_eval;
+set_path_sat_solver "z3";
+
+// One binary column, from the ROW byte through the last cell byte.
+// The plan and metadata are supplied to this emitter. A wrong size
+// must produce Protocol after the actual append, before publication.
+let binary_row plp absentRow nonempty broken = verify_reader (do {
+    let present = if nonempty then {{ True }} else {{ False }};
+    let badSize = if broken then {{ True }} else {{ False }};
+    let missing = if absentRow then {{ True }} else {{ False }};
+    width <- llvm_fresh_var "short capacity" (llvm_int 16);
+    n <- llvm_fresh_var "data length" (llvm_int 64);
+    llvm_precond {{ (width >= 1) && (width <= 8000) }};
+    llvm_precond {{ (n <= 16777199) && ((n != 0) == present) && (plp || (n <= zero # width)) }};
+    let chargeData = data_charge plp n;
+    let size = {{ if missing then (if plp then 8 else 2) else chargeData }};
+    let charge = {{ size + (if badSize then 1 else 0) }};
+    let finish = {{ size + 1 }};
+    (data,room,memory,storage) <- row_allocation true;
+    llvm_precond {{ 1 + charge <= room }};
+    buf <- llvm_alloc row_buffer_type;
+    llvm_points_to buf (storage {{ 0 : [64] }});
+    let limit = {{ if plp then 65535 else width }};
+    (_,_,_,_,wire) <- rpc_layout {{ [8,0,0] : [3][8] }} limit;
+    let descriptor = {{ wire # [1,0,8,0,0,1,0,0] }};
+    fields <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    llvm_points_to_at_type fields (llvm_array 24 (llvm_int 8)) (llvm_term descriptor);
+    source <- llvm_fresh_cryptol_var "payload" {| Array [64] [8] |};
+    value <- if absentRow then do {
+        v <- llvm_alloc_readonly (llvm_array 4 (llvm_int 64));
+        llvm_points_to v (llvm_term {{ [0,8,0,0] : [4][64] }});
+        return v;
+    } else if nonempty then do {
+        cap <- llvm_fresh_var "source capacity" (llvm_int 64);
+        llvm_precond {{ n <= cap }};
+        // Supply exactly the initialized prefix, regardless of vector capacity.
+        src <- llvm_symbolic_alloc true 1 n;
+        llvm_points_to_array_prefix src source n;
+        cell_content {{ 9 : [8] }} src n cap;
+    } else cell_content {{ 9 : [8] }} llvm_null n n;
+    (sentinel,initial) <- runtime_empty_bytes;
+    plan <- llvm_alloc_readonly (llvm_array 7 (llvm_int 64));
+    llvm_points_to plan (llvm_term {{ [0,0,0,0,0,n,charge] }});
+    plans <- llvm_alloc_readonly (llvm_struct_type [llvm_pointer (llvm_int 8),llvm_int 64,llvm_int 64]);
+    let one = llvm_term {{ 1 : [64] }};
+    slots <- llvm_fresh_var "plan capacity" (llvm_int 64);
+    llvm_precond {{ slots > 0 }};
+    llvm_points_to plans (llvm_struct_value [plan,one,llvm_term slots]);
+    let row = {{ arrayUpdate memory 0 0xd1 }};
+    let hint = {{ if missing then 0xffffffffffffffff else if plp then 0xfffffffffffffffe else n }};
+    let header = {{ reverse (split hint : [8][8]) }};
+    let prefix = {{ if plp then arrayRangeUpdate row 1 header else arrayRangeUpdate row 1 (take `{2} header) }};
+    let count = {{ reverse (split (drop `{32} n) : [4][8]) }};
+    let frame = {{ if plp && present then arrayRangeUpdate prefix 9 count else prefix }};
+    let body = {{ if present then arrayCopy frame (if plp then 13 else 3) source 0 n else frame }};
+    let token = transfer_finish body finish {{ plp && (~missing) }};
+    out <- result_buffer 4;
+    llvm_execute_func [out,buf,fields,one,value,one,plans];
+    result_tag out {{ (if badSize then 1 else 0) : [8] }};
+    if broken then llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8) (llvm_term {{ 0 : [8] }}) else return ();
+    llvm_points_to buf (storage finish);
+    llvm_points_to_array_prefix data token room;
+    llvm_points_to sentinel initial;
+});
+empty_max <- binary_row {{True}} false false false;
+null_max <- binary_row {{True}} true false false;
+data_max <- binary_row {{True}} false true false;
+empty_short <- binary_row {{False}} false false false;
+null_short <- binary_row {{False}} true false false;
+data_short <- binary_row {{False}} false true false;
+wrong_size <- binary_row {{True}} false false true;

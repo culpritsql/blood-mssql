@@ -1,0 +1,95 @@
+namespace checks
+
+priv const PAIR_IR: str = "\ndefine hidden fastcc { i64, i64 } @\"owner\"(i64 %a, i64 %b) {\n  %f = insertvalue { i64, i64 } poison, i64 %a, 0\n  %p = insertvalue { i64, i64 } %f, i64 %b, 1\n  ret { i64, i64 } %p\n}\n"
+
+test "only the initial seed of the designated return changes" {
+    let other = replace_once(PAIR_IR, "owner", "unrelated")?
+    let input = "$other$PAIR_IR"
+    let output = normalize_return(input, "owner", .Pair)?
+    let expected = replace_once(PAIR_IR, "poison", "zeroinitializer")?
+    assert output == "$other$expected"
+    assert (try normalize_return(input, "missing", .Pair)) is .Err(.Evidence(_))
+    assert (try normalize_return(input, "owner", .Slice)) is .Err(.Evidence(_))
+    assert (try normalize_return("$input$PAIR_IR", "owner", .Pair)) is .Err(.Evidence(_))
+    assert (try normalize_return(output, "owner", .Pair)) is .Err(.Evidence(_))
+}
+
+test "opaque pointer and three-word returns keep the original field sources" {
+    let view = "\ndefine hidden fastcc { ptr, i64 } @\"view\"(ptr %b, i64 %n) {\n  %0 = insertvalue { ptr, i64 } poison, ptr %b, 0\n  %1 = insertvalue { ptr, i64 } %0, i64 %n, 1\n  ret { ptr, i64 } %1\n}"
+    assert normalize_return(view, "view", .Slice)? == replace_once(view, "poison", "zeroinitializer")?
+    let line = " = insertvalue { i64, i64, i64 }"
+    let first = "  %out.a0$line poison, i64 %x, 0"
+    let second = "  %out.a1$line %out.a0, i64 %y, 1"
+    let third = "  %out$line %out.a1, i64 %z, 2"
+    let load = "  %p = getelementptr i8, ptr %addr, i64 1\n  %raw = load i8, ptr %p, align 1\n  %z = zext i8 %raw to i64"
+    let tail = "\n$first\n$second\n$load\n$third\n  ret { i64, i64, i64 } %out"
+    assert return_seed(tail, .Triple)? == first
+    let repeated = replace_once(tail, "%z, 2", "%z, 1")?
+    assert (try return_seed(repeated, .Triple)) is .Err(.Evidence(_))
+    let incomplete = replace_once(tail, "$second\n", "")?
+    assert (try return_seed(incomplete, .Triple)) is .Err(.Evidence(_))
+}
+
+test "string descriptors return one pointer and both length and storage words" {
+    let line = " = insertvalue { ptr, i64, i64 }"
+    let first = "  %one$line poison, ptr %base, 0"
+    let second = "  %two$line %one, i64 %length, 1"
+    let third = "  %end$line %two, i64 %storage, 2"
+    let body = "\n$first\n$second\n$third\n  ret { ptr, i64, i64 } %end"
+    assert return_seed(body, .StringDescriptor)? == first
+    let mismatch = replace_once(body, "ptr %base", "i64 %base")?
+    assert (try return_seed(mismatch, .StringDescriptor)).is_err()
+    assert (try return_seed(body, .Slice)).is_err()
+}
+
+priv fn refuse_return(find: str, replacement: str) needs { std.test.Asserts } fails { Failure } {
+    let variant = replace_once(PAIR_IR, find, replacement)?
+    assert (try normalize_return(variant, "owner", .Pair)) is .Err(.Evidence(_))
+}
+
+test "aggregate chains preserve canonical i64 words and reject ambiguous sources" {
+    for word in ["0", "11", "-1", "-9223372036854775808", "9223372036854775807"] {
+        let literal = replace_once(PAIR_IR, "i64 %b, 1", "i64 $word, 1")?
+        let expected = replace_once(literal, "poison", "zeroinitializer")?
+        assert normalize_return(literal, "owner", .Pair)? == expected
+    }
+    for operand in [
+        "i64 9223372036854775808", "i64 -9223372036854775809", "i64 +1",
+        "i64  1", "i64 01", "i64 00", "i64 -0", "i64 0x0", "i64 undef",
+        "i64 zeroinitializer", "i64 add (i64 0, i64 0)", "i32 0", "ptr 0",
+    ] {
+        refuse_return("i64 %b, 1", "$operand, 1")?
+    }
+    refuse_return("i64 %b, 1", "i64 0, 0")?
+    refuse_return("i64 %b, 1", "i64 0, 1, !dbg !2")?
+    let pointer = "  %p = insertvalue { ptr, i64 } poison, ptr 0, 0"
+    assert (try inserted_field(pointer, "poison", .Slice, 0)).is_err()
+}
+
+test "aggregate chain refuses a wrong source, repeated lane or incomplete return" {
+    refuse_return("poison,", "undef,")?
+    refuse_return("%a, 0", "%a, 1")?
+    refuse_return("%b, 1", "%b, 0")?
+    refuse_return("%f, i64", "%other, i64")?
+    refuse_return("%f, i64", "poison, i64")?
+    refuse_return("i64 %b, 1", "i64 poison, 1")?
+    refuse_return("i64 %b, 1", "ptr %b, 1")?
+    refuse_return("%p\n}", "%f\n}")?
+    refuse_return("  ret ", "  ret { i64, i64 } %p\n  ret ")?
+}
+
+test "aggregate chain refuses observation, alias, side exit or publication of any intermediate value" {
+    for instruction in [
+        "%r = extractvalue { i64, i64 } %f, 1",
+        "%r = extractvalue { i64, i64 } %\"f\", 1",
+        "call void @sink({ i64, i64 } %f)",
+        "store { i64, i64 } %f, ptr %outside",
+        "br label %next\nnext:",
+        "call void @unrelated()",
+        "%extra = freeze { i64, i64 } %f",
+    ] {
+        refuse_return("  %p =", "  $instruction\n  %p =")?
+    }
+    refuse_return("  ret ", "  call void @sink({ i64, i64 } %f)\n  ret ")?
+    refuse_return("  %f =", "  %r = phi { i64, i64 } [ %f, %loop ]\n  %f =")?
+}

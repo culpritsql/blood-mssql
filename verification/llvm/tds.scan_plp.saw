@@ -1,0 +1,69 @@
+// Combine the previously checked total and chunk transitions in the
+// actual loop. Cover every incoming offset and count, with at most
+// one new nonempty chunk before a missing or zero next header.
+set_path_sat_solver "yices";
+enable_what4_eval;
+let check_plp active before = verify_yices (do {
+    col <- llvm_fresh_var "column" (llvm_int 64);
+    off <- llvm_fresh_var "offset" (llvm_int 64);
+    len <- llvm_fresh_var "available" (llvm_int 64);
+    prior <- llvm_fresh_var "priorTotal" (llvm_int 64);
+    received <- llvm_fresh_var "received" (llvm_int 64);
+    memory <- llvm_fresh_cryptol_var "memory" {| Array [64] [8] |};
+    llvm_precond {{ (off <= 16777216) && (len <= 16777216 + 32767) && (~active || (received <= off)) }};
+    src <- llvm_symbolic_alloc true 1 len;
+    llvm_points_to_array_prefix src memory len;
+    scan <- llvm_alloc (llvm_array 5 (llvm_int 64));
+    let tag = {{ if active then 1 else 0 : [64] }};
+    llvm_points_to scan (llvm_term {{ [tag, prior, received, col, off] }});
+
+    let total = {{ if active then prior else join (reverse (arrayRangeLookup memory off : [8][8])) }};
+    let used = {{ if active then received else 0 }};
+    let first = {{ if active then off else off + 8 }};
+    let visible = {{ ~active && (first <= 16777216) && (first <= len) }};
+    let absent = {{ visible && (total == 0xffffffffffffffff) }};
+    let unknown = {{ total == 0xfffffffffffffffe }};
+    let minimum = {{ if unknown || (total == 0) then 4 else ([False] # total) + 8 }};
+    let enough = {{ ([False] # first) + minimum <= 16777216 }};
+    let started = {{ active || (visible && ~absent && enough) }};
+    let initialLimit = {{ (first > 16777216) || (visible && ~absent && ~enough) }};
+
+    let size = {{ (zero : [32]) # join (reverse (arrayRangeLookup memory first : [4][8])) }};
+    let loaded = {{ started && (first + 4 <= 16777216) && (first + 4 <= len) }};
+    let end = {{ first + 4 + size }};
+    let limit = {{ initialLimit || (started && (first + 4 > 16777216))
+                   || (loaded && (size != 0) && (end + 4 > 16777216)) }};
+    let advance = {{ loaded && ~limit && (size != 0) && (used + size <= total) }};
+    let next = {{ advance && (end + 4 <= len) }};
+    let marker = {{ arrayRangeLookup memory end : [4][8] }};
+    // Pending, oversized and NULL length headers do not enter
+    // the chunk loop. No assumption on later bytes applies there.
+    if before then llvm_precond {{ ~started }} else do {
+        llvm_precond started;
+        llvm_precond {{ ~next || (marker == zero) }};
+    };
+    let stop = {{ next || (loaded && (size == 0)) }};
+    let count = {{ if advance then used + size else used }};
+    let excess = {{ loaded && (size != 0) && (used + size > total) }};
+    let short = {{ stop && ~unknown && (count != total) }};
+    let failed = {{ limit || excess || short }};
+    let done = {{ absent || (stop && ~short) }};
+    let progress = {{ (if limit then 2 else if done then 1 else 0) : [8] }};
+    let open = {{ started && ~done }};
+    let cursor = {{ (if advance then end else if started || absent then first else off)
+                    + (if done && ~absent then 4 else 0) }};
+
+    out <- result_buffer 4;
+    llvm_execute_func [out, scan, src, llvm_term len];
+    result_tag out {{ (if failed then 1 else 0) : [8] }};
+    llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8) (llvm_term progress);
+    llvm_points_to_at_type scan (llvm_int 8) (llvm_term {{ (if open then 1 else 0) : [8] }});
+    llvm_conditional_points_to open (llvm_elem scan 1) (llvm_term total);
+    llvm_conditional_points_to open (llvm_elem scan 2) (llvm_term count);
+    llvm_points_to (llvm_elem scan 3) (llvm_term col);
+    llvm_points_to (llvm_elem scan 4) (llvm_term cursor);
+    llvm_points_to_array_prefix src memory len;
+});
+header <- check_plp {{ False }} true;
+fresh <- check_plp {{ False }} false;
+continued <- check_plp {{ True }} false;

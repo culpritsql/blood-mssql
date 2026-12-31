@@ -1,0 +1,451 @@
+// Shared scalar contracts use the pinned little-endian 64-bit ABI.
+// Value starts with a one-byte tag, followed by padding to byte 8.
+let scalar_argument tag first second third = do {
+    value <- llvm_alloc_readonly (llvm_array 4 (llvm_int 64));
+    pad <- llvm_fresh_var "padding" (llvm_int 56);
+    llvm_points_to value (llvm_term {{ [pad # tag,first,second,third] : [4][64] }});
+    return value;
+};
+let scalar_clock kind scale day ticks offset = do {
+    let first = {{ if kind == 13 then ticks else (0 : [32]) # day }};
+    let second = {{ if kind == 13 then (0 : [56]) # scale else ticks }};
+    let third = {{ (0 : [32]) # offset # (0 : [8]) # scale }};
+    scalar_argument kind first second third;
+};
+
+// The outer decoder handles length prefixes. The width argument has
+// no effect on non-decimal scalar payloads.
+let scalar_read_arguments kind scale = do {
+    (reader, source, len, pos, memory) <- new_reader;
+    width <- llvm_fresh_var "width" (llvm_int 8);
+    extra <- llvm_fresh_var "padding" (llvm_int 8);
+    sql <- llvm_alloc_readonly (llvm_array 3 (llvm_int 8));
+    llvm_points_to sql (llvm_term {{ [kind,scale,extra] : [3][8] }});
+    out <- result_buffer 4;
+    return (out, reader, source, len, pos, memory, sql, width);
+};
+let scalar_read_setup kind scale = do {
+    (out, reader, source, len, pos, memory, sql, width) <- scalar_read_arguments kind scale;
+    llvm_execute_func [out, reader, sql, llvm_term width];
+    return (out, reader, source, len, pos, memory);
+};
+
+let scalar_result out reader source len end ok kind = do {
+    reader_outcome reader source len end out ok;
+    let data = llvm_elem out 1;
+    llvm_conditional_points_to_at_type ok (llvm_elem data 0) (llvm_int 8)
+        (llvm_term {{ kind + 1 }});
+    return data;
+};
+
+// Private Bytes storage with enough room for the append. Frame checks
+// initialize every byte independently. Raw checks admit no prior reads.
+let scalar_allocation data room used = llvm_struct_value [
+    data, llvm_term room, llvm_term room, llvm_term used
+];
+let scalar_storage size initialized = do {
+    used <- llvm_fresh_var "used" (llvm_int 64);
+    room <- llvm_fresh_var "room" (llvm_int 64);
+    llvm_precond {{ (used <= room) && (room <= 16777216) && (room - used >= size) }};
+    memory <- llvm_fresh_cryptol_var "memory" {| Array [64] [8] |};
+    data <- llvm_symbolic_alloc false 1 room;
+    if initialized then llvm_points_to_array_prefix data memory room else return ();
+    buf <- llvm_alloc (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64]);
+    llvm_points_to buf (scalar_allocation data room used);
+    return (buf, data, memory, room, used);
+};
+let scalar_destination size = scalar_storage size true;
+let scalar_appended buf data room end expected = do {
+    llvm_points_to buf (scalar_allocation data room end);
+    llvm_points_to_array_prefix data expected room;
+};
+
+let scalar_time_frame memory used scale ticks = do {
+    let units = {{ ticks / (10^^(7 - scale)) }};
+    let octets = {{ reverse (split units : [8][8]) }};
+    return {{ if scale < 3 then arrayRangeUpdate memory used (take `{3} octets)
+              else if scale < 5 then arrayRangeUpdate memory used (take `{4} octets)
+              else arrayRangeUpdate memory used (take `{5} octets) }};
+};
+
+// Split the first UUID limb into 32-, 16- and 16-bit integers and
+// reverse bytes inside each of those fields. Preserve the final limb.
+let scalar_guid_frame = do {
+    hi <- llvm_fresh_var "hi" (llvm_int 64);
+    lo <- llvm_fresh_var "lo" (llvm_int 64);
+    (buf, data, memory, room, used) <- scalar_destination {{16 : [64]}};
+    let octets = {{ split (hi # lo) : [16][8] }};
+    let encoded = {{ octets @@ ([3,2,1,0,5,4,7,6,8,9,10,11,12,13,14,15] : [16][4]) }};
+    let expected = {{ arrayRangeUpdate memory used encoded }};
+    return (buf, data, room, {{ used + 16 }}, expected, hi, lo);
+};
+
+// Sign then little-endian magnitude. A valid coefficient fits the
+// chosen width. The writer projects low bits even before validation.
+let scalar_decimal_frame size = do {
+    hi <- llvm_fresh_var "hi" (llvm_int 64);
+    lo <- llvm_fresh_var "lo" (llvm_int 64);
+    neg <- llvm_fresh_var "negative" (llvm_int 8);
+    precision <- llvm_fresh_var "precision" (llvm_int 8);
+    scale <- llvm_fresh_var "scale" (llvm_int 8);
+    llvm_precond {{ (neg <= 1) && (size == (if precision <= 9 then 5
+                     else if precision <= 19 then 9 else if precision <= 28 then 13 else 17)) }};
+    (buf, data, memory, room, used) <- scalar_destination size;
+    let sign = {{ [1 - neg] }};
+    let octets = {{ reverse (split (hi # lo) : [16][8]) }};
+    let expected = {{ if size == 5 then arrayRangeUpdate memory used (sign # take `{4} octets)
+                      else if size == 9 then arrayRangeUpdate memory used (sign # take `{8} octets)
+                      else if size == 13 then arrayRangeUpdate memory used (sign # take `{12} octets)
+                      else arrayRangeUpdate memory used (sign # octets) }};
+    let fields = {{ (zero : [40]) # scale # precision # neg }};
+    return (buf, data, room, {{ used + size }}, expected, hi, lo, fields);
+};
+
+let scalar_clock_kind dated zoned =
+    if zoned then {{14 : [8]}} else if dated then {{13 : [8]}} else {{12 : [8]}};
+
+// TIME is committed as soon as the entire field is available. The
+// scaled date and offset are read only after accepting the clock. The
+// separate scalar validator decides the calendar and offset ranges.
+let scalar_clock_read input start accept dated zoned scale factor = do {
+    let kind = scalar_clock_kind dated zoned;
+    (out, reader, source, len, pos, memory, parameter, selector) <- input kind scale;
+    let size = {{ (if scale <= 2 then 3 else if scale <= 4 then 4 else 5) : [64] }};
+    let span = {{ if pos < len then len - pos else 0 }};
+    let origin = start span size pos;
+    let bytes = {{ reverse (arrayRangeLookup memory origin : [5][8]) }};
+    let units = {{ if size == 3 then (0 : [40]) # join (drop `{2} bytes)
+                   else if size == 4 then (0 : [32]) # join (drop `{1} bytes)
+                   else (0 : [24]) # join bytes }};
+    let ticks = {{ units * factor }};
+    let complete = {{ span >= size }};
+    let clock = {{ complete && (units < 86400 * 10^^scale) }};
+    let day = {{ (0 : [8]) # join (reverse (arrayRangeLookup memory (pos + size) : [3][8])) }};
+    let offset = {{ join (reverse (arrayRangeLookup memory (pos + size + 3) : [2][8])) }};
+    let have_day = {{ clock && (kind > 12) && (span >= size + 3) }};
+    let have_offset = {{ have_day && (kind == 14) && (span >= size + 5) }};
+    let end = {{ if have_offset then pos + size + 5 else if have_day then pos + size + 3
+                 else if complete then pos + size else pos }};
+    let present = {{ if kind == 12 then clock else if kind == 13 then have_day else have_offset }};
+    (possible, ok) <- accept kind day ticks offset scale present;
+    llvm_execute_func [out, reader, parameter, llvm_term selector];
+    if possible then do {
+        data <- scalar_result out reader source len end ok kind;
+        if dated then llvm_conditional_points_to_at_type ok (llvm_elem data 1) (llvm_int 32) (llvm_term day)
+            else return ();
+        let clock_word = if dated then 2 else 1;
+        llvm_conditional_points_to ok (llvm_elem data clock_word) (llvm_term ticks);
+        let last = if dated then llvm_elem data 3 else llvm_elem data 2;
+        llvm_conditional_points_to_at_type ok last (llvm_int 8) (llvm_term scale);
+        if zoned then do {
+            let halves = llvm_cast_pointer last (llvm_array 2 (llvm_int 16));
+            llvm_conditional_points_to_at_type ok (llvm_elem halves 1) (llvm_int 16) (llvm_term offset);
+        } else return ();
+    } else reader_outcome reader source len end out {{False}};
+};
+
+// The invalid-scale path runs before reading even one payload byte.
+let scalar_bad_scale kind = do {
+    scale <- llvm_fresh_var "scale" (llvm_int 8);
+    llvm_precond {{ scale >= 8 }};
+    (out, reader, source, len, pos, memory) <- scalar_read_setup kind scale;
+    reader_outcome reader source len pos out {{ False }};
+};
+
+// Fixed-width SqlType arms have no active fields after their tag.
+let scalar_fixed_input kind = do {
+    inactive <- llvm_fresh_var "inactive" (llvm_int 8);
+    scalar_read_setup kind inactive;
+};
+
+// SMALLMONEY is one little-endian word. MONEY transmits the high
+// signed word first, then the low word. Incomplete reads are atomic.
+let scalar_money check input order kind = check (do {
+    (out, reader, source, len, pos, memory) <- input kind;
+    let small = {{ kind == 15 }};
+    let size = {{ (if small then 4 else 8) : [64] }};
+    let ok = {{ len - pos >= size }};
+    let end = {{ if ok then pos + size else pos }};
+    let octets = {{ arrayRangeLookup memory pos : [8][8] }};
+    let high = {{ join (reverse (take `{4} octets)) }};
+    let low = {{ join (reverse (drop `{4} octets)) }};
+    let amount = order high low;
+    data <- scalar_result out reader source len end ok kind;
+    llvm_conditional_points_to_at_type {{ ok && small }} (llvm_elem data 1) (llvm_int 32) (llvm_term high);
+    llvm_conditional_points_to_at_type {{ ok && ~small }} (llvm_elem data 1) (llvm_int 64) (llvm_term amount);
+});
+
+// The two half-fields commit independently. Validation, when requested,
+// happens after both reads. Rebase signed day zero to 1753-01-01.
+let scalar_legacy check input checked kind = check (do {
+    (out, reader, source, len, pos, memory) <- input kind;
+    let small = {{ kind == 17 }};
+    let half = {{ (if small then 2 else 4) : [64] }};
+    let full = {{ len - pos >= 2 * half }};
+    let end = {{ if full then pos + 2 * half else if len - pos >= half then pos + half else pos }};
+    let octets = {{ arrayRangeLookup memory pos : [8][8] }};
+    let day = {{ join (reverse (take `{4} octets)) }};
+    let ticks = {{ join (reverse (drop `{4} octets)) }};
+    let minutes = {{ take `{16} day }};
+    let ok = if checked then {{ full && (if small then minutes < 1440 else
+        ((day + 53690) <= 3012153) && (ticks < 25920000)) }} else full;
+    data <- scalar_result out reader source len end ok kind;
+    llvm_conditional_points_to_at_type ok (llvm_elem data 1) (llvm_int 32) (llvm_term day);
+    let words = llvm_cast_pointer (llvm_elem data 1) (llvm_array 2 (llvm_int 32));
+    llvm_conditional_points_to_at_type {{ ok && ~small }} (llvm_elem words 1) (llvm_int 32) (llvm_term ticks);
+});
+
+let scalar_date check input checked kind = check (do {
+    (out, reader, source, len, pos, memory) <- input kind;
+    let full = {{ len - pos >= 3 }};
+    let day = {{ (0 : [8]) # join (reverse (arrayRangeLookup memory pos : [3][8])) }};
+    let end = {{ if full then pos + 3 else pos }};
+    let ok = if checked then {{ full && (day <= 3652058) }} else full;
+    data <- scalar_result out reader source len end ok kind;
+    llvm_conditional_points_to_at_type ok (llvm_elem data 1) (llvm_int 32) (llvm_term day);
+});
+
+// The outer decoder owns physical-width and NULL dispatch. Once here,
+// these logical types read one fixed-width number. BIT admits only 0 or 1.
+let scalar_integer check input kind = check (do {
+    (out, reader, source, len, pos, memory) <- input kind;
+    let size = {{ (if kind < 2 then 1 else if kind == 2 then 2 else if kind == 3 then 4 else 8) : [64] }};
+    let full = {{ len - pos >= size }};
+    let end = {{ if full then pos + size else pos }};
+    let bytes = {{arrayRangeLookup memory pos : [8][8]}};
+    let ok = {{ full && ((kind != 0) || (bytes@0 < 2)) }};
+    data <- scalar_result out reader source len end ok kind;
+    let payload = llvm_elem data 1;
+    llvm_conditional_points_to_at_type {{ok && (size == 1)}} payload (llvm_int 8)
+        (llvm_term {{ bytes@0 }});
+    llvm_conditional_points_to_at_type {{ok && (size == 2)}} payload (llvm_int 16)
+        (llvm_term {{ join (reverse (take `{2} bytes)) }});
+    llvm_conditional_points_to_at_type {{ok && (size == 4)}} payload (llvm_int 32)
+        (llvm_term {{ join (reverse (take `{4} bytes)) }});
+    llvm_conditional_points_to {{ok && (size == 8)}} payload (llvm_term {{join (reverse bytes)}});
+});
+
+// Even a rejected non-finite value consumes its full payload.
+// Compare the bits of every accepted floating-point value.
+let scalar_float check input checked kind = check (do {
+    (out, reader, source, len, pos, memory) <- input kind;
+    let real = {{ kind == 5 }};
+    let size = {{ (if real then 4 else 8) : [64] }};
+    let full = {{ len - pos >= size }};
+    let bits = {{ join (reverse (arrayRangeLookup memory pos : [8][8])) }};
+    let finite = {{ if real then take `{8} (drop `{33} bits) != 0xff
+                    else take `{11} (drop `{1} bits) != 2047 }};
+    let ok = if checked then {{ full && finite }} else full;
+    let end = {{ if full then pos + size else pos }};
+    data <- scalar_result out reader source len end ok kind;
+    llvm_conditional_points_to_at_type {{ ok && real }} (llvm_elem data 1) (llvm_int 32)
+        (llvm_term {{ drop `{32} bits }});
+    llvm_conditional_points_to {{ ok && ~real }} (llvm_elem data 1) (llvm_term bits);
+});
+
+let scalar_guid check input kind = check (do {
+    (out, reader, source, len, pos, memory) <- input kind;
+    let span = {{ len - pos }};
+    let ok = {{ span >= 16 }};
+    let progress = {{ (if ok then 16 else if span >= 8 then 8 else if span >= 6 then 6
+                       else if span >= 4 then 4 else 0) : [64] }};
+    let octets = {{ arrayRangeLookup memory pos : [16][8] }};
+    let high = {{ join (octets @@ ([3,2,1,0,5,4,7,6] : [8][4])) }};
+    let low = {{ join (drop `{8} octets) }};
+    data <- scalar_result out reader source len {{pos + progress}} ok kind;
+    llvm_conditional_points_to ok (llvm_elem data 1) (llvm_term high);
+    llvm_conditional_points_to ok (llvm_elem data 2) (llvm_term low);
+});
+
+// Column families with their own data readers cannot be decoded here.
+let scalar_nonscalar = verify_reader (do {
+    kind <- llvm_fresh_var "kind" (llvm_int 8);
+    llvm_precond {{ (kind == 7) || (kind == 8) || ((kind >= 19) && (kind < 27)) }};
+    (out, reader, source, len, pos, memory) <- scalar_fixed_input kind;
+    reader_outcome reader source len pos out {{False}};
+});
+
+// Bind a selector to the successful LLVM call before counting it.
+// No outcome of the arithmetic proofs below is a reader precondition.
+let verified_selector check key = do {
+    let code = {{ `key : [8] }};
+    verified <- check code;
+    return code;
+};
+let verified_selectors check keys = do {
+    completed <- for keys (verified_selector check);
+    return (list_term completed);
+};
+
+// A symbolic low bit chooses between adjacent precisions. Use the same
+// selector for execution and for both entries in the coverage proof.
+let verify_precision_pair inspect pair = do {
+    let (a,b) = pair;
+    let pick = {{ \(slot:[1]) -> if slot == 0 then (`a : [8]) else (`b : [8]) }};
+    let input = do {
+        slot <- llvm_fresh_var "slot" (llvm_int 1);
+        return {{ pick slot }};
+    };
+    issued <- inspect input;
+    return {{ [pick 0,pick 1] }};
+};
+let verified_precision_pairs inspect pairs = do {
+    completed <- for pairs (verify_precision_pair inspect);
+    let matrix = list_term completed;
+    return {{ join matrix }};
+};
+let verified_precision_block inspect endpoint pairs = do {
+    single <- verified_selector (\p -> inspect (return p)) endpoint;
+    paired <- verified_precision_pairs inspect pairs;
+    return {{ [single] # paired }};
+};
+
+let scalar_coverage selected expected = {{ \(k:[8]) ->
+    (sum [if item == k then (1 : Integer) else 0 | item <- selected]) ==
+    (if expected k then 1 else 0) }};
+
+// BIT has a separate width gate for variants. Decimal, clock and
+// non-scalar types do not belong to either reader's fixed-width group.
+let fixed_coverage first completed = scalar_coverage completed
+    {{ \(k:[8]) -> ((k >= (`first : [8])) && (k < 7)) || (k == 9) ||
+                   (k == 11) || ((k >= 15) && (k <= 18)) }};
+
+let prove_scalar_group name part =
+    prove_partition (str_concat name (str_concat ".part-" (show part)));
+
+// Raw dispatch preserves out-of-range fields and all IEEE patterns.
+// The checked reader rejects invalid calendar, time and floating values.
+let scalar_fixed_payloads_with check input integers checked order = do {
+    money <- verified_selector (scalar_money check input order) 16;
+    small_money <- verified_selector (scalar_money check input order) 15;
+    small_date <- verified_selector (scalar_legacy check input checked) 17;
+    legacy <- verified_selector (scalar_legacy check input checked) 18;
+    date <- verified_selector (scalar_date check input checked) 11;
+    numeric <- verified_selectors (scalar_integer check input) integers;
+    floating <- verified_selectors (scalar_float check input checked) [5,6];
+    guid <- verified_selector (scalar_guid check input) 9;
+    return {{ numeric # floating # [guid, date, small_money, money, small_date, legacy] }};
+};
+
+// A decimal can use fewer limbs than the maximum for its precision.
+// The raw reader applies the same width test even for a malformed
+// precision byte. The checked reader rejects invalid values later.
+let decimal_width_allowed = {{ \(p:[8]) (n:[64]) ->
+    (n == 5) || ((n == 9) && (p >= 10)) || ((n == 13) && (p >= 20)) || ((n == 17) && (p >= 29)) }};
+let decimal_started = {{ \(p:[8]) (n:[64]) (span:[64]) ->
+    decimal_width_allowed p n && (span > 0) }};
+let decimal_complete = {{ \(p:[8]) (n:[64]) (span:[64]) (sign:[8]) ->
+    decimal_started p n span && (sign < 2) && (span >= n) }};
+
+// Independent eligibility checks. A sign byte precedes one to four
+// complete 32-bit limbs. The maximum width also gives a witness for
+// each precision, including both choices of every symbolic pair.
+let decimal_capacity = {{ \(p:[8]) ->
+    ((if p <= 9 then 5 else if p <= 19 then 9 else if p <= 28 then 13 else 17) : [64]) }};
+let decimal_extent_law = {{ \(p:[8]) (n:[64]) ->
+    decimal_width_allowed p n == ((n >= 5) && (n <= decimal_capacity p) && (n % 4 == 1)) }};
+let decimal_prefix_law = {{ \(p:[8]) (n:[64]) (span:[64]) (sign:[8]) ->
+    decimal_extent_law p n &&
+    (decimal_complete p n span sign == (decimal_width_allowed p n && (span >= n) && (sign <= 1))) &&
+    decimal_complete p (decimal_capacity p) (decimal_capacity p) 1 }};
+
+// Check a coefficient only after reading all of its declared limbs.
+// A bad width consumes nothing. A bad sign consumes one byte. A short
+// upper limb still leaves the complete lower limb committed.
+let scalar_decimal_input accept p = do {
+    (reader, source, len, pos, memory) <- new_reader;
+    scale <- llvm_fresh_var "scale" (llvm_int 8);
+    width <- llvm_fresh_var "width" (llvm_int 8);
+    let kind = {{10 : [8]}};
+    let span = {{len - pos}};
+    let size = {{(zero : [56]) # width}};
+    let sign = {{arrayLookup memory pos}};
+    let start = {{ decimal_started p size span }};
+    let complete = {{ decimal_complete p size span sign }};
+    let progress = {{ if complete then size else if ~start then 0
+                      else if (sign < 2) && (span >= 9) then 9 else 1 }};
+    let bytes = {{arrayRangeLookup memory (pos + 1) : [16][8]}};
+    let number = {{ if width == 5 then (0 : [96]) # join (reverse (take `{4} bytes))
+                    else if width == 9 then (0 : [64]) # join (reverse (take `{8} bytes))
+                    else if width == 13 then (0 : [32]) # join (reverse (take `{12} bytes))
+                    else join (reverse bytes) }};
+    (possible, ok) <- accept complete p scale sign number;
+    sql <- llvm_alloc_readonly (llvm_array 3 (llvm_int 8));
+    llvm_points_to sql (llvm_term {{[kind,p,scale]}});
+    out <- result_buffer 4;
+    llvm_execute_func [out, reader, sql, llvm_term width];
+    // A malformed-only partition requires a Protocol error and exact
+    // cursor progress. Its inactive success payload has no defined limbs.
+    if possible then do {
+        data <- scalar_result out reader source len {{pos + progress}} ok kind;
+        llvm_conditional_points_to ok (llvm_elem data 1) (llvm_term {{ take `{64} number }});
+        llvm_conditional_points_to ok (llvm_elem data 2) (llvm_term {{ drop `{64} number }});
+        llvm_conditional_points_to_at_type ok (llvm_elem data 3) (llvm_array 3 (llvm_int 8))
+            (llvm_term {{[1-sign,p,scale]}});
+    } else reader_outcome reader source len {{pos + progress}} out {{False}};
+};
+
+// Check alignment independently, with unbounded integer arithmetic.
+// A product for an admitted count fits in 64 bits and meets the two
+// validation predicates. Neither predicate is a reader precondition.
+let clock_alignment scale = do {
+    let factor = {{ toInteger (10^^(7 - scale) : [64]) }};
+    let limit = {{ toInteger (86400 * 10^^scale : [64]) }};
+    let day = {{ 864000000000 : Integer }};
+    let law = {{ \(units : Integer) ->
+        (factor > 0) && (limit > 0) && (factor * limit == day) &&
+        ((units < 0) || (units >= limit) ||
+         (((units * factor) >= 0) && ((units * factor) < day) &&
+          (((units * factor) % factor) == 0))) }};
+    return law;
+};
+
+// Displace UTC ticks by signed minutes. For an admitted time within
+// one day and any i16 offset, the signed sum fits in 64 bits. Only
+// the first and last SQL dates can cross the supported calendar.
+let valid_local_time day ticks offset = do {
+    let local = {{ ticks + sext offset * 600000000 }};
+    return {{ (offset >=$ (-840)) && (offset <=$ 840)
+              && ((day > 0) || (local >=$ 0))
+              && ((day < 3652058) || (local <$ 864000000000)) }};
+};
+
+// Split the full domain at the point where all components are present
+// and the time field is legal. The complementary partition includes
+// every truncated read and complete out-of-range clock. Days and offsets
+// remain unrestricted in both partitions.
+let scalar_checked_clock complete kind day ticks offset scale present = do {
+    if complete then llvm_precond present else llvm_precond {{ ~present }};
+    zone <- valid_local_time day ticks offset;
+    // Both callers prove this for all admitted unit counts. See also
+    // the independent factor table in verification/smt/time.smt2.
+    let aligned = {{ (ticks < 864000000000) && ((ticks % (10^^(7 - scale))) == 0) }};
+    return (complete, {{ present && aligned && ((kind == 12) || ((day <= 3652058) && ((kind == 13) || zone))) }});
+};
+let scalar_clock_position span size pos = pos;
+let scalar_clock_cases input scale dated zoned = do {
+    let bit selected = if selected then {{ True }} else {{ False }};
+    let day = bit dated;
+    let zone = bit zoned;
+    completed <- for [true,false] (\full -> do {
+        verified <- verify_reader (scalar_clock_read input scalar_clock_position
+            (scalar_checked_clock full) dated zoned scale {{10^^(7 - scale) : [64]}});
+        let present = bit full;
+        return {{ [day, zone, present] }};
+    });
+    return (list_term completed);
+};
+
+// Require each TIME, DATETIME2 and DATETIMEOFFSET presence split. The
+// independently checked scale and exact integer law travel together.
+let scalar_checked_scale input scale = do {
+    let check = scalar_clock_cases input scale;
+    times <- check false false;
+    dates <- check true false;
+    offsets <- check true true;
+    aligned <- clock_alignment scale;
+    let layouts = {{ times # dates # offsets }};
+    let expected = {{ [family # [present] | family <- ([0,2,3] : [3][2]), present <- [True,False]] }};
+    return {{ \(wanted:[8]) (units:Integer) ->
+        (scale == wanted) && (layouts == expected) && aligned units }};
+};

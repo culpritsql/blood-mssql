@@ -1,0 +1,103 @@
+/// No daemon is contacted by these tests. Only commands selecting this
+/// invocation's label and removing exactly its full ID are accepted.
+namespace checks
+
+priv const OWNED_ID: str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+
+priv fn mock_lab() -> Lab {
+    Lab {
+        label: "blood-mssql.owner=test", dir: ".",
+        admin: std.Redacted.new<str>("admin-example"), app: std.Redacted.new<str>("app-example"),
+    }
+}
+
+@derive(Copy)
+priv enum Removal { Absent, Present, LostReply, Remains, Ambiguous, Unavailable }
+
+priv layer ContainerHost(behavior: Removal): std.sys.Process needs { std.sys.Process } {
+    let removed: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program != "docker" { fail std.sys.io(.Invalid, "") }
+        if cmd.args == ["rm", "--force", "--volumes", OWNED_ID] {
+            std.sync.Shared.with_mutex<bool, ()>(removed, |mut value: bool| { value = true })
+            let code = if behavior is .LostReply { 1u8 } else { 0u8 }
+            return std.sys.Output { status: .Code(code), stdout: "", stderr: "" }
+        }
+        if cmd.args != ["ps", "--all", "--quiet", "--no-trunc", "--filter", "label=blood-mssql.owner=test"] {
+            fail std.sys.io(.Invalid, "")
+        }
+        let gone = std.sync.Shared.with_mutex<bool, bool>(removed, |mut value: bool| { value })
+        let out = match behavior {
+            .Absent => "",
+            .Present | .LostReply => if gone { "" } else { OWNED_ID },
+            .Remains => OWNED_ID,
+            .Ambiguous => "$OWNED_ID\n$OWNED_ID",
+            .Unavailable => fail std.sys.io(.Denied, ""),
+        }
+        std.sys.Output { status: .Code(0), stdout: out, stderr: "" }
+    }
+    ..
+}
+
+test "partial startup and lost remove replies require positive confirmation of absence" {
+    provide { std.sys.Process.Test, std.sys.Env.Empty, std.sys.Clock.Fixed } {
+        for behavior in [Removal.Absent, .Present, .LostReply, .Remains, .Ambiguous, .Unavailable] {
+            let result = provide { ContainerHost(behavior) } { try close_lab(mock_lab()) }
+            match behavior {
+                .Absent | .Present | .LostReply => assert result == .Ok(()),
+                .Ambiguous => assert result is .Err(.Evidence(_)),
+                .Unavailable | .Remains => assert result is .Err(.Action(_)),
+            }
+        }
+    }
+}
+
+test "only SQL login creation receives the fixture password and argv holds no secret" {
+    provide { std.sys.Env.Empty, std.sys.Process.Test, std.sys.Clock.Fixed } {
+        let lab = mock_lab()
+        defer { let _ = try close_lab(move lab) }
+        for job in [SqlJob.Probe, .Create, .Setup, .Observe, .AwaitObserver, .Readback, .Provider] {
+            let cmd = sql_command(lab, OWNED_ID, job)?
+            let assert .Some(env) = cmd.env
+            assert env.contains("SQLCMDPASSWORD=admin-example")
+            assert env.contains("BLOOD_TEST_PASSWORD=app-example") == (job is .Create)
+            assert cmd.args.contains("-Ns") && !cmd.args.contains("-C")
+            assert cmd.args.contains("--detach") == (job is .Observe)
+            for arg in cmd.args {
+                assert !arg.contains("admin-example") && !arg.contains("app-example")
+            }
+        }
+    }
+}
+
+test "port parsing requires exactly one nonzero canonical IPv4 loopback binding" {
+    assert local_port("127.0.0.1:49152\n")? == 49152
+    for invalid in [
+        "", "0.0.0.0:1433", "127.0.0.1:0", "127.0.0.1:01433", "127.0.0.1:65536",
+        "127.0.0.1:1433\n127.0.0.1:1433", "[::1]:1433", "127.0.0.1:-1",
+    ] { assert (try local_port(invalid)) is .Err(.Evidence(_)) }
+}
+
+test "SQL diagnostics publish only a well formed positive numeric message code" {
+    assert sql_diagnostic("Msg 51024, Level 16, State 1\r\nprivate data") == " (SQL Server #51024)"
+    assert sql_diagnostic("driver info\nMsg 18456, Level 14\nprivate data") == " (SQL Server #18456)"
+    for input in ["", "private Msg 1,", "Msg ,", "Msg 203", "Msg 0,", "Msg 18456Z,", "Msg +1,", "Msg 01,",
+                  "Msg 2147483648,", "Msg 4294967296000,", "private data", "Msg 1\n2,"] {
+        assert sql_diagnostic(input).is_empty()
+    }
+}
+
+test "the live harness caps test concurrency without changing task width or the request deadlines" {
+    provide { std.sys.Env.Empty } {
+        let env = test_environment()?
+        let cmd = client_command("fixture", env)?
+        let assert .Some(settings) = cmd.env
+        assert settings.contains("BLOOD_JOBS=$LIVE_CLIENT_JOBS")
+        assert settings.contains("BLOOD_NO_VERDICT_CACHE=1")
+        assert settings.len() == env.len() + 1
+        for item in settings {
+            assert !item.starts_with("BLOOD_THREADS=") && !item.starts_with("BLOOD_TEST_TIMEOUT_MS=")
+        }
+        assert cmd.timeout_ns == LIVE_SUITE_NS
+    }
+}

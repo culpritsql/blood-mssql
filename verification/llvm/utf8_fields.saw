@@ -1,0 +1,190 @@
+// RFC 3629 section 4. Every byte is symbolic. Enumerate all code-point
+// partitions of lengths one through four, including multiple ASCII bytes.
+let utf8_valid size input = do {
+    let bytes = {{arrayRangeLookup input 0 : [4][8]}};
+    let a = {{bytes @ 0}};
+    let b = {{bytes @ 1}};
+    let c = {{bytes @ 2}};
+    let d = {{bytes @ 3}};
+    let single = {{ \x -> x < (128 : [8]) }};
+    let cont = {{ \x -> (0x80 <= x) && (x <= 0xbf) }};
+    let pair = {{ \x y -> (0xc2 <= x) && (x <= 0xdf) && cont y }};
+    let triple = {{ \x y z -> (0xe0 <= x) && (x <= 0xef) && cont y && cont z &&
+                    ((x != 0xe0) || (y >= 0xa0)) && ((x != 0xed) || (y < 0xa0)) }};
+    let quad = {{ (0xf0 <= a) && (a <= 0xf4) && cont b && cont c && cont d &&
+                  ((a != 0xf0) || (b >= 0x90)) && ((a != 0xf4) || (b < 0x90)) }};
+    let v2 = {{ \x y -> pair x y || (single x && single y) }};
+    let v3 = {{ \x y z -> triple x y z || (pair x y && single z) || (single x && v2 y z) }};
+    let v4 = {{ quad || (triple a b c && single d) || (pair a b && v2 c d) || (single a && v3 b c d) }};
+    return {{ if size == 0 then True else if size == 1 then single a
+              else if size == 2 then v2 a b
+              else if size == 3 then v3 a b c else v4 }};
+};
+
+// The static Protocol diagnostic has 24 bytes and no heap capacity.
+let utf8_protocol out = do {
+    result_tag out {{1 : [8]}};
+    let fields = llvm_elem out 1;
+    llvm_points_to_at_type fields (llvm_int 8) (llvm_term {{0 : [8]}});
+    llvm_points_to (llvm_elem fields 2) (llvm_term {{24 : [64]}});
+    llvm_points_to (llvm_elem fields 3) (llvm_term {{0 : [64]}});
+};
+
+// Every malformed UTF-8 field up to four bytes. UTF-16 policy
+// remains independent and cannot enable code-page replacement.
+let invalid_utf8 size = verify_reader (do {
+    input <- llvm_fresh_cryptol_var "input" {| Array [64] [8] |};
+    valid <- utf8_valid size input;
+    llvm_precond {{~valid}};
+    (options,switches) <- incoming_options;
+    llvm_precond {{switches @ 1 == 0}};
+    data <- llvm_symbolic_alloc true 1 size;
+    llvm_points_to_array_prefix data input size;
+    out <- result_buffer 4;
+    llvm_execute_func [out,data,llvm_term size,llvm_term {{4 : [8]}},options];
+    utf8_protocol out;
+});
+
+// Short texts fit the inline string representation. Check all three
+// words, including the exact length marker and zero-padded tail.
+let inline_value fields tagged first size = do {
+    let words = {{ [first, 0, (128 + size) << 56] : [3][64] }};
+    let start = if tagged then llvm_elem fields 1 else llvm_elem fields 0;
+    llvm_points_to_at_type start (llvm_array 3 (llvm_int 64)) (llvm_term words);
+};
+let converted_inline out tagged first size = do {
+    result_tag out {{0 : [8]}};
+    let fields = llvm_elem out 1;
+    if tagged then llvm_points_to_at_type fields (llvm_int 8) (llvm_term {{8 : [8]}})
+    else return ();
+    inline_value fields tagged first size;
+};
+let inline_word input size = do {
+    let bytes = {{ [ if i < size then arrayLookup input i else 0 | i <- ([0..7] : [8][64]) ] }};
+    return {{join (reverse bytes)}};
+};
+
+// A valid UTF-8 field reaches the same byte-preserving result through
+// strict and replacement conversion, regardless of the UTF-16 policy.
+let valid_utf8 tagged size = verify_reader (do {
+    input <- llvm_fresh_cryptol_var "input" {| Array [64] [8] |};
+    valid <- utf8_valid size input;
+    llvm_precond valid;
+    (options,_) <- incoming_options;
+    data <- llvm_symbolic_alloc true 1 size;
+    llvm_points_to_array_prefix data input size;
+    first <- inline_word input size;
+    out <- result_buffer 4;
+    llvm_execute_func [out,data,llvm_term size,llvm_term {{4 : [8]}},options];
+    converted_inline out tagged first size;
+});
+
+// Empty CP1252 and replacement-decoded UTF-8 use an empty static
+// representation. Strict UTF-8 uses an inline, zero-length marker.
+let empty_value fields tagged encoding switches = do {
+    let len = if tagged then llvm_elem fields 2 else llvm_elem fields 1;
+    let cap = if tagged then llvm_elem fields 3 else llvm_elem fields 2;
+    let packed = {{ (encoding == 4) && (switches@1 == 0) }};
+    llvm_points_to len (llvm_term {{0 : [64]}});
+    llvm_points_to cap (llvm_term {{ (if packed then (1 << 63) else 0) : [64] }});
+};
+let empty_text tagged = verify_reader (do {
+    encoding <- llvm_fresh_var "encoding" (llvm_int 8);
+    llvm_precond {{ (encoding == 3) || (encoding == 4) }};
+    (options,switches) <- incoming_options;
+    out <- result_buffer 4;
+    llvm_execute_func [out,llvm_null,llvm_term {{0 : [64]}},llvm_term encoding,options];
+    if tagged then incoming_result out {{True}} {{8 : [8]}} {{0 : [8]}}
+    else result_tag out {{0 : [8]}};
+    empty_value (llvm_elem out 1) tagged encoding switches;
+});
+
+// Windows-1252 uses a separate standard-library decoder. Every source
+// byte, including each C1 control, is independent of the two policies.
+let western_word byte = do {
+    let encoding = {{3 : [8]}};
+    (_,code,size) <- converted_byte encoding byte {{0 : [8]}};
+    bytes <- utf8_bmp code;
+    return ({{ (zero : [40]) # join (reverse bytes) }},size);
+};
+let western_byte tagged = verify_reader (do {
+    byte <- llvm_fresh_var "byte" (llvm_int 8);
+    (options,_) <- incoming_options;
+    (word,size) <- western_word byte;
+    data <- llvm_alloc_readonly (llvm_int 8);
+    llvm_points_to data (llvm_term byte);
+    out <- result_buffer 4;
+    llvm_execute_func [out,data,llvm_term {{1 : [64]}},llvm_term {{3 : [8]}},options];
+    converted_inline out tagged word size;
+});
+
+// Preserve independent prefix and suffix bytes around the field. The
+// legacy form includes a 16-byte pointer and an eight-byte timestamp.
+let text_span legacy_text size = do {
+    raw <- llvm_fresh_var "body" (llvm_array 4 (llvm_int 8));
+    first <- llvm_fresh_var "prefix" (llvm_int 8);
+    let input = {{ arrayRangeUpdate (arrayConstant (0:[8])) 0 raw : Array [64] [8] }};
+    let pos = {{1 : [64]}};
+    let start = if legacy_text then {{30 : [64]}} else {{3 : [64]}};
+    let end = {{ start + size }};
+    let len = {{ start + 4 }};
+    let low = {{ drop `{56} size }};
+    source <- if legacy_text then do {
+        header <- llvm_fresh_var "pointer and stamp" (llvm_array 24 (llvm_int 8));
+        addr <- llvm_alloc_readonly (llvm_array 34 (llvm_int 8));
+        llvm_points_to addr (llvm_term {{ [first,16] # header # [low,0,0,0] # raw }});
+        return addr;
+    } else do {
+        addr <- llvm_alloc_readonly (llvm_array 7 (llvm_int 8));
+        llvm_points_to addr (llvm_term {{ [first,low,0] # raw }});
+        return addr;
+    };
+    reader <- llvm_alloc (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64]);
+    llvm_points_to reader (llvm_struct_value [source, llvm_term len, llvm_term pos]);
+    return (reader, source, len, end, input);
+};
+
+let text_field legacy_text size = do {
+    (reader, source, len, end, input) <- text_span legacy_text size;
+    (wire, width, sql, _, _, options, switches, _, plp) <- incoming_field;
+    llvm_precond {{ ((zero : [32]) # width) >= size }};
+    llvm_precond (if legacy_text then {{sql@0 == 20}} else {{(sql@0 == 7) && ~plp}});
+    let tag = if legacy_text then {{21 : [8]}} else {{8 : [8]}};
+    return (reader, source, len, end, input, wire, options, switches, tag);
+};
+
+// A complete field advances the cursor even on UTF-8 conversion failure.
+let read_utf8_field legacy_text size success = verify_reader (do {
+    (reader, source, len, end, input, wire, options, switches, tag) <- text_field legacy_text size;
+    valid <- utf8_valid size input;
+    llvm_precond (if success then valid else {{ ~valid && (switches@1 == 0) }});
+    first <- inline_word input size;
+    out <- result_buffer 4;
+    llvm_execute_func [out, reader, wire, llvm_term {{4 : [8]}}, options];
+    reader_progress reader source len end;
+    if success then do {
+        incoming_result out valid tag {{0 : [8]}};
+        inline_value (llvm_elem out 1) true first size;
+    } else utf8_protocol out;
+});
+
+let read_western_field legacy_text = verify_reader (do {
+    (reader, source, len, end, input, wire, options, _, tag) <- text_field legacy_text {{1 : [64]}};
+    (word, size) <- western_word {{arrayLookup input 0}};
+    out <- result_buffer 4;
+    llvm_execute_func [out, reader, wire, llvm_term {{3 : [8]}}, options];
+    reader_progress reader source len end;
+    incoming_result out {{True}} tag {{0 : [8]}};
+    inline_value (llvm_elem out 1) true word size;
+});
+
+let read_empty_field legacy_text = verify_reader (do {
+    (reader, source, len, end, _, wire, options, switches, tag) <- text_field legacy_text {{0 : [64]}};
+    encoding <- llvm_fresh_var "encoding" (llvm_int 8);
+    llvm_precond {{ (encoding == 3) || (encoding == 4) }};
+    out <- result_buffer 4;
+    llvm_execute_func [out, reader, wire, llvm_term encoding, options];
+    reader_progress reader source len end;
+    incoming_result out {{True}} tag {{0 : [8]}};
+    empty_value (llvm_elem out 1) true encoding switches;
+});

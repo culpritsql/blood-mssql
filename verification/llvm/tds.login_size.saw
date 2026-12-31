@@ -1,0 +1,76 @@
+set_path_sat_solver "z3";
+enable_what4_eval;
+
+// Empty views retain the base cost. Each nonempty view adds two
+// code units unless it contains NUL, which must be rejected.
+let short_field login i = do {
+    bytes <- llvm_fresh_var "field" (llvm_array 2 (llvm_int 8));
+    llvm_precond {{ (bytes@0 < 128) && (bytes@1 < 128) }};
+    text <- llvm_alloc_readonly (llvm_array 2 (llvm_int 8));
+    llvm_points_to text (llvm_term bytes);
+    let ptr = llvm_cast_pointer (llvm_elem login i) (llvm_pointer (llvm_int 8));
+    llvm_points_to ptr (llvm_cast_pointer text (llvm_int 8));
+    let pair = llvm_cast_pointer (llvm_elem login i) (llvm_array 2 (llvm_int 64));
+    llvm_points_to (llvm_elem pair 1) (llvm_term {{ 2 : [64] }});
+    return {{ (bytes@0 != 0) && (bytes@1 != 0) }};
+};
+let field_sizes login populated = if populated then do {
+    host <- short_field login 4;
+    db <- short_field login 6;
+    app <- short_field login 8;
+    client <- short_field login 10;
+    return ({{ host && db && app && client }}, {{ 16 : [64] }});
+} else do {
+    let fields = llvm_cast_pointer (llvm_elem login 4) (llvm_array 8 (llvm_int 64));
+    llvm_points_to fields (llvm_term {{ zero : [8][64] }});
+    return ({{ True }}, {{ 0 : [64] }});
+};
+
+// The initial proof is opaque. For the other two methods use a
+// one- or two-character ASCII credential, including malformed NULs.
+let credential_size login integrated sql width = if integrated then do {
+    size <- integrated_authentication login;
+    return (size, {{ size > 0 }}, {{ size <= 131071 }});
+} else do {
+    bytes <- llvm_fresh_var "secret" (llvm_array 2 (llvm_int 8));
+    llvm_precond {{ (bytes@0 < 128) && ((width == 1) || (bytes@1 < 128)) }};
+    secret <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    let image = {{ [zero # join (reverse bytes),0,(0x80 + width) # (0 : [56])] : [3][64] }};
+    llvm_points_to secret (llvm_term image);
+    text_authentication login sql secret;
+    let base = if sql then {{ 2 : [64] }} else {{ 10 : [64] }};
+    let size = {{ base + 2 * ((0 : [56]) # width) }};
+    return (size, {{ (bytes@0 != 0) && ((width == 1) || (bytes@1 != 0)) }}, {{ True }});
+};
+
+let sizing integrated sql populated width = verify_reader (do {
+    login <- llvm_alloc_readonly (llvm_array 13 (llvm_int 64));
+    (size, present, bounded) <- credential_size login integrated sql width;
+    (fields_ok, fields) <- field_sizes login populated;
+    (utf, json, vector) <- offered_capabilities login false {{ True }};
+    packet <- llvm_fresh_var "packet" (llvm_int 16);
+    llvm_points_to (llvm_cast_pointer (llvm_elem login 12) (llvm_int 16)) (llvm_term packet);
+    // 94 fixed, 22 interface, then the feature pointer and terminator
+    // when at least one capability or credential extension exists.
+    let token = if integrated then {{ False }} else if sql then {{ False }} else {{ True }};
+    let records = offered_bytes utf json vector;
+    let fixed = {{ 116 + records + (if token || (records != 0) then 5 else 0) }};
+    let packet_ok = {{ (packet >= 512) && (packet <= 32767) }};
+    let enough = {{ size <= 131071 - fixed - fields }};
+    let valid = {{ present && bounded && packet_ok && fields_ok && enough }};
+    let actual = {{ size + fixed + fields }};
+    let limit = {{ ~bounded || (present && packet_ok && fields_ok && ~enough) }};
+    let code = {{ (if limit then 2 else 3) : [8] }};
+    out <- result_buffer 4;
+    llvm_execute_func [out, login];
+    result_tag out {{ (if valid then 0 else 1) : [8] }};
+    let value = llvm_elem (llvm_elem out 1) 0;
+    llvm_conditional_points_to valid value (llvm_term actual);
+    llvm_conditional_points_to {{ ~valid }} (llvm_cast_pointer value (llvm_int 8)) (llvm_term code);
+});
+integrated_default <- sizing true false false {{ 0 : [8] }};
+integrated_named <- sizing true false true {{ 0 : [8] }};
+sql_byte <- sizing false true false {{ 1 : [8] }};
+sql_pair <- sizing false true true {{ 2 : [8] }};
+token_byte <- sizing false false false {{ 1 : [8] }};
+token_pair <- sizing false false true {{ 2 : [8] }};

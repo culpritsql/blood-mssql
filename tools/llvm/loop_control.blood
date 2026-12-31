@@ -1,0 +1,95 @@
+// Every instruction outside the proved regions is fixed by a reviewed
+// control graph. A change to calls, storage or backedges needs review.
+namespace checks
+
+// LLVM names each outlined function after the first block in its part.
+// Keep a single list of labels across regions so overlaps fail closed.
+priv fn region_entry(blocks: str, mut seen: Vec<str>) -> str from {} fails { Failure } {
+    let start = seen.len()
+    for block in blocks.split(";") {
+        if block.is_empty() || seen.contains(block) { fail .Evidence("invalid or duplicate loop block") }
+        for i in 0..block.len() {
+            let b = block.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' { fail .Evidence("invalid loop label") }
+        }
+        seen.push(block.clone())
+    }
+    if start == seen.len() { fail .Evidence("empty loop extraction") }
+    seen[start].clone()
+}
+
+priv fn region_symbols(subject: str, regions: [LoopRegion], symbol: str) -> Vec<str> from {} fails { Failure } {
+    if source_symbol(symbol) != .Some(subject.clone()) {
+        fail .Evidence("wrong source symbol for outlined proof")
+    }
+    let names: Vec<str> = []
+    let seen: Vec<str> = []
+    for part in regions {
+        let entry = region_entry(part.blocks, mut seen)?
+        // LLVM may split a region header to keep PHI nodes in its caller.
+        let suffix = if part.split_header { ".split" } else { "" }
+        names.push("$symbol.$entry$suffix")
+    }
+    names
+}
+
+priv fn loop_symbols(spec: LoopProof, symbol: str) -> Vec<str> from {} fails { Failure } {
+    region_symbols(spec.subject, spec.regions, symbol)?
+}
+
+// Read the complete wrapper, each part ABI and every named layout
+// from opt's verifier output. SAW verifies each part body directly.
+priv fn observed_loop(ir: str, symbol: str, names: [str]) -> str from {} fails { Failure } {
+    let owner = "@\"$symbol\"("
+    let types = ""
+    let control = ""
+    let signatures = ""
+    let inside = false
+    let definitions = 0u64
+    for line in ir.split("\n") {
+        if inside {
+            control.push("$line\n")
+            if line == "}" { inside = false }
+            continue
+        }
+        if line.starts_with("%") && line.contains(" = type ") { types.push("$line\n") }
+        if !line.starts_with("define ") { continue }
+        if line.contains(owner) {
+            if !control.is_empty() { fail .Evidence("ambiguous loop wrapper") }
+            control.push("$line\n")
+            inside = true
+            continue
+        }
+        for name in names {
+            let header = "@\"$name\"("
+            if !line.contains(header) { continue }
+            if signatures.contains(header) { fail .Evidence("ambiguous loop part") }
+            signatures.push("$line\n")
+            definitions += 1
+        }
+    }
+    if inside || control.is_empty() || definitions != names.len() { fail .Evidence("incomplete compiled loop") }
+    let helpers = anonymous_helpers(ir, control)?
+    "$types$control$signatures$helpers"
+}
+
+priv fn require_region_control(
+    ir: str, reviewed: str, subject: str, regions: [LoopRegion], owner: str,
+) -> Vec<str> from {} fails { Failure } {
+    let names = region_symbols(subject, regions, owner)?
+    let expected = replace_once(reviewed, "<SUBJECT>", owner)?
+    for i in 0..names.len() {
+        let role = regions[i].name
+        expected = replace_once(expected, "<$role.call>", names[i])?
+        expected = replace_once(expected, "<$role.definition>", names[i])?
+    }
+    let actual = linked_control(ir, observed_loop(ir, owner, names)?)?
+    if actual != expected && !((try same_numbered_layouts(actual, expected)) is .Ok(true)) {
+        fail .Evidence("unreviewed wrapper in ${subject}")
+    }
+    names
+}
+
+priv fn require_loop_control(ir: str, reviewed: str, spec: LoopProof, owner: str) -> Vec<str> from {} fails { Failure } {
+    require_region_control(ir, reviewed, spec.subject, spec.regions, owner)?
+}

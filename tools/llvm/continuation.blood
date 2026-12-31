@@ -1,0 +1,225 @@
+// A continuation starts at a concrete checkpoint or interruption call.
+// Its returning effect is opaque. Prove the caller's actual blocks with
+// a quantified result instead of overriding or simulating the host.
+namespace checks
+
+@derive(Copy, Eq, Show)
+priv enum ReturnBoundary { CursorCheck, CleanupAttempt, ResultCheck, DrainEvent, Receive, Shutdown, Release, Attention, PullEvent, PullStop }
+
+priv struct ContinuationProof {
+    priv subject: str,
+    priv boundary: ReturnBoundary,
+    priv regions: Vec<LoopRegion>,
+    priv helpers: Vec<str>,
+    priv final_profile: Extraction = .AggregateReader,
+}
+
+priv fn cursor_check() -> ContinuationProof {
+    .{
+        subject: "mssql.check_cursor", boundary: .CursorCheck,
+        helpers: cursor_failure_helpers(),
+        regions: [
+            LoopRegion {
+                name: "failed", blocks: "bb8;bb10;bb11;bb12",
+                transition: .{
+                    expected: "if kind < 3 then 9 else 10",
+                    incorrect: "if kind < 3 then 10 else 9",
+                },
+            },
+        ],
+    }
+}
+
+priv fn cleanup_attempt() -> ContinuationProof {
+    .{
+        subject: "mssql.recover_interruption", boundary: .CleanupAttempt,
+        helpers: ["--rfunc=^blood[$$]mssql_mssql[.](retire)[$$]"],
+        regions: [
+            LoopRegion {
+                name: "failed", blocks: "bb26;bb29;bb30;bb31;bb36;bb37;bb38",
+                transition: .{
+                    expected: "session (llvm_term retired)",
+                    incorrect: "session (llvm_term prior)",
+                },
+            },
+        ],
+    }
+}
+
+priv fn result_check() -> ContinuationProof {
+    let helpers = finish_response_helpers()
+    helpers.push("--rfunc=^blood[$$]mssql_mssql[.](withhold_result|mark_rollback_only|retire)[$$]")
+    .{
+        subject: "mssql.finish_response", boundary: .ResultCheck,
+        helpers: move helpers, final_profile: .Memory,
+        regions: [
+            LoopRegion {
+                name: "admit", blocks: "bb12;bb15;bb17;bb20;bb21;bb22;bb24;bb25;bb29;bb30;bb34;bb35;bb36;bb37;bb39;bb40;bb41;bb42;bb49;bb53;bb54;bb60;bb63;bb64;bb65", goals: 2,
+                transition: .{
+                    expected: "llvm_return (llvm_term decision)",
+                    incorrect: "llvm_return (llvm_term {{ if decision == 2 then 1 else decision }})",
+                },
+            },
+            LoopRegion {
+                name: "ready", blocks: "bb71;bb86", goals: 2,
+                transition: .{
+                    expected: "out (llvm_array 10 (llvm_int 64)) (llvm_term values)",
+                    incorrect: "out (llvm_array 10 (llvm_int 64)) (llvm_term {{ zero : [10][64] }})",
+                },
+            },
+            LoopRegion {
+                name: "failed", blocks: "bb72;bb75;bb76;bb77",
+                transition: .{
+                    expected: "{{ 12 : [8] }} {{ 2 : [8] }}",
+                    incorrect: "{{ 12 : [8] }} {{ 1 : [8] }}",
+                },
+            },
+        ],
+    }
+}
+
+priv fn drain_event() -> ContinuationProof {
+    let helpers = finish_cursor_helpers()
+    helpers.append_move([
+        "--rfunc=^blood[$$]tds_tds[.](ReplyStream[.]interrupt)[$$]",
+        "--rfunc=^blood[$$]mssql_mssql[.](finish_cursor)[$$]",
+        "--rfunc=^__blood_drop_t_(8eefa809|a7a7dc49|Buf_50290a81|Buf_7eb70adb)",
+    ])
+    .{
+        subject: "mssql.drain_cursor", boundary: .DrainEvent,
+        helpers: move helpers,
+        regions: [
+            LoopRegion {
+                name: "admit", blocks: "bb16;bb20;bb21;bb25;bb26;bb27;bb29;bb30;bb31;bb33;bb34",
+                transition: .{
+                    expected: "if eom == 1 then state else switched",
+                    incorrect: "switched",
+                },
+            },
+            LoopRegion {
+                name: "advance", blocks: "bb39;bb44;bb45;bb46;bb50;bb51",
+                transition: .{
+                    expected: "present == 1",
+                    incorrect: "(present == 1) && (payload != 2)",
+                },
+            },
+            LoopRegion {
+                name: "failed", blocks: "bb47",
+                transition: .{
+                    expected: "llvm_elem out 1) (llvm_term cause)",
+                    incorrect: "llvm_elem out 1) (llvm_term {{ zero : [26][64] }})",
+                },
+            },
+            LoopRegion {
+                name: "finish", blocks: "bb38;bb52;bb55;bb59",
+                transition: .{
+                    expected: "valid && (eom == 1)",
+                    incorrect: "valid",
+                },
+            },
+        ],
+    }
+}
+
+priv fn continuation_proofs() -> Vec<ContinuationProof> {
+    [
+        cursor_check(), cleanup_attempt(), result_check(), drain_event(),
+        receive_handoff(), shutdown_record(), release_decision(), attention_exchange(), pull_event(), interrupt_pull(),
+    ]
+}
+
+priv fn opaque_calls(spec: ContinuationProof) -> Vec<str> {
+    match spec.boundary {
+        .Attention => ["mssql.interrupted_reply", "mssql.checkpoint", "mssql.send_attention", "mssql.require_boundary"],
+        .Receive => ["mssql.read_reply", "mssql.recover_interruption", "mssql.finish_response"],
+        .Shutdown => ["mssql.release_channel"],
+        .Release => ["mssql.replace_channel", "mssql.discard_channel"],
+        .PullStop => ["mssql.cursor_error", "mssql.stop_delivery", "mssql.release_exchange"],
+        .DrainEvent | .PullEvent => ["mssql.next_event"],
+        .CleanupAttempt => ["mssql.after_ms", "mssql.interrupt_request"],
+        .CursorCheck | .ResultCheck => ["mssql.checkpoint"],
+    }
+}
+
+priv fn continuation_sources(spec: ContinuationProof) -> Vec<str> {
+    match spec.boundary {
+        .Attention => [
+            "mssql.interrupt_request", "mssql.interrupted_reply", "mssql.accept_terminal", "mssql.withhold_result",
+            "mssql.transition", "mssql.send_attention", "mssql.discard_response",
+        ],
+        .Receive => ["mssql.can_interrupt", "mssql.finish_response"],
+        .Shutdown => ["mssql.Conn.close_checked"],
+        .Release => ["mssql.release_exchange", "mssql.retire"],
+        .PullStop => ["mssql.cursor_error", "mssql.stop_delivery", "mssql.release_exchange", "mssql.can_interrupt"],
+        .PullEvent => ["mssql.QueryStream.next"],
+        .DrainEvent => ["mssql.drain_cursor", "mssql.finish_cursor", "tds.ReplyStream.interrupt"],
+        .CursorCheck => ["mssql.cursor_error"],
+        .CleanupAttempt => ["mssql.interrupt_request", "mssql.retire"],
+        .ResultCheck => ["mssql.finish_response", "mssql.accept_terminal", "mssql.withhold_result"],
+    }
+}
+
+priv fn require_continuation_sources(spec: ContinuationProof, checked: Map<str, bool>) fails { Failure } {
+    for name in continuation_sources(spec) {
+        if !((try checked.get(name)) is .Ok(true)) {
+            fail .Evidence("missing contract for $name before ${spec.subject}")
+        }
+    }
+}
+
+priv fn check_continuation_plan(contracts: [Contract], specs: [ContinuationProof]) fails { Failure } {
+    let direct = Map.new<str, bool>()
+    for contract in contracts {
+        if contract.observes.is_none() { direct.insert(contract.name.clone(), true) }
+    }
+    let completed: Vec<str> = []
+    for spec in specs {
+        require_continuation_sources(spec, direct)?
+        require_prior_continuations(spec, completed)?
+        completed.push(spec.subject.clone())
+    }
+}
+
+priv fn check_continuation_roles(spec: ContinuationProof) fails { Failure } {
+    let (owner, names): (str, Vec<str>) = match spec.boundary {
+        .Attention => ("mssql.interrupt_request", ["admit", "held", "start", "select", "apply"]),
+        .Receive => ("mssql.receive_response", ["copy", "recover", "failed", "publish", "withhold"]),
+        .Shutdown => ("mssql.discard_channel", ["record"]),
+        .Release => ("mssql.release_exchange", ["select"]),
+        .PullStop => ("mssql.interrupt_query", ["unpack", "choose", "publish"]),
+        .PullEvent => ("mssql.QueryStream.next", ["select", "accept", "failed"]),
+        .DrainEvent => ("mssql.drain_cursor", ["admit", "advance", "failed", "finish"]),
+        .CursorCheck => ("mssql.check_cursor", ["failed"]),
+        .CleanupAttempt => ("mssql.recover_interruption", ["failed"]),
+        .ResultCheck => ("mssql.finish_response", ["admit", "ready", "failed"]),
+    }
+    if spec.subject != owner || spec.regions.len() != names.len() {
+        fail .Evidence("incorrect continuation owner or region count")
+    }
+    for i in 0..names.len() {
+        if spec.regions[i].name != names[i] { fail .Evidence("incorrect continuation role") }
+    }
+}
+
+priv fn continuation_inventory(
+    specs: [ContinuationProof], entries: [std.sys.DirEntry], reviewed: Reviewed,
+) fails { Failure } {
+    if specs.is_empty() { fail .Evidence("empty continuation inventory") }
+    let files: Vec<str> = []
+    for spec in specs {
+        if !reviewed.group_of.contains(spec.subject) { fail .Evidence("unreviewed continuation") }
+        if spec.boundary == .PullStop && !reviewed.group_of.contains(QUERY_CANCEL) {
+            fail .Evidence("unreviewed cancellation")
+        }
+        for name in opaque_calls(spec) {
+            if !reviewed.group_of.contains(name) { fail .Evidence("unreviewed effect $name") }
+        }
+        check_continuation_roles(spec)?
+        if !(spec.final_profile is .AggregateReader | .Memory) {
+            fail .Evidence("unsupported continuation profile")
+        }
+        check_selectors(spec.helpers)?
+        register_region_files(mut files, spec.subject, spec.regions)?
+    }
+    close_region_inventory(mut files, entries)?
+}

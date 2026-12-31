@@ -1,0 +1,167 @@
+; Full-width identifiers used by mssql/session/transactions.blood and by
+; upstream/provider/provider_state.blood. The two domains are independent.
+(set-logic QF_BV)
+(define-sort Id () (_ BitVec 64))
+(define-sort Status () (_ BitVec 2))
+(define-sort Command () (_ BitVec 3))
+(define-fun zero () Id (_ bv0 64))
+(define-fun idle () Status #b00)
+(define-fun active () Status #b01)
+(define-fun poisoned () Status #b10)
+(define-fun statement () Command #b000)
+(define-fun begin-tx () Command #b001)
+(define-fun commit-tx () Command #b010)
+(define-fun rollback-tx () Command #b011)
+(define-fun savepoint () Command #b100)
+(define-fun valid ((s Status) (id Id)) Bool
+    (and (bvule s poisoned) (= (= s idle) (= id zero))))
+(define-fun permits ((s Status) (op Command)) Bool
+    (ite (= s idle) (or (= op statement) (= op begin-tx))
+        (ite (= s active) (distinct op begin-tx) (= op rollback-tx))))
+
+; Independent environmental token and command. A statement cannot silently
+; change the pin. An explicit server rollback after an error is evaluated
+; by the driver with expected = rollback and is outside successful completion.
+(define-fun accepts ((s Status) (old Id) (expected Command) (token Command) (wire Id)) Bool
+    (and (distinct wire zero) (= token expected)
+         (or (and (= token begin-tx) (= s idle))
+             (and (= token commit-tx) (= s active) (= old wire))
+             (and (= token rollback-tx) (= old wire)))))
+(declare-const state Status)
+(declare-const old Id)
+(declare-const op Command)
+(declare-const token Command)
+(declare-const wire Id)
+(assert (valid state old))
+(assert (bvule op savepoint))
+(assert (bvule token rollback-tx))
+(define-fun ok () Bool (accepts state old op token wire))
+(define-fun after-state () Status (ite (= token begin-tx) active idle))
+(define-fun after-id () Id (ite (= token begin-tx) wire zero))
+(push 1)
+(assert ok)
+(echo "identity.control")
+(check-sat)
+(assert (not (and (permits state op) (valid after-state after-id)
+                  (distinct op statement)
+                  (=> (= state idle) (and (= op begin-tx) (= after-id wire)))
+                  (=> (distinct state idle)
+                      (and (= wire old) (= after-state idle)
+                           (or (= op rollback-tx) (and (= op commit-tx) (= state active))))))))
+(check-sat)
+(pop 1)
+; Mutant truncates a descriptor when authorizing ROLLBACK.
+(push 1)
+(assert (= op token rollback-tx))
+(assert (and (distinct old zero) (distinct wire zero)
+             (= ((_ extract 31 0) old) ((_ extract 31 0) wire)) (not ok)))
+(check-sat)
+(pop 1)
+
+; SAVE and ROLLBACK TO are both Savepoint requests. Neither authorizes
+; a full rollback, even when the descriptor in ENVCHANGE matches.
+(push 1)
+(assert (= op savepoint))
+(echo "identity.savepoint")
+(check-sat)
+(push 1)
+(assert (not (and (= (permits state op) (= state active)) (not ok)
+                  (=> (permits state op) (distinct old zero)))))
+(check-sat)
+(pop 1)
+(push 1)
+; Mutant maps a rollback-to request to transaction rollback.
+(assert (and (permits state op) (accepts state old rollback-tx token wire) (not ok)))
+(check-sat)
+(pop 1)
+(pop 1)
+
+; Zero, equal and unequal nonzero IDs have exact representatives. This
+; projection preserves all current acceptance predicates, including refusals.
+(define-fun project ((id Id)) Id
+    (ite (= id zero) zero (ite (= id old) (_ bv1 64) #xffffffffffffffff)))
+(echo "identity.partition")
+(check-sat)
+(push 1)
+(assert (not (and (valid state (project old))
+                  (= (= old wire) (= (project old) (project wire)))
+                  (= ok (accepts state (project old) op token (project wire))))))
+(check-sat)
+(pop 1)
+; Mutant collapses both nonzero classes.
+(push 1)
+(assert (and (distinct old zero) (distinct wire zero)))
+(assert (distinct ok (accepts state (_ bv1 64) op token (_ bv1 64))))
+(check-sat)
+(pop 1)
+
+; A recoverable failure or withheld statement result never releases the
+; descriptor or allows commit. A second failure has the same effect.
+(define-fun lose-result ((s Status)) Status (ite (= s active) poisoned s))
+(echo "identity.failure")
+(check-sat)
+(push 1)
+(define-fun failed () Status (lose-result state))
+(assert (not (and (valid failed old) (= (lose-result failed) failed)
+                  (=> (distinct old zero)
+                      (= (permits failed op) (= op rollback-tx)))
+                  (=> (= old zero) (= failed idle)))))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (and (= state active) (permits state commit-tx)
+             (not (permits (lose-result state) commit-tx))))
+(check-sat)
+(pop 1)
+
+; The provider obtains unsigned candidates from next_unique_id. A reservation
+; accepted at checkout consumes its number even if the driver BEGIN fails.
+(declare-const last Id)
+(declare-const candidate Id)
+(declare-const subsequent Id)
+(declare-const stale Id)
+(define-fun reserve ((prior Id) (id Id)) Bool (bvugt id prior))
+(echo "identity.reserve")
+(check-sat)
+(push 1)
+(assert (not (and (not (reserve #xffffffffffffffff candidate))
+                  (not (reserve last zero))
+                  (=> (reserve last candidate)
+                      (and (distinct candidate zero) (not (reserve candidate last))
+                           (not (reserve candidate candidate))))
+                  (=> (and (reserve last candidate) (reserve candidate subsequent) (bvule stale candidate))
+                      (and (bvugt subsequent last) (distinct stale subsequent))))))
+(check-sat)
+(pop 1)
+; Mutant admits an older generation after overflow.
+(push 1)
+(assert (and (= last #xffffffffffffffff) (= candidate (bvadd last (_ bv1 64)))
+             (distinct candidate last) (not (reserve last candidate))))
+(check-sat)
+(pop 1)
+
+; Two runtime IDs may belong to separate live scopes. A caller presenting
+; the other's ID cannot issue any pinned operation, including an empty batch.
+(define-fun permitted-in ((s Status) (owner Id) (requested Id) (cmd Command)) Bool
+    (and (distinct s idle) (= owner requested) (distinct cmd begin-tx)
+         (or (distinct s poisoned) (= cmd rollback-tx))))
+(push 1)
+; The optional provider service has no savepoint call.
+(assert (bvule op rollback-tx))
+(assert (and (distinct last zero) (reserve last candidate)))
+(echo "identity.scopes")
+(check-sat)
+(push 1)
+(assert (or (permitted-in state candidate last op)
+            (permitted-in state last candidate op)
+            (distinct (permitted-in poisoned last last op) (= op rollback-tx))
+            (distinct (permitted-in active last last op) (distinct op begin-tx))))
+(check-sat)
+(pop 1)
+; Mutant restarts both provider counters at one.
+(push 1)
+(assert (and (permitted-in state (_ bv1 64) (_ bv1 64) op)
+             (not (permitted-in state candidate last op))))
+(check-sat)
+(pop 1)
+(pop 1)

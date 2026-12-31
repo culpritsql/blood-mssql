@@ -1,0 +1,167 @@
+namespace checks
+
+priv fn example_edit() -> Mutation {
+    specimen("boundary", "tds",
+        .{ module: "bytes", original: "n > max", replacement: "n >= max" },
+        .{ file: "bytes", title: "bounds" },
+    )
+}
+
+priv fn mutation_example(success: bool) -> TestReport {
+    let report = sample_report(success)
+    report.scope = "Reaching"
+    report.choices[0] = sample_choice("tds.bounds", "tds/bytes_tests.blood", success)
+    if !success {
+        report.evaluated = SAMPLE_CONE
+        report.choices[0].cone = SAMPLE_HEAD
+        report.choices[0].observation = .Some(.{
+            engine: "native", stop: "Failed", ran: 1, steps: 0, budget_reached: false,
+            detail: "blood failure: assert failed in tds:tds.bounds (tds/bytes_tests.blood:7)\n",
+        })
+    }
+    move report
+}
+
+test "mutation inventory names distinct production edits and independent test files" {
+    let names: Vec<str> = []
+    let edits = production_mutants()
+    assert edits.len() == 263
+    for edit in edits {
+        assert !edit.name.is_empty() && !names.contains(edit.name) && !edit.name.contains("/")
+        names.push(edit.name.clone())
+        assert edit.source.ends_with(".blood") && !edit.source.ends_with("_tests.blood")
+        assert !edit.source.starts_with("/") && !edit.source.contains("..")
+        assert edit.test_file.ends_with("_tests.blood") && edit.test_file != edit.source
+        assert replace_once(edit.original, edit.original, edit.replacement)? == edit.replacement
+    }
+}
+
+test "a mutation must replace exactly one nonempty source span" {
+    assert replace_once("if n > max { reject() }", "n > max", "n >= max")? == "if n >= max { reject() }"
+    assert (try replace_once("n >= max", "n > max", "n >= max")).is_err()
+    assert (try replace_once("n > max || n > max", "n > max", "n >= max")).is_err()
+    assert (try replace_once("aaa", "aa", "a")).is_err()
+    assert (try replace_once("aa", "aa", "aa")).is_err()
+    assert (try replace_once("aa", "", "a")).is_err()
+}
+
+test "preflight identifies stale mutation targets before scheduling the paired runs" {
+    let edit = example_edit()
+    assert apply_mutation("if n > max { reject() }", edit)? == "if n >= max { reject() }"
+    let .Err(.Evidence(missing)) = try apply_mutation("if n >= max { reject() }", edit) else { assert false; return }
+    assert missing == "Cannot apply boundary (missing replacement target)"
+    let .Err(.Evidence(duplicate)) = try apply_mutation("n > max || n > max", edit) else { assert false; return }
+    assert duplicate == "Cannot apply boundary (ambiguous replacement target)"
+}
+
+test "mutation evidence rejects wrong witnesses, stale revisions and unmodified test inputs" {
+    let edit = example_edit()
+    let baseline = mutation_example(true)
+    baseline.scope = "Workspace"
+    let controls = index_controls([edit.clone()], baseline)?
+    let control = controls[0]
+    let changed = mutation_verdict(edit, sample_output(mutation_example(false)))?
+    compare_mutation_runs(control, changed)?
+    changed.choices[0].id = "99:1"
+    assert (try compare_mutation_runs(control, changed)).is_err()
+    changed.choices[0].id = baseline.choices[0].id.clone()
+    changed.choices[0].cone = SAMPLE_CONE
+    assert (try compare_mutation_runs(control, changed)).is_err()
+    changed.choices[0].cone = SAMPLE_HEAD
+    changed.evaluated = SAMPLE_HEAD
+    assert (try compare_mutation_runs(control, changed)).is_err()
+    assert (try mutation_verdict(edit, sample_output(changed))).is_err()
+    changed.evaluated = SAMPLE_CONE
+    changed.head = SAMPLE_CONE
+    assert (try compare_mutation_runs(control, changed)).is_err()
+    changed.head = SAMPLE_HEAD
+    changed.target = "different-target"
+    assert (try compare_mutation_runs(control, changed)).is_err()
+    changed.choices[0].path = "tds/another_tests.blood"
+    assert (try mutation_verdict(edit, sample_output(changed))).is_err()
+    baseline.choices[0].name = "tds.unrelated"
+    assert (try index_controls([edit.clone()], baseline)).is_err()
+}
+
+test "a crash, refusal, timeout, cache hit or propagated error cannot kill a mutant" {
+    let edit = example_edit()
+    let failed = mutation_example(false)
+    failed.scope = "Workspace"
+    assert (try index_controls([edit.clone()], failed)).is_err()
+    failed.scope = "Reaching"
+    assert (try mutation_verdict(edit, sample_output(mutation_example(true)))).is_err()
+    let output = sample_output(failed)
+    output.timed_out = true
+    assert (try mutation_verdict(edit, output)).is_err()
+    output.timed_out = false
+    output.status = .Signal { number: 9 }
+    assert (try mutation_verdict(edit, output)).is_err()
+    failed.refused = 1
+    assert (try mutation_verdict(edit, sample_output(failed))).is_err()
+    failed.refused = 0
+    failed.choices[0].cached = true
+    assert (try mutation_verdict(edit, sample_output(failed))).is_err()
+    failed.choices[0].cached = false
+    let report = sample_output(failed)
+    for wrong in [
+        "blood trap: bounds_check", "blood failure: test tds.bounds returned error tds.Error",
+        "blood failure: assert failed in tds:tds.other (tds/bytes_tests.blood:7)",
+        "blood failure: assert failed in tds:tds.bounds (tds/other_tests.blood:7)",
+        "${edit.assertion}0)", "${edit.assertion}-2)", "${edit.assertion}8x)", "${edit.assertion}7",
+    ] {
+        let line = "${edit.assertion}7)"
+        output = sample_output(failed)
+        output.stdout = report.stdout.replace(line, wrong)
+        assert output.stdout != report.stdout
+        assert (try mutation_verdict(edit, output)).is_err()
+    }
+}
+
+test "one exact native witness can control independent changes without sharing their output paths" {
+    let a = example_edit()
+    let b = example_edit()
+    b.name = "upper-limit"
+    b.replacement = "n > max + 1"
+    let baseline = mutation_example(true)
+    baseline.scope = "Workspace"
+    let edits = [a.clone(), b.clone()]
+    require_unique_mutations(edits)?
+    let selected = control_selection(edits)
+    assert selected.count == 1
+    assert selected.arguments == ["--exact", "-k", "tds.bounds"]
+    let controls = index_controls(edits, baseline)?
+    assert controls.len() == 2
+    for control in controls {
+        assert control.id == "1:2" && control.head == SAMPLE_HEAD && control.cone == SAMPLE_CONE
+        compare_mutation_runs(control, mutation_example(false))?
+    }
+    assert (try require_unique_mutations([a.clone(), a.clone()])).is_err()
+    assert (try require_unique_mutations([])).is_err()
+    b.name = ""
+    assert (try require_unique_mutations([b.clone()])).is_err()
+}
+
+test "mutation controls require current uncached complete native witnesses from exactly one declaration" {
+    let edits = [example_edit()]
+    let baseline = mutation_example(true)
+    assert (try index_controls(edits, baseline)).is_err()
+    baseline.scope = "Workspace"
+    baseline.evaluated = SAMPLE_CONE
+    assert (try index_controls(edits, baseline)).is_err()
+    baseline.evaluated = SAMPLE_HEAD
+    baseline.requested_engine = "vm"
+    assert (try index_controls(edits, baseline)).is_err()
+    baseline.requested_engine = "native"
+    baseline.choices[0].tape = true
+    assert (try index_controls(edits, baseline)).is_err()
+    baseline.choices[0].tape = false
+    baseline.choices[0].cached = true
+    assert (try checked_run(sample_output(baseline), true)).is_err()
+    baseline.choices[0].cached = false
+    baseline.choices[0].cases = 2
+    assert (try index_controls(edits, baseline)).is_err()
+    baseline.choices[0].cases = 1
+    let duplicate = baseline.choices[0].clone()
+    baseline.choices.push(move duplicate)
+    assert (try index_controls(edits, baseline)).is_err()
+}

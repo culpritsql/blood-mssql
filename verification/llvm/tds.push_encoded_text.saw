@@ -1,0 +1,88 @@
+set_path_sat_solver "z3";
+enable_what4_eval;
+
+// Every external UTF-8 byte sequence up to its cap. No scalar validity
+// assumption is needed on this read-only copy path.
+let copy_source small ascii = do {
+    size <- llvm_fresh_var "size" (llvm_int 64);
+    encoding <- llvm_fresh_var "encoding" (llvm_int 8);
+    input <- llvm_fresh_cryptol_var "input" {| Array [64] [8] |};
+    llvm_precond (if small then {{size <= 23}} else {{size <= 16777216}});
+    llvm_precond (if ascii then {{ (size == 1) && (arrayLookup input 0 < 128) &&
+                                    (encoding >= 3) && (encoding < 20) }}
+                  else {{encoding == 4}});
+    view <- symbolic_string small input size;
+    return (view,input,size,encoding);
+};
+
+let copy_text ascii = verify_reader (do {
+    (view,input,size,encoding) <- copy_source false ascii;
+    (buf,data,memory,room,used) <- scalar_destination size;
+    let expected = {{ arrayCopy memory used input 0 size }};
+    out <- result_buffer 4;
+    llvm_execute_func [out,buf,view,llvm_term encoding];
+    result_tag out {{0 : [8]}};
+    scalar_appended buf data room {{used + size}} expected;
+});
+external_utf8 <- copy_text false;
+external_ascii <- copy_text true;
+
+// Inline inputs occupy at most 23 bytes. Check every possible offset
+// in a 24-byte destination, including exact fit and a nonempty prefix.
+let inline_copy ascii = verify_reader (do {
+    (view,input,size,encoding) <- copy_source true ascii;
+    used <- llvm_fresh_var "used" (llvm_int 64);
+    llvm_precond {{used <= 24 - size}};
+    let room = {{24 : [64]}};
+    prior <- llvm_fresh_var "prior" (llvm_array 24 (llvm_int 8));
+    data <- llvm_alloc (llvm_array 24 (llvm_int 8));
+    llvm_points_to data (llvm_term prior);
+    buf <- llvm_alloc (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64]);
+    llvm_points_to buf (scalar_allocation data room used);
+    let expected = {{ [ if (i >= used) && (i < used + size) then arrayLookup input (i - used)
+                        else prior @ i | i <- [0 .. 23] ] }};
+    out <- result_buffer 4;
+    llvm_execute_func [out,buf,view,llvm_term encoding];
+    result_tag out {{0 : [8]}};
+    llvm_points_to buf (scalar_allocation data room {{used + size}});
+    llvm_points_to data (llvm_term expected);
+});
+inline_utf8 <- inline_copy false;
+inline_ascii <- inline_copy true;
+
+let write_symbols view encoding bytes size ok mixed = do {
+    (buf,data,memory,room,used) <- scalar_destination size;
+    probe <- llvm_fresh_var "probe" (llvm_int 64);
+    llvm_precond {{probe < room}};
+    let expected = {{ if (used <= probe) && (probe < used + size) then bytes @ (probe - used)
+                      else arrayLookup memory probe }};
+    out <- result_buffer 4;
+    llvm_execute_func [out,buf,view,llvm_term encoding];
+    dbcs_encoded out ok mixed false;
+    llvm_points_to buf (scalar_allocation data room {{used + size}});
+    after <- llvm_fresh_cryptol_var "after" {| Array [64] [8] |};
+    llvm_points_to_array_prefix data after room;
+    llvm_postcond {{ arrayLookup after probe == expected }};
+};
+
+let write_scalar small n = verify_reader (do {
+    (view,scalar,utf16) <- one_code_point small n;
+    let size = {{ if scalar < 65536 then 2 else 4 : [64] }};
+    write_symbols view {{2 : [8]}} utf16 size {{True}} false;
+});
+inline1 <- write_scalar true {{1 : [8]}};
+inline2 <- write_scalar true {{2 : [8]}};
+inline3 <- write_scalar true {{3 : [8]}};
+inline4 <- write_scalar true {{4 : [8]}};
+external1 <- write_scalar false {{1 : [8]}};
+external2 <- write_scalar false {{2 : [8]}};
+external3 <- write_scalar false {{3 : [8]}};
+external4 <- write_scalar false {{4 : [8]}};
+
+let write_table small = verify_reader (do {
+    (view,encoding,ok,size,bytes) <- dbcs_text small true false;
+    llvm_precond {{ encoding >= 16 }};
+    write_symbols view encoding bytes size ok true;
+});
+inline_table <- write_table true;
+external_table <- write_table false;

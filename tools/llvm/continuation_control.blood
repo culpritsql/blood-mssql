@@ -1,0 +1,120 @@
+// Check the result byte and branch independently of the exact wrapper
+// comparison. A changed condition or swapped arm cannot gain acceptance
+// by updating the recorded CFG alone.
+namespace checks
+
+priv fn status_edges(branch: str, decision: str, profiled: bool = true) -> (str, str) from {} fails { Failure } {
+    let prefix = "  br i1 $decision, label %"
+    if !branch.starts_with(prefix) { fail .Evidence("wrong effect status") }
+    let .Ok(paths) = try std.text.split_once(branch[prefix.len()..], ", label %") else {
+        fail .Evidence("missing effect branch")
+    }
+    let target = paths.after.clone()
+    if profiled {
+        let .Ok(data) = try std.text.split_once(paths.after, ", !prof !") else {
+            fail .Evidence("unexpected effect branch metadata")
+        }
+        target = move data.before
+    }
+    if paths.before == target || !local_value("%${paths.before}") || !local_value("%$target") {
+        fail .Evidence("invalid effect branch targets")
+    }
+    (move paths.before, move target)
+}
+
+priv fn return_arm(block: str, label: str, expected: str) fails { Failure } {
+    if !continuation_arm(block, label)?.starts_with(expected) { fail .Evidence("wrong continuation role") }
+}
+
+priv fn status_arms(result: str, slot: str, tag_range: u64 = 0) -> (str, str) from {} fails { Failure } {
+    let lines: Vec<str> = []
+    for line in result.split("\n") {
+        if lines.len() == 5 { break }
+        lines.push(line.clone())
+    }
+    if lines.len() != 5 { fail .Evidence("truncated effect return") }
+    let load = "load i8, ptr $slot, align 1, !range !$tag_range, !noundef !1"
+    let tag = release_value(lines[1], load)?
+    let bit = release_value(lines[2], "trunc nuw i8 $tag to i1")?
+    let decision = release_value(lines[3], "icmp eq i1 $bit, false")?
+    status_edges(lines[4], decision)?
+}
+
+priv fn checked_status(block: str, result: str, slot: str, returns_value: bool) fails { Failure } {
+    let (ready, failed) = status_arms(result, slot)?
+    let publish = if returns_value { "  call void @\"<ready.call>\"(ptr $slot," }
+        else { "  call void @llvm.lifetime.end.p0(i64 56, ptr nonnull $slot)" }
+    return_arm(block, ready, publish)?
+    return_arm(block, failed, "  call void @\"<failed.call>\"(ptr $slot,")?
+}
+
+priv fn require_result_admission(before: str) fails { Failure } {
+    let .Ok(gate) = try std.text.split_once(before, "  %targetBlock = call i16 @\"<admit.call>\"(") else {
+        fail .Evidence("missing completion decision")
+    }
+    let lines: Vec<str> = []
+    for line in gate.after.split("\n") { lines.push(line.clone()) }
+    if lines.len() < 4 { fail .Evidence("truncated completion branch") }
+    let condition = release_value(lines[1], "icmp eq i16 %targetBlock, 1")?
+    let start = "  br i1 $condition, label %"
+    let end = ", label %common.ret"
+    let route = lines[2]
+    if !route.starts_with(start) || !route.ends_with(end) || route.len() <= start.len() + end.len() {
+        fail .Evidence("completion failure must bypass checkpoint")
+    }
+    let admitted = route[start.len()..(route.len() - end.len())]
+    return_arm(before, admitted, "  %")?
+}
+
+priv fn require_continuation_edges(spec: ContinuationProof, reviewed: str) fails { Failure } {
+    let block = composition_body(reviewed)?
+    continuation_calls(spec, block)?
+    if spec.boundary == .Attention { return require_attention_edges(block)? }
+    if spec.boundary == .Receive { return require_receive_edges(block)? }
+    if spec.boundary == .Release { return require_exchange_edges(block)? }
+    if spec.boundary == .Shutdown { return require_shutdown_edges(block)? }
+    if spec.boundary == .PullStop { return require_interrupt_edges(block)? }
+    if spec.boundary == .PullEvent { return require_pull_edges(block)? }
+    if spec.boundary == .DrainEvent { return require_drain_edges(block)? }
+    let cleanup = spec.boundary == .CleanupAttempt
+    let source = if cleanup { "mssql.interrupt_request" } else { "mssql.checkpoint" }
+    let record = if cleanup { "%1" } else { "%2" }
+    let call = "  call fastcc void @\"<$source.effect>\"(ptr sret($record) align 8 "
+    let .Ok(probe) = try std.text.split_once(block, call) else { fail .Evidence("missing return source") }
+    let .Ok(result) = try std.text.split_once(probe.after, ", ") else { fail .Evidence("missing status storage") }
+    if !local_value(result.before) { fail .Evidence("invalid status storage") }
+    let completion = spec.boundary == .ResultCheck
+    if completion { require_result_admission(probe.before)? }
+    checked_status(block, probe.after, result.before, completion)?
+}
+
+// Allow only the registered direct edges and the intrinsic operations
+// present in these wrappers. The CFG match still pins every operand.
+priv fn continuation_calls(spec: ContinuationProof, block: str) fails { Failure } {
+    let calls: Vec<str> = []
+    for name in opaque_calls(spec) {
+        if spec.boundary == .Attention { calls.append_move(attention_sites(name)?) }
+        else { calls.push("<$name.effect>") }
+    }
+    if spec.boundary == .Attention { calls.append_move(["<mssql.withhold_result.call>", "<cursor.take>"]) }
+    if spec.boundary == .Release { calls.push("<mssql.retire.call>") }
+    for part in spec.regions { calls.push("<${part.name}.call>") }
+    for line in block.split("\n") {
+        if line.contains(" invoke ") || line.contains(" callbr ") { fail .Evidence("unexpected call edge") }
+        if !line.contains(" call ") { continue }
+        let op = composition_operation(line)?
+        if op.starts_with("call void @llvm.lifetime.start.p0(") ||
+            op.starts_with("call void @llvm.lifetime.end.p0(") { continue }
+        if spec.boundary == .Attention && attention_runtime(op) { continue }
+        if handoff_intrinsic(spec.boundary, op) { continue }
+        if spec.boundary == .DrainEvent && op.starts_with("call void @llvm.memset.p0.i64(") { continue }
+        if (spec.boundary is .CleanupAttempt | .PullStop) && op == THREAD_CONTROL {
+            continue
+        }
+        let .Ok(call) = try std.text.split_once(op, " @\"") else { fail .Evidence("indirect continuation call") }
+        let .Ok(args) = try std.text.split_once(call.after, "\"(") else { fail .Evidence("malformed call") }
+        let .Ok(index) = try calls.index_of(args.before) else { fail .Evidence("unexpected continuation call") }
+        let _ = calls.try_remove(index)
+    }
+    if !calls.is_empty() { fail .Evidence("missing continuation call") }
+}

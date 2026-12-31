@@ -1,0 +1,167 @@
+/// Fields consumed from Blood 0.0.28 query-v2 reports. The JSON decoder
+/// checks the types and presence of required fields and rejects duplicates.
+namespace checks
+
+@derive(std.Json)
+priv struct TestObservation {
+    priv engine: str,
+    priv stop: str,
+    priv ran: u64,
+    priv steps: u64,
+    priv budget_reached: bool,
+    priv detail: str,
+}
+
+@derive(std.Json)
+priv struct TestChoice {
+    priv name: str,
+    priv path: str,
+    priv id: str,
+    priv cone: str,
+    priv engine: str,
+    priv first: u64,
+    priv cases: u64,
+    priv tape: bool,
+    priv cached: bool,
+    priv replay_passed: bool,
+    priv refusal: str,
+    priv observation: Option<TestObservation>,
+}
+
+@derive(std.Json)
+priv struct TestReport {
+    priv route: str,
+    priv scope: str,
+    priv head: str,
+    priv evaluated: str,
+    priv target: str,
+    priv compiler_hash: str,
+    priv source: str,
+    priv replay: str,
+    priv trace: bool,
+    priv search_seconds: u64,
+    priv requested_engine: str,
+    priv release: bool,
+    priv guard: str,
+    priv sanitizer: str,
+    priv listing: bool,
+    priv choices: Vec<TestChoice>,
+    priv exclusions: Vec<std.json.Value>,
+    priv refusals: Vec<std.json.Value>,
+    priv listed: u64,
+    priv picked: u64,
+    priv executed: u64,
+    priv cached: u64,
+    priv passed: u64,
+    priv failed: u64,
+    priv skipped: u64,
+    priv refused: u64,
+    priv omitted: u64,
+    priv ok: bool,
+    priv exit_code: u8,
+}
+
+@derive(Eq, Hash)
+priv struct TestIdentity {
+    priv path: str,
+    priv name: str,
+}
+
+priv fn identity_of(choice: TestChoice) -> TestIdentity from {} {
+    .{ path: choice.path.clone(), name: choice.name.clone() }
+}
+
+priv fn test_index(choices: [TestChoice]) -> Map<TestIdentity, u64> from {} fails { Failure } {
+    let index = Map.new<TestIdentity, u64>()
+    let ids = Map.new<str, bool>()
+    for i in 0..choices.len() {
+        let key = identity_of(choices[i])
+        if key.path.is_empty() || key.name.is_empty() || choices[i].id.is_empty() {
+            fail .Evidence("Test identity missing")
+        }
+        if index.contains(key) || ids.contains(choices[i].id) { fail .Evidence("Duplicate test in report") }
+        ids.insert(choices[i].id.clone(), true)
+        index.insert(move key, i)
+    }
+    move index
+}
+
+priv fn revision_id(id: str) -> bool {
+    lower_hex(id, 64)
+}
+
+priv fn check_test_status(output: std.sys.Output, expected: u8) fails { Failure } {
+    if output.timed_out || output.status != (std.sys.Exit.Code { code: expected }) || !output.stderr.is_empty() {
+        fail .Evidence("Unexpected test process status or diagnostics")
+    }
+}
+
+priv fn parse_report(text: str) -> TestReport from {} fails { Failure } {
+    let .Ok(report) = try std.json.decode<TestReport>(text) else {
+        fail .Evidence("Malformed Blood test report")
+    }
+    if report.route != "query-v2" || report.target.is_empty() || report.scope.is_empty() ||
+        !revision_id(report.head) || !revision_id(report.evaluated) || !revision_id(report.compiler_hash) {
+        fail .Evidence("Invalid report provenance")
+    }
+    if !report.replay.is_empty() || report.trace || report.search_seconds != 0 {
+        fail .Evidence("Unexpected replay, trace or timed search")
+    }
+    if report.picked == 0 || report.picked != report.choices.len() {
+        fail .Evidence("Empty or incomplete test inventory")
+    }
+    if report.cached != 0 || report.refused != 0 || report.omitted != 0 || report.skipped != 0 ||
+        !report.exclusions.is_empty() || !report.refusals.is_empty() {
+        fail .Evidence("Cached, excluded or missing test verdicts")
+    }
+    let _ = test_index(report.choices)?
+    for choice in report.choices {
+        if choice.cached || choice.replay_passed || !choice.refusal.is_empty() {
+            fail .Evidence("Test was cached or refused")
+        }
+    }
+    move report
+}
+
+priv fn check_observation(choice: TestChoice, requested: str, success: bool) fails { Failure } {
+    let .Some(observed) = choice.observation else { fail .Evidence("Missing test observation") }
+    if choice.engine != "native" && choice.engine != "vm" && choice.engine != "guarded" && choice.engine != "release" {
+        fail .Evidence("Unknown test engine")
+    }
+    if (requested != "auto" && requested != choice.engine) || observed.engine != choice.engine {
+        fail .Evidence("Inconsistent test engine")
+    }
+    if choice.first != 0 || choice.cases == 0 || choice.cases != observed.ran || observed.budget_reached || !revision_id(choice.cone) {
+        fail .Evidence("Incomplete test execution")
+    }
+    if success {
+        if observed.stop != "Complete" || !observed.detail.is_empty() {
+            fail .Evidence("Expected a complete test verdict")
+        }
+    } else if observed.stop != "Failed" || observed.detail.is_empty() {
+        fail .Evidence("Expected an observed test failure")
+    }
+}
+
+priv fn run_report(text: str, success: bool) -> TestReport from {} fails { Failure } {
+    let report = parse_report(text)?
+    if report.listing || report.listed != 0 || report.executed != report.picked {
+        fail .Evidence("Test run did not execute its inventory")
+    }
+    let expected_passes = if success { report.picked } else { 0u64 }
+    if report.ok != success || report.exit_code != test_exit_code(success) ||
+        report.passed != expected_passes || report.failed != report.picked - expected_passes {
+        fail .Evidence("Test totals disagree with the expected outcome")
+    }
+    for choice in report.choices { check_observation(choice, report.requested_engine, success)? }
+    move report
+}
+
+priv fn test_exit_code(success: bool) -> u8 {
+    if success { 0u8 } else { 1u8 }
+}
+
+priv fn checked_run(output: std.sys.Output, success: bool) -> TestReport from {} fails { Failure } {
+    check_test_status(output, test_exit_code(success))?
+    run_report(output.stdout, success)?
+}

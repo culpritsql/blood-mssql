@@ -1,0 +1,101 @@
+/// The checkout and Blood's cache are inputs. Patch only fresh staged copies.
+namespace checks
+
+@derive(std.Json)
+priv struct CachedSource {
+    priv kind: str,
+    priv commit: str,
+    priv path: str,
+    priv hash: str,
+    priv url: str,
+}
+
+@derive(std.Json)
+priv struct CachedDependency {
+    priv ok: bool,
+    priv command: str,
+    priv test_only: bool,
+    priv name: str,
+    priv source: CachedSource,
+    priv cached: bool,
+    priv cache_path: str,
+    priv allow_ffi: bool,
+}
+
+priv fn sql_source(root: str) -> str from {} needs { std.sys.Process } fails { Failure } {
+    let report = run(root, ["blood", "pkg", "info", "sql", "--frozen", "--json"])?
+    let info = try { std.json.decode<CachedDependency>(report)? } catch {
+        _ => fail .Evidence("unrecognized SQL package information"),
+    }
+    if !info.ok || info.command != "info" || info.test_only || !info.cached || info.allow_ffi
+        || info.source.kind != "git" || !lower_hex(info.source.commit, 40)
+        || info.name != "sql" || info.source.path != "pkg/sql"
+        || info.source.url != "https://github.com/anomalyco/blood.git" {
+        fail .Evidence("expected the locked, cached first-party SQL package")
+    }
+    let parts = try { std.text.rsplit_once(info.cache_path, "/")? } catch {
+        _ => fail .Evidence("missing package directory"),
+    }
+    if !info.cache_path.starts_with("/") || !lower_hex(parts.after, 64) || info.source.hash != "blake3:${parts.after}" {
+        fail .Evidence("package path disagrees with locked content hash")
+    }
+    move info.cache_path
+}
+
+priv fn lower_hex(text: str, length: u64) -> bool {
+    if text.len != length { return false }
+    let bytes: [u8] = text
+    for b in bytes {
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+priv fn package_cache(root: str) -> str from {} needs { std.sys.Process } fails { Failure } {
+    let _ = run(root, ["blood", "pkg", "fetch", "--frozen", "--offline"])?
+    let source = sql_source(root)?
+    let parts = try { std.text.rsplit_once(source, "/")? } catch { _ => fail .Evidence("missing cache parent") }
+    move parts.before
+}
+
+priv fn stage_workspace(ctx: Context, dst: str) needs { std.sys.Fs } fails { Failure } {
+    create_dir(dst)?
+    for name in ["tds", "mssql", "mssql.sql", "workspace.blood", "package.lock"] {
+        copy_tree("${ctx.root}/$name", "$dst/$name")?
+    }
+}
+
+priv fn replace_once(text: str, old: str, replacement: str) -> str from {} fails { Failure } {
+    if old.is_empty() || old == replacement { fail .Evidence("invalid replacement") }
+    let parts = try { std.text.split_once(text, old)? } catch { _ => fail .Evidence("missing replacement target") }
+    if (text.rfind(old) ?? text.len) != parts.before.len { fail .Evidence("ambiguous replacement target") }
+    "${parts.before}$replacement${parts.after}"
+}
+
+priv fn edit_manifest(path: str, old: str, replacement: str) needs { std.sys.Fs } fails { Failure } {
+    write_text(path, replace_once(read_text(path)?, old, replacement)?)?
+}
+
+priv fn stage_provider(ctx: Context, dst: str) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    create_dir("$dst/pkg")?
+    copy_tree(sql_source(ctx.root)?, "$dst/pkg/sql")?
+    let _ = run(dst, [
+        "git", "apply", "--whitespace=error-all", "--include=pkg/sql/*", "${ctx.root}/upstream/mssql-dialect.patch",
+    ])?
+    if !read_text("$dst/pkg/sql/error.blood")?.contains("Mssql") { fail .Evidence("SQL dialect patch did not apply") }
+    edit_manifest("$dst/workspace.blood", "\"mssql.sql\"]", "\"mssql.sql\", \"pkg/sql\"]")?
+    edit_manifest("$dst/mssql.sql/package.blood", "name: \"sql\", source: .Blood", "name: \"sql\"")?
+    copy_tree("${ctx.root}/upstream/provider", "$dst/mssql.sql/provider")?
+    let _ = run(dst, ["blood", "pkg", "lock", "--offline"])?
+}
+
+priv fn stage_adapter_tests(ctx: Context, dst: str, provider: bool) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    copy_tree("${ctx.root}/tests/adapter-peer", "$dst/mssql/adapter-peer")?
+    if provider { copy_tree("${ctx.root}/upstream/provider-peer", "$dst/mssql/provider-peer")? }
+    let source = if provider { "" } else { ", source: .Blood" }
+    edit_manifest(
+        "$dst/mssql/package.blood", "test_deps: [",
+        "test_deps: [Dep { name: \"mssql.sql\", caps: [.Clock, .Fs, .Net, .Random] }, Dep { name: \"sql\"$source, caps: [.Clock] }, ",
+    )?
+    let _ = run(dst, ["blood", "pkg", "lock", "--offline"])?
+}

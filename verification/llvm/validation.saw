@@ -1,0 +1,122 @@
+// Construct the Value input for each case. The observer receives its
+// discriminator, precision and scale fields, expected validity, and
+// whether a success payload can exist in this partition.
+let no_attribute = {{0 : [8]}};
+// The controller validates constructed values as well as decoded rows.
+// These checks use the public units of each type, including signed
+// legacy day counts and signed minute offsets.
+let validation_fixed observe day_rule kind = verify_yices (do {
+    bits <- llvm_fresh_var "bits" (llvm_int 64);
+    let date = {{ drop `{32} bits }};
+    let in_range = day_rule date;
+    let ok = {{ if kind == 19 then in_range && ((take `{32} bits) < 25920000)
+                else if kind == 18 then (take `{16} date) < 1440
+                else if kind == 12 then date <= 3652058
+                else True }};
+    value <- scalar_argument kind bits {{0 : [64]}} {{0 : [64]}};
+    observe value kind no_attribute no_attribute ok true;
+});
+
+let validation_clock kind scale = do {
+    day <- llvm_fresh_var "day" (llvm_int 32);
+    ticks <- llvm_fresh_var "ticks" (llvm_int 64);
+    offset <- llvm_fresh_var "offset" (llvm_int 16);
+    value <- scalar_clock kind scale day ticks offset;
+    return (value, day, ticks, offset);
+};
+let validation_time observe kind scale = verify_yices (do {
+    (value, day, ticks, offset) <- validation_clock kind scale;
+    let valid = {{ (ticks < 864000000000) && (ticks % (10^^(7 - scale)) == 0) }};
+    zone <- valid_local_time day ticks offset;
+    let ok = {{ valid && ((kind == 13) || (day <= 3652058)) && ((kind != 15) || zone) }};
+    observe value kind scale no_attribute ok true;
+});
+let invalid_scale = {{ \(s:[8]) -> s >= 8 }};
+let validation_bad_scale observe kind = verify_yices (do {
+    scale <- llvm_fresh_var "scale" (llvm_int 8);
+    llvm_precond {{ invalid_scale scale }};
+    (value, day, ticks, offset) <- validation_clock kind scale;
+    observe value kind scale no_attribute {{False}} false;
+});
+
+// IEEE 754 exponent all-ones is reserved for NaNs and infinities.
+let validation_float observe kind = verify_yices (do {
+    bits <- llvm_fresh_var "bits" (llvm_int 64);
+    let ok = {{ if kind == 6 then take `{8} (drop `{33} bits) != 0xff
+                else take `{11} (drop `{1} bits) != 2047 }};
+    value <- scalar_argument kind bits {{0 : [64]}} {{0 : [64]}};
+    observe value kind no_attribute no_attribute ok true;
+});
+
+// The sign of a zero coefficient must be positive. Compare the full
+// unsigned coefficient with the decimal power for each valid precision.
+let validation_parts p = do {
+    hi <- llvm_fresh_var "hi" (llvm_int 64);
+    lo <- llvm_fresh_var "lo" (llvm_int 64);
+    neg <- llvm_fresh_var "negative" (llvm_int 8);
+    scale <- llvm_fresh_var "scale" (llvm_int 8);
+    llvm_precond {{ neg < 2 }};
+    let attributes = {{ (zero : [40]) # scale # p # neg }};
+    value <- scalar_argument {{11 : [8]}} hi lo attributes;
+    return (value, {{ hi # lo }}, neg, scale);
+};
+let validation_decimal_input observe precision = verify_yices (do {
+    p <- precision;
+    (value, number, neg, scale) <- validation_parts p;
+    let ok = {{ (scale <= p) && (number < 10^^p) && ((number != 0) || (neg == 0)) }};
+    observe value {{11 : [8]}} p scale ok true;
+});
+let validation_decimal observe p = validation_decimal_input observe (return p);
+let invalid_precision = {{ \(p:[8]) -> (p == 0) || (p > 38) }};
+let validation_bad_precision observe = verify_yices (do {
+    p <- llvm_fresh_var "precision" (llvm_int 8);
+    llvm_precond {{ invalid_precision p }};
+    (value, number, neg, scale) <- validation_parts p;
+    observe value {{11 : [8]}} p scale {{False}} false;
+});
+
+// The remaining public variants need no scalar-level validation.
+// The observer decides which are eligible scalar parameters.
+let validation_other observe = verify_yices (do {
+    kind <- llvm_fresh_var "kind" (llvm_int 8);
+    llvm_precond {{ (kind <= 5) || ((kind >= 8) && (kind <= 10)) || ((kind >= 20) && (kind <= 27)) }};
+    value <- llvm_alloc_readonly (llvm_array 4 (llvm_int 64));
+    llvm_points_to (llvm_cast_pointer value (llvm_int 8)) (llvm_term kind);
+    observe value kind no_attribute no_attribute {{True}} true;
+});
+
+// Legacy DATETIME stays first for the validation and inference controls.
+// Each observer calls its own LLVM target.
+let validation_fixed_types observe day_rule = do {
+    fixed <- verified_selectors (validation_fixed observe day_rule) [19,18,12,16,17];
+    floating <- verified_selectors (validation_float observe) [6,7];
+    other <- validation_other observe;
+    return (fixed, floating);
+};
+let scalar_fixed_inputs observe day_rule = do {
+    types <- validation_fixed_types observe day_rule;
+    return ();
+};
+let validation_scales observe kind = do {
+    scales <- verified_selectors (validation_time observe kind) [0,1,2,3,4,5,6,7];
+    invalid <- validation_bad_scale observe kind;
+    return scales;
+};
+let scalar_clock_inputs observe kind = do {
+    scales <- validation_scales observe kind;
+    return ();
+};
+
+// Precision 20 is the first SQL Server storage class that can exceed
+// a 64-bit coefficient. Leave invalid precisions entirely symbolic.
+let scalar_decimal_low observe = do {
+    decimals <- for [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]
+        (\p -> validation_decimal observe {{ `p : [8] }});
+    return ();
+};
+let scalar_decimal_high observe = do {
+    decimals <- for [20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38]
+        (\p -> validation_decimal observe {{ `p : [8] }});
+    invalid <- validation_bad_precision observe;
+    return ();
+};

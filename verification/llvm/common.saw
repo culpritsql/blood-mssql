@@ -1,0 +1,74 @@
+// The runner binds the LLVM module m and its exact primary symbol target.
+// Every goal is checked by symbolic execution with path checks and no overrides.
+let verify_contract spec = llvm_verify m target [] true spec z3;
+
+// Blood 0.0.28 returns each fallible result below by pointer. Byte 0 is
+// the discriminant. An 8-byte aligned union begins at byte 8.
+let result_buffer words = llvm_alloc (llvm_struct_type [llvm_int 8, llvm_array words (llvm_int 64)]);
+let result_tag out value = llvm_points_to (llvm_elem out 0) (llvm_term value);
+
+// Arbitrary padding on a little-endian 64-bit target. Do not rely on zero
+// padding or on nonzero identifiers for the two transaction states with IDs.
+let transaction_input = do {
+    tag <- llvm_fresh_var "tag" (llvm_int 8);
+    padding <- llvm_fresh_var "padding" (llvm_int 56);
+    id <- llvm_fresh_var "id" (llvm_int 64);
+    llvm_precond {{ tag < 3 }};
+    let state = {{ padding # tag }};
+    tx <- llvm_alloc_readonly (llvm_struct_type [llvm_int 64, llvm_int 64]);
+    llvm_points_to tx (llvm_struct_value [llvm_term state, llvm_term id]);
+    return (tx, tag, state, id);
+};
+let command_input = do {
+    cmd <- llvm_fresh_var "cmd" (llvm_int 8);
+    llvm_precond {{ cmd < 5 }};
+    return cmd;
+};
+
+// Read only the queue length, cursor and size pin. A pending message
+// with all queued bytes consumed still needs its EOM packet.
+let receipt_state = do {
+    used <- llvm_fresh_var "used" (llvm_int 64);
+    cursor <- llvm_fresh_var "cursor" (llvm_int 64);
+    pin <- llvm_fresh_var "pin" (llvm_int 16);
+    llvm_precond {{ cursor <= used }};
+    reader <- llvm_alloc_readonly (llvm_struct_type [llvm_array 9 (llvm_int 64), llvm_int 16]);
+    llvm_points_to (llvm_elem (llvm_elem reader 0) 3) (llvm_term used);
+    llvm_points_to (llvm_elem (llvm_elem reader 0) 8) (llvm_term cursor);
+    llvm_points_to (llvm_elem reader 1) (llvm_term pin);
+    return (reader, used, cursor, pin);
+};
+
+// A driver Error holds a 96-byte optional server diagnostic, a 56-byte
+// optional cleanup failure and the original cause. Stage and outcome
+// occupy consecutive bytes at 200. No result or diagnostic is borrowed.
+let error_stage out stage outcome = do {
+    let at n = llvm_elem (llvm_cast_pointer out (llvm_array 208 (llvm_int 8))) n;
+    llvm_points_to (at 96) (llvm_term {{ 0 : [8] }});
+    llvm_points_to (at 200) (llvm_term stage);
+    llvm_points_to (at 201) (llvm_term outcome);
+};
+// mssql.ErrorKind is contiguous from Configuration through StatementBusy.
+let error_kind_tag = {{ \(tag : [8]) -> tag < 19 }};
+
+let error_cause = do {
+    bits <- llvm_fresh_var "cause" (llvm_array 6 (llvm_int 64));
+    let kind = {{ drop `{56} (bits@0) }};
+    llvm_precond {{ error_kind_tag kind }};
+    input <- llvm_alloc (llvm_array 6 (llvm_int 64));
+    llvm_points_to input (llvm_term bits);
+    return (input, bits);
+};
+let plain_error out bits stage outcome = do {
+    llvm_points_to (llvm_cast_pointer out (llvm_int 8)) (llvm_term {{ 0 : [8] }});
+    llvm_points_to (llvm_cast_pointer (llvm_elem out 19) (llvm_array 6 (llvm_int 64))) (llvm_term bits);
+    error_stage out stage outcome;
+};
+let staged_failure outcome = verify_contract (do {
+    stage <- llvm_fresh_var "stage" (llvm_int 8);
+    llvm_precond {{ stage < 13 }};
+    (input, bits) <- error_cause;
+    out <- llvm_alloc (llvm_array 26 (llvm_int 64));
+    llvm_execute_func [out, llvm_term stage, input];
+    plain_error out bits stage outcome;
+});

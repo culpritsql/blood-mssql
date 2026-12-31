@@ -1,0 +1,128 @@
+// Count and append share the ASCII gate. A string's unused storage word
+// is arbitrary except for its discriminator. Inline input never exceeds
+// the 23 payload bytes before the marker.
+let utf16_view small low high = do {
+    n <- llvm_fresh_var "bytes" (llvm_int 64);
+    llvm_precond {{ (low <= n) && (n <= high) }};
+    input <- llvm_fresh_cryptol_var "input" {| Array [64] [8] |};
+    if small then do {
+        llvm_precond {{ n <= 23 }};
+        view <- symbolic_string true input n;
+        return (view,view,n);
+    } else do {
+        src <- llvm_symbolic_alloc true 1 n;
+        llvm_points_to_array_prefix src input n;
+        view <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+        external_label view src n;
+        return (view,src,n);
+    };
+};
+let utf16_max_length = {{ 0x7fffffffffffffff : [64] }};
+let utf16_max_input = {{ 25165824 : [64] }};
+
+// The long-input scanner checks 256 bytes first, then 64 on a miss.
+// The cursor slot is initialized only if the entire block is ASCII.
+let ascii_position = do {
+    len <- llvm_fresh_var "length" (llvm_int 64);
+    pos <- llvm_fresh_var "position" (llvm_int 64);
+    llvm_precond {{ (128 < len) && (len <= utf16_max_length) && (pos <= len) }};
+    return (len,pos);
+};
+let ascii_source = do {
+    (len,pos) <- ascii_position;
+    input <- llvm_fresh_cryptol_var "input" {| Array [64] [8] |};
+    src <- llvm_symbolic_alloc true 1 len;
+    llvm_points_to_array_prefix src input len;
+    return (len,pos,input,src);
+};
+let ascii_block stride = do {
+    (len,pos,input,src) <- ascii_source;
+    llvm_precond {{ stride <= len - pos }};
+    slot <- llvm_alloc (llvm_int 64);
+    llvm_execute_func [llvm_term pos,llvm_term {{ len - stride }},src,slot];
+    return (len,pos,input,slot);
+};
+let ascii_advance len pos stride slot valid = do {
+    let next = {{ pos + stride }};
+    llvm_conditional_points_to valid slot (llvm_term next);
+    llvm_return (llvm_term {{ (if ~valid then 2 else if next > len - stride then 0 else 1) : [16] }});
+    llvm_postcond {{ (pos < next) && (next <= len) }};
+    return next;
+};
+
+// A valid ASCII run counts its bytes directly. Otherwise the rotated
+// loop receives the exact string base and length and enters iff nonempty.
+let utf16_identity small high = do {
+    (view,src,len) <- utf16_view small {{ 16 : [64] }} high;
+    slot <- llvm_alloc (llvm_int 64);
+    llvm_execute_func [view,slot];
+    return (slot,len);
+};
+let utf16_count_entry small high = do {
+    (view,src,len) <- utf16_view small {{ 0 : [64] }} high;
+    base <- llvm_alloc (llvm_pointer (llvm_int 8));
+    size <- llvm_alloc (llvm_int 64);
+    llvm_execute_func [view,base,size];
+    llvm_points_to base src;
+    llvm_points_to size (llvm_term len);
+    return len;
+};
+
+// Each UTF-8 start carries the scalar's entire UTF-16 width, even across
+// a 16-byte boundary. All other bytes contribute zero. A 16-lane sum
+// fits in eight bits since each lane is at most two.
+let utf16_weight = {{ \(b : [8]) ->
+    if (b >= 128) && (b < 192) then 0 else if b >= 240 then 2 else 1 : [8] }};
+let utf16_count_step full high = do {
+    len <- llvm_fresh_var "length" (llvm_int 64);
+    pos <- llvm_fresh_var "position" (llvm_int 64);
+    total <- llvm_fresh_var "units" (llvm_int 64);
+    llvm_precond {{ (pos < len) && (len <= high) && (total <= 2 * pos) }};
+    if full then llvm_precond {{ 16 <= len - pos }} else llvm_precond {{ len - pos < 16 }};
+    input <- llvm_fresh_cryptol_var "input" {| Array [64] [8] |};
+    src <- llvm_symbolic_alloc true 1 len;
+    llvm_points_to_array_prefix src input len;
+    let step = if full then {{ 16 : [64] }} else {{ 1 : [64] }};
+    let end = {{ pos + step }};
+    let reduced = if full
+        then {{ sum [ utf16_weight b | b <- arrayRangeLookup input pos : [16][8] ] }}
+        else {{ utf16_weight (arrayLookup input pos) }};
+    let units = {{ (zero : [56]) # reduced }};
+    cursor <- llvm_alloc (llvm_int 64);
+    count <- llvm_alloc (llvm_int 64);
+    llvm_execute_func [src,llvm_term pos,llvm_term total,llvm_term len,cursor,count];
+    llvm_points_to cursor (llvm_term end);
+    llvm_return (llvm_term {{ [end < len] }});
+    llvm_postcond {{ (end <= len) && (units <= 2 * step) }};
+    llvm_postcond {{ (total <= total + units) && (total + units <= 2 * end) }};
+    return (len,pos,end,total,units,count);
+};
+
+// n is a byte count and the caller has reserved two output bytes per
+// byte. Before publication the descriptor holds used. Afterwards it
+// holds end. The checked addition has no overflow in this domain.
+let utf16_ascii_size = do {
+    n <- llvm_fresh_var "bytes" (llvm_int 64);
+    llvm_precond {{ (16 <= n) && (n <= 8388608) }};
+    return (n,{{ 2 * n }});
+};
+let utf16_ascii_append published initialized = do {
+    (n,size) <- utf16_ascii_size;
+    let required = if published then {{ 0 : [64] }} else size;
+    (buf,data,memory,room,current) <- scalar_storage required initialized;
+    if published then llvm_precond {{ current >= size }} else return ();
+    let used = if published then {{ current - size }} else current;
+    let end = {{ used + size }};
+    let added = llvm_struct_value [llvm_term end,llvm_term {{ [False] }}];
+    return (n,size,buf,data,memory,room,used,end,added);
+};
+let utf16_ascii_slice slot memory used size initialized = do {
+    result <- llvm_fresh_pointer (llvm_int 8);
+    llvm_points_to slot result;
+    let expected = {{ arrayCopy (arrayConstant (0 : [8])) 0 memory used size }};
+    if initialized then llvm_points_to_array_prefix result expected size else return ();
+};
+let utf16_ascii_result buf data room extent memory initialized = do {
+    llvm_points_to buf (scalar_allocation data room extent);
+    if initialized then llvm_points_to_array_prefix data memory room else return ();
+};

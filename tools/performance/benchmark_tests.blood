@@ -1,0 +1,86 @@
+namespace checks
+
+test "bench selects only an exact listed case and every catalog entry remains mandatory" {
+    let source = "[{\"name\":\"Rows.A\",\"bytes\":8,\"digest\":3},{\"name\":\"Bind.1\",\"bytes\":1,\"digest\":4}]"
+    let catalog = benchmark_catalog(source)?
+    let all = "[\"Rows.A\",\"Bind.1\"]"
+    assert select_benchmarks(catalog, all, [])? == [0u64, 1]
+    assert select_benchmarks(catalog, all, ["Bind.1"])? == [1u64]
+    assert select_benchmarks(catalog, all, ["Bind.1", "Rows.A"])? == [0u64, 1]
+    assert (try select_benchmarks(catalog, all, ["Rows.A", "Typo"])) is .Err(.Usage(_))
+    for listing in ["", "[]", "[\"Bind.1\"]", "[\"Bind.1\",\"Rows.A\"]", "[\"Bind.1\",\"Bind.1\"]"] {
+        assert (try select_benchmarks(catalog, listing, ["Bind.1"])).is_err()
+    }
+    assert (try select_benchmarks(catalog, all, ["Bind"])).is_err()
+    assert parse_options(["bench", "--case", "Rows.A"])?.focus == ["Rows.A"]
+    assert (try parse_options(["verify", "--case", "Rows.A"])).is_err()
+    assert (try parse_options(["bench", "--jobs", "2"])).is_err()
+    assert (try parse_options(["bench", "--case", "Rows.A", "--case", "Rows.A"])).is_err()
+}
+
+test "benchmark references exclude ambiguous names and missing result checks" {
+    let entry = BenchmarkCase { name: "Rows.A", bytes: 8, digest: 3 }
+    assert (try benchmark_catalog("[]")).is_err()
+    assert (try benchmark_catalog("null")).is_err()
+    assert (try benchmark_catalog(std.json.encode<Vec<BenchmarkCase>>([entry.clone(), entry.clone()]))).is_err()
+    for name in ["", ".", "..", ".X", "X.", "a..b", "/tmp/file", "a\\b", "-x", "a\tb", "a\nb"] {
+        entry.name = name.clone()
+        assert (try benchmark_catalog(std.json.encode<Vec<BenchmarkCase>>([entry.clone()]))).is_err()
+    }
+    entry.name = "Rows.A"
+    entry.bytes = 0
+    assert (try benchmark_catalog(std.json.encode<Vec<BenchmarkCase>>([entry.clone()]))).is_err()
+    entry.bytes = 8
+    entry.digest = 0
+    assert (try benchmark_catalog(std.json.encode<Vec<BenchmarkCase>>([entry]))).is_err()
+}
+
+priv fn benchmark_sample() -> std.perf.BenchReport {
+    let times = Vec.filled<u64>(BENCHMARK_SAMPLES, 100)
+    .{
+        name: "Rows.A", stats: std.perf.BenchStats.from_batches(times, [], 2),
+        bytes_per_iter: .Some(8), mb_per_sec: .Some(160.0), hw: .None, rss_bytes: .None, peak_rss_bytes: .None,
+        checksum: 3, batch_ns: move times,
+    }
+}
+
+test "benchmark acceptance recomputes every duration and enforces the reference bytes and checksum" {
+    let entry = BenchmarkCase { name: "Rows.A", bytes: 8, digest: 3 }
+    let report = benchmark_sample()
+    let ok = checked_measurement(entry, report.to_json())?
+    assert ok == report
+    let table = benchmark_header()
+    record_benchmark(mut table, entry, ok, "sample.json")?
+    assert table.contains("\tNA\tNA\tNA\tNA\tsample.json\n")
+    assert (try checked_measurement(entry, "{}")).is_err()
+    for i in 0u64..13 {
+        let changed = report.clone()
+        match i {
+            0 => changed.name.push("B"),
+            1 => changed.checksum += 1,
+            2 => changed.bytes_per_iter = .None,
+            3 => changed.mb_per_sec = .Some(0.0),
+            4 => changed.stats.samples -= 1,
+            5 => changed.stats.iters_per_sample = std.u64.MAX,
+            6 => changed.stats.total_iters += 1,
+            7 => changed.stats.total_ns -= 1,
+            8 => changed.stats.p95_ns_per_iter = 1.0,
+            9 => changed.stats.allocs_per_iter = -1.0,
+            10 => changed.batch_ns[1] = 0,
+            11 => changed.batch_ns[1] = std.u64.MAX,
+            _ => changed.batch_ns.push(100),
+        }
+        assert (try checked_measurement(entry, changed.to_json())).is_err()
+    }
+}
+
+@tag("host")
+test "a cancelled benchmark cannot start or publish its last case" {
+    provide { std.tasks.PoolTasks } {
+        scope {
+            std.tasks.scope_token().cancel()
+            assert (try require_measurement_scope()).is_err()
+        }
+        require_measurement_scope()?
+    }
+}

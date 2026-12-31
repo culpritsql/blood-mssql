@@ -1,0 +1,186 @@
+namespace checks
+
+// One contract can partition every precision or scale. Give each SAW
+// process its own ceiling even when another compilation is in progress.
+priv const SYMBOLIC_TIMEOUT_NS: u64 = 1_800_000_000_000
+
+priv fn instantiated_contract(spec: Contract, body: Definition, shared: str, script: str) -> str from {} fails { Failure } {
+    if !contract_body(spec, body.symbol) { fail .Evidence("wrong symbolic target") }
+    let file = "${spec.name}.bc"
+    let prefix = "m <- llvm_load_module \"$file\";\nlet target = \"${body.symbol}\";\n"
+    "$prefix$shared\n$script"
+}
+
+// Isolate all local bindings in do blocks. Neither the successful proof
+// nor another control contributes an override to the next verification.
+// Accept a caught error only after validating the exact proof transcript.
+priv fn proof_script(source: str, controls: [str]) -> str from {} fails { Failure } {
+    if controls.is_empty() { return source.clone() }
+    if controls.len() > 2 { fail .Evidence("unexpected symbolic controls") }
+    let script = "do {\n$source\nreturn ();\n};\n"
+    for i in 0..controls.len() {
+        let control = controls[i]
+        if control == source || control.trim().is_empty() || (i == 1 && controls[0] == control) {
+            fail .Evidence("unchanged or missing symbolic control")
+        }
+        script.push("print \"$CONTROL_MARKER${i + 1}\";\nfails (do {\n$control\nreturn ();\n});\n")
+    }
+    script.push("print \"$CONTROL_MARKER$CONTROL_END\";\n")
+    move script
+}
+
+priv fn symbolic_command(session: ProofRun, file: str) -> std.sys.Command from {} fails { Failure } {
+    // A larger allocation area reduces garbage collection during parsing.
+    // No solver result or proof state is shared between processes.
+    let cmd = command(session.directory, ["saw", "--detect-vacuity", "+RTS", "-A32m", "-RTS", file.clone()])?
+    cmd.timeout_ns = SYMBOLIC_TIMEOUT_NS
+    cmd.env = .Some(session.env.clone())
+    move cmd
+}
+
+// Shared by grouped, direct and outlined checks. Preparation and file
+// writes can take time, so consult the batch again at the actual launch.
+priv fn launch_solver(batch: Batch, cmd: std.sys.Command) -> std.sys.Output from {}
+    needs { std.sys.Process } fails { Failure, ProofStopped }
+{
+    check_proof_launch(batch)?
+    execute(cmd)?
+}
+
+priv fn run_symbolic_file(
+    batch: Batch, session: ProofRun, name: str, symbol: str, goals: u64, script: str, controls: u64,
+    move partition_law: Option<str> = .None,
+) needs { std.sys.Fs, std.sys.Process } fails { Failure, ProofStopped } {
+    let dir = session.directory
+    let file = "$name.saw"
+    write_text("$dir/$file", script)?
+    let out = launch_solver(batch, symbolic_command(session, file)?)?
+    write_text("$dir/$name.log", out.stdout)?
+    let proof = ProofExpectation {
+        file: move file, symbol: symbol.clone(), goals, controls, yices: script.contains("w4_unint_yices"),
+        partition_law: move partition_law,
+    }
+    check_symbolic_result(out, proof)?
+}
+
+priv fn prepare_definition(
+    session: ProofRun, modules: Modules, spec: Contract, body: Definition,
+) needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    extract_contract(spec, body, modules, session.directory)?
+    if spec.extraction == .IsolatedLookup {
+        isolate_lookup_comparison(session.directory, spec.name, body.symbol)?
+    }
+    if spec.return_shape is .Some(shape) { prepare_return(session.directory, spec.name, body.symbol, shape)? }
+    require_comparison_free(session.directory, "${spec.name}.bc", body.symbol)?
+}
+
+priv fn verify_definition(
+    batch: Batch, session: ProofRun, modules: Modules, library: SawLibrary, spec: Contract, body: Definition, group: u64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, ProofStopped } {
+    let source = read_text("${session.root}/verification/llvm/${spec.name}.saw")?
+    let selected = group_source(spec, source, group)?
+    let name = group_label(spec, group)
+    let goals = if spec.groups.is_empty() { spec.goals } else { spec.groups[group] }
+    if spec.groups.is_empty() {
+        prepare_definition(session, modules, spec, body)?
+        check_proof_launch(batch)?
+    }
+    let controls: Vec<str> = []
+    if group == 0 {
+        let control = replace_once(source, spec.expected, spec.incorrect)?
+        controls.push(group_source(spec, control, group)?)
+    }
+    let script = proof_script(selected, controls)?
+    let shared = needed_helpers(library, script)
+    let proof = instantiated_contract(spec, body, shared, script)?
+    run_symbolic_file(batch, session, name, body.symbol, goals, proof, controls.len(), partition_label(spec, group))?
+    if group == 0 {
+        say("$name passed $goals symbolic checks and rejected the altered postcondition")?
+    } else {
+        say("$name passed $goals symbolic checks")?
+    }
+}
+
+priv fn declarations(root: str, names: [str]) -> str from {} needs { std.sys.Fs } fails { Failure } {
+    let source = ""
+    for name in names {
+        source.push(read_text("$root/verification/llvm/$name")?)
+        source.push("\n")
+    }
+    move source
+}
+
+priv fn symbolic(ctx: Context, opts: Options)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Failure }
+{
+    let catalog = llvm_contracts()
+    let selected = select_proofs(catalog, outlined_proofs(), opts.focus)?
+    let jobs = proof_plan(selected)?
+    require_symbolic_tools(ctx)?
+    let results = "${ctx.reports}/llvm"
+    create_dir(results)?
+    let workers = std.num.min(std.num.max(1u64, std.tasks.Tasks.width()), opts.jobs ?? PROOF_WORKERS)
+    let session = ProofRun { root: ctx.root.clone(), directory: results, env: environment([])?, workers }
+    for spec in selected.contracts {
+        if spec.return_shape.is_some() {
+            let _ = check_suite(ctx, session.env, aggregate_suite())?
+            break
+        }
+    }
+    let base = declarations(ctx.root, core_declarations())?
+    let prelude = "$base\n${browser_error_codes()}"
+    let helpers = declarations(ctx.root, array_declarations())?
+    let shared = saw_library("$prelude\n$helpers")?
+    check_declarations(session, shared)?
+    let plan = read_obligations(ctx.root)?
+    let (modules, reviewed) = emit_modules(ctx, catalog, plan)?
+    check_outline_inventory(ctx.root, reviewed)?
+    link_modules(modules)?
+    let workspace = ProofWorkspace {
+        run: move session, modules: move modules, shared: move shared,
+    }
+    let started = std.sys.Clock.now()
+    let proofs = verify_contracts(workspace, selected, jobs)?
+    let timings = proof_timings(selected, jobs, proofs, started)?
+    let contracts = selected.contracts
+    let evidence = direct_evidence(contracts, workspace.modules)?
+    write_regions(ctx.reports, selected.regions, jobs, proofs)?
+    write_text("${ctx.reports}/proof-jobs.tsv", timings)?
+    write_text("${ctx.reports}/symbolic.tsv", evidence.table)?
+    if opts.focus.is_empty() {
+        let report = proof_status(plan, reviewed, evidence.proved)?
+        write_text("${ctx.reports}/proof-status.tsv", report.table)?
+        let summary = contract_summary(report)?
+        write_text("${ctx.reports}/proof-counts.tsv", summary)?
+        say("Direct LLVM contracts by package\n$summary")?
+    }
+    say("Proved ${evidence.total} direct goals over ${contracts.len()} compiled functions with ${contracts.len()} counterexamples")?
+    let laws = if evidence.partitions == 1 { "law" } else { "laws" }
+    say("Verified ${evidence.partitions} separate partition $laws")?
+}
+
+priv struct DirectEvidence {
+    priv proved: Map<str, DirectProof>,
+    priv total: u64,
+    priv partitions: u64,
+    priv table: str,
+}
+
+priv fn direct_evidence(contracts: [Contract], modules: Modules) -> DirectEvidence from {} fails { Failure } {
+    let proved = Map.new<str, DirectProof>()
+    let table = "name\tsymbol\tshard\textraction\tproved\tcounterexamples\tobserves\tpartition_laws\treturn_shape\n"
+    let total = 0u64
+    let partitions = 0u64
+    for spec in contracts {
+        let .Ok(body) = try modules.primary.get(spec.name) else { fail .Evidence("missing LLVM function") }
+        record_direct(mut proved, spec, body)?
+        let laws = partition_count(spec)
+        partitions += laws
+        total += spec.goals
+        append_cells(mut table, [
+            spec.name.clone(), body.symbol.clone(), body.shard.clone(), "${spec.extraction}", "${spec.goals}", "1",
+            spec.observes.clone() ?? "-", "$laws", if spec.return_shape is .Some(shape) { "$shape" } else { "-" },
+        ])?
+    }
+    .{ partitions, proved: move proved, total, table: move table }
+}

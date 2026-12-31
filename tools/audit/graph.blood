@@ -1,0 +1,107 @@
+/// The caller graph provides reachability, not execution coverage. Keep the
+/// two inventories separate until every reported witness has a fresh verdict.
+namespace checks
+
+@derive(std.Json)
+priv struct CallSite {
+    priv kind: str,
+    priv name: str,
+    priv binding: str,
+    priv file: str,
+    priv depth: u64,
+}
+
+@derive(std.Json)
+priv struct FunctionCallers {
+    priv target: str,
+    priv binding: str,
+    priv mode: str,
+    priv edges: str,
+    priv count: u64,
+    priv callers: Vec<CallSite>,
+}
+
+@derive(std.Json)
+priv struct CallGraph {
+    priv ok: bool,
+    priv count: u64,
+    priv items: Vec<FunctionCallers>,
+}
+
+priv struct Witness {
+    priv identity: TestIdentity,
+    priv depth: u64,
+    priv reachable: u64,
+}
+
+priv fn executed_tests(native: TestReport, adapter: TestReport) -> Map<TestIdentity, u64> from {} fails { Failure } {
+    if native.target != adapter.target || native.compiler_hash != adapter.compiler_hash ||
+        native.scope != "Workspace" || adapter.scope != "Reaching" {
+        fail .Evidence("incompatible test reports for the caller audit")
+    }
+    let executed = test_index(native.choices)?
+    for choice in adapter.choices {
+        let id = identity_of(choice)
+        if !id.path.starts_with("mssql/adapter-peer/") || executed.contains(id) {
+            fail .Evidence("unexpected adapter witness ${id.name}")
+        }
+        let count = executed.len()
+        executed.insert(move id, count)
+    }
+    move executed
+}
+
+priv fn nearest_witness(item: FunctionCallers, executed: Map<TestIdentity, u64>) -> Witness from {} fails { Failure } {
+    if item.target != item.binding || item.mode != "all" || item.edges != "calls" || item.count != item.callers.len() {
+        fail .Evidence("incomplete or misdirected caller graph for ${item.target}")
+    }
+    let seen = Map.new<TestIdentity, bool>()
+    let nearest: Option<u64> = .None
+    for i in 0..item.callers.len() {
+        let site = item.callers[i]
+        if site.kind != "test" { continue }
+        let id = TestIdentity { name: site.name.clone(), path: site.file.clone() }
+        if site.depth == 0 || site.name != site.binding || !executed.contains(id) || seen.contains(id) {
+            fail .Evidence("unverified or duplicate test ${site.name} for ${item.target}")
+        }
+        seen.insert(move id, true)
+        if nearest is .Some(at) && item.callers[at].depth <= site.depth { continue }
+        nearest = .Some(i)
+    }
+    let .Some(at) = nearest else { fail .Evidence("no passing test reaches ${item.target}") }
+    let site = item.callers[at]
+    Witness { identity: .{ path: site.file.clone(), name: site.name.clone() }, depth: site.depth, reachable: seen.len() }
+}
+
+priv fn check_targets(graph: CallGraph, reviewed: Reviewed) fails { Failure } {
+    if !graph.ok || graph.items.len() != graph.count || graph.count != reviewed.functions.len() {
+        fail .Evidence("caller graph size does not match the reviewed outline")
+    }
+    let seen = Map.new<str, bool>()
+    for item in graph.items {
+        if seen.contains(item.target) || !reviewed.group_of.contains(item.target) {
+            fail .Evidence("unexpected caller target ${item.target}")
+        }
+        seen.insert(item.target.clone(), true)
+    }
+}
+
+priv fn compiler_outline(stage: str) -> Vec<Declaration> from {} needs { std.sys.Process } fails { Failure } {
+    let source = run(stage, [
+        "blood", "map", "--in", "tds", "--in", "mssql", "--in", "mssql.sql", "--outline", "--all",
+        "--limit", "99999", "--frozen", "--db", "$stage.store", "--json",
+    ])?
+    let .Ok(entries) = try std.json.decode<Vec<Declaration>>(source) else { fail .Evidence("invalid compiler outline") }
+    if entries.len() >= 99_999 { fail .Evidence("compiler outline reached its output limit") }
+    move entries
+}
+
+priv fn compiler_callers(stage: str, targets: [str]) -> CallGraph from {} needs { std.sys.Process } fails { Failure } {
+    let args: Vec<str> = [
+        "blood", "show", "--callers", "--kind", "calls", "--all", "--frozen", "--db", "$stage.store", "--json",
+    ]
+    args.append_move(targets.to_vec())
+    let source = run(stage, args)?
+    let .Ok(graph) = try std.json.decode<CallGraph>(source) else { fail .Evidence("invalid compiler caller graph") }
+    move graph
+}

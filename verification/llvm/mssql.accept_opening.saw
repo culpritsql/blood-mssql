@@ -1,0 +1,91 @@
+// Seven inline ASCII bytes. Either a dotted quad with one digit per
+// octet, or an opening bracket and six nonzero bytes without a closing
+// bracket at the end. Every nonzero port, including the high bit.
+let opening_destination = do {
+    routed <- llvm_fresh_var "routed" (llvm_int 8);
+    port <- llvm_fresh_var "port" (llvm_int 16);
+    valid <- llvm_fresh_var "valid" (llvm_int 1);
+    digits <- llvm_fresh_var "digits" (llvm_array 4 (llvm_int 8));
+    rest <- llvm_fresh_var "rest" (llvm_array 6 (llvm_int 8));
+    llvm_precond {{ (routed <= 1) && (port != 0) }};
+    llvm_precond {{ and [ (d >= 48) && (d <= 57) | d <- digits ] }};
+    llvm_precond {{ (rest@5 != 0x5d) && and [ (c > 0) && (c < 128) | c <- rest ] }};
+    let address = {{ [digits@0, 46, digits@1, 46, digits@2, 46, digits@3] }};
+    let name = {{ if valid@0 then address else [0x5b] # rest }};
+    let data = {{ [join (reverse (name # [0])), 0, 0x8700000000000000, zero # port] : [4][64] }};
+    return (routed, {{ valid@0 }}, data);
+};
+
+// An error moves the diagnostic unchanged. A successful login drops
+// it, so any discarded strings must not require a heap deallocation.
+let opening_diagnostic success = do {
+    server <- llvm_fresh_var "server" (llvm_array 12 (llvm_int 64));
+    let present = {{ drop `{56} (server@0) }};
+    let no_free cap = {{ (cap == 0) || cap@0 }};
+    let message = no_free {{ server@3 }};
+    let host = no_free {{ server@6 }};
+    let proc = no_free {{ server@9 }};
+    llvm_precond {{ (present <= 1) && (~success || (present == 0) || (message && host && proc)) }};
+    return server;
+};
+
+accepted <- verify_contract (do {
+    llvm_alloc_global "__blood_buf_empty";
+    llvm_points_to (llvm_global "__blood_buf_empty") (llvm_global_initializer "__blood_buf_empty");
+    database <- llvm_fresh_var "database" (llvm_array 3 (llvm_int 64));
+    let cap = {{ database@2 }};
+    llvm_precond {{ (cap == 0) || (cap@0 && (cap != 0xb000000000000000)) }};
+    config <- llvm_alloc_readonly (llvm_array 30 (llvm_int 64));
+    let db = llvm_cast_pointer (llvm_elem config 10) (llvm_array 3 (llvm_int 64));
+    llvm_points_to db (llvm_term database);
+    (ch, idle) <- terminal_boundary;
+    (routed, valid, destination) <- opening_destination;
+    flags <- llvm_fresh_var "flags" (llvm_int 4);
+    utf <- llvm_fresh_var "utf" (llvm_int 8);
+    json <- llvm_fresh_var "json" (llvm_int 8);
+    vector <- llvm_fresh_var "vector" (llvm_int 8);
+    send <- llvm_fresh_var "sendUnicode" (llvm_int 8);
+    llvm_precond {{ (utf <= 1) && (json <= 1) && (vector <= 1) && (send <= 1) }};
+    let configured = llvm_cast_pointer config (llvm_array 240 (llvm_int 8));
+    llvm_points_to (llvm_elem configured 235) (llvm_term send);
+    let encoded = {{ [ if flag then (1 : [8]) else 0 | flag <- flags ] }};
+    let denied = {{ flags@2 || flags@3 }};
+    let acknowledged = {{ flags@0 && ~(flags@1) }};
+    let authenticated = {{ idle && acknowledged && ~denied }};
+    let success = {{ authenticated && (routed == 0) }};
+    let redirect = {{ authenticated && (routed == 1) && valid }};
+    let cause = {{ (if idle && denied then 12 else if redirect then 9 else 11) : [8] }};
+    server <- opening_diagnostic success;
+
+    // Empty result and change vectors. All four reply flags are independent.
+    reply <- llvm_alloc (llvm_array 32 (llvm_int 64));
+    let response i n = llvm_cast_pointer (llvm_elem reply i) (llvm_array n (llvm_int 64));
+    llvm_points_to (response 0 12) (llvm_term server);
+    llvm_points_to (response 12 13) (llvm_term {{ zero : [13][64] }});
+    llvm_points_to (llvm_cast_pointer (llvm_elem reply 25) (llvm_array 4 (llvm_int 8))) (llvm_term encoded);
+    llvm_points_to (llvm_cast_pointer (llvm_elem reply 26) (llvm_int 8)) (llvm_term routed);
+    llvm_conditional_points_to {{ routed == 1 }} (response 27 4) (llvm_term destination);
+    let grants = llvm_cast_pointer (llvm_elem reply 31) (llvm_array 3 (llvm_int 8));
+    llvm_points_to grants (llvm_term {{ [json,vector,utf] }});
+    out <- result_buffer 26;
+    services <- llvm_alloc_readonly (llvm_int 64);
+    llvm_execute_func [out, ch, config, reply, services];
+
+    result_tag out {{ (if success then 0 else 1) : [8] }};
+    let value = llvm_elem out 1;
+    let at i = llvm_elem value i;
+    let payload i n = llvm_cast_pointer (at i) (llvm_array n (llvm_int 64));
+    llvm_conditional_points_to success (payload 0 3) (llvm_term database);
+    llvm_conditional_points_to success (payload 4 5) (llvm_term {{ [0,0,0,0,4096] : [5][64] }});
+    let stored = llvm_cast_pointer (at 9) (llvm_array 5 (llvm_int 8));
+    llvm_conditional_points_to success stored (llvm_term {{ [json,vector,1,utf,send] }});
+    llvm_conditional_points_to {{ ~success }} (payload 0 12) (llvm_term server);
+    let refused i width term =
+        llvm_conditional_points_to {{ ~success }} (llvm_cast_pointer (at i) (llvm_int width)) (llvm_term term);
+    refused 12 8 {{ 0 : [8] }};
+    refused 19 8 cause;
+    llvm_conditional_points_to redirect (payload 20 4) (llvm_term destination);
+    llvm_conditional_points_to {{ ~success && (cause == 11) }} (llvm_cast_pointer (at 20) (llvm_int 8))
+        (llvm_term {{ 0 : [8] }});
+    refused 25 16 {{ 6 : [16] }};
+});

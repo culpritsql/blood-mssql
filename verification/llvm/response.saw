@@ -1,0 +1,710 @@
+// ReplyDecoder stores text decoding and negotiated native types before
+// the reply kind and phase. All decoder projections share this width.
+let reply_decoding_policy = llvm_array 4 (llvm_int 8);
+
+// Shared expected extents for standalone field prefixes and the same
+// fields inside a larger token. The remaining byte count saturates at
+// zero for a field that starts beyond the supplied fragment.
+let type_extent memory start available family parts = do {
+    let len = {{ if start <= available then available - start else 0 }};
+    let tag = {{ arrayLookup memory start }};
+    let member = {{ \xs -> foldl (\prev t -> prev || (t == tag)) False xs }};
+    let fixed = {{ if member [0x28,0x30,0x32,0x34,0x38,0x3a,0x3b,0x3c,0x3d,0x3e,0x7a,0x7f,0xf4] then 1
+                   else if member [0x24,0x26,0x29,0x2a,0x2b,0x68,0x6d,0x6e,0x6f] then 2
+                   else if member [0xa5,0xad] then 3
+                   else if member [0x6a,0x6c,0xf5] then 4
+                   else if tag == 0x62 then 5
+                   else if member [0xa7,0xaf,0xe7,0xef] then 8 else 0 : [64] }};
+    let xml = {{ tag == 0xf1 }};
+    let udt = {{ tag == 0xf0 }};
+    let legacy = {{ member [0x22,0x23,0x63] }};
+    let flag = {{ arrayLookup memory (start + 1) }};
+    let typed = {{ xml && (flag == 1) }};
+    // Each legacy family fixes its header and admits counts zero to
+    // four. The sixth class contains every invalid count. A missing
+    // count is indeterminate and all classes must return None there.
+    let category = {{ (if xml then 0 else if udt then 1 else if tag == 0x22 then 3
+                       else if legacy then 4 else 2) : [8] }};
+    let header = {{ (if family == 3 then 6 else 11) : [64] }};
+    let reported = {{ arrayLookup memory (start + header - 1) }};
+    llvm_precond {{ (category == family) && (~legacy || (parts == (if reported > 4 then 5 else reported))) }};
+    let unknown = {{ (len > 0) && (fixed == 0) && ~(xml || udt || legacy) }};
+    let failed = {{ unknown || (xml && (len >= 2) && (flag > 1)) ||
+                    (legacy && (parts == 5) && (len >= header)) }};
+
+    // UTF-16 uses two bytes per code unit. The short count shifted
+    // by one leaves bit zero for its own prefix. In a long count,
+    // the high byte contributes at bit nine.
+    let countByte = {{ \i -> (zero : [56]) # arrayLookup memory i }};
+    let shortEnd = {{ \p -> p + (1 || (countByte (start+p) << 1)) }};
+    let longEnd = {{ \p -> p + 2 + ((countByte (start+p+1) << 9) || (countByte (start+p) << 1)) }};
+    let owner = {{ shortEnd 2 }};
+    let collection = {{ shortEnd owner }};
+    let schema = {{ shortEnd 3 }};
+    let typeName = {{ shortEnd schema }};
+    let assembly = {{ shortEnd typeName }};
+    let second = {{ longEnd header }};
+    let third = {{ longEnd second }};
+    let lastPart = {{ if parts <= 1 then header else if parts == 2 then second
+                      else if parts == 3 then third else longEnd third }};
+    let suffix = {{ if family == 0 then collection else if family == 1 then assembly else lastPart }};
+    let hasSuffix = {{ typed || udt || (legacy && (parts > 0) && (parts <= 4)) }};
+    let need = {{ if hasSuffix then suffix + 2 else if legacy then header else if xml then 2 else 1 }};
+    let end = {{ if hasSuffix then longEnd suffix else if fixed > 0 then fixed else need }};
+    let error = {{ (if unknown then 1 else 0) : [8] }};
+
+    // Seeing the last prefix implies that all earlier counts and
+    // bodies fit. Check each start explicitly so the solver can use
+    // the same bound at every intermediate offset.
+    let prior = {{ if family == 0 then (len > 2) && (len > owner)
+                   else if family == 1 then (len > 3) && (len > schema) && (len > typeName)
+                   else ((parts < 2) || (len >= header + 2)) &&
+                        ((parts < 3) || (len >= second + 2)) &&
+                        ((parts < 4) || (len >= third + 2)) }};
+    let known = {{ (len >= need) && (~hasSuffix || prior) }};
+    return (failed, error, known, end, need);
+};
+
+// Every recognized family and all unknown bytes, including incomplete
+// fields. Split the two legacy header forms by declared part count.
+let simple_type_extents window_for = do {
+    xml_record <- window_for {{ 0 : [8] }} {{ 0 : [8] }};
+    udt_record <- window_for {{ 1 : [8] }} {{ 0 : [8] }};
+    ordinary <- window_for {{ 2 : [8] }} {{ 0 : [8] }};
+    return ();
+};
+
+// Reuse the same exhaustive part-count partitions in all three windows.
+// Five represents every reported count greater than the four-part limit.
+let short_table_extents window_for family = do {
+    cases <- for [0,1,2] (\parts -> window_for family {{ `parts : [8] }});
+    return ();
+};
+let long_table_extents window_for family = do {
+    cases <- for [3,4,5] (\parts -> window_for family {{ `parts : [8] }});
+    return ();
+};
+
+let verify_type_extents window_for = do {
+    simple_type_extents window_for;
+    short_table_extents window_for {{ 3 : [8] }};
+    long_table_extents window_for {{ 3 : [8] }};
+    short_table_extents window_for {{ 4 : [8] }};
+    long_table_extents window_for {{ 4 : [8] }};
+    return ();
+};
+
+// A non-PLP field is measurable as soon as its header is complete.
+// Reject malformed widths before checking the aggregate token budget.
+let value_extent memory start available kind format width = do {
+    let len = {{ if start <= available then available - start else 0 }};
+    let plp = {{ (kind == 19) || (kind == 23) || (kind == 25) ||
+                 (((kind == 7) || (kind == 8)) && (width == 65535)) }};
+    let variant = {{ kind == 24 }};
+    let lob = {{ (kind >= 20) && (kind <= 22) }};
+    let fixed = {{ format == 20 }};
+    let nullable = {{ format == 21 }};
+    let first = {{ (zero : [56]) # arrayLookup memory start }};
+    let short = {{ (zero : [16]) # arrayLookup memory (start+1) # arrayLookup memory start }};
+    let at = {{ if lob then 9 + first else 0 }};
+    let size = {{ join (reverse (arrayRangeLookup memory (start + at) : [4][8])) }};
+    let header = {{ if variant then 4 else if lob then (if first == 0 then 1 else at + 4)
+                    else if fixed then 0 else if nullable then 1 else 2 }};
+    let known = {{ len >= header }};
+    let hasBody = {{ variant || (lob && (first != 0)) }};
+    let invalid = {{ if hasBody then (size > width) || (variant && (size > 8009))
+                     else if lob || fixed || nullable then False else (short != 65535) && (short > width) }};
+    let limit = {{ hasBody && lob && (size > 16777216) && (size <= width) }};
+    let count = {{ if hasBody then (zero : [32]) # size else if lob then 0
+                   else if fixed then (zero : [32]) # width else if nullable then first
+                   else if short == 65535 then 0 else (zero : [32]) # short }};
+    return (plp, known, invalid, limit, header, count);
+};
+
+// End-of-message validation shared by both consuming stream operations.
+// No procedure is active. The queue is drained, vectors are empty and
+// diagnostic strings are static. A stopped stream keeps the original
+// error even when its private decoder had already reached Final.
+let terminal_image = do {
+    kind <- llvm_fresh_var "kind" (llvm_int 8);
+    phase <- llvm_fresh_var "phase" (llvm_int 8);
+    policy <- llvm_fresh_var "decoding" (llvm_int 16);
+    features <- llvm_fresh_var "features" (llvm_int 16);
+    llvm_precond {{ (take `{8} features <= 1) && (drop `{8} features <= 2) }};
+    failed <- llvm_fresh_var "failed" (llvm_int 8);
+    fatal <- llvm_fresh_var "fatal" (llvm_int 8);
+    ack <- llvm_fresh_var "attention" (llvm_int 8);
+    status <- llvm_fresh_var "returnStatus" (llvm_int 64);
+    sticky <- llvm_fresh_var "stopped" (llvm_int 8);
+    cause <- llvm_fresh_var "failure" (llvm_array 4 (llvm_int 64));
+    diagnostic <- llvm_fresh_var "server" (llvm_array 12 (llvm_int 64));
+    let tag = {{ drop `{56} (diagnostic@0) }};
+    let code = {{ drop `{56} (cause@0) }};
+    llvm_precond {{ (kind >= 1) && (kind <= 4) && (phase < 4) && ((policy && 0xfefe) == 0) }};
+    llvm_precond {{ (failed <= 1) && (fatal <= 1) && (ack <= 1) && (drop `{56} status <= 1) }};
+    llvm_precond {{ (sticky <= 1) && (tag <= 1) && (code < 4) && (cause@3 == 0) }};
+    llvm_precond {{ (tag == 0) || ((diagnostic@3 == 0) && (diagnostic@6 == 0) && (diagnostic@9 == 0)) }};
+    let flags = {{ (zero : [32]) # fatal # failed # ack # (0 : [8]) }};
+    let control = {{ (zero : [16]) # phase # kind # features # policy }};
+    let makeReply result = {{ diagnostic # (zero : [9][64]) # [result,0,0,0,flags] }};
+    let previous = makeReply status;
+    let input = {{ previous # (zero : [15][64]) # [control] # (zero : [5][64])
+                    # [(zero : [56]) # sticky] # cause # (zero : [8][64]) }};
+    let valid = {{ (phase == 3) && (sticky == 0) }};
+    let keep = {{ (kind < 3) && (failed == 0) }};
+    let expected = makeReply {{ if keep then status else 0 }};
+    return (input,kind,valid,expected,sticky,cause,diagnostic);
+};
+
+let stream_terminal = do {
+    (input,_,valid,expected,sticky,cause,diagnostic) <- terminal_image;
+    stream <- llvm_alloc (llvm_array 60 (llvm_int 64));
+    llvm_points_to stream (llvm_term input);
+    return (stream,valid,expected,sticky,cause,diagnostic);
+};
+
+let terminal_result stream out valid expected sticky cause diagnostic = do {
+    llvm_execute_func [out,stream];
+    result_tag out {{ (if valid then 0 else 1) : [8] }};
+    let word index = llvm_elem (llvm_elem out 1) index;
+    llvm_conditional_points_to_at_type valid (word 0) (llvm_array 26 (llvm_int 64)) (llvm_term expected);
+    llvm_conditional_points_to_at_type {{ ~valid }} (word 0)
+        (llvm_array 12 (llvm_int 64)) (llvm_term diagnostic);
+    llvm_conditional_points_to_at_type {{ sticky == 1 }} (word 12)
+        (llvm_array 4 (llvm_int 64)) (llvm_term cause);
+    llvm_conditional_points_to_at_type {{ ~valid && (sticky == 0) }} (word 12)
+        (llvm_int 8) (llvm_term {{ 0 : [8] }});
+};
+
+// A RETURNVALUE scanner resumes from a parsed and owned header. A
+// measured non-PLP field advances once, potentially ahead of the
+// visible fragment. Once measured, the column stays 1 even on a wait.
+let pending_extent intHeader waiting legacy = do {
+    kind <- llvm_fresh_var "kind" (llvm_int 8);
+    format <- llvm_fresh_var "format" (llvm_int 8);
+    width <- llvm_fresh_var "width" (llvm_int 32);
+    len <- llvm_fresh_var "available" (llvm_int 64);
+    off <- llvm_fresh_var "offset" (llvm_int 64);
+    charged <- llvm_fresh_var "priorBytes" (llvm_int 64);
+    col <- llvm_fresh_var "column" (llvm_int 64);
+    prefix <- llvm_fresh_var "prefix" (llvm_array 3 (llvm_int 64));
+    fields <- llvm_fresh_var "columnMetadata" (llvm_array 7 (llvm_int 64));
+    saved <- llvm_fresh_var "priorOutputs" (llvm_array 11 (llvm_int 64));
+    memory <- llvm_fresh_cryptol_var "memory" {| Array [64] [8] |};
+    llvm_precond {{ (kind < 27) && (format < 22) && (col <= 1) && (off <= 16777216)
+                    && (len <= 16777216 + 32767) && (charged <= 16777216) }};
+    // Separate this concrete prefix so that a wrong budget or
+    // completion rule must also fail on an admitted INTN header.
+    let bytes = {{ [0xac,0,0,2,64,0,113,0,1,0,0,0,0,0,0,0x26,4] : [17][8] }};
+    let intPrefix = {{ (kind == 3) && (format == 21) && (width == 4) &&
+                        (col == 0) && (off == 17) && (arrayRangeLookup memory 0 == bytes) }};
+    let example = if waiting then {{ intPrefix && (len == 17) }}
+        else {{ intPrefix && (len == 22) && (arrayLookup memory 17 == 4) && (charged == 0) }};
+    // Only the three legacy LOB lengths depend on a pointer byte.
+    if intHeader then llvm_precond example
+        else llvm_precond {{ ((kind >= 20) && (kind <= 22)) == legacy }};
+    src <- llvm_symbolic_alloc true 1 len;
+    llvm_points_to_array_prefix src memory len;
+    let wire = {{ [(zero : [32]) # width, (zero : [16]) # format # (zero : [16]) # kind # (zero : [16])] }};
+    let pending = {{ [1] # fields # wire # saved # [charged] }};
+    outputs <- llvm_alloc (llvm_array 22 (llvm_int 64));
+    llvm_points_to outputs (llvm_term pending);
+    scan <- llvm_alloc (llvm_array 5 (llvm_int 64));
+    llvm_points_to scan (llvm_term {{ prefix # [col,off] }});
+
+    (plp, known, invalid, limit, header, count) <- value_extent memory off len kind format width;
+    let cached = {{ col == 1 }};
+    llvm_precond {{ cached || ~plp }};
+    let measured = {{ ~cached && (off <= len) && known }};
+    let next = {{ off + header + count }};
+    let failed = {{ measured && (invalid || limit || (next > 16777216)) }};
+    let advance = {{ measured && ~failed }};
+    let cursor = {{ if advance then next else off }};
+    let complete = {{ (cached || advance) && (cursor <= len) }};
+    let state = {{ prefix # [if advance then 1 else col,cursor] }};
+    return (scan,src,len,outputs,pending,state,cursor,charged,complete,failed,invalid);
+};
+
+// A resumable token owns only its active fields. Leave padding and an
+// absent PLP payload uninitialized in the compiled-loop obligations.
+let scan_cursor scan active col off = do {
+    llvm_points_to_at_type (llvm_elem scan 0) (llvm_int 8) (llvm_term active);
+    llvm_points_to (llvm_elem scan 3) (llvm_term col);
+    llvm_points_to (llvm_elem scan 4) (llvm_term off);
+};
+let scan_state scan active total received col off = do {
+    scan_cursor scan active col off;
+    llvm_conditional_points_to {{ active == 1 }} (llvm_elem scan 1) (llvm_term total);
+    llvm_conditional_points_to {{ active == 1 }} (llvm_elem scan 2) (llvm_term received);
+};
+let inactive_scan scan col off = scan_cursor scan {{ 0 : [8] }} col off;
+
+// First server error with empty text. The string pointers, inactive
+// option members and padding are intentionally outside the observation.
+let detail_fields base present numbers codes = do {
+    let empty i = llvm_conditional_points_to_at_type present (llvm_elem base i)
+        (llvm_array 2 (llvm_int 64)) (llvm_term {{ zero : [2][64] }});
+    empty 2;
+    empty 5;
+    empty 8;
+    llvm_conditional_points_to present (llvm_elem base 10) (llvm_term numbers);
+    llvm_conditional_points_to_at_type present (llvm_elem base 11) (llvm_int 16) (llvm_term codes);
+};
+
+let detail_diagnostic base seen numbers codes = do {
+    llvm_points_to_at_type (llvm_elem base 0) (llvm_int 8) (llvm_term seen);
+    detail_fields base {{ seen == 1 }} numbers codes;
+};
+
+let detail_observation base active seen numbers codes = do {
+    llvm_conditional_points_to_at_type active (llvm_elem base 0) (llvm_int 8) (llvm_term seen);
+    detail_fields base {{ active && (seen == 1) }} numbers codes;
+};
+
+// The row-free history keeps all vectors empty and initializes the
+// policy, reply flags, most recent status and diagnostics count.
+let detail_words status flags count mode = {{
+    (zero : [9][64]) # [status] # (zero : [3][64]) # [flags]
+    # (zero : [14][64]) # [count,mode]
+}};
+
+// A token error and a finalization error take distinct compiled edges
+// but both must forward the same four fields into ReplyFailure.
+let detail_cause words = do {
+    code <- llvm_fresh_var "errorCode" (llvm_int 8);
+    message <- llvm_fresh_pointer (llvm_int 8);
+    msgLen <- llvm_fresh_var "length" (llvm_int 64);
+    capacity <- llvm_fresh_var "capacity" (llvm_int 64);
+    seen <- llvm_fresh_var "seen" (llvm_int 8);
+    numbers <- llvm_fresh_var "firstNumbers" (llvm_int 64);
+    codes <- llvm_fresh_var "firstCodes" (llvm_int 16);
+    state <- llvm_fresh_var "state" (llvm_array 30 (llvm_int 64));
+    let rest = {{ take `{10} state # (zero : [3][64]) # drop `{13} state }};
+    llvm_precond {{ (code < 3) && (seen < 2) }};
+    decoder <- llvm_alloc (llvm_array 42 (llvm_int 64));
+    let frame = do {
+        detail_diagnostic decoder seen numbers codes;
+        llvm_points_to_at_type (llvm_elem decoder 12) (llvm_array 30 (llvm_int 64)) (llvm_term rest);
+    };
+    frame;
+    input <- result_buffer words;
+    let cause = llvm_elem input 1;
+    llvm_points_to_at_type (llvm_elem cause 0) (llvm_int 8) (llvm_term code);
+    llvm_points_to_at_type (llvm_elem cause 1) (llvm_pointer (llvm_int 8)) message;
+    llvm_points_to (llvm_elem cause 2) (llvm_term msgLen);
+    llvm_points_to (llvm_elem cause 3) (llvm_term capacity);
+    padding <- llvm_alloc (llvm_array 7 (llvm_int 8));
+    tag <- llvm_alloc (llvm_int 8);
+    text <- llvm_alloc (llvm_pointer (llvm_int 8));
+    len <- llvm_alloc (llvm_int 64);
+    cap <- llvm_alloc (llvm_int 64);
+    llvm_execute_func [input,padding,decoder,tag,text,len,cap];
+    llvm_points_to tag (llvm_term code);
+    llvm_points_to text message;
+    frame;
+    return (len,cap,msgLen,capacity);
+};
+
+// Both complete-message decoders bind the caller's exact array.
+// The source must remain unchanged after the reader is installed.
+let detail_entry = do {
+    len <- llvm_fresh_var "length" (llvm_int 64);
+    llvm_precond {{ len <= 16777216 }};
+    memory <- llvm_fresh_cryptol_var "memory" {| Array [64] [8] |};
+    source <- llvm_symbolic_alloc true 1 len;
+    llvm_points_to_array_prefix source memory len;
+    reader <- llvm_alloc (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64]);
+    llvm_execute_func [source,reader,llvm_term len];
+    return (reader, source, len, memory);
+};
+
+// finish_reply moves only a completed response. The two owners
+// independently state which completions can reach their next branch.
+let detail_finish permitted = do {
+    kind <- llvm_fresh_var "kind" (llvm_int 8);
+    features <- llvm_fresh_var "features" (llvm_int 16);
+    llvm_precond {{ (take `{8} features <= 1) && (drop `{8} features <= 2) }};
+    phase <- llvm_fresh_var "phase" (llvm_int 8);
+    policy <- llvm_fresh_var "policy" (llvm_int 16);
+    failed <- llvm_fresh_var "failed" (llvm_int 8);
+    fatal <- llvm_fresh_var "fatal" (llvm_int 8);
+    ack <- llvm_fresh_var "ack" (llvm_int 8);
+    login <- llvm_fresh_var "login" (llvm_int 8);
+    status <- llvm_fresh_var "status" (llvm_int 64);
+    diagnostics <- llvm_fresh_var "diagnostics" (llvm_int 64);
+    seen <- llvm_fresh_var "seen" (llvm_int 8);
+    numbers <- llvm_fresh_var "firstNumbers" (llvm_int 64);
+    codes <- llvm_fresh_var "firstCodes" (llvm_int 16);
+    llvm_precond {{ (kind < 5) && (phase < 4) && ((policy && 0xfefe) == 0) && (diagnostics <= 256)
+                    && (failed <= 1) && (fatal <= failed) && (seen <= failed) && (ack <= 1) && (login <= 1) }};
+    let complete = permitted phase kind login failed;
+    let keep = {{ (kind < 3) && (failed == 0) }};
+    let flags = {{ (zero : [32]) # fatal # failed # ack # login }};
+    let mode = {{ (zero : [16]) # phase # kind # features # policy }};
+    let before = detail_words status flags diagnostics mode;
+    let after = detail_words {{ if keep then status else 0 }} flags diagnostics mode;
+    decoder <- llvm_alloc (llvm_array 42 (llvm_int 64));
+    let state = llvm_elem decoder 12;
+    llvm_points_to_at_type state (llvm_array 30 (llvm_int 64)) (llvm_term before);
+    detail_diagnostic decoder seen numbers codes;
+    out <- result_buffer 26;
+    llvm_execute_func [out,decoder];
+    llvm_return (llvm_term {{ [~complete] }});
+    result_tag out {{ (if complete then 0 else 1) : [8] }};
+    let result = llvm_elem out 1;
+    detail_observation result complete seen numbers codes;
+    llvm_conditional_points_to_at_type complete (llvm_elem result 12) (llvm_array 14 (llvm_int 64))
+        (llvm_term {{ take `{14} after }});
+    llvm_conditional_points_to_at_type {{ ~complete }} (llvm_elem result 0) (llvm_int 8)
+        (llvm_term {{ 0 : [8] }});
+    detail_observation decoder {{ ~complete }} seen numbers codes;
+    llvm_conditional_points_to_at_type {{ ~complete }} state (llvm_array 14 (llvm_int 64))
+        (llvm_term {{ take `{14} before }});
+    llvm_conditional_points_to_at_type complete (llvm_elem decoder 0) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    llvm_conditional_points_to_at_type complete state (llvm_array 13 (llvm_int 64)) (llvm_term {{ zero : [13][64] }});
+    llvm_points_to_at_type (llvm_elem decoder 26) (llvm_array 16 (llvm_int 64)) (llvm_term {{ drop `{14} before }});
+};
+
+// Move the cause string and clear the source on the shared exception
+// edge. The caller checks the tag and the retained first diagnostic.
+let detail_failure = do {
+    cause <- llvm_fresh_var "cause" (llvm_int 8);
+    message <- llvm_fresh_pointer (llvm_int 8);
+    msgLen <- llvm_fresh_var "messageLength" (llvm_int 64);
+    cap <- llvm_fresh_var "capacity" (llvm_int 64);
+    seen <- llvm_fresh_var "seen" (llvm_int 8);
+    numbers <- llvm_fresh_var "firstNumbers" (llvm_int 64);
+    codes <- llvm_fresh_var "firstCodes" (llvm_int 16);
+    status <- llvm_fresh_var "status" (llvm_int 64);
+    flags <- llvm_fresh_var "flags" (llvm_int 64);
+    count <- llvm_fresh_var "count" (llvm_int 64);
+    mode <- llvm_fresh_var "mode" (llvm_int 64);
+    llvm_precond {{ (cause < 3) && (seen < 2) }};
+    decoder <- llvm_alloc (llvm_array 42 (llvm_int 64));
+    detail_diagnostic decoder seen numbers codes;
+    llvm_points_to_at_type (llvm_elem decoder 12) (llvm_array 30 (llvm_int 64))
+        (llvm_term (detail_words status flags count mode));
+    padding <- llvm_alloc (llvm_array 7 (llvm_int 8));
+    out <- result_buffer 26;
+    llvm_execute_func [out,decoder,llvm_term cause,padding,message,llvm_term msgLen,llvm_term cap];
+    result_tag out {{ 1 : [8] }};
+    let body = llvm_elem out 1;
+    llvm_points_to_at_type (llvm_elem body 13) (llvm_pointer (llvm_int 8)) message;
+    llvm_points_to (llvm_elem body 14) (llvm_term msgLen);
+    llvm_points_to (llvm_elem body 15) (llvm_term cap);
+    llvm_points_to_at_type (llvm_elem decoder 0) (llvm_array 12 (llvm_int 64))
+        (llvm_term {{ zero : [12][64] }});
+    return (body,cause,seen,numbers,codes);
+};
+
+// Exactly the consumed byte count, even for a single unit.
+let reply_unit_array count = do {
+    memory <- llvm_fresh_cryptol_var "memory" {| Array [64] [8] |};
+    let size = {{ 2 * count }};
+    text <- llvm_symbolic_alloc true 2 size;
+    llvm_points_to_array_prefix text memory size;
+    return (text,memory);
+};
+
+// One or two arbitrary UTF-16 code units. A valid surrogate pair encodes
+// one supplementary scalar. Every isolated surrogate maps to one U+FFFD
+// under replacement and fails the strict conversion.
+let reply_code_units = do {
+    count <- llvm_fresh_var "units" (llvm_int 64);
+    llvm_precond {{ (count >= 1) && (count <= 2) }};
+    (text,memory) <- reply_unit_array count;
+    let a = {{ join (reverse (arrayRangeLookup memory 0 : [2][8])) }};
+    let b = {{ join (reverse (arrayRangeLookup memory 2 : [2][8])) }};
+    let two = {{ count == 2 }};
+    let surrogate = {{ \x -> (x >= 0xd800) && (x <= 0xdfff) }};
+    let pair = {{ two && (a >= 0xd800) && (a <= 0xdbff) && (b >= 0xdc00) && (b <= 0xdfff) }};
+    let valid = {{ pair || (~(surrogate a) && ~(two && surrogate b)) }};
+    let scalar = {{ \x -> if surrogate x then 65533 else (zero:[48]) # x }};
+    let width = {{ \cp -> (if cp < 128 then 1 else if cp < 2048 then 2 else 3) : [64] }};
+    let trail = {{ \cp -> (128 + cp % 64) : [64] }};
+    let encode = {{ \cp -> if cp < 128 then cp else if cp < 2048 then (192 + cp / 64) + (trail cp << 8)
+                         else (224 + cp / 4096) + (trail (cp / 64) << 8) + (trail cp << 16) }};
+    let first = {{ scalar a }};
+    let second = {{ scalar b }};
+    let point = {{ 65536 + ((zero:[48]) # (a - 0xd800)) * 1024 + ((zero:[48]) # (b - 0xdc00)) }};
+    let supplementary = {{ (240 + point / 262144) + (trail (point / 4096) << 8)
+                              + (trail (point / 64) << 16) + (trail point << 24) }};
+    let bytes = {{ if pair then supplementary
+                   else encode first + (if two then encode second << (8 * width first) else 0) }};
+    let size = {{ if pair then 4 else width first + (if two then width second else 0) }};
+
+    let expected = {{ [bytes,0,(128 + size) << 56] }};
+    return (count,text,valid,expected);
+};
+
+// Scalar ASCII path through the linked standard library. The source
+// may contain NULs and has no initialized or allocated tail.
+let reply_ascii = do {
+    len <- llvm_fresh_var "units" (llvm_int 64);
+    llvm_precond {{ (len > 0) && (len < 16) }};
+    (text,memory) <- reply_unit_array len;
+    let indices = {{ [0..14] : [15][64] }};
+    let ascii = {{ \i -> (arrayLookup memory (2*i) < 128) && (arrayLookup memory (2*i + 1) == 0) }};
+    llvm_precond {{ and [ (i >= len) || ascii i | i <- indices ] }};
+    let bytes = {{ [ if i < len then arrayLookup memory (2*i) else 0 | i <- indices ] }};
+    let expected = {{ bytes # (zero : [8][8]) # [0x80 + drop `{56} len] }};
+
+    let words = {{ [join (reverse word) | word <- split expected : [3][8][8]] : [3][64] }};
+    return (len,text,{{True}},words);
+};
+
+// The wrapper accepts empty input in local storage. Keep the pointed-to
+// array uninitialized to forbid accidental reads at zero logical length.
+let reply_empty = do {
+    local <- llvm_alloc (llvm_array 128 (llvm_int 16));
+    return ({{0:[64]}},local,{{True}},{{zero:[3][64]}});
+};
+
+let reply_unit_view units count = do {
+    view <- llvm_alloc (llvm_struct_type [llvm_pointer (llvm_int 16), llvm_int 64]);
+    let descriptor = llvm_struct_value [units, llvm_term count];
+    llvm_points_to view descriptor;
+    return (view,descriptor);
+};
+
+let reply_text_input setup = do {
+    llvm_alloc_global "__blood_buf_empty";
+    llvm_points_to (llvm_global "__blood_buf_empty") (llvm_global_initializer "__blood_buf_empty");
+    (count,text,valid,words) <- setup;
+    return (count,text,valid,words);
+};
+
+// Every first byte and an empty queue, at an empty row boundary. Include
+// a terminal stream, pending sized and fixed tokens, unknown identifiers,
+// exhausted set quota and all earlier sticky errors. A stream without
+// a named call must reject RETURNVALUE. Diagnostics have static text.
+let first_stream_byte batch precedence = verify_reader (do {
+    raw <- llvm_fresh_var "raw" (llvm_int 8);
+    discard <- llvm_fresh_var "discard" (llvm_int 8);
+    llvm_precond {{ (raw <= 1) && (discard <= 1) }};
+    kind <- llvm_fresh_var "kind" (llvm_int 8);
+    phase <- llvm_fresh_var "phase" (llvm_int 8);
+    sets <- llvm_fresh_var "sets" (llvm_int 64);
+    tag <- llvm_fresh_var "tag" (llvm_int 8);
+    len <- llvm_fresh_var "bytes" (llvm_int 64);
+    sticky <- llvm_fresh_var "stopped" (llvm_int 8);
+    prior <- llvm_fresh_var "failure" (llvm_array 4 (llvm_int 64));
+    diagnostic <- llvm_fresh_var "diagnostic" (llvm_array 12 (llvm_int 64));
+    let oldCode = {{ drop `{56} (prior@0) }};
+    let seen = {{ drop `{56} (diagnostic@0) }};
+    llvm_precond {{ (batch || (kind >= 1)) && (kind <= 4) && (phase < 4) && (len <= 1) && (sets <= 256) }};
+    llvm_precond {{ (sticky <= 1) && (seen <= 1) && (oldCode < 4) && (prior@3 == 0) }};
+    llvm_precond {{ (seen == 0) || ((diagnostic@3 == 0) && (diagnostic@6 == 0) && (diagnostic@9 == 0)) }};
+    let wrong = {{ batch && ((raw == 1) || ((kind != 1) && (kind != 3))) }};
+    let known = {{ foldl (\ok t -> ok || (tag == t)) False
+                      [0x79,0x81,0xa9,0xaa,0xab,0xad,0xd1,0xd2,0xe3,0xfd,0xfe,0xff] }};
+    let start = {{ (len == 1) && (phase != 3) }};
+    let quota = {{ start && (tag == 0x81) && (phase != 2) && (sets == 256) }};
+    let early = {{ (tag == 0xd1) || (tag == 0xd2) || (tag == 0xad) || ((tag == 0x81) && (phase == 2)) }};
+    let rejected = {{ (sticky == 1) || wrong || ((len == 1) && ((phase == 3) || ~known || early || quota)) }};
+    let code = {{ (if wrong then 3 else if quota then 2 else if start && ~known then 1 else 0) : [8] }};
+    let expected = precedence sticky oldCode code;
+    let stopped = {{ (if rejected then 1 else 0) : [8] }};
+    src <- llvm_alloc_readonly (llvm_int 8);
+    llvm_points_to src (llvm_term tag);
+    let one = llvm_term {{ 1 : [64] }};
+    let queue = llvm_struct_value [src, one, one, llvm_term len];
+    let buffer = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64];
+    stream <- llvm_alloc (llvm_struct_type [
+        llvm_array 12 (llvm_int 64), llvm_array 29 (llvm_int 64), llvm_array 8 (llvm_int 8),
+        llvm_array 5 (llvm_int 64), llvm_int 8, llvm_array 4 (llvm_int 64),
+        buffer, llvm_array 4 (llvm_int 64)
+    ]);
+    let empty = llvm_term {{ zero : [5][64] }};
+    let ctl = llvm_elem stream 2;
+    let suffix = llvm_term {{ [0,0,len,sets] }};
+    llvm_points_to (llvm_elem stream 0) (llvm_term diagnostic);
+    llvm_points_to (llvm_elem stream 1) (llvm_term {{ zero : [29][64] }});
+    let control = llvm_term {{ [0,0,0,0,kind,phase,discard,raw] }};
+    llvm_points_to ctl control;
+    llvm_points_to (llvm_elem stream 3) empty;
+    llvm_points_to (llvm_elem stream 4) (llvm_term sticky);
+    llvm_points_to (llvm_elem stream 5) (llvm_term prior);
+    llvm_points_to (llvm_elem stream 6) queue;
+    llvm_points_to (llvm_elem stream 7) suffix;
+    out <- result_buffer 16;
+    llvm_execute_func [out,stream];
+    result_tag out stopped;
+    let word index = llvm_elem (llvm_elem out 1) index;
+    llvm_conditional_points_to_at_type {{ ~rejected }} (word 0) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    llvm_conditional_points_to_at_type rejected (word 0) (llvm_array 12 (llvm_int 64)) (llvm_term diagnostic);
+    llvm_conditional_points_to_at_type rejected (word 12) (llvm_int 8) (llvm_term expected);
+    llvm_points_to (llvm_elem stream 0) (llvm_term diagnostic);
+    llvm_points_to ctl control;
+    llvm_points_to (llvm_elem stream 3) empty;
+    llvm_points_to (llvm_elem stream 4) (llvm_term stopped);
+    llvm_conditional_points_to_at_type rejected (llvm_elem stream 5) (llvm_int 8) (llvm_term expected);
+    llvm_conditional_points_to {{ sticky == 1 }} (llvm_elem stream 5) (llvm_term prior);
+    llvm_points_to (llvm_elem stream 6) queue;
+    llvm_points_to (llvm_elem stream 7) suffix;
+});
+
+let reply_subreader data size = do {
+    r <- llvm_alloc (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64]);
+    llvm_points_to r (llvm_struct_value [data, llvm_term size, llvm_term {{ 0 : [64] }}]);
+    return r;
+};
+
+// Every prefix of a 14-byte INFO or ERROR with empty text, including
+// overstatement, understatement and a trailing byte. Supply bookkeeping
+// independently of the projection. No capacity expansion is needed.
+let diagnostic_case = do {
+    prior <- llvm_fresh_var "diagnostics" (llvm_int 64);
+    decl <- llvm_fresh_var "declaredBytes" (llvm_int 8);
+    tag <- llvm_fresh_var "sizedKind" (llvm_int 8);
+    number <- llvm_fresh_var "number" (llvm_int 32);
+    line <- llvm_fresh_var "line" (llvm_int 32);
+    state <- llvm_fresh_var "state" (llvm_int 8);
+    severity <- llvm_fresh_var "severity" (llvm_int 8);
+    trailingByte <- llvm_fresh_var "tail" (llvm_int 8);
+    seen <- llvm_fresh_var "seen" (llvm_int 8);
+    failed <- llvm_fresh_var "failed" (llvm_int 8);
+    fatal <- llvm_fresh_var "fatal" (llvm_int 8);
+    llvm_precond {{ (prior <= 256) && (decl <= 15) && ((tag == 1) || (tag == 2)) }};
+    llvm_precond {{ (seen < 2) && (failed < 2) && (fatal < 2) }};
+    let id = {{ reverse (split number : [4][8]) }};
+    let row = {{ reverse (split line : [4][8]) }};
+    src <- llvm_alloc_readonly (llvm_array 17 (llvm_int 8));
+    llvm_points_to src (llvm_term {{ [decl,0] # id # [state,severity,0,0,0,0] # row # [trailingByte] }});
+    size <- llvm_fresh_var "available" (llvm_int 64);
+    llvm_precond {{ size <= 17 }};
+    let data = llvm_elem src 0;
+    r <- reply_subreader data size;
+    decoder <- llvm_alloc (llvm_struct_type [
+        llvm_int 8, llvm_array 11 (llvm_int 64), llvm_array 6 (llvm_int 64),
+        llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64,
+        llvm_array 4 (llvm_int 64), llvm_array 8 (llvm_int 8),
+        llvm_array 14 (llvm_int 64), llvm_int 64, llvm_int 64
+    ]);
+    messages <- llvm_alloc (llvm_array 11 (llvm_int 64));
+    let failure = llvm_elem (llvm_elem decoder 7) 2;
+    let terminal = llvm_elem (llvm_elem decoder 7) 3;
+    llvm_points_to (llvm_elem decoder 0) (llvm_term seen);
+    llvm_points_to (llvm_elem decoder 3) (llvm_elem messages 0);
+    llvm_points_to (llvm_elem decoder 4) (llvm_term {{ 0 : [64] }});
+    llvm_points_to (llvm_elem decoder 5) (llvm_term {{ 1 : [64] }});
+    llvm_points_to failure (llvm_term failed);
+    llvm_points_to terminal (llvm_term fatal);
+    llvm_points_to (llvm_elem decoder 9) (llvm_term prior);
+    numbers <- llvm_fresh_var "oldNumbers" (llvm_int 64);
+    codes <- llvm_fresh_var "oldCodes" (llvm_int 16);
+    let server = llvm_elem decoder 1;
+    llvm_points_to (llvm_elem server 9) (llvm_term numbers);
+    llvm_points_to_at_type (llvm_elem server 10) (llvm_int 16) (llvm_term codes);
+    let extent = {{ 2 + ((zero : [56]) # decl) }};
+    let complete = {{ size >= extent }};
+    let quota = {{ complete && (prior == 256) }};
+    let parsed = {{ complete && ~quota && (decl == 14) && (severity <= 25) }};
+    let error = {{ parsed && (tag == 1) }};
+    let info = {{ parsed && (tag == 2) && (severity <= 10) }};
+    let valid = {{ error || info }};
+    let observe out = do {
+        reader_progress r data size {{ if complete then extent else if size < 2 then 0 else 2 }};
+        result_tag out {{ (if valid then 0 else 1) : [8] }};
+        llvm_conditional_points_to_at_type {{ ~valid }} (llvm_elem out 1) (llvm_int 8)
+            (llvm_term {{ (if quota then 2 else 0) : [8] }});
+        llvm_points_to (llvm_elem decoder 9) (llvm_term {{ if parsed then prior + 1 else prior }});
+        llvm_points_to failure (llvm_term {{ if error then 1 else failed }});
+        llvm_points_to terminal (llvm_term {{ if error && (severity >= 20) then 1 else fatal }});
+        llvm_points_to (llvm_elem decoder 0) (llvm_term {{ if error then 1 else seen }});
+        llvm_points_to (llvm_elem decoder 4) (llvm_term {{ (if info then 1 else 0) : [64] }});
+        let details present field = do {
+            llvm_conditional_points_to present (llvm_elem field 9) (llvm_term {{ line # number }});
+            llvm_conditional_points_to_at_type present (llvm_elem field 10) (llvm_int 16)
+                (llvm_term {{ severity # state }});
+        };
+        details {{ error && (seen == 0) }} server;
+        llvm_conditional_points_to {{ seen == 1 }} (llvm_elem server 9) (llvm_term numbers);
+        llvm_conditional_points_to_at_type {{ seen == 1 }} (llvm_elem server 10) (llvm_int 16) (llvm_term codes);
+        details info messages;
+        return details;
+    };
+    return (decoder,r,tag,valid,error,observe);
+};
+
+// Both ENVCHANGE entry points use the same ReplyDecoder fields. The
+// changes vector starts at byte 176. ReplyKind follows the two text
+// policy bytes and the JSON and VECTOR settings at byte 332.
+let change_decoder_layout = llvm_struct_type [
+    llvm_array 22 (llvm_int 64), llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64,
+    llvm_array 16 (llvm_int 64), llvm_array 4 (llvm_int 8), llvm_int 8
+];
+
+// reset_token receives the outer 0xe3 tag. reset_environment begins at
+// the size prefix. The latter is not consulted after a final DONE or
+// after the environment budget is exhausted. A valid collation can be
+// appended to reserved storage even before trailing bytes are rejected.
+let reset_change tagged firstEntry full = do {
+    (reader, source, len, pos, memory) <- new_reader;
+    n <- llvm_fresh_var "changes" (llvm_int 64);
+    cap <- llvm_fresh_var "capacity" (llvm_int 64);
+    prior <- llvm_fresh_var "acknowledged" (llvm_int 1);
+    phase <- llvm_fresh_var "phase" (llvm_int 8);
+    llvm_precond {{ (n <= 256) && (n <= cap) && (cap < 2^^48) && (phase < 4) }};
+    if firstEntry then llvm_precond {{ n == 0 }} else return ();
+    let ready = if tagged then {{ (phase != 3) && (pos < len) }} else {{ True }};
+    if tagged then llvm_precond {{ ~ready || (arrayLookup memory pos == 0xe3) }} else return ();
+    let start = if tagged then {{ if ready then pos + 1 else pos }} else pos;
+    let bytes = {{ arrayRangeLookup memory start : [10][8] }};
+    let size = {{ (zero : [48]) # bytes@1 # bytes@0 }};
+    // Keep the input domain independent of the altered error tag.
+    // The parser can reach materialization only with a vacant slot.
+    let occupied = {{ n + ((zero : [63]) # prior) }};
+    let blocked = {{ ready && (occupied >= 256) }};
+    let prefix = {{ ready && ~blocked && (len - start >= 2) }};
+    let complete = {{ prefix && (len - start >= 2 + size) }};
+    let end = {{ start + (if complete then 2 + size else if prefix then 2 else 0) }};
+
+    // Empty and truncated names cannot authorize a change. Complete
+    // nonempty names invoke the separate UTF-16 materializer.
+    let kind = {{ bytes@2 }};
+    let names = {{ complete && (size > 0) && ((kind == 1) || (kind == 2)) }};
+    let current = {{ (zero : [56]) # bytes@3 }};
+    let old = {{ (zero : [56]) # bytes@4 }};
+    llvm_precond {{ ~names || (if current > 0 then size < 2 + 2 * current
+                              else (old == 0) || (size < 3 + 2 * old)) }};
+    let ack = {{ complete && (size == 3) && (kind == 18) && (bytes@3 == 0)
+                 && (bytes@4 == 0) && (prior == 0) }};
+    let paired = {{ bytes@9 == 5 }};
+    let inserted = {{ complete && (size >= 8) && (kind == 7) && (bytes@3 == 5)
+                      && ((bytes@9 == 0) || (paired && (size >= 13))) }};
+    llvm_precond {{ ~inserted || (n < cap) }};
+    let collation = {{ inserted && (size == (if paired then 13 else 8)) }};
+    let valid = {{ ack || collation }};
+    let noCapacity = full n prior;
+    let field = {{ (if ready && noCapacity then 2
+                    else if valid && (ack || (prior == 1)) then 1 else 0) : [8] }};
+
+    changes <- llvm_symbolic_alloc false 8 {{ 32 * cap }};
+    before <- llvm_fresh_var "before" (llvm_array 22 (llvm_int 64));
+    after <- llvm_fresh_var "after" (llvm_array 16 (llvm_int 64));
+    decoder <- llvm_alloc (llvm_array 42 (llvm_int 64));
+    let frame count = do {
+        let mode = {{ (zero : [16]) # phase # (1 : [8]) # (zero : [32]) }};
+        let vector = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64];
+        llvm_points_to_at_type (llvm_elem decoder 0) (llvm_array 22 (llvm_int 64)) (llvm_term before);
+        llvm_points_to_at_type (llvm_elem decoder 22) vector
+            (llvm_struct_value [changes,llvm_term count,llvm_term cap]);
+        llvm_points_to_at_type (llvm_elem decoder 25) (llvm_array 17 (llvm_int 64))
+            (llvm_term {{ after # [mode] }});
+    };
+    frame n;
+    out <- result_buffer 4;
+    llvm_execute_func [out,decoder,reader,llvm_term prior];
+    result_tag out {{ (if valid then 0 else 1) : [8] }};
+    llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8) (llvm_term field);
+    reader_progress reader source len end;
+    llvm_points_to_array_prefix source memory len;
+    frame {{ if inserted then n + 1 else n }};
+    if firstEntry then do {
+        let data = llvm_elem (llvm_cast_pointer changes (llvm_array 4 (llvm_int 64))) 1;
+        llvm_conditional_points_to_at_type inserted changes (llvm_int 8) (llvm_term {{ 3 : [8] }});
+        llvm_conditional_points_to_at_type inserted data (llvm_array 5 (llvm_int 8))
+            (llvm_term {{ arrayRangeLookup memory (start + 4) : [5][8] }});
+    } else return ();
+};

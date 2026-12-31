@@ -1,0 +1,83 @@
+// One symbolic index in a full row. The scanner can return a pending
+// prefix or a bad omitted NULL, call the PLP loop, send a measured
+// ordinary value to the result gate, or skip a legal bitmap NULL.
+set_path_sat_solver "z3";
+enable_what4_eval;
+rule <- verify_reader (do {
+    width <- llvm_fresh_var "width" (llvm_int 64);
+    col <- llvm_fresh_var "column" (llvm_int 64);
+    nbc <- llvm_fresh_var "compressed" (llvm_int 1);
+    len <- llvm_fresh_var "available" (llvm_int 64);
+    off <- llvm_fresh_var "offset" (llvm_int 64);
+    active <- llvm_fresh_var "active" (llvm_int 8);
+    total <- llvm_fresh_var "priorTotal" (llvm_int 64);
+    received <- llvm_fresh_var "received" (llvm_int 64);
+    memory <- llvm_fresh_cryptol_var "memory" {| Array [64] [8] |};
+    descriptors <- llvm_fresh_cryptol_var "descriptors" {| Array [64] [8] |};
+    columns <- llvm_fresh_cryptol_var "columns" {| Array [64] [8] |};
+    let limit = {{ 16777216 : [64] }};
+    let bitmap = {{ 1 + (width - 1) / 8 }};
+    let base = {{ if nbc == 1 then 1 + bitmap else 1 }};
+    llvm_precond {{ (width > 0) && (width <= 4096) && (col < width) && (active <= 1)
+                    && (len > 0) && (len <= limit + 32767) && (off >= base) && (off <= limit) }};
+    let nullable = {{ arrayLookup columns (56 * col + 55) }};
+    let kind = {{ arrayLookup descriptors (16 * col + 10) }};
+    let format = {{ arrayLookup descriptors (16 * col + 13) }};
+    let size = {{ join (reverse (arrayRangeLookup descriptors (16 * col) : [4][8])) }};
+    llvm_precond {{ (kind < 27) && (format < 22) && (nullable <= 1) }};
+    let bits = {{ arrayLookup memory (1 + col / 8) }};
+    let omitted = {{ (off <= len) && (nbc == 1) && ((reverse bits) @ (col % 8)) }};
+    let nullError = {{ omitted && (nullable == 0) }};
+    let transmit = {{ (off <= len) && ~omitted }};
+    (plp,known,invalid,tooLarge,header,count) <- value_extent memory off len kind format size;
+    let chunk = {{ transmit && plp }};
+    let ordinary = {{ transmit && ~plp }};
+    let next = {{ off + header + count }};
+    let failed = {{ known && (invalid || tooLarge || (next > limit)) }};
+    let ready = {{ known && ~failed }};
+    let cursor = {{ if ordinary && ready then next else off }};
+    let tag = {{ (if failed then (if invalid then 0 else 2) else if ready then 1 else 0) : [8] }};
+    let code = {{ (if (off > len) || nullError then 0 else if chunk then 1
+                   else if ordinary then 2 else 3) : [16] }};
+
+    // Active PLP state is resumed at the same non-omitted column with
+    // the same prefix and declaration. The nested loop owns this state.
+    let resumed = {{ active == 1 }};
+    let validChunk = {{ (off >= 8) && (off + 4 <= limit) && (received <= off - 8)
+                         && (received <= total) && ((total <= limit - 16) || (total == 0xfffffffffffffffe)) }};
+    llvm_precond {{ ~resumed || (plp && ~omitted && validChunk) }};
+    src <- llvm_symbolic_alloc true 1 len;
+    llvm_points_to_array_prefix src memory len;
+    cols <- llvm_symbolic_alloc true 8 {{ width * 56 }};
+    wire <- llvm_symbolic_alloc true 8 {{ width * 16 }};
+    llvm_points_to_array_prefix cols columns {{ width * 56 }};
+    llvm_points_to_array_prefix wire descriptors {{ width * 16 }};
+    pending <- llvm_alloc_readonly (llvm_struct_type [
+        llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_array 5 (llvm_int 64),
+        llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 8
+    ]);
+    llvm_points_to (llvm_elem pending 0) cols;
+    llvm_points_to (llvm_elem pending 1) (llvm_term width);
+    llvm_points_to (llvm_elem pending 4) wire;
+    llvm_points_to (llvm_elem pending 5) (llvm_term width);
+    scan <- llvm_alloc (llvm_array 5 (llvm_int 64));
+    scan_state scan active total received col off;
+
+    out <- result_buffer 4;
+    value <- result_buffer 4;
+    measured <- result_buffer 4;
+    checked <- result_buffer 4;
+    llvm_execute_func [scan,llvm_term len,out,llvm_term nbc,value,pending,src,measured,checked,llvm_elem out 1];
+    llvm_return (llvm_term code);
+    llvm_conditional_points_to {{ code == 0 }} (llvm_elem out 0)
+        (llvm_term {{ (if nullError then 1 else 0) : [8] }});
+    llvm_conditional_points_to_at_type {{ code == 0 }} (llvm_elem out 1)
+        (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    llvm_conditional_points_to ordinary (llvm_elem value 0) (llvm_term {{ (if failed then 1 else 0) : [8] }});
+    llvm_conditional_points_to_at_type ordinary (llvm_elem value 1) (llvm_int 8) (llvm_term tag);
+    scan_state scan active total received col cursor;
+    llvm_points_to_array_prefix src memory len;
+    llvm_postcond {{ (off <= cursor) && (cursor <= limit) }};
+    llvm_postcond {{ (code != 1) || ((cursor == off) && (~resumed || validChunk)) }};
+    llvm_postcond {{ ((code != 2) && (code != 3)) || ~resumed }};
+});

@@ -1,0 +1,137 @@
+// Application declarations preserve metadata that the wire reader
+// does not use for type dispatch.
+let declaration_input = do {
+    sql <- llvm_fresh_var "sql" (llvm_array 3 (llvm_int 8));
+    tag <- llvm_fresh_var "tag" (llvm_int 8);
+    width <- llvm_fresh_var "width" (llvm_int 32);
+    user <- llvm_fresh_var "user_type" (llvm_int 32);
+    flags <- llvm_fresh_var "flags" (llvm_int 16);
+    collation <- llvm_fresh_var "collation" (llvm_array 6 (llvm_int 8));
+    llvm_precond {{ (sql@0 < 27) && (collation@0 < 2) }};
+    return (sql, tag, width, user, flags, collation);
+};
+
+let declaration_bytes tag width user flags collation = {{
+    reverse (split width : [4][8]) # reverse (split user : [4][8]) #
+    reverse (split flags : [2][8]) # collation # [tag]
+}};
+let declaration_descriptor tag width user flags collation = do {
+    let bytes = declaration_bytes tag width user flags collation;
+    descriptor <- llvm_alloc_readonly (llvm_array 5 (llvm_int 32));
+    llvm_points_to_at_type descriptor (llvm_array 17 (llvm_int 8)) (llvm_term bytes);
+    return descriptor;
+};
+
+let declaration_arguments = do {
+    (sql, tag, width, user, flags, collation) <- declaration_input;
+    type_arg <- llvm_alloc_readonly (llvm_array 3 (llvm_int 8));
+    llvm_points_to type_arg (llvm_term sql);
+    descriptor <- declaration_descriptor tag width user flags collation;
+    return (sql, tag, width, user, collation, type_arg, descriptor);
+};
+
+// Column owns its name at offset zero, metadata slot at byte 24,
+// descriptor at byte 32 and logical type at byte 52. Callers that
+// inspect the name must supply those additional bytes.
+let declaration_column sql tag width user flags collation extra = do {
+    let bytes = declaration_bytes tag width user flags collation;
+    column <- llvm_alloc_readonly (llvm_array 7 (llvm_int 64));
+    let at = llvm_cast_pointer column (llvm_array 56 (llvm_int 8));
+    llvm_points_to (llvm_elem column 3) (llvm_term extra);
+    llvm_points_to_at_type (llvm_elem at 32) (llvm_array 17 (llvm_int 8)) (llvm_term bytes);
+    llvm_points_to_at_type (llvm_elem at 52) (llvm_array 3 (llvm_int 8)) (llvm_term sql);
+    return column;
+};
+
+// The declaration path requires positive capacity and the collation
+// option appropriate for the selected family. The read-side width and
+// code-page rules apply after those checks.
+let declaration_data sql tag width collation = do {
+    let binary = {{ sql@0 == 8 }};
+    let physical = variant_kind tag;
+    let present = {{ collation@0 == 1 }};
+    let family = {{ (physical == (if binary then 8 else 7)) && (present != binary) }};
+    let admissible = {{ family && (width > 0) && (width <= 65535) }};
+    (_, fits, fault, layout) <- metadata_data tag {{drop `{16} width}}
+        {{drop `{1} collation}} {{7 : [64]}};
+    let fields = {{ reverse (split width : [4][8]) # collation # sql # [layout@13,0,tag] }};
+    let error = {{ (if admissible && (fault == 1) then 1 else 3) : [8] }};
+    return ({{admissible && fits}}, error, fields);
+};
+
+// DECIMAL accepts a widened capacity and the NUMERIC synonym. Its
+// outgoing descriptor uses the canonical width for that precision.
+let declaration_explicit sql tag width user collation = do {
+    let kind = {{ sql@0 }};
+    let variable = {{ (kind == 7) || (kind == 8) }};
+    let builtin = {{ (user == 0) || ((user == 255) && (kind == 26)) }};
+    let header_ok = {{ builtin && (tag != 0) }};
+    let clean = {{ collation@0 == 0 }};
+    (data_ok, data_error, data) <- declaration_data sql tag width collation;
+    (legal, supported, primary, _, standard) <- rpc_layout sql {{8000 : [16]}};
+    (fixed, plain) <- metadata_fixed tag;
+    let matches = {{ fixed && (plain@10 == kind) }};
+    let size = {{ join (reverse (take `{4} standard)) }};
+    let numeric = {{ ((tag == 0x6a) || (tag == 0x6c)) && (width >= size) &&
+                     (or [width == n | n <- [5,9,13,17]]) }};
+    let ordinary = {{ (width == size) && ((tag == primary) || matches) }};
+    let scalar = {{ clean && legal && supported && (if kind == 10 then numeric else ordinary) }};
+    let ok = {{ header_ok && (if variable then data_ok else scalar) }};
+    let error = {{ if ~builtin then 1 else if tag == 0 then 3
+                   else if variable then data_error else if clean && ~supported then 1 else 3 }};
+    let fields = {{ if variable then data else if kind == 10 then take `{15} standard # [tag]
+                    else if matches then plain else standard }};
+    return (ok, error, fields);
+};
+
+// TYPE_INFO lengths include the tag. A fixed format has no trailing
+// bytes. Bulk XML can use the same physical family as Unicode text.
+let declaration_extent format kind tag = {{ (if (format == 20) || (kind == 11) || (kind == 25) then 1
+                     else if kind == 8 then 3 else if (kind == 10) || (kind == 26) then 4
+                     else if kind == 24 then 5 else if (kind == 19) && (tag == 0xf1) then 2
+                     else if (kind == 7) || (kind == 19) then 8 else 2) : [64] }};
+let declaration_layout = do {
+    (wire, width, kind, a, b, format) <- cell_column;
+    tag <- llvm_fresh_var "tag" (llvm_int 8);
+    clr <- llvm_fresh_var "fixed_clr" (llvm_int 8);
+    collation <- llvm_fresh_var "collation" (llvm_array 6 (llvm_int 8));
+    llvm_precond {{ (clr <= 1) && (collation@0 <= 1) }};
+    let rest = llvm_elem wire 1;
+    llvm_points_to_at_type (llvm_elem rest 0) (llvm_array 6 (llvm_int 8)) (llvm_term collation);
+    llvm_points_to (llvm_elem rest 10) (llvm_term clr);
+    llvm_points_to (llvm_elem rest 11) (llvm_term tag);
+    let extent = declaration_extent format kind tag;
+    return (wire, tag, width, kind, a, b, collation, extent);
+};
+
+let declaration_frame destination collated = do {
+    (wire, tag, width, kind, a, b, collation, extent) <- declaration_layout;
+    llvm_precond {{ (extent == 8) == collated }};
+    (buf, data, memory, room, used) <- destination extent;
+    let size = {{ reverse (split width : [4][8]) }};
+    let selected = {{ if collation@0 == 1 then drop `{1} collation else zero }};
+    let first = {{ if kind == 19 then 0 else if kind - 12 < 3 then a else size@0 }};
+    let frame = {{ if extent == 1 then arrayUpdate memory used tag
+                   else if extent == 2 then arrayRangeUpdate memory used [tag,first]
+                   else if extent == 3 then arrayRangeUpdate memory used ([tag] # take `{2} size)
+                   else if (extent == 4) && (kind == 26) then arrayRangeUpdate memory used [tag,size@0,size@1,0]
+                   else if extent == 4 then arrayRangeUpdate memory used [tag,size@0,a,b]
+                   else if extent == 5 then arrayRangeUpdate memory used ([tag] # size)
+                   else arrayRangeUpdate memory used ([tag] # take `{2} size # selected) }};
+    return (wire, buf, data, room, {{used + extent}}, frame);
+};
+
+// Only a wholly unspecified descriptor without extension metadata can
+// use the type's default RPC layout. Explicit declarations retain their
+// metadata, subject to family, width, collation and user-type constraints.
+let declaration_reference sql tag width user no_flags collation extra = do {
+    let inferred = {{ (tag == 0) && (width == 0) && (user == 0) &&
+                      no_flags && (collation@0 == 0) }};
+    (legal, supported, _, _, standard) <- rpc_layout sql {{8000 : [16]}};
+    (valid, fault, explicit) <- declaration_explicit sql tag width user collation;
+    let ok = {{ (extra == 0) && (if inferred then legal && supported else valid) }};
+    let error = {{ if extra != 0 then 1 else if ~inferred then fault
+                   else if supported then 3 else 1 }};
+    let fields = {{ if inferred then standard else explicit }};
+    return (ok, error, fields);
+};

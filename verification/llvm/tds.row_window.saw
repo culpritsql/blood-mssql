@@ -1,0 +1,111 @@
+enable_what4_hash_consing;
+enable_what4_eval;
+// One complete INTN(4) projection and the last two INTN(4) positions
+// straddling a bitmap boundary. A prefix is enough to know the endpoint.
+// The scanner checks capacity and bitmap nullability. The value decoder
+// checks payload width and the nullability of transmitted values.
+let scalar_step memory len nbc active off index nullable = do {
+    let bits = {{ arrayLookup memory (1 + index / 8) }};
+    let absent = {{ active && (off <= len) && nbc && ((reverse bits) @ (index % 8)) }};
+    let measured = {{ active && (~absent) && (off < len) }};
+    let size = {{ 1 + ((zero : [56]) # (arrayLookup memory off)) }};
+    let over = {{ measured && (off + size > 16777216) }};
+    let bad = {{ absent && (nullable == 0) }};
+    let admitted = {{ (~bad) && (~over) && (absent || measured) }};
+    let end = {{ if admitted && measured then off + size else off }};
+    return (absent, bad, over, admitted, end);
+};
+let final_scalars width = verify_yices (do {
+    compressed <- llvm_fresh_var "compressed" (llvm_int 1);
+    off <- llvm_fresh_var "prior" (llvm_int 64);
+    len <- llvm_fresh_var "len" (llvm_int 64);
+    memory <- llvm_fresh_cryptol_var "memory" {| Array [64] [8] |};
+    llvm_precond {{ (len > 0) && (len <= 16777216 + 32767) }};
+    let nbc = {{ compressed == 1 }};
+    let single = {{ width == (1 : [64]) }};
+    let index = {{ if single then 0 else width - 2 }};
+    let start = {{ if nbc then 1 + (width + 7) / 8 else 1 }};
+    llvm_precond {{ (single && (off == 0)) || ((off >= start) && (off <= 16777216)) }};
+    let pos = {{ if off == 0 then start else off }};
+
+    priorColumns <- llvm_fresh_cryptol_var "columns" {| Array [64] [8] |};
+    priorWire <- llvm_fresh_cryptol_var "descriptors" {| Array [64] [8] |};
+    a <- llvm_fresh_var "firstNullable" (llvm_int 8);
+    b <- llvm_fresh_var "lastNullable" (llvm_int 8);
+    llvm_precond {{ (a <= 1) && (b <= 1) }};
+    let last = {{ width - 1 }};
+    let slot = {{ [4,0,0,0,0,0,0,0,0,0,3,0,0,21,0,38] : [16][8] }};
+    let oneColumn = {{ arrayRangeUpdate priorColumns (56 * index + 55) [a] }};
+    let oneWire = {{ arrayRangeUpdate priorWire (16 * index) slot }};
+    let columns = {{ arrayRangeUpdate oneColumn (56 * last + 55) [b] }};
+    let descriptors = {{ arrayRangeUpdate oneWire (16 * last) slot }};
+    (_, firstBad, firstLimit, firstReady, mid) <- scalar_step memory len nbc {{ ~single }} pos index a;
+    (absent, lastBad, lastLimit, ready, end) <- scalar_step memory len nbc {{ single || firstReady }} mid last b;
+    let over = {{ firstLimit || lastLimit }};
+    let bad = {{ firstBad || lastBad }};
+    let column = {{ if firstReady then last else index }};
+    src <- llvm_symbolic_alloc true 1 len;
+    llvm_points_to_array_prefix src memory len;
+    cols <- llvm_symbolic_alloc true 8 {{ width * 56 }};
+    wire <- llvm_symbolic_alloc true 8 {{ width * 16 }};
+    llvm_points_to_array_prefix cols columns {{ width * 56 }};
+    llvm_points_to_array_prefix wire descriptors {{ width * 16 }};
+    pending <- llvm_alloc_readonly (llvm_struct_type [
+        llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_array 5 (llvm_int 64),
+        llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 8
+    ]);
+    llvm_points_to (llvm_elem pending 0) cols;
+    llvm_points_to (llvm_elem pending 1) (llvm_term width);
+    llvm_points_to (llvm_elem pending 2) (llvm_term width);
+    llvm_points_to (llvm_elem pending 4) wire;
+    llvm_points_to (llvm_elem pending 5) (llvm_term width);
+    llvm_points_to (llvm_elem pending 6) (llvm_term width);
+    scan <- llvm_alloc (llvm_array 5 (llvm_int 64));
+    let zero8 = llvm_term {{ 0 : [8] }};
+    llvm_points_to_at_type (llvm_elem scan 0) (llvm_int 8) zero8;
+    llvm_points_to (llvm_elem scan 3) (llvm_term index);
+    llvm_points_to (llvm_elem scan 4) (llvm_term off);
+    out <- result_buffer 4;
+    llvm_execute_func [out, scan, src, llvm_term len, pending, llvm_term compressed];
+    result_tag out {{ (if bad || over then 1 else 0) : [8] }};
+    let tag = {{ (if over then 2 else if ready then 1 else 0) : [8] }};
+    llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8) (llvm_term tag);
+    llvm_conditional_points_to ready (llvm_elem (llvm_elem out 1) 1) (llvm_term end);
+    llvm_points_to_at_type (llvm_elem scan 0) (llvm_int 8) zero8;
+    llvm_points_to (llvm_elem scan 3) (llvm_term {{ if ready then width else column }});
+    llvm_points_to (llvm_elem scan 4) (llvm_term end);
+});
+first <- final_scalars {{ 1 : [64] }};
+ninth <- final_scalars {{ 9 : [64] }};
+
+// For all projection widths, no cell may be inspected until the full
+// bitmap or the pending field has arrived. A previously computed row end
+// is stable when retried, even when it still lies beyond available input.
+boundary <- verify_yices (do {
+    compressed <- llvm_fresh_var "compressed" (llvm_int 1);
+    width <- llvm_fresh_var "width" (llvm_int 64);
+    column <- llvm_fresh_var "column" (llvm_int 64);
+    off <- llvm_fresh_var "prior" (llvm_int 64);
+    len <- llvm_fresh_var "len" (llvm_int 64);
+    saved <- llvm_fresh_var "chunk" (llvm_array 3 (llvm_int 64));
+    let initial = {{ if compressed == 1 then 1 + (width + 7) / 8 else 1 }};
+    let pos = {{ if off == 0 then initial else off }};
+    let ready = {{ column == width }};
+    llvm_precond {{ (width > 0) && (width <= 4096) && (column <= width) }};
+    llvm_precond {{ (len > 0) && (len <= 16777216 + 32767) && (off <= 16777216) }};
+    llvm_precond {{ ((column == 0) && (off == 0)) || (off >= initial) }};
+    llvm_precond {{ ready || (pos > len) }};
+    // No readable source or column bytes are needed on these paths.
+    src <- llvm_symbolic_alloc true 1 len;
+    pending <- llvm_alloc_readonly (llvm_array 12 (llvm_int 64));
+    llvm_points_to (llvm_elem pending 9) (llvm_term width);
+    scan <- llvm_alloc (llvm_array 5 (llvm_int 64));
+    llvm_points_to scan (llvm_term {{ saved # [column, off] }});
+    out <- result_buffer 4;
+    llvm_execute_func [out, scan, src, llvm_term len, pending, llvm_term compressed];
+    result_tag out {{ 0 : [8] }};
+    llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8)
+        (llvm_term {{ (if ready then 1 else 0) : [8] }});
+    llvm_conditional_points_to ready (llvm_elem (llvm_elem out 1) 1) (llvm_term pos);
+    llvm_points_to scan (llvm_term {{ saved # [column, pos] }});
+});

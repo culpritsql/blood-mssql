@@ -1,0 +1,231 @@
+/// Compilation root in an isolated copy of mssql.sql. Use an empty trust
+/// store so even an accidental execution cannot dial a server.
+namespace mssql.sql
+
+// The value 256 denotes absence. This observation preserves every
+// returned byte while avoiding a partially initialized slice return.
+priv fn observed_byte(bytes: [u8], index: u64) -> u16 {
+    if index >= bytes.len() { return 256 }
+    bytes[index].to_u16()
+}
+
+priv fn observe_bulk_byte(packet: tds.BulkPacket, index: u64) -> u16 {
+    observed_byte(packet.view_of(), index)
+}
+
+priv fn observe_header_byte(layout: tds.BulkLayout, index: u64) -> u16 {
+    observed_byte(layout.header(), index)
+}
+
+// Root each consuming path independently so extraction checks the actual
+// public implementations, including the release after a failed handoff.
+priv fn exercise_pull(move c: mssql.Conn)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    match move c.query_stream(.Batch("SELECT 1")) {
+        .Failed { conn, .. } => conn.close(),
+        .Opened(stream) => match move stream.next() {
+            .Some(.Metadata(_)) => { let (conn, _) = stream.cancel(); conn.close() },
+            .Some(.Row(_)) => { let _ = stream.close_checked() },
+            _ => { let (conn, _) = stream.finish(); conn.close() },
+        },
+    }
+}
+
+// Give the generic row decoder one concrete stock schema.
+@derive(sql.Row)
+priv struct AdapterRecord {
+    priv id: i64,
+    priv label: Option<str>,
+}
+
+priv fn exercise_connection(mut c: mssql.Conn)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+    fails { mssql.Error, Error }
+{
+    let options = tds.RequestOptions {}
+    mssql.observe_request_options(c, mut options)
+    let _ = query(mut c, "SELECT ?1", [.Int(1)])?
+    let _ = exec(mut c, "SET NOCOUNT ON", [])?
+    let _ = query_as<AdapterRecord>(mut c, "SELECT ? AS id, N'x' AS label", [.Int(1)])?
+    let operations: Vec<sql.BatchOp> = [
+        .{ kind: .Exec, sql: "SET NOCOUNT OFF", params: [] },
+        .{ kind: .Query, sql: "SELECT ?", params: [.Int(1)] },
+    ]
+    let _ = run_batch(mut c, operations.view_of())?
+    let _ = c.tx<tds.QueryResult>(|tx: mssql.Tx| -> tds.QueryResult { tx.simple_query("SELECT 1")? })?
+    let _ = c.prepare<tds.QueryResult>("SELECT @P1", [.Int], |p: mssql.Prepared| -> tds.QueryResult {
+        p.query([.Int(1)])?
+    })?
+    let completed = c.call("p", [])?
+    let _ = completed.output("@n")
+    for set in completed.result.sets { let _ = set.cell(0, "name") }
+    let _ = completed.result.into_row()
+    let _ = c.stream_call("p", [], |move _event: tds.ReplyEvent| -> mssql.StreamAction { .Continue })?
+    let _ = c.bulk_insert(.{ table: "t" }, [[.Int(1)]])?
+    let .Ok(patch) = try mssql.Update.new("t") else { return }
+    let .Ok(_) = try patch.set("v", .Int(1)) else { return }
+    let .Ok(_) = try patch.where_equal("id", .Int(2)) else { return }
+    let _ = c.update(patch)?
+    let _ = c.stream(.Batch("SELECT 1"), |move _event: tds.ReplyEvent| -> mssql.StreamAction { .Continue })?
+    let _ = c.simple_batch("SELECT 1", |move event: tds.BatchEvent| -> mssql.StreamAction {
+        if event is .Done(done) && done.failed() && done.more() { .Drain } else { .Continue }
+    })?
+    let _ = c.stream_raw(.Batch("SELECT 0x01"), |move _part: Vec<u8>| -> mssql.StreamAction { .Continue })?
+    let _ = c.check_idle()?
+    c.ping()?
+    c.reset()?
+    let notification = tds.QueryNotification { user_data: "sample", options: "service=Q" }
+    let _ = c.query_with_notification("SELECT id FROM dbo.t", notification)?
+    let _ = try c.receive_notification(.{ schema: "dbo", name: "q" }, 0)
+    let _ = c.packet_size()
+    let _ = c.utf8_enabled()
+    let _ = c.native_types()
+    let _ = c.database()
+    let _ = c.tx_status()
+    let _ = c.scoped_rollback_error()
+}
+
+// Compilation only. No platform identity, credentials or provider state.
+priv layer NoIdentity: mssql.IntegratedSecurity {
+    fn start(_host: str, _port: u16, _end: u64) -> mssql.SecurityStart fails { mssql.SecurityFailure } {
+        fail mssql.SecurityFailure {}
+    }
+    fn advance(_ctx: u64, _challenge: [u8], _end: u64) -> mssql.SecurityStep fails { mssql.SecurityFailure } {
+        fail mssql.SecurityFailure {}
+    }
+    fn release(_ctx: u64) {}
+}
+
+pub fn main() -> u8 {
+    exercise_adapter()
+    let _ = std.text.show(tds.Value.Int(0))
+    let _ = std.text.show(tds.ReplyFailure { cause: .Value(""), server: .None })
+    let _ = std.text.show(tds.ColumnDescriptor {})
+    if (try tds.VectorDimensions.new(1)) is .Ok(dimensions) { let _ = std.text.show(dimensions) }
+    let _ = std.text.show(tds.ProcedureParam.Input { name: "", value: .Null(.Int) })
+    let _ = std.text.show(mssql.ErrorKind.Wire(.Value("")))
+    let _ = mssql.observe_decimal("1433", 65_535)
+    let _ = mssql.observe_unescaped("a''b", 39, 1, 1)
+    let _ = try mssql.Config.from_ado(std.Redacted.new<str>("Server=proof.invalid;Integrated Security=true"))
+    let _ = try mssql.Config.from_jdbc(std.Redacted.new<str>("jdbc:sqlserver://proof.invalid;integratedSecurity=true"))
+    tds.exercise_variant_writers()
+    provide { std.sys.Host, tls.Unaudited, NoIdentity } {
+        let config = mssql.Config {
+            host: "proof.invalid", auth: .Sql { user: "fixture", password: std.Redacted.new<str>("fake") },
+        }
+        try {
+            let collation = tds.Collation.from_bytes([9, 4, 0, 0, 0])
+            let _ = collation.lcid()
+            let _ = mssql.observe_verified_host(config, 0)
+            let _ = collation.flags()
+            let _ = collation.version()
+            let _ = collation.utf8()
+            let _ = collation.varchar_code_page()?
+            let d = tds.ColumnDescriptor { tag: 0xa7, max_bytes: 32, collation: .Some(collation.bytes()) }
+            let _ = d.column_type()
+            let _ = d.code_page()?
+            let _ = tds.SqlType.vector(3)?
+            let message = tds.BulkPackets.new(512)?
+            let last = message.finish()
+            let _ = observe_bulk_byte(last, 0)
+            last.release()
+            let layout = tds.BulkLayout.new([tds.Column {
+                name: "n", sql_type: .Int, nullable: true, descriptor: .{ tag: 0x26, max_bytes: 4 },
+            }])?
+            let _ = observe_header_byte(layout, 0)
+            let _ = layout.row([.Int(1)])?
+            let encoder = layout.encoder()
+            defer encoder.release()
+            let _ = encoder.row([.Int(2)])?
+            encoder.clear()
+            let reader = tds.MessageReader.new()
+            reader.finish()?
+            let _ = tds.encode_prelogin()
+            let _ = try tds.validate_prelogin([])
+            let password = std.Redacted.new<str>("")
+            let legacy = tds.Login {
+                host: config.host, user: "fixture", password, database: "", application_name: "",
+            }
+            tds.validate_login(legacy)?
+            let login_body = tds.encode_login(legacy)?
+            login_body.zeroize()
+            let _ = tds.parse_challenge([])?
+            let c = mssql.connect_with_roots(config, tls.TrustStore.new())?
+            defer c.close()
+            exercise_connection(mut c)?
+            let integrated = mssql.Config { host: "proof.invalid", auth: .Integrated }
+            let other = mssql.connect_integrated_with_roots(integrated, tls.TrustStore.new())?
+            exercise_pull(move other)
+            let _ = tds.decode_reply([], .Query)?
+            let decoder = tds.ReplyStream.new(.Rpc)?
+            decoder.push([])?
+            decoder.discard_events()
+            decoder.interrupt()?
+            let _ = decoder.finish()?
+            0u8
+        } catch {
+            tds.Error.Protocol(_) => 1u8,
+            tds.Error.Unsupported(_) => 2u8,
+            tds.Error.Limit(_) => 3u8,
+            tds.Error.Value(_) => 4u8,
+            mssql.Error { .. } => 5u8,
+            Error { .. } => 6u8,
+            tds.ReplyFailure { .. } => 7u8,
+        }
+    }
+}
+
+// The ABI returns small aggregate results in registers. Capture the typed
+// result by reference so the checker can inspect each initialized component.
+priv fn observe_finish(lexer: Lexer, mut observed: Result<(), sql.Error>) {
+    observed = try finish_lexing(lexer)
+}
+
+priv fn observe_slots(slots: Slots, mut observed: Result<(), sql.Error>) {
+    observed = try require_all_slots(slots)
+}
+
+priv fn observe_claim(mut slots: Slots, requested: Option<u64>, mut observed: Result<u64, sql.Error>) {
+    observed = try claim_slot(mut slots, requested)
+}
+
+priv fn observe_server(error: mssql.Error, mut observed: sql.Error) {
+    observed = server_code(error)
+}
+
+priv fn observe_mapping(error: mssql.Error, mut observed: sql.Error) {
+    observed = map_error(error)
+}
+
+priv fn observe_count(counts: [u64], mut observed: Result<i64, sql.Error>) {
+    observed = try affected(counts)
+}
+
+priv fn observe_rewrite(text: str, count: u64, mut observed: Result<str, sql.Error>) {
+    observed = try rewrite(text, count)
+}
+
+priv fn observe_append(mut out: str, part: str, mut observed: Result<(), sql.Error>) {
+    observed = try append_sql(mut out, part)
+}
+
+priv fn exercise_adapter() {
+    let code: sql.Error = .Internal
+    let _ = std.text.show(Error { code: .Internal })
+    let driver = mssql.Error { kind: .Closed, stage: .Login }
+    observe_server(driver, mut code)
+    observe_mapping(driver, mut code)
+    let progress: Result<(), sql.Error> = .Ok(())
+    let position: Result<u64, sql.Error> = .Ok(0)
+    let slots = Slots { used: [false] }
+    observe_finish(Lexer {}, mut progress)
+    observe_slots(slots, mut progress)
+    observe_claim(mut slots, .Some(1), mut position)
+    let count: Result<i64, sql.Error> = .Ok(0)
+    observe_count([1u64], mut count)
+    let rewritten: Result<str, sql.Error> = .Ok("")
+    observe_rewrite("?1", 1, mut rewritten)
+    let sql_text = ""
+    observe_append(mut sql_text, "?", mut progress)
+}

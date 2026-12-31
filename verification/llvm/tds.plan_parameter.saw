@@ -1,0 +1,165 @@
+set_path_sat_solver "yices";
+enable_what4_eval;
+
+let inferred_plan value kind a b valid possible = do {
+    scalar_case kind;
+    (_, _, _, width, fields) <- rpc_layout {{ [kind - 1,a,b] }} {{8000 : [16]}};
+    let n = {{ (zero : [48]) # width }};
+    out <- result_buffer 10;
+    llvm_execute_func [out, value];
+    parameter_result out valid possible {{3 : [8]}} fields n {{1 + n}};
+};
+
+// Record the actual completed selectors. Each group checks its own
+// domain against an independent description at the end of the run.
+let plan_group = prove_scalar_group "parameter.plan_dispatch";
+let plan_clock part kind = do {
+    scales <- validation_scales inferred_plan kind;
+    let covered = scalar_coverage scales {{ \(s:[8]) -> s <= 7 }};
+    plan_group part {{ \(s:[8]) ->
+        (kind == (`part : [8]) + 9) && covered s && (invalid_scale s == (s > 7)) }};
+};
+
+let plan_precisions part endpoint pairs = do {
+    selected <- verified_precision_block (validation_decimal_input inferred_plan) endpoint pairs;
+    return (scalar_coverage selected {{ \(p:[8]) ->
+        (p >= 1) && (p <= 38) && ((p - 1) / 19 == (`part : [8]) - 7) }});
+};
+
+// proof group
+// Only NULL carries SqlType directly. Even invalid SQL payloads and
+// inactive payload bytes take part in the comparison.
+typed <- verify_yices (do {
+    (value, sql) <- null_argument;
+    (legal, supported, _, capacity, fields) <- rpc_layout sql {{8000 : [16]}};
+    let width = {{ (zero : [16]) # capacity }};
+    size <- cell_null_charge {{sql@0}} width {{fields@13}};
+    let error = {{ (if supported then 3 else 1) : [8] }};
+    out <- result_buffer 10;
+    llvm_execute_func [out, value];
+    parameter_result out {{legal && supported}} true error fields {{0 : [64]}} size;
+});
+
+binary <- verify_yices (do {
+    n <- llvm_fresh_var "octets" (llvm_int 64);
+    llvm_precond {{ n < 0x8000000000000000 }};
+    value <- cell_bytes_value {{9 : [8]}} n n n;
+    let capacity = {{ (if n < 8001 then 8000 else 65535) : [16] }};
+    out <- result_buffer 10;
+    llvm_execute_func [out, value];
+    variable_result out {{[8,0,0] : [3][8]}} n capacity;
+});
+
+// Native JSON owns a string, and the RPC payload is already UTF-8.
+// The planner must charge actual bytes including every legal inline
+// length without reading the allocation. UTF-16LE belongs to bulk copy.
+json <- verify_yices (do {
+    bytes <- llvm_fresh_var "bytes_or_inline_contents" (llvm_int 64);
+    meta <- llvm_fresh_var "allocation_or_inline_marker" (llvm_int 64);
+    let inline = {{ take `{3} meta == 4 }};
+    let n = {{ if inline then ((meta >> 56) && 31) else bytes }};
+    llvm_precond {{ (n < 0x8000000000000000) && (~inline || (n < 24)) }};
+    value <- cell_bytes_value {{26 : [8]}} n bytes meta;
+    out <- result_buffer 10;
+    llvm_execute_func [out, value];
+    variable_result out {{[25,0,0] : [3][8]}} n {{65535 : [16]}};
+});
+
+let invalid_dimensions = {{ \(n:[64]) -> (n == 0) || (n > 1998) }};
+bad_count <- verify_yices (do {
+    n <- llvm_fresh_var "dimensions" (llvm_int 64);
+    llvm_precond {{ (n <= 0x1fffffffffffffff) && invalid_dimensions n }};
+    (sentinel,initial) <- runtime_empty_bytes;
+    source <- llvm_symbolic_alloc true 4 {{n * 4}};
+    value <- cell_content {{27 : [8]}} source n n;
+    out <- result_buffer 10;
+    llvm_execute_func [out,value];
+    llvm_points_to sentinel initial;
+    plan_rejected out {{3 : [8]}};
+});
+
+let plan_vector n = verify_yices (do {
+    (value,finite,bytes,sentinel,initial) <- vector_argument n;
+    let width = {{ drop `{56} bytes }};
+    let fields = {{ [width,0,0,0,0,0,0,0,0,0,26,drop `{56} n,0,0,0,0xf5] }};
+    out <- result_buffer 10;
+    llvm_execute_func [out,value];
+    llvm_points_to sentinel initial;
+    parameter_result out finite true {{3 : [8]}} fields bytes {{bytes + 2}};
+});
+vectors <- verified_selectors (\k -> plan_vector {{ zero # k : [64] }}) [1,2,3,4];
+let sampled = scalar_coverage vectors {{ \(n:[8]) -> (n >= 1) && (n <= 4) }};
+plan_group 1 {{ \(k:[8]) (n:[64]) -> sampled k
+    && (invalid_dimensions n == ~((n >= 1) && (n <= 1998))) }};
+// proof group
+let text_kind = {{ \(k:[8]) -> (k == 8) || (k == 20) }};
+let unsupported_kind = {{ \(k:[8]) -> (k >= 21) && (k <= 24) }};
+let character_tag = do {
+    tag <- llvm_fresh_var "tag" (llvm_int 8);
+    llvm_precond {{ text_kind tag }};
+    return tag;
+};
+let character_plan tag value octets = do {
+    out <- result_buffer 10;
+    llvm_execute_func [out, value];
+    variable_result out {{ [tag - 1,0,0] }} octets {{8000 : [16]}};
+};
+let character_case small widths = verify_yices (do {
+    width <- widths;
+    tag <- character_tag;
+    (value, _, octets, _) <- scalar_string tag small width;
+    character_plan tag value octets;
+});
+points <- verify_scalar_layouts character_case;
+empty <- verify_yices (do {
+    tag <- character_tag;
+    value <- string_value tag llvm_null {{0 : [64]}};
+    character_plan tag value {{0 : [64]}};
+});
+oversize <- verify_yices (do {
+    tag <- character_tag;
+    n <- llvm_fresh_var "octets" (llvm_int 64);
+    llvm_precond {{ (n > 25165824) && (n < 0x8000000000000000) }};
+    value <- cell_bytes_value tag n n n;
+    out <- result_buffer 10;
+    llvm_execute_func [out, value];
+    plan_rejected out {{2 : [8]}};
+});
+
+// No legacy LOB or UDT parameter may be admitted. A missing variant
+// base fails before the compiler can follow its tagged handle.
+unsupported <- verify_yices (do {
+    tag <- llvm_fresh_var "tag" (llvm_int 8);
+    llvm_precond {{ unsupported_kind tag }};
+    value <- argument_tag tag;
+    out <- result_buffer 10;
+    llvm_execute_func [out, value];
+    plan_rejected out {{1 : [8]}};
+});
+missing <- verify_yices (do {
+    value <- missing_base;
+    out <- result_buffer 10;
+    llvm_execute_func [out, value];
+    plan_rejected out {{3 : [8]}};
+});
+plan_group 2 {{ \(k:[8]) -> (points == expected_scalar_layouts) && scalar_width_law k
+    && (text_kind k == elem k [8,20]) && (unsupported_kind k == elem k [21,22,23,24]) }};
+// proof group
+let legacy_day date = {{ (date + 53690) <= 3012153 }};
+(fixed, floating) <- validation_fixed_types inferred_plan legacy_day;
+let ordinary = scalar_coverage fixed {{ \(k:[8]) -> (k == 12) || ((k >= 16) && (k <= 19)) }};
+let ieee = scalar_coverage floating {{ \(k:[8]) -> (k >= 6) && (k <= 7) }};
+plan_group 3 {{ \(k:[8]) -> ordinary k && ieee k }};
+// proof group
+plan_clock 4 {{ 13 : [8] }};
+// proof group
+plan_clock 5 {{ 14 : [8] }};
+// proof group
+plan_clock 6 {{ 15 : [8] }};
+// proof group
+low <- plan_precisions 7 1 [(2,3),(4,5),(6,7),(8,9),(10,11),(12,13),(14,15),(16,17),(18,19)];
+plan_group 7 low;
+// proof group
+high <- plan_precisions 8 38 [(20,21),(22,23),(24,25),(26,27),(28,29),(30,31),(32,33),(34,35),(36,37)];
+bad <- validation_bad_precision inferred_plan;
+plan_group 8 {{ \(p:[8]) -> high p && (invalid_precision p == ~((p >= 1) && (p <= 38))) }};

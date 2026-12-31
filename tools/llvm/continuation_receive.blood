@@ -1,0 +1,58 @@
+// Only the recovery decision controls ATTENTION. Both possible outcomes
+// of that decision must return the same live error slot. Only accepted
+// completion can publish results and output parameters.
+namespace checks
+
+priv fn receive_paths(block: str, callee: str, record: str) -> (str, str, str) from {} fails { Failure } {
+    let call = "  call fastcc void @\"<$callee.effect>\"(ptr sret($record) align 8 "
+    let .Ok(probe) = try std.text.split_once(block, call) else { fail .Evidence("missing receive source") }
+    let .Ok(result) = try std.text.split_once(probe.after, ", ") else { fail .Evidence("missing receive storage") }
+    if !local_value(result.before) { fail .Evidence("invalid receive storage") }
+    let body = probe.after.clone()
+    if callee == "mssql.finish_response" {
+        // The lifetime of the consumed 208-byte reply ends before
+        // inspecting completion. Require the exact final input slot.
+        let .Ok(args) = try std.text.split_once(body, ", ptr %arg6)\n") else { fail .Evidence("missing completion host") }
+        let .Ok(reply) = try std.text.rsplit_once(args.before, ", ptr ") else { fail .Evidence("missing consumed reply") }
+        let end = "  call void @llvm.lifetime.end.p0(i64 208, ptr nonnull ${reply.after})\n"
+        if !local_value(reply.after) || !args.after.starts_with(end) { fail .Evidence("wrong completion lifetime") }
+        body = move args.after
+    }
+    let (ready, failed) = status_arms(body, result.before, 2)?
+    (move result.before, move ready, move failed)
+}
+
+priv fn require_recovery_edges(block: str, failure: str, status: str) fails { Failure } {
+    let decision = continuation_arm(block, failure)?
+    let (attempt, propagate) = continuation_branch(decision, "recover", status)?
+    let .Ok(input) = try std.text.split_once(decision, "(ptr $status, ptr ") else { fail .Evidence("missing recovery status") }
+    let .Ok(args) = try std.text.split_once(input.after, ", ptr ") else { fail .Evidence("missing recovery scratch") }
+    let .Ok(primary) = try std.text.split_once(args.after, ", ptr %arg4, ptr %arg3)") else { fail .Evidence("missing recovery inputs") }
+    let error = primary.before
+    if !local_value(error) { fail .Evidence("invalid primary error slot") }
+    let recover = continuation_arm(block, attempt)?
+    let locator = ", ptr $error, ptr %arg6)"
+    if !recover.contains("call fastcc i8 @\"<mssql.recover_interruption.effect>\"(") ||
+        !recover.contains(locator) || !recover.ends_with("\n  br label %$propagate") {
+        fail .Evidence("recovery must preserve the primary error")
+    }
+    return_arm(block, propagate, "  call void @\"<failed.call>\"(ptr %arg, ptr $error)")?
+}
+
+priv fn require_receive_edges(block: str) fails { Failure } {
+    let (status, received, failed) = receive_paths(block, "mssql.read_reply", "%11")?
+    require_recovery_edges(block, failed, status)?
+    let complete = continuation_arm(block, received)?
+    let .Ok(copy) = try std.text.split_once(complete, "  call void @\"<copy.call>\"(ptr $status, ptr ") else {
+        fail .Evidence("missing read reply")
+    }
+    let .Ok(record) = try std.text.split_once(copy.after, ")") else { fail .Evidence("missing receive slot") }
+    if !local_value(record.before) { fail .Evidence("invalid receive slot") }
+    let (result, publish, withhold) = receive_paths(complete, "mssql.finish_response", "%0")?
+    let publish_call = "  call void @\"<publish.call>\"(ptr %arg, ptr $result, ptr "
+    let moved = continuation_arm(block, publish)?
+    if !moved.starts_with(publish_call) || !moved.contains(", ptr ${record.before})") {
+        fail .Evidence("wrong output handoff")
+    }
+    return_arm(block, withhold, "  call void @\"<withhold.call>\"(ptr %arg, ptr $result, ptr ${record.before})")?
+}

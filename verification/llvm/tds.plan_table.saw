@@ -1,0 +1,72 @@
+// Vector lengths are available but the column and row allocations are
+// unreadable. Every shape error must precede all name and metadata reads.
+set_path_sat_solver "z3";
+enable_what4_eval;
+let table_shape = do {
+    width <- llvm_fresh_var "width" (llvm_int 64);
+    height <- llvm_fresh_var "height" (llvm_int 64);
+    llvm_precond {{ (width < 2^^48) && (height < 2^^48) }};
+    table <- llvm_alloc_readonly (llvm_array 12 (llvm_int 64));
+    llvm_points_to (llvm_elem table 7) (llvm_term width);
+    llvm_points_to (llvm_elem table 10) (llvm_term height);
+    return (table, width, height);
+};
+let shape_failure predicate fault size message = verify_reader (do {
+    (budget, used, rows, cells) <- procedure_budget;
+    (table, width, height) <- table_shape;
+    llvm_precond (predicate width height rows cells);
+    out <- result_buffer 4;
+    workspace <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    options <- native_bindings;
+    llvm_execute_func [out, budget, table, workspace, options];
+    request_error out fault size message;
+    llvm_points_to budget (llvm_term {{ [used, rows, cells] }});
+});
+no_columns <- shape_failure (\w h r c -> {{ w == 0 }})
+    {{ 3 : [8] }} 18 {{"empty table schema"}};
+too_wide <- shape_failure (\w h r c -> {{ w > 1024 }})
+    {{ 2 : [8] }} 13 {{"table columns"}};
+too_tall <- shape_failure (\w h r c -> {{ (w >= 1) && (w <= 1024) && (h + r > 100000) }})
+    {{ 2 : [8] }} 10 {{"table rows"}};
+too_many_cells <- shape_failure (\w h r c ->
+    {{ (w >= 1) && (w <= 1024) && (h + r <= 100000) && (h > (1000000 - c) / w) }})
+    {{ 2 : [8] }} 11 {{"table cells"}};
+
+// A later name or header refusal retains the shape charge only. An
+// invalid schema/name pair takes precedence over exhausted byte room.
+let accepted_table prepare fault size message = verify_reader (do {
+    (budget, used, rows, cells) <- procedure_budget;
+    (table, width, height) <- table_shape;
+    llvm_precond {{ (width > 0) && (width <= 1024) && (rows + height <= 100000) }};
+    llvm_precond {{ height <= (1000000 - cells) / width }};
+    prepare table used;
+    out <- result_buffer 4;
+    workspace <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    options <- native_bindings;
+    llvm_execute_func [out, budget, table, workspace, options];
+    request_error out fault size message;
+    llvm_points_to budget (llvm_term {{ [used, rows + height, cells + width * height] }});
+});
+let missing_type table used = do {
+    n <- llvm_fresh_var "schema_length" (llvm_int 64);
+    llvm_precond {{ (n > 0) && (n <= 0x7fffffffffffffff) }};
+    llvm_points_to (llvm_elem table 1) (llvm_term n);
+    llvm_points_to (llvm_elem table 2) (llvm_term {{ 0 : [64] }});
+    llvm_points_to (llvm_elem table 4) (llvm_term {{ 0 : [64] }});
+    llvm_points_to (llvm_elem table 5) (llvm_term {{ 0 : [64] }});
+};
+let invalid_schema table used = do {
+    n <- llvm_fresh_var "schema_length" (llvm_int 64);
+    llvm_precond {{ (n > 384) && (n <= 0x7fffffffffffffff) }};
+    llvm_points_to (llvm_elem table 1) (llvm_term n);
+    llvm_points_to (llvm_elem table 2) (llvm_term {{ 0 : [64] }});
+    llvm_points_to (llvm_elem table 4) (llvm_term {{ 1 : [64] }});
+    llvm_points_to (llvm_elem table 5) (llvm_term {{ 0 : [64] }});
+};
+let insufficient_header table used = do {
+    llvm_precond {{ used + 8 > 16777216 }};
+    llvm_points_to_at_type (llvm_elem table 0) (llvm_array 6 (llvm_int 64)) (llvm_term {{ zero : [6][64] }});
+};
+missing <- accepted_table missing_type {{ 3 : [8] }} 23 {{"missing table type name"}};
+oversized <- accepted_table invalid_schema {{ 3 : [8] }} 19 {{"invalid column name"}};
+header <- accepted_table insufficient_header {{ 2 : [8] }} 17 {{"procedure payload"}};

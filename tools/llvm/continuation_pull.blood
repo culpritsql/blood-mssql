@@ -1,0 +1,102 @@
+// A pull borrows one live stream. Only Reading may call next_event.
+namespace checks
+
+priv fn pull_event() -> ContinuationProof {
+    .{
+        subject: "mssql.QueryStream.next", boundary: .PullEvent,
+        helpers: ["--rfunc=^blood[$$]std[.]Option[.]is_none_179513db"],
+        regions: [
+            LoopRegion {
+                name: "select", blocks: "bb6;bb10;bb11;bb12;bb13;bb14",
+                transition: .{
+                    expected: "[state != 0]",
+                    incorrect: "[state == 2]",
+                },
+            },
+            LoopRegion {
+                name: "accept", goals: 3, blocks: "bb27;bb42;bb45;bb49;bb50;bb51;bb52;bb44;bb53",
+                transition: .{
+                    expected: "if present == 1",
+                    incorrect: "if present == 0",
+                },
+            },
+            LoopRegion {
+                name: "failed", goals: 2, blocks: "bb29;bb31;bb32;bb33;bb38;bb39;bb40",
+                transition: .{
+                    expected: "(llvm_elem owner 2) (llvm_term cause)",
+                    incorrect: "(llvm_elem owner 2) (llvm_term {{ zero : [26][64] }})",
+                },
+            },
+        ],
+    }
+}
+
+priv struct PullStorage {
+    priv cause: str,
+    priv event: str,
+    priv status: str,
+}
+
+// Bind each scratch buffer to a separate allocation. No borrowed owner
+// pointer, result or service table may be used for scratch space.
+priv fn pull_storage(block: str) -> PullStorage from {} fails { Failure } {
+    let .Ok(entry) = try std.text.split_once(block, "\n\n") else { fail .Evidence("missing pull entry") }
+    let lines = entry.before.split("\n")
+    if lines.len() != 5 { fail .Evidence("unexpected pull entry") }
+    let cause = release_value(lines[0], "alloca %1, align 8")?
+    let event = release_value(lines[1], "alloca %0, align 8")?
+    let status = release_value(lines[2], "alloca %5, align 8")?
+    let _ = release_value(lines[3], "call i1 @\"<select.call>\"(ptr %arg1)")?
+    .{ cause: move cause, event: move event, status: move status }
+}
+
+priv fn pull_address(line: str, offset: u64) -> str from {} fails { Failure } {
+    release_value(line, "getelementptr inbounds nuw i8, ptr %arg1, i64 $offset")?
+}
+
+priv fn pull_status(body: str, slot: str) -> (str, str) from {} fails { Failure } {
+    let read = "\n  call fastcc void @\"<mssql.next_event.effect>\"(ptr sret(%5) align 8 "
+    let .Ok(probe) = try std.text.split_once(body, read) else { fail .Evidence("missing pull effect") }
+    let lines = probe.before.split("\n")
+    if lines.len() != 7 { fail .Evidence("unexpected pull effect setup") }
+    let size = pull_address(lines[0], 864)?
+    let packet = release_value(lines[1], "load i16, ptr $size, align 2")?
+    let limit = pull_address(lines[2], 2376)?
+    let deadline = release_value(lines[3], "load i64, ptr $limit, align 8")?
+    if lines[4] != "  call void @llvm.lifetime.start.p0(i64 216, ptr nonnull $slot)" {
+        fail .Evidence("wrong pull status lifetime")
+    }
+    let channel = pull_address(lines[5], 1016)?
+    let cursor = pull_address(lines[6], 1592)?
+    let args = "$slot, ptr $channel, ptr $cursor, i16 $packet, i64 $deadline, ptr %arg2)\n"
+    if !probe.after.starts_with(args) || probe.after.split("\n").len() != 5 {
+        fail .Evidence("wrong pull effect inputs or result branch")
+    }
+    status_arms(probe.after, slot)?
+}
+
+@derive(Copy)
+priv enum PullReturn { Accept, Failed }
+
+priv fn require_pull_return(block: str, label: str, buffers: PullStorage, outcome: PullReturn) fails { Failure } {
+    let (role, scratch) = match outcome {
+        .Accept => ("accept", buffers.event.clone()),
+        .Failed => ("failed", buffers.cause.clone()),
+    }
+    let call = "  call void @\"<$role.call>\"(ptr ${buffers.status}, ptr $scratch, ptr %arg1, ptr %arg)"
+    if continuation_arm(block, label)? != "$call\n  br label %common.ret" {
+        fail .Evidence("invalid $role continuation in pull")
+    }
+}
+
+priv fn require_pull_edges(block: str) fails { Failure } {
+    let buffers = pull_storage(block)?
+    let (stopped, active) = continuation_branch(block, "select", "%arg1", true)?
+    let empty = "  store i8 0, ptr %arg, align 1\n  br label %common.ret"
+    if continuation_arm(block, stopped)? != empty || continuation_arm(block, "common.ret")? != "  ret void" {
+        fail .Evidence("stopped stream must return None")
+    }
+    let (ready, failed) = pull_status(continuation_arm(block, active)?, buffers.status)?
+    require_pull_return(block, ready, buffers, .Accept)?
+    require_pull_return(block, failed, buffers, .Failed)?
+}

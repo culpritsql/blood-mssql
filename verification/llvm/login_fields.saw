@@ -1,0 +1,159 @@
+// A view can be empty, one ASCII byte, or any excessive length.
+// Projection can require all descriptors at once. Payloads become
+// readable only after earlier checks succeed and only when needed.
+let login_view_source login slot projected active = do {
+    n <- llvm_fresh_var "field_bytes" (llvm_int 64);
+    byte <- llvm_fresh_var "field" (llvm_int 8);
+    llvm_precond {{ (n <= 0x7fffffffffffffff) && ((n <= 1) || (n > 384)) && (byte < 128) }};
+    src <- llvm_alloc_readonly (llvm_int 8);
+    llvm_conditional_points_to {{ active && (n == 1) }} src (llvm_term byte);
+    let descriptor = llvm_cast_pointer (llvm_elem login slot)
+        (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64]);
+    let view = llvm_struct_value [src, llvm_term n];
+    if projected then llvm_points_to descriptor view
+    else llvm_conditional_points_to active descriptor view;
+    let nul = {{ (n == 1) && (byte == 0) }};
+    let code = {{ (if n > 384 then 2 else if nul then 3 else 0) : [8] }};
+    return (code, {{ if n == 1 then 2 else 0 : [64] }});
+};
+
+let login_view login slot active = login_view_source login slot false active;
+
+// The packet gate precedes client, application, server, interface and
+// database. A valid fixed header and interface cost 94 + 22 bytes.
+let login_view_set login guarded enabled = do {
+    packet <- llvm_fresh_var "packet" (llvm_int 16);
+    let size_word = llvm_cast_pointer (llvm_elem login 12) (llvm_int 16);
+    if guarded then llvm_conditional_points_to enabled size_word (llvm_term packet)
+        else llvm_points_to size_word (llvm_term packet);
+    let packet_ok = {{ (packet >= 512) && (packet <= 32767) }};
+    let first = {{ enabled && packet_ok }};
+    (client, a) <- login_view login 10 first;
+    let second = {{ first && (client == 0) }};
+    (app, b) <- login_view login 8 second;
+    let third = {{ second && (app == 0) }};
+    (host, c) <- login_view login 4 third;
+    (db, d) <- login_view login 6 {{ third && (host == 0) }};
+    let code = {{ if ~packet_ok then 3 else if client != 0 then client
+                  else if app != 0 then app else if host != 0 then host else db }};
+    let message = {{ (if ~packet_ok then 33 else if code == 2 then 37 else 19) : [64] }};
+    return (code, message, {{ a + b + c + d }});
+};
+
+// Compare the error category and literal descriptor length. The
+// UTF-8 bytes themselves are outside these policy checks.
+let login_failure out failed kind message = do {
+    let payload = llvm_elem out 1;
+    llvm_conditional_points_to failed (llvm_cast_pointer payload (llvm_int 8)) (llvm_term kind);
+    llvm_conditional_points_to failed (llvm_elem payload 2) (llvm_term message);
+    llvm_conditional_points_to failed (llvm_elem payload 3) (llvm_term {{ 0 : [64] }});
+};
+
+// Compare every byte, including spaces, for paths that always reject.
+// The longest diagnostic selected by these contracts is 37 bytes.
+let login_diagnostic out n expected visible = do {
+    let descriptor = llvm_elem out 1;
+    message <- llvm_fresh_pointer (llvm_int 8);
+    llvm_points_to_at_type (llvm_elem descriptor 1) (llvm_pointer (llvm_int 8)) message;
+    let bytes = llvm_cast_pointer message (llvm_array 37 (llvm_int 8));
+    let check_byte i = do {
+        let at = {{ `i : [64] }};
+        llvm_conditional_points_to {{ at < n }} (llvm_elem bytes i)
+            (llvm_term {{ expected@at }});
+    };
+    checked <- for visible check_byte;
+    return ();
+};
+
+// A fresh credential is empty, one ASCII byte, or any external length
+// beyond its protocol work bound. A rejected SQL username must keep the
+// password descriptor unreadable. The redacted values are synthetic.
+let sample_credential active maximum = do {
+    n <- llvm_fresh_var "credential_size" (llvm_int 64);
+    byte <- llvm_fresh_var "credential_octet" (llvm_int 8);
+    llvm_precond {{ (n <= 0x7fffffffffffffff) && ((n <= 1) || (n > maximum)) && (byte < 128) }};
+    src <- llvm_alloc_readonly (llvm_int 8);
+    llvm_conditional_points_to {{ active && (n == 1) }} src (llvm_term byte);
+    return (src, n, byte);
+};
+
+let login_secret = llvm_alloc_readonly
+    (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64]);
+
+// The two SQL APIs use the same credentials at different offsets.
+let sql_credential login user_slot secret_slot = do {
+    text <- login_secret;
+    let user = llvm_cast_pointer (llvm_elem login user_slot)
+        (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64]);
+    let password_ptr = llvm_cast_pointer (llvm_elem login secret_slot) (llvm_pointer (llvm_int 8));
+    (name, n, first) <- sample_credential {{ True }} {{ 384 : [64] }};
+    llvm_points_to user (llvm_struct_value [name, llvm_term n]);
+    llvm_points_to password_ptr (llvm_cast_pointer text (llvm_int 8));
+    let present = {{ (n == 1) && (first != 0) }};
+    (password, password_size, second) <- sample_credential present {{ 384 : [64] }};
+    llvm_conditional_points_to present text
+        (llvm_struct_value [password, llvm_term password_size, llvm_term {{ 0 : [64] }}]);
+    let limit = {{ (n > 384) || (present && (password_size > 384)) }};
+    let invalid = {{ ~present || ((password_size == 1) && (second == 0)) }};
+    let code = {{ (if limit then 2 else if invalid then 3 else 0) : [8] }};
+    let message = {{ (if n == 0 then 22 else if limit then 37 else 19) : [64] }};
+    return (code, message, {{ if code == 0 then 2 + 2 * password_size else 0 }}, {{ False }});
+};
+
+let login_credential login integrated sql = if integrated then do {
+    n <- integrated_authentication login;
+    let code = {{ (if n == 0 then 3 else if n > 131071 then 2 else 0) : [8] }};
+    let message = {{ (if n == 0 then 32 else 24) : [64] }};
+    return (code, message, n, {{ False }});
+} else do {
+    let method = if sql then {{ 0 : [8] }} else {{ 1 : [8] }};
+    llvm_points_to (llvm_cast_pointer login (llvm_int 8)) (llvm_term method);
+    if sql then sql_credential login 1 3 else do {
+        text <- login_secret;
+        let token_ptr = llvm_cast_pointer (llvm_elem login 1) (llvm_pointer (llvm_int 8));
+        (token, n, byte) <- sample_credential {{ True }} {{ 196605 : [64] }};
+        llvm_points_to token_ptr (llvm_cast_pointer text (llvm_int 8));
+        llvm_points_to text (llvm_struct_value [token, llvm_term n, llvm_term {{ 0 : [64] }}]);
+        let code = {{ (if n > 196605 then 2 else if (n == 0) || (byte == 0) then 3 else 0) : [8] }};
+        let message = {{ (if n > 196605 then 12 else 20) : [64] }};
+        return (code, message, {{ 12 : [64] }}, {{ True }});
+    };
+};
+
+// Return the first credential or field failure, the selected message
+// length, and the size to check when earlier guards succeed.
+let login_preflight login integrated sql = do {
+    (auth, reason, cost, token) <- login_credential login integrated sql;
+    (fields, detail, added) <- login_view_set login true {{ auth == 0 }};
+    (utf, json, vector) <- offered_capabilities login true {{ (auth == 0) && (fields == 0) }};
+    let records = offered_bytes utf json vector;
+    let overhead = {{ records + (if token || (records != 0) then 5 else 0) }};
+    let total = {{ 116 + added + cost + overhead }};
+    let first = {{ if auth != 0 then auth else fields }};
+    let message = {{ if auth != 0 then reason else if fields != 0 then detail else 14 }};
+    return (first, message, total);
+};
+
+// All legacy view descriptors can be copied into Login7 immediately.
+// Only SQL credentials, application, server and database can fail.
+let legacy_login login = do {
+    (auth, reason, cost, token) <- sql_credential login 2 8;
+    (app, a) <- login_view_source login 6 true {{ auth == 0 }};
+    let app_ok = {{ (auth == 0) && (app == 0) }};
+    (server, b) <- login_view_source login 0 true app_ok;
+    (db, c) <- login_view_source login 4 true {{ app_ok && (server == 0) }};
+    let code = {{ if auth != 0 then auth else if app != 0 then app
+                  else if server != 0 then server else db }};
+    let message = {{ if auth != 0 then reason else if code == 2 then 37 else 19 }};
+    return (code, message);
+};
+
+let sql_diagnostic message = {{ if message == 19 then "NUL in LOGIN7 field" # (zero : [18][8])
+                               else if message == 22 then "missing SQL login name" # (zero : [15][8])
+                               else "LOGIN7 field exceeds 128 UTF-16 units" }};
+
+let login_error_text out message expected =
+    login_diagnostic out message expected [
+        0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,
+        21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36
+    ];

@@ -1,0 +1,148 @@
+// A buffered, non-procedure stream at an arbitrary token boundary with
+// no pending metadata. Cover every completion, status, unknown tag,
+// unexpected LOGINACK, incomplete sized tokens and post-final bytes.
+set_path_sat_solver "z3";
+enable_what4_eval;
+rule <- verify_reader (do {
+    kind <- llvm_fresh_var "kind" (llvm_int 8);
+    features <- llvm_fresh_var "features" (llvm_int 16);
+    llvm_precond {{ (take `{8} features <= 1) && (drop `{8} features <= 2) }};
+    phase <- llvm_fresh_var "phase" (llvm_int 8);
+    policy <- llvm_fresh_var "textPolicy" (llvm_int 16);
+    discard <- llvm_fresh_var "discard" (llvm_int 8);
+    failed <- llvm_fresh_var "failed" (llvm_int 8);
+    fatal <- llvm_fresh_var "fatal" (llvm_int 8);
+    attention <- llvm_fresh_var "attention" (llvm_int 8);
+    status <- llvm_fresh_var "oldStatus" (llvm_int 64);
+    n <- llvm_fresh_var "priorCounts" (llvm_int 64);
+    cap <- llvm_fresh_var "countCapacity" (llvm_int 64);
+    len <- llvm_fresh_var "length" (llvm_int 64);
+    pos <- llvm_fresh_var "pos" (llvm_int 64);
+    received <- llvm_fresh_var "received" (llvm_int 64);
+    closed <- llvm_fresh_var "closedSets" (llvm_int 64);
+    storage <- llvm_fresh_var "storageSize" (llvm_int 64);
+    space <- llvm_fresh_var "storageCapacity" (llvm_int 64);
+    previous <- llvm_fresh_cryptol_var "previous" {| Array [64] [8] |};
+    bytes <- llvm_fresh_cryptol_var "queue" {| Array [64] [8] |};
+    let invariant = {{ \i p f v a s c ->
+        (i <= len) && (len - i <= 16809983) && (p < 4) && (f <= 1) && (v <= f) && (a <= 1)
+        && ((a == 0) || ((p == 3) && (kind >= 3))) && ((s == 0) || ((s && 0x00000000ffffffff) == 1))
+        && ((p != 2) || (s != 0)) && (c <= 4096) && (c <= cap) }};
+    llvm_precond {{ (pos < len) && (len <= received) && (received <= 1073741824) && (closed <= 256)
+                    && (len <= storage) && (storage <= space) && (space < 0x8000000000000000)
+                    && (cap < 0x0001000000000000) && (kind >= 1) && (kind <= 4) && ((policy && 0xfefe) == 0)
+                    && (discard <= 1) && invariant pos phase failed fatal attention status n }};
+    raw <- llvm_fresh_var "raw" (llvm_int 8);
+    llvm_precond {{ raw <= 1 }};
+    let data = {{ arrayRangeLookup bytes pos : [13][8] }};
+    let tag = {{ data@0 }};
+    let final = {{ phase == 3 }};
+    let row = {{ (tag == 0x81) || (tag == 0xd1) || (tag == 0xd2) }};
+    let sized = {{ (tag == 0xa9) || (tag == 0xaa) || (tag == 0xab) || (tag == 0xe3) }};
+    let extent = {{ 3 + ((zero : [48]) # data@2 # data@1) }};
+    llvm_precond {{ final || (~row && (~sized || (len - pos < extent))) }};
+    let done = {{ tag >= 0xfd }};
+    let returned = {{ tag == 0x79 }};
+    let pending = {{ ~final && (sized || (done && (len - pos < 13)) || (returned && (len - pos < 5))) }};
+    let flags = {{ data@2 # data@1 }};
+    let marked = {{ (flags && 0x0102) != 0 }};
+    let fatalBit = {{ (flags && 0x0100) != 0 }};
+    let more = {{ (flags && 1) != 0 }};
+    let counted = {{ (flags && 0x0010) != 0 }};
+    let ack = {{ (flags && 0x0020) != 0 }};
+    let batch = {{ (kind == 1) || (kind == 3) }};
+    let simple = {{ (tag == 0xfd) && ~more && ~counted }};
+    let normal = {{ ((tag != 0xff) || more) && ((phase != 2) || (tag == 0xfe))
+                      && ((phase != 1) || (tag != 0xfd) || batch)
+                      && (batch || more || (failed == 1) || marked || (phase == 2)) }};
+    let accepted = {{ ~final && ~pending && done && ((flags && 0xfec8) == 0)
+                      && (if ack then simple && (kind >= 3) else normal) }};
+    let count = {{ accepted && counted && (tag != 0xfe) }};
+    let quota = {{ count && (n == 4096) }};
+    let append = {{ count && ~quota }};
+    llvm_precond {{ ~append || (n < cap) }};
+    let commit = {{ accepted && ~quota }};
+    let remember = {{ ~final && ~pending && returned && (phase != 2) }};
+    let consumed = {{ commit || remember }};
+    let unknown = {{ ~final && ~sized && ~done && ~returned && (tag != 0xad) }};
+    let cause = {{ (if quota then 2 else if unknown then 1 else 0) : [8] }};
+    let value = {{ join (reverse (take `{4} (drop `{1} data))) }};
+    let next = {{ if remember then pos + 5 else if commit then pos + 13 else pos }};
+    let nextPhase = {{ if remember then 2 else if ~commit then phase else if ~more then 3
+                       else if tag == 0xff then 1 else 0 }};
+    let nextFailure = {{ if accepted && marked then 1 else failed }};
+    let nextFatal = {{ if accepted && fatalBit then 1 else fatal }};
+    let nextAck = {{ if accepted && ack then 1 else attention }};
+    let nextStatus = {{ if remember then value # (1 : [32]) else status }};
+    let nextCount = {{ if append then n + 1 else n }};
+
+    let width = {{ 8 * cap }};
+    counts <- llvm_symbolic_alloc false 8 width;
+    llvm_points_to_array_prefix counts previous width;
+    source <- llvm_symbolic_alloc true 1 space;
+    llvm_points_to_array_prefix source bytes space;
+    let queue = llvm_struct_value [source,llvm_term storage,llvm_term space,llvm_term len];
+    let buffer = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64];
+    stream <- llvm_alloc (llvm_struct_type [
+        llvm_array 52 (llvm_int 64), buffer, llvm_array 4 (llvm_int 64)
+    ]);
+    let word index = llvm_elem (llvm_elem stream 0) index;
+    let state i p f v a s c = do {
+        let header = {{ raw # discard # p # kind # features # policy }};
+        let replyFlags = {{ (zero : [32]) # v # f # a # (zero : [8]) }};
+        llvm_points_to_at_type (word 12) (llvm_array 3 (llvm_int 64)) (llvm_term {{ zero : [3][64] }});
+        llvm_points_to_at_type (word 15) (llvm_pointer (llvm_int 8)) counts;
+        llvm_points_to (word 16) (llvm_term c);
+        llvm_points_to (word 17) (llvm_term cap);
+        llvm_points_to (word 21) (llvm_term s);
+        llvm_points_to (word 25) (llvm_term replyFlags);
+        llvm_points_to (word 37) (llvm_term {{ 0 : [64] }});
+        llvm_points_to (word 41) (llvm_term header);
+        llvm_points_to_at_type (word 42) (llvm_array 5 (llvm_int 64)) (llvm_term {{ zero : [5][64] }});
+        llvm_points_to (llvm_elem stream 1) queue;
+        llvm_points_to (llvm_elem stream 2) (llvm_term {{ [0,i,received,closed] }});
+    };
+    state pos phase failed fatal attention status n;
+    out <- result_buffer 5;
+    let result = llvm_elem out 1;
+    inactive <- llvm_fresh_var "inactiveVariant" (llvm_int 8);
+    proc <- llvm_alloc (llvm_int 64);
+    moved <- llvm_alloc (llvm_int 64);
+    require <- result_buffer 4;
+    scanned <- result_buffer 4;
+    tail1 <- llvm_alloc (llvm_array 7 (llvm_int 8));
+    tail2 <- llvm_alloc (llvm_array 7 (llvm_int 8));
+    tail3 <- llvm_alloc (llvm_array 7 (llvm_int 8));
+    token <- llvm_alloc (llvm_array 2 (llvm_int 8));
+    measured <- result_buffer 4;
+    limits <- llvm_alloc_readonly (llvm_array 2 (llvm_int 64));
+    llvm_points_to limits (llvm_term {{ [10000000,100000000] : [2][64] }});
+    tail4 <- llvm_alloc (llvm_array 7 (llvm_int 8));
+    tail5 <- llvm_alloc (llvm_array 7 (llvm_int 8));
+    tail6 <- llvm_alloc (llvm_array 7 (llvm_int 8));
+    reader <- llvm_alloc (llvm_array 3 (llvm_int 64));
+    decoded <- result_buffer 4;
+    checked <- result_buffer 4;
+    event <- result_buffer 5;
+    scratch <- llvm_alloc (llvm_array 39 (llvm_int 8));
+    llvm_points_to scratch (llvm_term {{ zero : [39][8] }});
+    present <- llvm_alloc (llvm_int 8);
+    size <- llvm_alloc (llvm_int 64);
+    variant <- llvm_alloc (llvm_int 8);
+    llvm_alloc_global "__blood_buf_empty";
+    llvm_points_to (llvm_global "__blood_buf_empty") (llvm_global_initializer "__blood_buf_empty");
+    llvm_execute_func [result,out,stream,llvm_term inactive,proc,moved,require,scanned,tail1,tail2,tail3,
+        token,measured,limits,tail4,tail5,tail6,reader,decoded,result,checked,event,scratch,present,size,variant];
+    llvm_return (llvm_term {{ [~consumed] }});
+    llvm_conditional_points_to_at_type {{ ~consumed }} out (llvm_int 8) (llvm_term {{ (if pending then 0 else 1) : [8] }});
+    llvm_conditional_points_to_at_type {{ ~consumed }} result (llvm_int 8) (llvm_term cause);
+    llvm_conditional_points_to consumed present (llvm_term {{ 0 : [8] }});
+    llvm_conditional_points_to consumed size (llvm_term {{ next - pos }});
+    llvm_conditional_points_to consumed variant (llvm_term {{ if remember then 0 else tag - 0xfd }});
+    state pos nextPhase nextFailure nextFatal nextAck nextStatus nextCount;
+    llvm_points_to_array_prefix source bytes space;
+    let updated = {{ if append then arrayRangeUpdate previous (8 * n) (drop `{5} data) else previous }};
+    llvm_points_to_array_prefix counts updated width;
+    llvm_postcond {{ invariant next nextPhase nextFailure nextFatal nextAck nextStatus nextCount }};
+    llvm_postcond {{ ~consumed || ((pos < next) && (next - pos <= 16777216)) }};
+});

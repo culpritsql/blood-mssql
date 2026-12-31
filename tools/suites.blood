@@ -1,0 +1,82 @@
+/// The checkout stays read-only across test modes. Workers with edits,
+/// fixtures or another dependency graph always use separate compiler state.
+namespace checks
+
+priv fn verified_store(ctx: Context) -> str from {} {
+    "${ctx.scratch}/checkout.store"
+}
+
+priv fn read_only_store(store: str) -> Vec<str> from {} {
+    ["--read-only-store", "--db", store.clone()]
+}
+
+// Blood uses BLOOD_JOBS for both a per-process limit and the default
+// cross-process jobserver size. Dividing the latter by the worker count
+// again can leave several compilers competing for a single free slot.
+priv const JOBSERVER_MAX_SLOTS: u64 = 64
+
+@derive(Copy, Eq)
+priv struct CompilerLimits {
+    priv per_process: u64 = 1,
+    priv shared: u64 = 1,
+}
+
+priv fn compiler_limits(width: u64, workers: u64) -> CompilerLimits requires workers > 0 {
+    let shared = std.num.min(JOBSERVER_MAX_SLOTS, std.num.max(1u64, width))
+    .{ per_process: 1 + (shared - 1) / workers, shared }
+}
+
+@derive(Copy, Eq)
+priv enum DevCompiler { Default, Llvm }
+
+// The VM spends most of its time interpreting, so CPU slots open up
+// after compilation. Let full builds borrow those slots. The long native
+// and thread-sanitized runs start alongside the three VM groups. The
+// shared jobserver remains the upper bound for nested compiler work.
+priv const OVERLAPPING_BUILDS: u64 = 6
+priv const STARTING_BUILDS: u64 = 4
+
+priv fn suite_parallelism(limits: CompilerLimits, backend: DevCompiler, mode: TestMode) -> u64
+    requires limits.shared > 0
+{
+    if backend == .Llvm { return limits.per_process }
+    let long_native = mode.engine == "native" && mode.sanitizer is "none" | "tsan"
+    let builds = if long_native { STARTING_BUILDS } else { OVERLAPPING_BUILDS }
+    std.num.max(limits.per_process, 1 + (limits.shared - 1) / builds)
+}
+
+priv fn compiler_environment(plan: OfflinePlan, backend: DevCompiler = .Default, jobs: Option<u64> = .None) -> Vec<str> from {} {
+    let count = jobs ?? plan.compilers.per_process
+    let env = plan.env.clone()
+    env.push("BLOOD_JOBS=$count")
+    env.push("BLOOD_JOBSERVER_SLOTS=${plan.compilers.shared}")
+    // The LLVM dev backend can reuse previously checked standard
+    // library definitions for each edit. Verdict caching stays off.
+    if backend == .Llvm { env.push("BLOOD_DEV_BACKEND=llvm") }
+    move env
+}
+
+priv fn suite_selection(ctx: Context, plan: OfflinePlan, job: OfflineSuite) -> Vec<str> from {} {
+    let selected = job.selection.clone()
+    selected.push("--offline")
+    if plan.store is .Some(store) {
+        selected.append_move(read_only_store(store))
+    } else {
+        selected.append_move(["--db", "${ctx.scratch}/${job.label}.store"])
+    }
+    move selected
+}
+
+priv fn execute_suite(ctx: Context, plan: OfflinePlan, job: OfflineSuite)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Failure }
+{
+    let selection = suite_selection(ctx, plan, job)
+    let mode = suite_mode(job.options)?
+    let jobs = suite_parallelism(plan.compilers, job.backend, mode)
+    let env = compiler_environment(plan, job.backend, .Some(jobs))
+    if mode.source == "Seeds" {
+        if job.backend != .Llvm { fail .Evidence("seed sweep requires the LLVM baseline") }
+        env.push("BLOOD_SEED_BATCH=$SEED_CASES")
+    }
+    suite_in(env, ctx, ctx.root, job.label, selection, job.options)?
+}

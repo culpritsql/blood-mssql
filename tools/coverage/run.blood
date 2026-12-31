@@ -1,0 +1,49 @@
+namespace checks
+
+priv fn profile_program(root: str) -> str from {} needs { std.sys.Process } fails { Failure } {
+    if run(root, ["uname", "-s"])?.trim() == "Darwin" {
+        return run(root, ["xcrun", "--find", "llvm-profdata"])?.trim()
+    }
+    "llvm-profdata"
+}
+
+priv fn instrument_suite(ctx: Context, stage: str, profiles: str)
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Failure }
+{
+    let wrapper = "${ctx.scratch}/coverage-clang"
+    let _ = run("${ctx.root}/tools", ["blood", "build", "--frozen", "checks.instrument.main", "-o", wrapper.clone()])?
+    create_dir(profiles)?
+    // A cold compiler cache is essential. No object built before this
+    // run may satisfy the profile check, even for an unchanged source.
+    suite(ctx, stage, "coverage", ["--db", "$stage.store"], ["--engine", "native", "--dev"], [
+        "BLOOD_CC=$wrapper", "BLOOD_TEST_CC=clang", "BLOOD_DEV_BACKEND=llvm",
+        "BLOOD_CACHE_DIR=${ctx.scratch}/compiler-cache", "$PROFILE_DIRECTORY=$profiles",
+    ])?
+}
+
+priv fn merge_profiles(ctx: Context, dir: str) -> str from {} needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let program = profile_program(ctx.root)?
+    let compiler = run(ctx.root, ["clang", "--version"])?
+    write_text("${ctx.reports}/clang", compiler)?
+    let merged = "${ctx.scratch}/merged.profdata"
+    let _ = run(ctx.scratch, [program.clone(), "merge", "--failure-mode=any", "-o", merged.clone(), dir.clone()])?
+    let text = "${ctx.reports}/profile.txt"
+    let _ = run(ctx.scratch, [
+        program.clone(), "show", "--all-functions", "--counts", "--text", "-o", text.clone(), merged.clone(),
+    ])?
+    read_text(text)?
+}
+
+priv fn coverage(ctx: Context) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let stage = "${ctx.scratch}/coverage"
+    let profiles = "${ctx.scratch}/profiles"
+    stage_workspace(ctx, stage)?
+    stage_adapter_tests(ctx, stage, false)?
+    instrument_suite(ctx, stage, profiles)?
+    let hits = profile_hits(merge_profiles(ctx, profiles)?)?
+    let reviewed = reviewed_workspace(ctx, stage, read_obligations(ctx.root)?)?
+    let graph = compiler_callers(stage, reviewed.functions)?
+    let measured = measure_coverage(reviewed, graph, hits)?
+    write_text("${ctx.reports}/coverage.tsv", measured.table)?
+    say("Observed ${measured.direct} functions and formatters by counter, ${measured.inlined} by exclusive inlined calls")?
+}

@@ -1,0 +1,70 @@
+// Collation and transaction changes, unsupported identifiers and the
+// capacity guard. Database, language and packet text have other readers.
+// The first pass covers every index. The second observes the active fields
+// of the appended Change in slot zero, with arbitrary transaction IDs.
+set_path_sat_solver "yices";
+enable_what4_eval;
+let check_environment firstEntry = verify_yices (do {
+    (reader, source, len, pos, memory) <- new_reader;
+    n <- llvm_fresh_var "changes" (llvm_int 64);
+    cap <- llvm_fresh_var "capacity" (llvm_int 64);
+    kind <- llvm_fresh_var "replyKind" (llvm_int 8);
+    llvm_precond {{ (kind < 5) && (n <= 256) && (n <= cap) && (cap < 2^^48) }};
+    if firstEntry then llvm_precond {{ n == 0 }} else return ();
+    let quota = {{ n == 256 }};
+    let seen = {{ ~quota && (pos < len) }};
+    let tag = {{ arrayLookup memory pos }};
+    llvm_precond {{ ~seen || ((tag != 1) && (tag != 2) && (tag != 4)) }};
+    let left = {{ if seen then len - pos - 1 else 0 }};
+    let a = {{ arrayLookup memory (pos + 1) }};
+    let b = {{ arrayLookup memory (pos + 2) }};
+    let collation = {{ seen && (tag == 7) }};
+    let old = {{ arrayLookup memory (pos + 7) }};
+    let paired = {{ (old == 5) && (left >= 12) }};
+    let colOK = {{ collation && (a == 5) && (left >= 7) && ((old == 0) || paired) }};
+    let colBytes = {{ if left == 0 then 0 else if (a != 5) || (left < 6) then 1
+                      else if left == 6 then 6 else if paired then 12 else 7 : [64] }};
+
+    let tx = {{ seen && (tag >= 8) && (tag <= 10) }};
+    let begin = {{ tag == 8 }};
+    let at = {{ pos + (if begin then 2 else 3) }};
+    let id = {{ join (reverse (arrayRangeLookup memory at : [8][8])) }};
+    let lengths = {{ if begin then (a == 8) && (arrayLookup memory (pos + 10) == 0)
+                              else (a == 0) && (b == 8) }};
+    let txOK = {{ tx && (kind != 0) && (left >= 10) && lengths && (id != 0) }};
+    let txBytes = {{ if (kind == 0) || (left == 0) then 0
+                     else if begin then
+                        if (a != 8) || (left < 9) then 1
+                        else if (id == 0) || (left == 9) then 9 else 10
+                     else if (a != 0) || (left < 2) then 1
+                     else if (b != 8) || (left < 10) then 2 else 10 : [64] }};
+    let valid = {{ txOK || colOK }};
+    let unsupported = {{ seen && ~(tx || collation) }};
+    let error = {{ (if quota then 2 else if unsupported then 1 else 0) : [8] }};
+    let end = {{ pos + (if seen then 1 else 0) + (if tx then txBytes else if collation then colBytes else 0) }};
+    llvm_precond {{ ~valid || (n < cap) }};
+    changes <- llvm_symbolic_alloc false 8 {{ 32 * cap }};
+    decoder <- llvm_alloc change_decoder_layout;
+    llvm_points_to (llvm_elem decoder 1) changes;
+    llvm_points_to (llvm_elem decoder 2) (llvm_term n);
+    llvm_points_to (llvm_elem decoder 3) (llvm_term cap);
+    llvm_points_to (llvm_elem decoder 6) (llvm_term kind);
+    out <- result_buffer 4;
+    llvm_execute_func [out, decoder, reader];
+    reader_progress reader source len end;
+    result_tag out {{ (if valid then 0 else 1) : [8] }};
+    llvm_conditional_points_to_at_type {{ ~valid }} (llvm_elem out 1) (llvm_int 8) (llvm_term error);
+    llvm_points_to (llvm_elem decoder 1) changes;
+    llvm_points_to (llvm_elem decoder 2) (llvm_term {{ if valid then n + 1 else n }});
+    llvm_points_to (llvm_elem decoder 3) (llvm_term cap);
+    llvm_points_to (llvm_elem decoder 6) (llvm_term kind);
+    if firstEntry then do {
+        let data = llvm_elem (llvm_cast_pointer changes (llvm_array 4 (llvm_int 64))) 1;
+        llvm_conditional_points_to_at_type valid changes (llvm_int 8) (llvm_term {{ tag - 4 }});
+        llvm_conditional_points_to_at_type txOK data (llvm_int 64) (llvm_term id);
+        llvm_conditional_points_to_at_type colOK data (llvm_array 5 (llvm_int 8))
+            (llvm_term {{ arrayRangeLookup memory (pos + 2) : [5][8] }});
+    } else return ();
+});
+all_indices <- check_environment false;
+first_change <- check_environment true;

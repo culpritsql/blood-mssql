@@ -1,0 +1,373 @@
+// Conn words 0..72 hold the channel, 73..99 the rollback diagnostic,
+// 100..109 the session, 110..116 the immutable login environment,
+// 117..123 the shutdown diagnostic, 124..126 budgets and text policy.
+// A pin adds the option tag and two words of mutex state.
+let connection_layout = llvm_array 127 (llvm_int 64);
+let connection_bytes = llvm_array 1016 (llvm_int 8);
+let pin_layout = llvm_array 130 (llvm_int 64);
+// Cloneable static or inline strings, with independent bytes and tags.
+// Exclude the high-word sentinel for a borrowed dynamic string.
+let copyable_session_string cap = {{ ((cap == 0) || cap@0) && (cap != 0xb000000000000000) }};
+let local_connection_strings non_heap prior = do {
+    llvm_precond (non_heap {{ prior@102 }});
+    llvm_precond (non_heap {{ prior@105 }});
+    llvm_precond (non_heap {{ prior@112 }});
+    llvm_precond (non_heap {{ prior@115 }});
+};
+
+// Session is ten 64-bit words. 0..5 contain database and language, 6..7
+// transaction and descriptor, 8 packet size and collation, 9 login flags.
+// All inactive fields and padding can vary, including an idle descriptor.
+let session_phase flags = {{ take `{8} (drop `{40} flags) }};
+let phase_flags flags phase = {{ take `{40} flags # phase # drop `{48} flags }};
+let session_input = do {
+    prior <- llvm_fresh_var "prior" (llvm_array 10 (llvm_int 64));
+    let phase = session_phase {{ prior@9 }};
+    let tag = {{ drop `{56} (prior@6) }};
+    llvm_precond {{ (phase < 7) && (tag < 3) }};
+    s <- llvm_alloc (llvm_array 10 (llvm_int 64));
+    llvm_points_to s (llvm_term prior);
+    return (s, prior, phase, tag);
+};
+let session_state prior phase pin id =
+    let flags = phase_flags {{ prior@9 }} phase in
+    {{ (take `{6} prior) # [pin, id, prior@8, flags] }};
+
+// These session rules return unit or one of Wire.Protocol, Server,
+// Transaction and Closed. Use zero as a specification-only success code.
+let session_result out code = do {
+    result_tag out {{ (if code == 0 then 0 else 1) : [8] }};
+    let payload = llvm_elem out 1;
+    llvm_conditional_points_to {{ code != 0 }} (llvm_cast_pointer payload (llvm_int 8)) (llvm_term code);
+    let nested = llvm_cast_pointer (llvm_elem payload 1) (llvm_int 8);
+    llvm_conditional_points_to {{ code == 11 }} nested (llvm_term {{ 0 : [8] }});
+};
+
+// Decode one arbitrary ENVCHANGE independently of the loop. For a string
+// replacement only, require the incoming value to need no deep clone and
+// the previous value to need no free. Other fields can be arbitrary words.
+let session_change prior cmd active item = do {
+    let kind = {{ drop `{56} (item@0) }};
+    let value = {{ item@1 }};
+    let size = {{ drop `{48} value }};
+    let phase = session_phase {{ prior@9 }};
+    let tag = {{ drop `{56} (prior@6) }};
+    let replaces = {{ active && ((kind == 1) || (kind == 2)) }};
+    let cap = {{ if kind == 1 then prior@2 else prior@5 }};
+    let incoming = {{ item@3 }};
+    llvm_precond {{ ~active || (kind < 7) }};
+    llvm_precond {{ ~replaces || (((cap == 0) || (cap@0)) &&
+                      ((incoming == 0) || (incoming@0)) && (incoming != 0xb000000000000000)) }};
+    let packet = {{ (phase == 0) && (size >= 512) && (size <= 32767) }};
+    let start = {{ (kind == 4) && (cmd == 1) && (tag == 0) }};
+    let commit = {{ (kind == 5) && (cmd == 2) && (tag == 1) }};
+    let undo = {{ (kind == 6) && (cmd == 3) && (tag != 0) }};
+    let allowed = {{ (value != 0) && (start || ((commit || undo) && (value == prior@7))) }};
+    let code = {{ (if ~active then 0 else if (kind == 0) && ~packet then 11
+                   else if (kind >= 4) && ~allowed then 15 else 0) : [8] }};
+    let db = {{ if kind == 1 then drop `{1} item else take `{3} prior }};
+    let language = {{ if kind == 2 then drop `{1} item else take `{3} (drop `{3} prior) }};
+    let pin = {{ if kind < 4 then prior@6 else if start then 1 else 0 }};
+    let id = {{ if kind < 4 then prior@7 else if start then value else 0 }};
+    let packetSize = {{ if kind == 0 then size else drop `{48} (prior@8) }};
+    let collation = {{ if kind == 3 then (drop `{24} value) # (1 : [8]) else take `{48} (prior@8) }};
+    let updated = {{ db # language # [pin, id, collation # packetSize, prior@9] }};
+    return ({{ if active && (code == 0) then updated else prior }}, code);
+};
+
+// A Reply carries its owned change vector at offset 176, followed by
+// login, attention, failed and fatal bytes. Prefix fields are left
+// uninitialized deliberately. The decision must not examine their data.
+let session_reply vacant = do {
+    llvm_alloc_global "__blood_buf_empty";
+    llvm_points_to (llvm_global "__blood_buf_empty") (llvm_global_initializer "__blood_buf_empty");
+    item <- llvm_fresh_var "item" (llvm_array 4 (llvm_int 64));
+    extent <- llvm_fresh_var "extent" (llvm_int 64);
+    flags <- llvm_fresh_var "flags" (llvm_int 4);
+    capacity <- llvm_fresh_var "capacity" (llvm_int 64);
+    let valid = if vacant then {{ capacity == 0 }} else {{ (capacity > 0) && (capacity <= 256) }};
+    llvm_precond {{ valid && (extent <= capacity) }};
+    let encoded = {{ [ if flag then (1 : [8]) else 0 | flag <- flags ] }};
+    changes <- llvm_alloc_readonly (llvm_array 1024 (llvm_int 64));
+    llvm_points_to (llvm_cast_pointer changes (llvm_array 4 (llvm_int 64))) (llvm_term item);
+    reply <- llvm_alloc_readonly (llvm_struct_type [
+        llvm_array 22 (llvm_int 64), llvm_pointer (llvm_int 64),
+        llvm_int 64, llvm_int 64, llvm_array 4 (llvm_int 8), llvm_int 32
+    ]);
+    llvm_points_to (llvm_elem reply 1) (if vacant then llvm_null else changes);
+    llvm_points_to (llvm_elem reply 2) (llvm_term extent);
+    llvm_points_to (llvm_elem reply 3) (llvm_term capacity);
+    llvm_points_to (llvm_elem reply 4) (llvm_term encoded);
+    return (reply, flags, extent, item);
+};
+
+// A rejected integrated step has no server or cleanup diagnostic. It
+// always reports Login, NotSent, Authentication in the result union.
+let authentication_result out allowed = do {
+    result_tag out {{ (if allowed then 0 else 1) : [8] }};
+    let bytes = llvm_cast_pointer out (llvm_array 216 (llvm_int 8));
+    let refused i value = llvm_conditional_points_to {{ ~allowed }} (llvm_elem bytes i) (llvm_term value);
+    refused 8 {{ 0 : [8] }};
+    refused 104 {{ 0 : [8] }};
+    refused 160 {{ 8 : [8] }};
+    refused 208 {{ 6 : [8] }};
+    refused 209 {{ 0 : [8] }};
+};
+
+// A rollback diagnostic contains a cause, an optional server message
+// and an optional cleanup cause. Dropping and retaining it use the same
+// layout but accept different non-allocating string representations.
+let diagnostic_kind local_string present kind = do {
+    let code = {{ drop `{56} (kind@0) }};
+    let inner = {{ drop `{56} (kind@1) }};
+    let direct = {{ (code == 0) || (code == 4) || (code == 9) || (code == 15) || (code == 16) }};
+    let nested = {{ ((code == 1) && (inner < 6)) || ((code == 5) && (inner == 4)) ||
+                    ((code == 11) && (inner < 4)) }};
+    let top = local_string {{ kind@3 }};
+    let payload = local_string {{ kind@4 }};
+    llvm_precond {{ ~present || ((code <= 18) && (~direct || top) && (~nested || payload)) }};
+};
+let local_diagnostic local_string diagnostic = do {
+    let active = {{ drop `{56} (diagnostic@0) }};
+    let server = {{ drop `{56} (diagnostic@1) }};
+    let cleanup = {{ drop `{56} (diagnostic@13) }};
+    llvm_precond {{ (active <= 1) && ((active == 0) || ((server <= 1) && (cleanup <= 1))) }};
+    diagnostic_kind local_string {{ active == 1 }} {{ take `{6} (drop `{20} diagnostic) }};
+    diagnostic_kind local_string {{ (active == 1) && (cleanup == 1) }} {{ take `{6} (drop `{14} diagnostic) }};
+    let message = local_string {{ diagnostic@4 }};
+    let name = local_string {{ diagnostic@7 }};
+    let proc = local_string {{ diagnostic@10 }};
+    llvm_precond {{ (active == 0) || (server == 0) || (message && name && proc) }};
+};
+
+// A view must preserve the identity and full byte count of the selected
+// input. A nonempty string starts on a UTF-8 scalar boundary. The ABI
+// checks that byte before constructing a view but never reads its suffix.
+let checked_text field compact = if compact then do {
+    let octet = llvm_int 8;
+    raw <- llvm_fresh_var "inline" (llvm_array 23 octet);
+    // An inline string has 0..23 bytes. Make the storage bit constant
+    // while leaving all possible lengths and payload bytes arbitrary.
+    inlineSize <- llvm_fresh_var "len" (llvm_int 5);
+    let len = {{ (zero : [3]) # inlineSize }};
+    llvm_precond {{ (len <= 23) && ((len == 0) || (((raw@0) && 0xc0) != 0x80)) }};
+    llvm_points_to (llvm_cast_pointer field (llvm_array 24 octet))
+        (llvm_term {{ raw # [0x80 + len] }});
+    return (llvm_cast_pointer field octet, {{ (0 : [56]) # len }});
+} else do {
+    let octet = llvm_int 8;
+    first <- llvm_fresh_var "first" octet;
+    len <- llvm_fresh_var "len" (llvm_int 64);
+    cap <- llvm_fresh_var "cap" (llvm_int 63);
+    llvm_precond {{ (len == 0) || ((first && 0xc0) != 0x80) }};
+    p <- llvm_alloc_readonly octet;
+    llvm_points_to p (llvm_term first);
+    let value = llvm_struct_type [llvm_pointer octet, llvm_int 64, llvm_int 64];
+    llvm_points_to (llvm_cast_pointer field value)
+        (llvm_struct_value [p, llvm_term len, llvm_term {{ (0 : [1]) # cap }}]);
+    return (p, len);
+};
+
+// A SQL name is a one-byte view. Both credentials borrow a Redacted<str>.
+// The access-token echo bit has no bearing on the byte count.
+let text_authentication auth sql secret = do {
+    let code = if sql then {{ 0 : [8] }} else {{ 1 : [8] }};
+    let octet = llvm_int 8;
+    let ptr i = llvm_cast_pointer (llvm_elem auth i) (llvm_pointer octet);
+    llvm_points_to (llvm_cast_pointer auth octet) (llvm_term code);
+    let data = llvm_cast_pointer secret octet;
+    if sql then do {
+        name <- llvm_alloc_readonly octet;
+        llvm_points_to name (llvm_term {{ 117 : [8] }});
+        llvm_points_to (ptr 1) name;
+        llvm_points_to (llvm_elem auth 2) (llvm_term {{ 1 : [64] }});
+        llvm_points_to (ptr 3) data;
+    } else llvm_points_to (ptr 1) data;
+};
+
+// The sizing path cannot read the contents of the initial security data.
+let integrated_authentication auth = do {
+    size <- llvm_fresh_var "size" (llvm_int 64);
+    llvm_precond {{ ~size@0 }};
+    let octet = llvm_int 8;
+    llvm_points_to (llvm_cast_pointer auth octet) (llvm_term {{ 2 : [8] }});
+    token <- llvm_alloc_readonly octet;
+    let bytes = llvm_cast_pointer (llvm_elem auth 1) (llvm_pointer octet);
+    llvm_points_to bytes token;
+    llvm_points_to (llvm_elem auth 2) (llvm_term size);
+    return size;
+};
+
+// Fixed-width login frames with zero-length server names. Presence
+// and order vary independently of the requested features. Check all
+// prefixes, including a complete LOGINACK with no following tokens.
+let feature_reply_fixture form width auth utf json vector = do {
+    flag <- llvm_fresh_var "flag" (llvm_int 8);
+    interfaceByte <- llvm_fresh_var "interfaceByte" (llvm_int 8);
+    protocol <- llvm_fresh_var "protocol" (llvm_array 4 (llvm_int 8));
+    version <- llvm_fresh_var "version" (llvm_array 4 (llvm_int 8));
+    tag <- llvm_fresh_var "completion" (llvm_int 8);
+    flags <- llvm_fresh_var "flags" (llvm_int 16);
+    count <- llvm_fresh_var "commandAndCount" (llvm_array 10 (llvm_int 8));
+    len <- llvm_fresh_var "available" (llvm_int 64);
+    llvm_precond {{ (tag >= 0xfd) && (len <= width) }};
+    let ack = {{ [0xad,10,0,interfaceByte] # protocol # [0] # version }};
+    let token = {{ [2,0,0,0,0] : [5][8] }};
+    let support = {{ [10,1,0,0,0,flag] }};
+    let done = {{ [tag] # reverse (split flags : [2][8]) # count }};
+    versionJSON <- llvm_fresh_var "versionJSON" (llvm_int 8);
+    versionVector <- llvm_fresh_var "versionVector" (llvm_int 8);
+    let doc = {{ [13,1,0,0,0,versionJSON] }};
+    let vec = {{ [14,1,0,0,0,versionVector] }};
+    let bytes = {{ if form == 0 then ack # done # (zero : [25][8])
+                   else if form == 1 then ack # [0xae] # token # [0xff] # done # (zero : [18][8])
+                   else if form == 2 then ack # [0xae] # support # [0xff] # done # (zero : [17][8])
+                   else if form == 3 then ack # [0xae] # token # support # [0xff] # done # (zero : [12][8])
+                   else if form == 4 then ack # [0xae] # support # token # [0xff] # done # (zero : [12][8])
+                   else if form == 5 then ack # [0xae] # doc # [0xff] # done # (zero : [17][8])
+                   else if form == 6 then ack # [0xae] # vec # [0xff] # done # (zero : [17][8])
+                   else ack # [0xae] # vec # token # doc # support # [0xff] # done }};
+    let hasToken = {{ (form == 1) || (form == 3) || (form == 4) || (form == 7) }};
+    let hasUtf = {{ (form == 2) || (form == 3) || (form == 4) || (form == 7) }};
+    let hasJSON = {{ (form == 5) || (form == 7) }};
+    let hasVector = {{ (form == 6) || (form == 7) }};
+    let features = {{ (~hasToken || (auth == 1)) && (~hasUtf || (flag < 2))
+                       && (~hasJSON || ((json == 1) && (versionJSON == 1)))
+                       && (~hasVector || ((vector == 1) && (versionVector == 1)))
+                       && ((form == 0) || (hasUtf == (utf == 1))) }};
+    let final_done = {{ (tag == 0xfd) && ((flags && 0xfef9) == 0) }};
+    let failed = {{ (flags && 0x0102) != 0 }};
+    let severe = {{ (flags && 0x0100) != 0 }};
+    let authorized = {{ failed || hasToken || (auth == 0) }};
+    let terminal = {{ (len == width) && (interfaceByte < 2) && features && final_done }};
+    let enabled = {{ ~failed && hasUtf && (flag == 1) }};
+    let octet = {{ \b -> (if b then 1 else 0) : [8] }};
+    let finish = {{ octet severe # octet failed # (1 : [16]) }};
+    body <- llvm_alloc_readonly (llvm_array 51 (llvm_int 8));
+    llvm_points_to body (llvm_term bytes);
+    let cause = {{ (if (len >= 13) && (interfaceByte > 1) then 1 else 0) : [8] }};
+    return (body, len, terminal, authorized, finish, {{ [octet (~failed && hasJSON), octet (~failed && hasVector), octet enabled] }}, cause);
+};
+
+// A successful decode can describe a failed login. Require the exact
+// flags, no server message or redirect and no leaked feature enablement.
+let expect_login_fields out valid finish enabled = do {
+    result_tag out {{ (if valid then 0 else 1) : [8] }};
+    let at n = llvm_elem (llvm_elem out 1) n;
+    llvm_points_to_at_type (at 0) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    llvm_conditional_points_to_at_type valid (at 12) (llvm_array 13 (llvm_int 64)) (llvm_term {{ zero : [13][64] }});
+    llvm_conditional_points_to_at_type valid (at 25) (llvm_int 32) (llvm_term finish);
+    llvm_conditional_points_to_at_type valid (at 26) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    let grants = llvm_cast_pointer (at 31) (llvm_array 3 (llvm_int 8));
+    let granted i x = llvm_conditional_points_to_at_type valid (llvm_elem grants i) (llvm_int 8) (llvm_term x);
+    granted 0 {{ enabled@0 }};
+    granted 1 {{ enabled@1 }};
+    granted 2 {{ enabled@2 }};
+};
+
+let all_login_orders check_form = do {
+    plain <- check_form {{ 0 : [8] }} {{ 26 : [64] }};
+    fed <- check_form {{ 1 : [8] }} {{ 33 : [64] }};
+    utf <- check_form {{ 2 : [8] }} {{ 34 : [64] }};
+    both <- check_form {{ 3 : [8] }} {{ 39 : [64] }};
+    swapped <- check_form {{ 4 : [8] }} {{ 39 : [64] }};
+    json <- check_form {{ 5 : [8] }} {{ 34 : [64] }};
+    vector <- check_form {{ 6 : [8] }} {{ 34 : [64] }};
+    combined <- check_form {{ 7 : [8] }} {{ 51 : [64] }};
+    return ();
+};
+
+// A pending TDS response always fails before a transport or parser call.
+// At an idle TDS boundary this contract covers zero pending TLS input.
+let terminal_boundary = do {
+    used <- llvm_fresh_var "used" (llvm_int 64);
+    cursor <- llvm_fresh_var "cursor" (llvm_int 64);
+    packet <- llvm_fresh_var "packet" (llvm_int 16);
+    buffered <- llvm_fresh_var "buffered" (llvm_int 64);
+    let idle = {{ (packet == 0) && (used == cursor) }};
+    llvm_precond {{ (cursor <= used) && (~idle || (buffered == 0)) }};
+    ch <- llvm_alloc_readonly (llvm_array 72 (llvm_int 64));
+    llvm_points_to (llvm_elem ch 43) (llvm_term buffered);
+    llvm_points_to (llvm_elem ch 61) (llvm_term used);
+    llvm_points_to (llvm_elem ch 66) (llvm_term cursor);
+    llvm_points_to (llvm_cast_pointer (llvm_elem ch 67) (llvm_int 16)) (llvm_term packet);
+    return (ch, idle);
+};
+
+// A stale response refuses before any state change. For an idle
+// boundary the model of command completion is shared by the pure
+// session check and its two actual client callers.
+let terminal_session prior phase tag cmd flags extent item idle = do {
+    let unexpected = {{ ~idle || (flags@0) || (flags@1) }};
+    let fatal = {{ flags@3 }};
+    let failed = {{ flags@2 }};
+    let rollback = {{ failed && (cmd == 0) && (tag != 0) }};
+    let expected = {{ if rollback then 3 else cmd }};
+    let active = {{ ~unexpected && ~fatal && (extent != 0) }};
+    (changed, error) <- session_change prior expected active item;
+    // A longer list must be rejected before the second element.
+    llvm_precond {{ (extent <= 1) || ~active || (error != 0) }};
+    let final = {{ drop `{56} (changed@6) }};
+    let control = {{ if (cmd == 1) || (cmd == 4) then final == 1 else final == 0 }};
+    let invalid = {{ (cmd != 0) && ~control }};
+    let ended = {{ rollback && (final == 0) }};
+    let server = {{ failed && ((cmd != 0) || ended) }};
+    let code = {{ (if unexpected then 11 else if fatal then 12 else if error != 0 then error
+                   else if server then 12 else if invalid then 15 else if phase != 3 then 11 else 0) : [8] }};
+    let next = {{ if code == 0 then 1 else phase }};
+    let mark = {{ ~unexpected && ~fatal && (error == 0) && ~server && failed && (final == 1) }};
+    return (code,next,changed,mark);
+};
+
+let terminal_request cmd = do {
+    request <- llvm_alloc_readonly (llvm_array 12 (llvm_int 64));
+    deadline <- llvm_fresh_var "completion deadline" (llvm_int 64);
+    llvm_points_to (llvm_elem request 10) (llvm_term deadline);
+    llvm_points_to_at_type (llvm_elem request 11) (llvm_int 8) (llvm_term cmd);
+    return request;
+};
+
+// Direct finish_response and its pre-checkpoint region share the same
+// session model. No declared size selects an allocation in this setup.
+let completed_exchange with_change = do {
+    llvm_alloc_global "__blood_buf_empty";
+    llvm_points_to (llvm_global "__blood_buf_empty") (llvm_global_initializer "__blood_buf_empty");
+    (session,prior,phase,tag) <- session_input;
+    (ch,idle) <- terminal_boundary;
+    cmd <- command_input;
+    request <- terminal_request cmd;
+    flags <- llvm_fresh_var "flags" (llvm_int 4);
+    let extent = if with_change then {{ 1 : [64] }} else {{ 0 : [64] }};
+    item <- llvm_fresh_var "change" (llvm_array 4 (llvm_int 64));
+    (code,next,changed,mark) <- terminal_session prior phase tag cmd flags extent item idle;
+    let after = session_state changed next {{ if mark then 2 else changed@6 }} {{ changed@7 }};
+    let decision = {{ (if code != 0 then 0 else if flags@2 then 2 else 1) : [16] }};
+    let encoded = {{ [ if flag then (1 : [8]) else 0 | flag <- flags ] }};
+    diagnostic <- llvm_fresh_var "diagnostic" (llvm_array 12 (llvm_int 64));
+    llvm_precond {{ drop `{56} (diagnostic@0) < 2 }};
+    // A discarded server diagnosis needs only static string storage.
+    llvm_precond {{ (decision != 1) || (drop `{56} (diagnostic@0) == 0)
+                    || ((diagnostic@3 == 0) && (diagnostic@6 == 0) && (diagnostic@9 == 0)) }};
+    payload <- llvm_fresh_var "query result" (llvm_array 10 (llvm_int 64));
+    // Active owned query vectors survive the admission path. The
+    // discarded variants use static storage to exclude runtime disposal.
+    llvm_precond {{ (decision == 1) || ((payload@2 == 0) && (payload@5 == 0) && (payload@8 == 0)) }};
+    reply <- llvm_alloc (llvm_array 26 (llvm_int 64));
+    llvm_points_to_at_type (llvm_elem reply 0) (llvm_array 12 (llvm_int 64)) (llvm_term diagnostic);
+    llvm_points_to_at_type (llvm_elem reply 12) (llvm_array 10 (llvm_int 64)) (llvm_term payload);
+    changes <- llvm_alloc_readonly (llvm_array 4 (llvm_int 64));
+    llvm_points_to changes (llvm_term item);
+    llvm_points_to_at_type (llvm_elem reply 22) (llvm_pointer (llvm_int 64)) (if with_change then changes else llvm_null);
+    llvm_points_to (llvm_elem reply 23) (llvm_term extent);
+    llvm_points_to (llvm_elem reply 24) (llvm_term {{ 0 : [64] }});
+    llvm_points_to_at_type (llvm_elem reply 25) (llvm_array 4 (llvm_int 8)) (llvm_term encoded);
+    runtime <- llvm_alloc_readonly (llvm_int 64);
+    return ((session,ch,request,reply,runtime),(after,decision,cmd,flags,code,diagnostic,payload));
+};
+let received_error out diagnostic failure outcome = do {
+    let word index = llvm_elem (llvm_elem out 1) index;
+    llvm_points_to_at_type (word 0) (llvm_array 12 (llvm_int 64)) (llvm_term diagnostic);
+    llvm_points_to_at_type (word 19) (llvm_int 8) (llvm_term failure);
+    llvm_conditional_points_to_at_type {{ failure == 11 }} (word 20) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    error_stage (llvm_elem out 1) {{ 9 : [8] }} outcome;
+};

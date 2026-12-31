@@ -1,0 +1,174 @@
+// Translate the Cryptol array preconditions directly into What4 for path
+// checking. Both satisfiability and postconditions are checked with Z3.
+set_path_sat_solver "z3";
+enable_what4_eval;
+let owner data room used = llvm_struct_value [
+    data, llvm_term room, llvm_term room, llvm_term used
+];
+// For inline strings check a concrete 40-byte allocation with one
+// existing byte. It holds every inline length, including the 23-byte
+// maximum. Other partitions use arbitrary lengths up to 16 MiB.
+let destination fixed = do {
+    used <- if fixed then return {{1 : [64]}} else llvm_fresh_var "used" (llvm_int 64);
+    room <- if fixed then return {{40 : [64]}} else llvm_fresh_var "room" (llvm_int 64);
+    llvm_precond {{ (used <= room) && (room <= 16777216) }};
+    memory <- llvm_fresh_cryptol_var "memory" {| Array [64] [8] |};
+    data <- if fixed then do {
+        storage <- llvm_alloc (llvm_array 40 (llvm_int 8));
+        llvm_points_to storage (llvm_term {{ arrayRangeLookup memory 0 : [40][8] }});
+        return (llvm_elem storage 0);
+    } else do {
+        p <- llvm_symbolic_alloc false 1 room;
+        llvm_points_to_array_prefix p memory room;
+        return p;
+    };
+    buf <- llvm_alloc (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64]);
+    llvm_points_to buf (owner data room used);
+    return (buf, data, memory, room, used);
+};
+
+// Only the logical type, MAX width and Data format determine the prefix.
+let wire_input kind encoding = do {
+    wire <- llvm_alloc_readonly (llvm_struct_type [llvm_int 32, llvm_array 12 (llvm_int 8)]);
+    llvm_points_to (llvm_elem wire 0) (llvm_term {{ 65535 : [32] }});
+    llvm_points_to (llvm_elem (llvm_elem wire 1) 6) (llvm_term kind);
+    llvm_points_to (llvm_elem (llvm_elem wire 1) 9) (llvm_term encoding);
+    return wire;
+};
+
+// An owned vector or non-inline string with capacity equal to length.
+// The 24-bit projection is exact for all n <= 16777200. Its high byte
+// keeps the inline tag concretely clear in the string representation.
+let owned_input text empty payload n = do {
+    let utf8 = if text then {{ True }} else {{ False }};
+    tag <- llvm_fresh_var "value_tag" (llvm_int 8);
+    llvm_precond {{ if utf8 then (tag == 8) || (tag == 21) || (tag == 26)
+                    else (tag == 9) || (tag == 23) || (tag == 24) }};
+    let kind = {{ (if tag == 26 then 25 else if utf8 then 7 else 8) : [8] }};
+    let encoding = {{ (if utf8 then 4 else 0) : [8] }};
+    wire <- wire_input kind encoding;
+    src <- if empty then return llvm_null else do {
+        bytes <- llvm_symbolic_alloc true 1 n;
+        llvm_points_to_array_prefix bytes payload n;
+        return bytes;
+    };
+    value <- llvm_alloc_readonly (llvm_struct_type [
+        llvm_int 8, llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64
+    ]);
+    let cap = {{ (zero : [40]) # (drop `{40} n) }};
+    llvm_points_to value (llvm_struct_value [llvm_term tag, src, llvm_term n, llvm_term cap]);
+    return (wire, value);
+};
+
+let inline_input payload n = do {
+    llvm_precond {{ n < 24 }};
+    value <- llvm_alloc_readonly (llvm_array 4 (llvm_int 64));
+    let marker = {{ (4 : [3]) # (drop `{59} n) }};
+    let bytes = {{ (arrayRangeLookup payload 0 : [23][8]) # [marker] }};
+    tag <- llvm_fresh_var "inline_tag" (llvm_int 64);
+    llvm_precond {{ (tag == 8) || (tag == 21) || (tag == 26) }};
+    wire <- wire_input {{ (if tag == 26 then 25 else 7) : [8] }} {{4 : [8]}};
+    llvm_points_to (llvm_elem value 0) (llvm_term tag);
+    llvm_points_to_at_type (llvm_elem value 1) (llvm_array 24 (llvm_int 8)) (llvm_term bytes);
+    return (wire, value);
+};
+
+let null_input payload n = do {
+    kind <- llvm_fresh_var "kind" (llvm_int 8);
+    encoding <- llvm_fresh_var "encoding" (llvm_int 8);
+    llvm_precond {{ (encoding < 20) && ((kind == 7) || (kind == 8) || (kind == 19) || (kind == 23) || (kind == 25)) }};
+    wire <- wire_input kind encoding;
+    value <- llvm_alloc_readonly (llvm_array 4 (llvm_int 64));
+    nominal <- llvm_fresh_var "null_type" (llvm_int 8);
+    llvm_precond {{ nominal < 27 }};
+    llvm_points_to value (llvm_term {{ [0, (zero : [56]) # nominal, 0, 0] : [4][64] }});
+    return (wire, value);
+};
+
+// Check complete writer frames and all unused storage. Both PLP totals
+// are symbolic. The supplied plan is the one independently checked for
+// binary, UTF-8 and typed NULL by tds.plan_cell and tds.plan_typed_cell.
+let write_cell input fixed absent nonempty = verify_reader (do {
+    (buf, data, memory, room, used) <- destination fixed;
+    n <- llvm_fresh_var "bytes" (llvm_int 64);
+    mode <- llvm_fresh_var "mode" (llvm_int 8);
+    let framing = {{ if absent then 8 else if n == 0 then 12 else 16 : [64] }};
+    let size = {{ n + framing }};
+    let end = {{ used + size }};
+    llvm_precond {{ (mode < 2) && (n <= 16777200) && ((n != 0) == nonempty) && (end <= room) }};
+    (sentinel,initial) <- runtime_empty_bytes;
+    payload <- llvm_fresh_cryptol_var "payload" {| Array [64] [8] |};
+    (wire, value) <- input payload n;
+    plan <- llvm_alloc_readonly (llvm_array 7 (llvm_int 64));
+    llvm_points_to (llvm_elem plan 5) (llvm_term n);
+    llvm_points_to (llvm_elem plan 6) (llvm_term size);
+    let hint = {{ if absent then 0xffffffffffffffff else if mode == 1 then 0xfffffffffffffffe else n }};
+    let first = {{ arrayRangeUpdate memory used (reverse (split hint : [8][8])) }};
+    let count = {{ reverse (split (drop `{32} n) : [4][8]) }};
+    let header = {{ arrayRangeUpdate first (used + 8) count }};
+    let body = {{ if nonempty then arrayCopy header (used + 12) payload 0 n else first }};
+    let frame = {{ if absent then first else arrayRangeUpdate body (end - 4) [0,0,0,0] }};
+    out <- result_buffer 4;
+    llvm_execute_func [out, buf, wire, value, plan, llvm_term mode];
+    result_tag out {{ 0 : [8] }};
+    llvm_points_to buf (owner data room end);
+    if fixed then llvm_points_to_at_type data (llvm_array 40 (llvm_int 8))
+        (llvm_term {{ arrayRangeLookup frame 0 : [40][8] }})
+    else llvm_points_to_array_prefix data frame room;
+    llvm_points_to sentinel initial;
+});
+binary <- write_cell (owned_input false false) false {{False}} {{True}};
+text <- write_cell (owned_input true false) false {{False}} {{True}};
+short_text <- write_cell inline_input true {{False}} {{True}};
+empty_binary <- write_cell (owned_input false true) false {{False}} {{False}};
+empty_cell_text <- write_cell (owned_input true true) false {{False}} {{False}};
+nulls <- write_cell null_input false {{True}} {{False}};
+
+// The BCP channel sends a JSON destination as UTF-16LE NVARCHAR(MAX).
+// Include each scalar width in both string layouts and the exact unknown
+// PLP total, little-endian byte count, payload and terminating chunk.
+let bulk_json small widths = verify_reader (do {
+    width <- widths;
+    (value,_,n,encoded) <- scalar_string {{26 : [8]}} small width;
+    let size = {{ n + 16 }};
+    (buf, data, memory, room, used) <- scalar_destination size;
+    wire <- wire_input {{7 : [8]}} {{2 : [8]}};
+    plan <- llvm_alloc_readonly (llvm_array 7 (llvm_int 64));
+    llvm_points_to (llvm_elem plan 5) (llvm_term n);
+    llvm_points_to (llvm_elem plan 6) (llvm_term size);
+    let hint = {{ arrayRangeUpdate memory used [254,255,255,255,255,255,255,255] }};
+    let prefix = {{ arrayRangeUpdate hint (used + 8) [drop `{56} n,0,0,0] }};
+    let body = {{ if n == 2 then arrayRangeUpdate prefix (used + 12) (take `{2} encoded)
+                  else arrayRangeUpdate prefix (used + 12) encoded }};
+    let frame = {{ arrayRangeUpdate body (used + 12 + n) [0,0,0,0] }};
+    (sentinel,initial) <- runtime_empty_bytes;
+    out <- result_buffer 4;
+    index <- stored_index;
+    llvm_execute_func [out,buf,wire,value,plan,llvm_term {{1 : [8]}}];
+    result_tag out {{0 : [8]}};
+    stored_octet buf data room {{used + size}} frame index;
+    llvm_points_to sentinel initial;
+});
+json <- verify_scalar_layouts bulk_json;
+
+// A rejected plan must leave all bytes and the destination descriptor
+// untouched. Only the charged size is initialized. No argument data,
+// metadata or optional variant representation is needed for this path.
+reject <- verify_reader (do {
+    (buf, data, memory, room, used) <- destination false;
+    size <- llvm_fresh_var "size" (llvm_int 64);
+    mode <- llvm_fresh_var "mode" (llvm_int 8);
+    llvm_precond {{ (mode < 2) && (([False] # used) + ([False] # size) > 16777216) }};
+    wire <- llvm_alloc_readonly (llvm_array 4 (llvm_int 32));
+    value <- llvm_alloc_readonly (llvm_array 4 (llvm_int 64));
+    plan <- llvm_alloc_readonly (llvm_array 7 (llvm_int 64));
+    llvm_points_to (llvm_elem plan 6) (llvm_term size);
+    out <- result_buffer 4;
+    llvm_execute_func [out, buf, wire, value, plan, llvm_term mode];
+    result_tag out {{ 1 : [8] }};
+    llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8) (llvm_term {{2 : [8]}});
+    llvm_points_to buf (owner data room used);
+    llvm_points_to_array_prefix data memory room;
+});
+
+prove_layout_partition "tds.bulk_json_widths.part-1" {{ json == expected_scalar_layouts }};

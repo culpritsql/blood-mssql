@@ -1,0 +1,122 @@
+// No pending rows, retained counts, INFO records or environment changes.
+// The first partition admits completion/status, unknown and post-final
+// tokens. The second covers sized ERROR, invalid INFO and LOGINACK.
+set_path_sat_solver "yices";
+enable_what4_eval;
+let verify_token sized = verify_yices (do {
+    (reader, source, len, pos, memory) <- new_reader;
+    kind <- llvm_fresh_var "kind" (llvm_int 8);
+    features <- llvm_fresh_var "features" (llvm_int 16);
+    llvm_precond {{ (take `{8} features <= 1) && (drop `{8} features <= 2) }};
+    phase <- llvm_fresh_var "phase" (llvm_int 8);
+    policy <- llvm_fresh_var "textPolicy" (llvm_int 16);
+    failed <- llvm_fresh_var "failed" (llvm_int 8);
+    fatal <- llvm_fresh_var "fatal" (llvm_int 8);
+    attention <- llvm_fresh_var "attention" (llvm_int 8);
+    login <- llvm_fresh_var "login" (llvm_int 8);
+    status <- llvm_fresh_var "status" (llvm_int 64);
+    diagnostics <- llvm_fresh_var "diagnostics" (llvm_int 64);
+    seen <- llvm_fresh_var "seen" (llvm_int 8);
+    numbers <- llvm_fresh_var "firstNumbers" (llvm_int 64);
+    codes <- llvm_fresh_var "firstCodes" (llvm_int 16);
+    let invariant = {{ \p f v a l s n e ->
+        (p < 4) && (f <= 1) && (v <= f) && (a <= 1) && (l <= 1)
+        && ((a == 0) || ((p == 3) && (kind >= 3))) && ((l == 0) || (kind == 0))
+        && ((s == 0) || (((s && 0x00000000ffffffff) == 1) && (kind != 0))) && ((p != 2) || (s != 0))
+        && (n <= 256) && (e <= f) && ((n == 0) == (e == 0)) }};
+    llvm_precond {{ (pos < len) && (kind < 5) && ((policy && 0xfefe) == 0)
+                    && invariant phase failed fatal attention login status diagnostics seen }};
+    let data = {{ arrayRangeLookup memory pos : [17][8] }};
+    let left = {{ len - pos }};
+    let tag = {{ data@0 }};
+    let final = {{ phase == 3 }};
+    let loginToken = {{ tag == 0xad }};
+    let errorToken = {{ tag == 0xaa }};
+    let sizedToken = {{ loginToken || errorToken || (tag == 0xab) }};
+    let excluded = {{ foldl (\prev t -> prev || (t == tag)) False [0x81,0xd1,0xd2,0xa9,0xe3] }};
+    if sized then llvm_precond {{ ~final && sizedToken }}
+             else llvm_precond {{ final || ~(excluded || sizedToken) }};
+
+    // Ordinary completions, including the SQLBatch trigger exception.
+    let flags = {{ data@2 # data@1 }};
+    let done = {{ ~final && (tag >= 0xfd) }};
+    let marked = {{ (flags && 0x0102) != 0 }};
+    let severe = {{ (flags && 0x0100) != 0 }};
+    let more = {{ (flags && 1) != 0 }};
+    let counted = {{ (flags && 0x0010) != 0 }};
+    let ack = {{ (flags && 0x0020) != 0 }};
+    let simple = {{ (tag == 0xfd) && ~more && ~counted }};
+    let batch = {{ (kind == 1) || (kind == 3) }};
+    let placed = {{ ((tag != 0xff) || more) && ((phase != 2) || (tag == 0xfe))
+                      && ((phase != 1) || (tag != 0xfd) || batch) }};
+    let outer = {{ (kind == 0) || batch || more || (failed == 1) || marked || (phase == 2) }};
+    let ordinary = {{ placed && outer && ((kind != 0) || simple) }};
+    let accepted = {{ done && (left >= 13) && ((flags && 0xfec8) == 0)
+                      && (if ack then simple && (kind >= 3) else ordinary) }};
+    llvm_precond {{ ~accepted || ~counted || (tag == 0xfe) }};
+    let returned = {{ ~final && (tag == 0x79) && (kind != 0) && (phase != 2) && (left >= 5) }};
+    let result = {{ join (reverse (take `{4} (drop `{1} data))) }};
+    let unknown = {{ ~final && (tag < 0xfd) && (tag != 0x79) && ~sizedToken }};
+
+    // The outer length is consumed before field validation. Entire
+    // diagnostic or product names requiring allocation are excluded.
+    let size = {{ (zero : [48]) # flags }};
+    let full = {{ ~final && sizedToken && (left >= 3 + size) }};
+    let opening = {{ full && loginToken && (kind == 0) && (login == 0) }};
+    let unsupported = {{ opening && (size > 0) && (data@3 > 1) }};
+    let product = {{ opening && ~unsupported && (size >= 6) }};
+    llvm_precond {{ ~product || (data@8 == 0) }};
+    let greeted = {{ product && (size >= 10) }};
+    let quota = {{ full && ~loginToken && (diagnostics == 256) }};
+    let severity = {{ data@8 }};
+    let message = {{ full && ~loginToken && ~quota && (size >= 6) && (severity <= 25) }};
+    llvm_precond {{ ~message || (size < 8) || ((data@9 == 0) && (data@10 == 0)) }};
+    llvm_precond {{ ~message || (size < 9) || (data@11 == 0) }};
+    llvm_precond {{ ~message || (size < 10) || (data@12 == 0) }};
+    let complete = {{ message && (size == 14) }};
+    llvm_precond {{ ~complete || errorToken || (severity > 10) }};
+    let recorded = {{ complete && errorToken }};
+    let first = {{ recorded && (seen == 0) }};
+    let values = {{ join (reverse (drop `{13} data)) # join (reverse (take `{4} (drop `{3} data))) }};
+    let valid = {{ accepted || returned || recorded || (greeted && (size == 10)) }};
+    let code = {{ (if quota then 2 else if unknown || unsupported then 1 else 0) : [8] }};
+    let consumed = {{ if final then 0 else if returned then 5
+                      else if done then (if left >= 13 then 13 else if left >= 5 then 5 else if left >= 3 then 3 else 1)
+                      else if full then 3 + size else if sizedToken && (left >= 3) then 3 else 1 }};
+    let end = {{ pos + consumed }};
+
+    let nextPhase = {{ if returned then 2 else if ~accepted then phase else if ~more then 3
+                       else if tag == 0xff then 1 else 0 }};
+    let nextFailure = {{ if recorded || (accepted && marked) then 1 else failed }};
+    let nextFatal = {{ if (recorded && (severity >= 20)) || (accepted && severe) then 1 else fatal }};
+    let nextAck = {{ if accepted && ack then 1 else attention }};
+    let nextLogin = {{ if greeted then 1 else login }};
+    let nextStatus = {{ if returned then result # (1 : [32]) else status }};
+    let nextCount = {{ if complete then diagnostics + 1 else diagnostics }};
+    let nextSeen = {{ if first then 1 else seen }};
+
+    decoder <- llvm_alloc (llvm_array 42 (llvm_int 64));
+    let state p f v a l s n = do {
+        let header = {{ (zero : [16]) # p # kind # features # policy }};
+        let replyFlags = {{ (zero : [32]) # v # f # a # l }};
+        let fields = detail_words s replyFlags n header;
+        llvm_points_to_at_type (llvm_elem decoder 12) (llvm_array 30 (llvm_int 64)) (llvm_term fields);
+    };
+    state phase failed fatal attention login status diagnostics;
+    detail_diagnostic decoder seen numbers codes;
+    out <- result_buffer 4;
+    llvm_execute_func [out,decoder,reader];
+    llvm_return (llvm_term {{ [~valid] }});
+    result_tag out {{ (if valid then 0 else 1) : [8] }};
+    llvm_conditional_points_to_at_type {{ ~valid }} (llvm_elem out 1) (llvm_int 8) (llvm_term code);
+    reader_progress reader source len end;
+    llvm_points_to_array_prefix source memory len;
+    state nextPhase nextFailure nextFatal nextAck nextLogin nextStatus nextCount;
+    detail_diagnostic decoder nextSeen {{ if first then values else numbers }}
+        {{ if first then severity # data@7 else codes }};
+    llvm_postcond {{ (pos <= end) && (end <= len) }};
+    llvm_postcond {{ ~valid || invariant nextPhase nextFailure nextFatal nextAck nextLogin nextStatus nextCount nextSeen }};
+    llvm_postcond {{ ~valid || (len - end < len - pos) }};
+});
+primary <- verify_token false;
+sized <- verify_token true;

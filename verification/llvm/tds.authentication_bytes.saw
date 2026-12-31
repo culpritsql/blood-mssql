@@ -1,0 +1,101 @@
+set_path_sat_solver "z3";
+enable_what4_eval;
+
+integrated <- verify_reader (do {
+    auth <- llvm_alloc_readonly (llvm_array 4 (llvm_int 64));
+    size <- integrated_authentication auth;
+    let valid = {{ (size > 0) && (size <= 131071) }};
+    let code = {{ (if size == 0 then 3 else 2) : [8] }};
+    out <- result_buffer 4;
+    llvm_execute_func [out, auth];
+    result_tag out {{ (if valid then 0 else 1) : [8] }};
+    let value = llvm_elem (llvm_elem out 1) 0;
+    llvm_conditional_points_to valid value (llvm_term size);
+    llvm_conditional_points_to {{ ~valid }} (llvm_cast_pointer value (llvm_int 8)) (llvm_term code);
+});
+
+// Missing and oversized names must be rejected before the password is read.
+bad_name <- verify_reader (do {
+    size <- llvm_fresh_var "user" (llvm_int 64);
+    llvm_precond {{ ~size@0 && ((size == 0) || (size > 384)) }};
+    auth <- llvm_alloc_readonly (llvm_array 4 (llvm_int 64));
+    let octet = llvm_int 8;
+    llvm_points_to (llvm_cast_pointer auth octet) (llvm_term {{ 0 : [8] }});
+    name <- llvm_alloc_readonly octet;
+    secret <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    let ptr i = llvm_cast_pointer (llvm_elem auth i) (llvm_pointer octet);
+    llvm_points_to (ptr 1) name;
+    llvm_points_to (llvm_elem auth 2) (llvm_term size);
+    llvm_points_to (ptr 3) (llvm_cast_pointer secret octet);
+    out <- result_buffer 4;
+    llvm_execute_func [out, auth];
+    result_tag out {{ 1 : [8] }};
+    let kind = llvm_cast_pointer (llvm_elem out 1) octet;
+    llvm_points_to kind (llvm_term {{ (if size == 0 then 3 else 2) : [8] }});
+});
+
+// The first byte is available for the runtime's scalar-boundary check.
+// Empty SQL passwords are accepted by TDS. The driver applies a stricter policy.
+let credential_limits sql = verify_reader (do {
+    secret <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    (_, len) <- checked_text secret false;
+    let limit = if sql then {{ 384 : [64] }} else {{ 196605 : [64] }};
+    llvm_precond {{ (len == 0) || (len > limit) }};
+    auth <- llvm_alloc_readonly (llvm_array 4 (llvm_int 64));
+    text_authentication auth sql secret;
+    let valid = if sql then {{ len == 0 }} else {{ False }};
+    let code = {{ (if len == 0 then 3 else 2) : [8] }};
+    out <- result_buffer 4;
+    llvm_execute_func [out, auth];
+    result_tag out {{ (if valid then 0 else 1) : [8] }};
+    let value = llvm_elem (llvm_elem out 1) 0;
+    if sql then llvm_conditional_points_to valid value (llvm_term {{ 2 : [64] }}) else return ();
+    llvm_conditional_points_to {{ ~valid }} (llvm_cast_pointer value (llvm_int 8)) (llvm_term code);
+});
+password_limit <- credential_limits true;
+token_limit <- credential_limits false;
+
+// One or two ASCII bytes exercise NUL rejection in either position.
+// Longer UTF-8 input covers all single canonical non-ASCII scalars.
+let count_text sql width ascii = verify_reader (do {
+    bytes <- llvm_fresh_var "credential" (llvm_array 4 (llvm_int 8));
+    let continuation b = {{ (b >= 0x80) && (b <= 0xbf) }};
+    let two = {{ (bytes@0 >= 0xc2) && (bytes@0 <= 0xdf) }};
+    let three = {{ (bytes@0 >= 0xe0) && (bytes@0 <= 0xef)
+                && ((bytes@0 != 0xe0) || (bytes@1 >= 0xa0))
+                && ((bytes@0 != 0xed) || (bytes@1 < 0xa0)) }};
+    let four = {{ (bytes@0 >= 0xf0) && (bytes@0 <= 0xf4)
+               && ((bytes@0 != 0xf0) || (bytes@1 >= 0x90))
+               && ((bytes@0 != 0xf4) || (bytes@1 < 0x90)) }};
+    let tail_one = continuation {{ bytes@1 }};
+    let tail_two = continuation {{ bytes@2 }};
+    let tail_three = continuation {{ bytes@3 }};
+    if ascii then llvm_precond {{ (bytes@0 < 128) && ((width == 1) || (bytes@1 < 128)) }}
+    else llvm_precond {{ tail_one && (((width == 2) && two) || ((width == 3) && three && tail_two)
+                      || ((width == 4) && four && tail_two && tail_three)) }};
+    let fixed = if sql then {{ 2 : [64] }} else {{ 10 : [64] }};
+    let units = if ascii then {{ (0 : [56]) # width }} else {{ if width == 4 then 2 else 1 : [64] }};
+    let valid = if ascii then {{ (bytes@0 != 0) && ((width == 1) || (bytes@1 != 0)) }} else {{ True }};
+    let actual = {{ fixed + 2 * units }};
+    secret <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    let image = {{ [zero # join (reverse bytes), 0, (0x80 + width) # (0 : [56])] : [3][64] }};
+    llvm_points_to secret (llvm_term image);
+    auth <- llvm_alloc_readonly (llvm_array 4 (llvm_int 64));
+    text_authentication auth sql secret;
+    out <- result_buffer 4;
+    llvm_execute_func [out, auth];
+    result_tag out {{ (if valid then 0 else 1) : [8] }};
+    let value = llvm_elem (llvm_elem out 1) 0;
+    llvm_conditional_points_to valid value (llvm_term actual);
+    llvm_conditional_points_to {{ ~valid }} (llvm_cast_pointer value (llvm_int 8)) (llvm_term {{ 3 : [8] }});
+});
+sql_two <- count_text true {{ 2 : [8] }} false;
+sql_three <- count_text true {{ 3 : [8] }} false;
+sql_four <- count_text true {{ 4 : [8] }} false;
+sql_byte <- count_text true {{ 1 : [8] }} true;
+sql_ascii <- count_text true {{ 2 : [8] }} true;
+token_two <- count_text false {{ 2 : [8] }} false;
+token_three <- count_text false {{ 3 : [8] }} false;
+token_four <- count_text false {{ 4 : [8] }} false;
+token_byte <- count_text false {{ 1 : [8] }} true;
+token_ascii <- count_text false {{ 2 : [8] }} true;

@@ -1,0 +1,50 @@
+// Check every legal schema width with an arbitrary vector length.
+// Width disagreement dominates a full budget. The row token is charged
+// before inspecting any column or value.
+set_path_sat_solver "z3";
+enable_what4_eval;
+let refuse_row full = verify_reader (do {
+    (budget, used, rows, cells) <- procedure_budget;
+    width <- llvm_fresh_var "width" (llvm_int 64);
+    count <- llvm_fresh_var "values" (llvm_int 64);
+    llvm_precond {{ (width > 0) && (width <= 1024) && (count < 2^^48) }};
+    if full then llvm_precond {{ (count == width) && (used == 16777216) }}
+            else llvm_precond {{ count != width }};
+    columns <- llvm_symbolic_alloc true 8 {{ width * 56 }};
+    types <- llvm_symbolic_alloc true 4 {{ width * 16 }};
+    row <- llvm_symbolic_alloc true 8 {{ count * 32 }};
+    out <- result_buffer 4;
+    llvm_execute_func [out, budget, columns, llvm_term width, types, llvm_term width, row, llvm_term count];
+    if full then request_error out {{ 2 : [8] }} 17 {{"procedure payload"}}
+            else request_error out {{ 3 : [8] }} 15 {{"table row width"}};
+    llvm_points_to budget (llvm_term {{ [used, rows, cells] }});
+});
+bad_width <- refuse_row false;
+too_full <- refuse_row true;
+
+// A typed NULL in a single-column row. The nullability bit, nominal
+// type (including scale), physical format, representation and remaining
+// byte budget are independent. Failure retains each preceding charge.
+typed <- verify_reader (do {
+    (budget, used, rows, cells) <- procedure_budget;
+    columns <- llvm_alloc_readonly (llvm_array 7 (llvm_int 64));
+    nullable <- llvm_fresh_var "nullable" (llvm_int 8);
+    llvm_precond {{ nullable < 2 }};
+    let at = llvm_cast_pointer columns (llvm_array 56 (llvm_int 8));
+    llvm_points_to (llvm_elem at 55) (llvm_term nullable);
+    (wire, width, kind, a, b, format) <- cell_column;
+    (value, sql) <- null_argument;
+    let same = same_type kind a b {{sql@0}} {{sql@1}} {{sql@2}};
+    size <- cell_null_charge kind width format;
+    let token = {{ used < 16777216 }};
+    let valid = {{ (nullable == 1) && same && (format != 20) }};
+    let ok = {{ valid && (used + 1 + size <= 16777216) }};
+    let retained = {{ if ok then used + 1 + size else if token then used + 1 else used }};
+    let fault = {{ (if token && ~valid then 3 else 2) : [8] }};
+    let one = llvm_term {{ 1 : [64] }};
+    out <- result_buffer 4;
+    llvm_execute_func [out, budget, columns, one, wire, one, value, one];
+    result_tag out {{ (if ok then 0 else 1) : [8] }};
+    llvm_conditional_points_to_at_type {{~ok}} (llvm_elem out 1) (llvm_int 8) (llvm_term fault);
+    llvm_points_to budget (llvm_term {{ [retained, rows, cells] }});
+});

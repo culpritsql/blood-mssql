@@ -1,0 +1,77 @@
+// A single arbitrary reachable index. The independent tiling proof in
+// packet.smt2 establishes these bounds and enough capacity for each step.
+// The plan count is deliberately unconstrained. Only the caller needs it.
+enable_what4_eval;
+set_path_sat_solver "z3";
+// Inspect any single byte. For nonterminal packets split on the
+// three destination intervals to reduce solver work. No offset is sampled.
+let any_zone = {{ 3 : [8] }};
+let outside_zone = {{ 0 : [8] }};
+let header_zone = {{ 1 : [8] }};
+let payload_zone = {{ 2 : [8] }};
+
+let emit_packet_step terminal empty region = verify_reader (do {
+    kind <- llvm_fresh_var "kind" (llvm_int 8);
+    len <- llvm_fresh_var "length" (llvm_int 64);
+    cap <- llvm_fresh_var "body_capacity" (llvm_int 64);
+    index <- llvm_fresh_var "index" (llvm_int 64);
+    packets <- llvm_fresh_var "packets" (llvm_int 64);
+    used <- llvm_fresh_var "written" (llvm_int 64);
+    room <- llvm_fresh_var "room" (llvm_int 64);
+    llvm_precond {{ (kind < 9) && (len <= 16777216) && (cap >= 504) && (cap <= 32759) }};
+    // The global tiling bound is 33,289. A 16-bit index is a convenient
+    // weaker bound for the final packet. The earlier packet partitions
+    // also restate consequences of the tiling invariant for the solver.
+    if terminal then llvm_precond {{ index < 65536 }} else llvm_precond {{ index < 33289 }};
+    if empty then llvm_precond {{ len == 0 }} else llvm_precond {{ len > 0 }};
+    let start = {{ index * cap }};
+    llvm_precond {{ (start < len) || ((len == 0) && (index == 0)) }};
+    let final = {{ (len - start) <= cap }};
+    if terminal then llvm_precond final else llvm_precond {{ ~final }};
+    if terminal then return () else llvm_precond {{ (start <= 16777216) && (start + cap >= start) }};
+    if terminal then return () else llvm_precond {{ (start + cap < len) && (start < len - cap) && (cap < len) }};
+    let amount = if terminal then {{ len - start }} else cap;
+    let extent = {{ amount + 8 }};
+    llvm_precond {{ (used <= room) && (room <= 0x7fffffffffffffff) && (used <= 17043528) && (room - used >= extent) }};
+
+    input <- llvm_fresh_cryptol_var "input" {| Array [64] [8] |};
+    src <- llvm_symbolic_alloc true 1 len;
+    llvm_points_to_array_prefix src input len;
+    plan <- llvm_alloc_readonly (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64, llvm_int 8]);
+    llvm_points_to plan (llvm_struct_value [src,llvm_term len,llvm_term cap,llvm_term packets,llvm_term kind]);
+
+    memory <- llvm_fresh_cryptol_var "output" {| Array [64] [8] |};
+    data <- llvm_symbolic_alloc false 1 room;
+    llvm_points_to_array_prefix data memory room;
+    buf <- llvm_alloc (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64]);
+    llvm_points_to buf (llvm_struct_value [data, llvm_term room, llvm_term room, llvm_term used]);
+
+    let tags = {{ [0x12,0x10,0x01,0x03,0x06,0x04,0x0e,0x11,0x07] : [9][8] }};
+    let status = if terminal then {{ 1 : [8] }} else {{ 0 : [8] }};
+    let number = {{ drop (index + 1) : [8] }};
+    let width = {{ drop extent : [16] }};
+    let header = {{ [tags @ kind, status] # (split width : [2][8]) # [0,0,number,0] }};
+    probe <- llvm_fresh_var "probe" (llvm_int 64);
+    llvm_precond {{ probe < room }};
+    if terminal then return () else llvm_precond {{ (used + extent >= used) && (used + extent <= room) }};
+    let body_start = {{ used + 8 }};
+    let body_end = {{ used + extent }};
+    if terminal then return () else llvm_precond {{ if region == outside_zone then (probe < used) || (probe >= body_end)
+                    else if region == header_zone then (probe >= used) && (probe < body_start)
+                    else (probe >= body_start) && (probe < body_end) }};
+    let expected = {{ if (probe < used) || (probe >= used + extent) then arrayLookup memory probe
+                      else if probe - used < 8 then header @ (probe - used)
+                      else arrayLookup input (start + (probe - used - 8)) }};
+
+    llvm_execute_func [plan,buf,llvm_term index];
+    llvm_points_to buf (llvm_struct_value [data, llvm_term room, llvm_term room, llvm_term {{ used + extent }}]);
+    observed <- llvm_fresh_cryptol_var "observed" {| Array [64] [8] |};
+    llvm_points_to_array_prefix data observed room;
+    llvm_postcond {{ arrayLookup observed probe == expected }};
+    llvm_return (llvm_term {{ 0 : [8] }});
+});
+empty_packet <- emit_packet_step true true any_zone;
+last_packet <- emit_packet_step true false any_zone;
+full_header <- emit_packet_step false false header_zone;
+full_body <- emit_packet_step false false payload_zone;
+full_other <- emit_packet_step false false outside_zone;

@@ -1,0 +1,59 @@
+set_path_sat_solver "z3";
+enable_what4_eval;
+
+// The outer frame is consumed only after a complete, permitted length.
+// NULL, invalid lengths and missing payloads need no boxed allocation.
+let variant_outer = do {
+    (reader, source, len, pos, memory) <- new_reader;
+    capacity <- llvm_fresh_var "capacity" (llvm_int 32);
+    policy <- llvm_fresh_var "policy" (llvm_int 8);
+    llvm_precond {{ policy < 2 }};
+    let span = {{len - pos}};
+    let n = {{join (reverse (arrayRangeLookup memory pos : [4][8]))}};
+    let size = {{(zero : [32]) # n}};
+    let present = {{span >= 4}};
+    let complete = {{present && (n <= capacity) && (n <= 8009) && (size <= span - 4)}};
+    let end = {{if complete then pos + 4 + size else if present then pos + 4 else pos}};
+    out <- result_buffer 4;
+    return (out, reader, source, len, pos, memory, capacity, policy, size, complete, end);
+};
+outer <- verify_reader (do {
+    (out, reader, source, len, pos, memory, capacity, policy, size, complete, end) <- variant_outer;
+    llvm_precond {{ ~complete || (size < 2) }};
+    let absent = {{ complete && (size == 0) }};
+    llvm_execute_func [out, reader, llvm_term capacity, llvm_term policy];
+    reader_outcome reader source len end out absent;
+    let payload = llvm_elem out 1;
+    llvm_conditional_points_to_at_type absent (llvm_elem payload 0) (llvm_int 8) (llvm_term {{0 : [8]}});
+    llvm_conditional_points_to_at_type absent (llvm_elem payload 1) (llvm_int 8) (llvm_term {{24 : [8]}});
+});
+
+// Once the whole instance is admitted its span is committed, including
+// unknown or nested tags, incorrect counts and truncated properties.
+// A valid descriptor is still subject to the payload width gate.
+let malformed structural partition = verify_reader (do {
+    (out, reader, source, len, pos, memory, capacity, policy, size, complete, end) <- variant_outer;
+    llvm_precond {{ complete && (size >= 2) }};
+    (bytes, tag, kind, _, ready, extent) <- variant_header_fields memory {{pos + 4}} size;
+    error <- if structural then do {
+        llvm_precond {{ ~ready }};
+        return {{ (if (kind == 255) && (tag != 0x62) then 1 else 0) : [8] }};
+    } else do {
+        let national = {{ (tag == 0xe7) || (tag == 0xef) }};
+        let group = {{ (if kind == 7 then (if national then 3 else 4)
+                        else if kind == 8 then 2 else 1) : [8] }};
+        llvm_precond {{ ready && (group == `partition) }};
+        (valid, fault, fields) <- variant_properties_result bytes tag kind;
+        let width = {{ (zero : [32]) # join (reverse (take `{4} fields)) }};
+        let n = {{ size - extent }};
+        let fixed = {{ (kind != 7) && (kind != 8) && (kind != 10) }};
+        llvm_precond {{ ~valid || (n > width) || (fixed && (n != width)) }};
+        return {{ if valid then 0 else fault }};
+    };
+    llvm_execute_func [out, reader, llvm_term capacity, llvm_term policy];
+    reader_progress reader source len end;
+    result_tag out {{ 1 : [8] }};
+    llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8) (llvm_term error);
+});
+bad_count <- malformed true 0;
+bad_properties <- for [1,2,3,4] (malformed false);

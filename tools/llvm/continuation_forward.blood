@@ -1,0 +1,52 @@
+// The public cancellation entry has no local state. Require the exact
+// same result, owner and service arguments as the proved interruption.
+namespace checks
+
+priv const QUERY_CANCEL: str = "mssql.QueryStream.cancel"
+
+priv fn require_cancel_header(line: str, prefix: str) fails { Failure } {
+    let end = " {"
+    if !line.starts_with(prefix) || !line.ends_with(end) || line.len() <= prefix.len() + end.len() ||
+        !decimal_id(line[prefix.len()..(line.len() - end.len())])
+    {
+        fail .Evidence("unexpected cancellation signature")
+    }
+}
+
+priv fn cancellation_abi(ir: str, target: str) -> (str, str) from {} fails { Failure } {
+    let head = "define internal fastcc void @$target("
+    let start = "ptr noalias nonnull sret("
+    let output = ") align 8 dereferenceable(1224) %__sret"
+    let owner = "ptr noalias nonnull align 8 dereferenceable(2392) %arg_0"
+    let host = "ptr noalias nonnull readonly align 8 dereferenceable(8) %arg_1"
+    for line in ir.split("\n") {
+        if !line.starts_with("$head$start") { continue }
+        let .Ok(result) = try std.text.split_once(line[head.len() + start.len()..], output) else {
+            fail .Evidence("wrong cancellation result")
+        }
+        let args = "$start${result.before}$output, $owner, $host"
+        require_cancel_header(line, "$head$args) align 64 #")?
+        return (move args, move result.before)
+    }
+    fail .Evidence("missing interruption callee")
+}
+
+priv fn check_cancellation_call(ir: str, source: str, target: str) fails { Failure } {
+    let (signature, pair) = cancellation_abi(ir, target)?
+    let header = "define internal fastcc void @$source($signature) inlinehint #"
+    let .Ok(caller) = try std.text.split_once(ir, header) else { fail .Evidence("wrong cancellation ABI") }
+    if !caller.before.ends_with("\n") && !caller.before.is_empty() { fail .Evidence("invalid cancellation declaration") }
+    let .Ok(body) = try std.text.split_once(caller.after, "\n") else { fail .Evidence("no cancellation body") }
+    require_cancel_header(body.before, "")?
+    let entry = "entry_alloca:\n  br label %bb_0\nbb_0:\n"
+    let args = "ptr sret($pair) align 8 %__sret, ptr %arg_0, ptr %arg_1"
+    let call = "  call fastcc void @$target($args)\n  ret void\n}\n"
+    if !body.after.starts_with("$entry$call") { fail .Evidence("cancellation must forward its owned arguments") }
+}
+
+priv fn check_cancellation_forwarder(modules: Modules, callee: Definition) needs { std.sys.Fs } fails { Failure } {
+    let .Ok(caller) = try modules.primary.get(QUERY_CANCEL) else { fail .Evidence("missing cancellation entry") }
+    if caller.shard != callee.shard { fail .Evidence("cancellation and interruption must share local linkage") }
+    let ir = read_text("${modules.directory}/${caller.shard}")?
+    check_cancellation_call(ir, caller.symbol, callee.symbol)?
+}

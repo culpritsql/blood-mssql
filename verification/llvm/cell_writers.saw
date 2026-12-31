@@ -1,0 +1,64 @@
+// The known-total prefix is used in RPC arguments and public column
+// values. Empty fields have no chunk header, short fields no terminator.
+let transfer_prefix memory used n plp = do {
+    let count = {{ reverse (split n : [8][8]) }};
+    let prefix = {{ if plp then arrayRangeUpdate memory used count
+                    else arrayRangeUpdate memory used (take `{2} count) }};
+    let header = {{ if plp && (n != 0) then arrayRangeUpdate prefix (used + 8) (take `{4} count)
+                    else prefix }};
+    return header;
+};
+let transfer_finish frame end plp = {{ if plp then arrayRangeUpdate frame (end - 4) [0,0,0,0]
+                                       else frame }};
+
+// The writer receives a successful non-variant plan. Compute the wire
+// descriptor from SQL metadata and initialize only its active fields.
+let admitted_plan fields n size = do {
+    let extent = declaration_extent {{fields@13}} {{fields@10}} {{fields@15}};
+    let total = {{ extent + size }};
+    plan <- llvm_alloc_readonly (llvm_array 10 (llvm_int 64));
+    llvm_points_to_at_type (llvm_elem plan 0) (llvm_int 8) (llvm_term {{0 : [8]}});
+    llvm_points_to (llvm_elem plan 5) (llvm_term n);
+    llvm_points_to (llvm_elem plan 6) (llvm_term size);
+    llvm_points_to (llvm_elem plan 7) (llvm_term total);
+    llvm_points_to_at_type (llvm_elem plan 8) (llvm_array 16 (llvm_int 8)) (llvm_term fields);
+    (buf, data, memory, room, used) <- scalar_destination total;
+    return (plan, buf, data, memory, room, used, {{ used + total }});
+};
+let admitted_data kind n = do {
+    let capacity = {{ (if n < 8001 then 8000 else 65535) : [16] }};
+    (_, _, _, width, fields) <- rpc_layout {{ [kind,0,0] }} capacity;
+    let size = data_charge {{ width == 65535 }} n;
+    admitted_plan fields n size;
+};
+
+// A single character or an empty text has a short NVARCHAR descriptor.
+// XML always has a schema flag and a PLP value.
+let text_argument_frame memory start end xml encoded n = do {
+    let info = {{ if xml then arrayRangeUpdate memory start [0xf1,0]
+                  else arrayRangeUpdate memory start [0xe7,0x40,0x1f,0,0,0,0,0] }};
+    let prefix = {{ start + (if xml then 2 else 8) }};
+    header <- transfer_prefix info prefix n xml;
+    let pos = {{ end - n - (if xml then 4 else 0) }};
+    let frame = {{ if n == 0 then header else if n == 2 then arrayRangeUpdate header pos (take `{2} encoded)
+                   else arrayRangeUpdate header pos encoded }};
+    return (transfer_finish frame end xml);
+};
+let argument_emit buf plan value = do {
+    (sentinel,initial) <- runtime_empty_bytes;
+    out <- result_buffer 4;
+    llvm_execute_func [out,buf,plan,value];
+    result_tag out {{0 : [8]}};
+    llvm_points_to sentinel initial;
+};
+
+// A fixed-width fill can leave the model of spare storage outside the
+// allocation unconstrained. Compare a universally chosen in-bounds byte.
+// Keep the descriptor obligation even when failure leaves zero capacity.
+let stored_index = llvm_fresh_var "index" (llvm_int 64);
+let stored_octet buf data room end frame index = do {
+    llvm_points_to buf (scalar_allocation data room end);
+    observed <- llvm_fresh_cryptol_var "observed" {| Array [64] [8] |};
+    llvm_points_to_array_prefix data observed room;
+    llvm_postcond {{ (index >= room) || (arrayLookup observed index == arrayLookup frame index) }};
+};

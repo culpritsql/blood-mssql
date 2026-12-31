@@ -1,0 +1,84 @@
+namespace checks
+
+priv struct AuditReport {
+    priv table: str = "source\tsymbol\trequirements\tproof_note\tcomponent_scope\tlink\tdepth\ttest_count\twitness_path\twitness_name\n",
+    priv direct: u64 = 0,
+    priv transitive: u64 = 0,
+    priv explicit: u64 = 0,
+}
+
+priv fn append_cells(mut table: str, fields: [str]) fails { Failure } {
+    for i in 0..fields.len() {
+        let field = fields[i]
+        if field.is_empty() || field.contains("\t") || field.contains("\n") || field.contains("\r") {
+            fail .Evidence("empty or multiline field in table")
+        }
+        if i > 0 { table.push("\t") }
+        table.push(field)
+    }
+    table.push("\n")
+}
+
+priv fn record_function(mut report: AuditReport, group: ObligationGroup, name: str, witness: Witness) fails { Failure } {
+    let link = if witness.depth == 1 { "direct" } else { "transitive" }
+    if link == "direct" { report.direct += 1 } else { report.transitive += 1 }
+    append_cells(mut report.table, [
+        group.source.clone(), name.clone(), group.requirements.clone(), "docs/proofs/${group.note}.md", group.scope.clone(),
+        link, "${witness.depth}", "${witness.reachable}", witness.identity.path.clone(), witness.identity.name.clone(),
+    ])?
+}
+
+priv fn audit_report(
+    plan: Obligations, reviewed: Reviewed, graph: CallGraph, executed: Map<TestIdentity, u64>,
+) -> AuditReport from {} fails { Failure } {
+    check_targets(graph, reviewed)?
+    let report = AuditReport {}
+    for item in graph.items {
+        let .Ok(at) = try reviewed.group_of.get(item.target) else { fail .Evidence("unclassified caller target") }
+        record_function(mut report, plan.groups[at], item.target, nearest_witness(item, executed)?)?
+    }
+    for item in plan.formatters {
+        if !executed.contains(TestIdentity { name: item.name.clone(), path: item.path.clone() }) {
+            fail .Evidence("missing explicit formatting witness for ${item.symbol}")
+        }
+        append_cells(mut report.table, [
+            item.source.clone(), item.symbol.clone(), item.requirements.clone(), "docs/proofs/${item.note}.md", "Formatting and redaction fixture.",
+            "explicit", "-", "1", item.path.clone(), item.name.clone(),
+        ])?
+        report.explicit += 1
+    }
+    move report
+}
+
+priv fn reviewed_workspace(ctx: Context, stage: str, plan: Obligations) -> Reviewed from {}
+    needs { std.sys.Fs, std.sys.Process } fails { Failure }
+{
+    let inventory = read_text("${ctx.root}/docs/conformance.md")?
+    check_outline(plan, inventory, compiler_outline(stage)?)?
+}
+
+// The adapter worker owns the compiler store with peer tests in scope.
+// Build the call graph there, then release the store. Only the coordinator
+// can match these edges with fresh observations from both suites.
+priv struct AuditInputs {
+    priv plan: Obligations,
+    priv reviewed: Reviewed,
+    priv graph: CallGraph,
+}
+
+priv fn prepare_audit(ctx: Context) -> AuditInputs from {} needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let stage = "${ctx.scratch}/adapter"
+    let plan = read_obligations(ctx.root)?
+    let reviewed = reviewed_workspace(ctx, stage, plan)?
+    let graph = compiler_callers(stage, reviewed.functions)?
+    .{ plan: move plan, reviewed: move reviewed, graph: move graph }
+}
+
+priv fn audit_functions(ctx: Context, inputs: AuditInputs) needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let adapter = run_report(read_text("${ctx.reports}/adapter.json")?, true)?
+    require_mode(adapter, TestMode { engine: "native" })?
+    let tests = executed_tests(native_baseline(ctx)?, adapter)?
+    let result = audit_report(inputs.plan, inputs.reviewed, inputs.graph, tests)?
+    write_text("${ctx.reports}/functions.tsv", result.table)?
+    say("Linked ${result.direct} direct and ${result.transitive} transitive test callers, plus ${result.explicit} explicit formatting witnesses")?
+}

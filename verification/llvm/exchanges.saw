@@ -1,0 +1,109 @@
+// Empty queue, no procedure box and no pending owned event.
+// The caller and decoder kinds can differ after an interrupted RPC.
+let driver_cursor = do {
+    (input,kind,valid,expected,sticky,cause,diagnostic) <- terminal_image;
+    outer <- llvm_fresh_var "cursor kind" (llvm_int 8);
+    eom <- llvm_fresh_var "end of message" (llvm_int 8);
+    llvm_precond {{ (outer > 0) && (outer < 5) && (eom < 2) }};
+    let image = {{ input # [(0 : [48]) # eom # outer] }};
+    return (image,outer,eom,valid,expected,sticky,cause,diagnostic);
+};
+
+let cursor_failure out failed kind diagnostic wire = do {
+    let word index = llvm_elem (llvm_elem out 1) index;
+    llvm_conditional_points_to_at_type failed (word 0)
+        (llvm_array 12 (llvm_int 64)) (llvm_term diagnostic);
+    let code index value = llvm_conditional_points_to_at_type failed (word index) (llvm_int 8) (llvm_term value);
+    code 12 {{ 0 : [8] }};
+    code 19 {{ 11 : [8] }};
+    code 20 wire;
+    let stage = {{ (if kind < 3 then 9 else 10) : [8] }};
+    llvm_conditional_points_to_at_type failed (word 25) (llvm_array 2 (llvm_int 8))
+        (llvm_term {{ [stage,1] }});
+};
+
+// Defensive retry after the streaming decoder has stored an error.
+// The in-flight cursor has no EOM and no owned payload to dispose of.
+let stopped_cursor = do {
+    (image,_,eom,_,_,sticky,cause,diagnostic) <- driver_cursor;
+    kind <- llvm_fresh_var "attention kind" (llvm_int 8);
+    llvm_precond {{ (eom == 0) && (sticky == 1) && ((kind == 3) || (kind == 4)) }};
+    size <- llvm_fresh_var "packet size" (llvm_int 16);
+    deadline <- llvm_fresh_var "deadline" (llvm_int 64);
+    ch <- llvm_alloc (llvm_array 72 (llvm_int 64));
+    runtime <- llvm_alloc_readonly (llvm_int 64);
+    return (image,kind,cause,diagnostic,size,deadline,ch,runtime);
+};
+
+// A raised host result arrives as ErrorKind in an aligned union.
+// Only the valid discriminant and the six active words are required.
+let raised_kind = do {
+    cause <- llvm_fresh_var "post-operation cause" (llvm_array 6 (llvm_int 64));
+    llvm_precond {{ error_kind_tag (drop `{56} (cause@0)) }};
+    status <- result_buffer 6;
+    result_tag status {{ 1 : [8] }};
+    llvm_points_to (llvm_elem status 1) (llvm_term cause);
+    return (status,cause);
+};
+
+// An output vector crosses the receive and publication handoffs. Bind
+// its exact allocation independently of the untyped movement checks.
+let bind_output owner index extent storage = do {
+    llvm_points_to_at_type (llvm_elem owner index) (llvm_pointer (llvm_int 8)) storage;
+    llvm_points_to_at_type (llvm_elem owner extent) (llvm_array 2 (llvm_int 64))
+        (llvm_term {{ [1,1] : [2][64] }});
+};
+
+// A returned reply carries an optional static ENVCHANGE. The primary
+// payload is opaque to the session gates and can vary independently.
+let attention_reply changed = do {
+    llvm_alloc_global "__blood_buf_empty";
+    llvm_points_to (llvm_global "__blood_buf_empty") (llvm_global_initializer "__blood_buf_empty");
+    values <- llvm_fresh_var "reply" (llvm_array 22 (llvm_int 64));
+    flags <- llvm_fresh_var "reply flags" (llvm_int 4);
+    item <- llvm_fresh_var "first change" (llvm_array 4 (llvm_int 64));
+    changes <- llvm_alloc_readonly (llvm_array 4 (llvm_int 64));
+    llvm_points_to changes (llvm_term item);
+    let extent = if changed then {{ 1 : [64] }} else {{ 0 : [64] }};
+    let encoded = {{ [ if flag then (1 : [8]) else 0 | flag <- flags ] }};
+    status <- result_buffer 26;
+    result_tag status {{ 0 : [8] }};
+    let word index = llvm_elem (llvm_elem status 1) index;
+    llvm_points_to_at_type (word 0) (llvm_array 22 (llvm_int 64)) (llvm_term values);
+    llvm_points_to_at_type (word 22) (llvm_pointer (llvm_int 64)) (if changed then changes else llvm_null);
+    llvm_points_to (word 23) (llvm_term extent);
+    llvm_points_to (word 24) (llvm_term {{ 0 : [64] }});
+    llvm_points_to_at_type (word 25) (llvm_array 4 (llvm_int 8)) (llvm_term encoded);
+    return (status,flags,extent,item);
+};
+
+// Keep every declaration word arbitrary except the option tag,
+// non-owning vector capacity and two valid text policies.
+let attention_plan = do {
+    values <- llvm_fresh_var "output contract" (llvm_array 6 (llvm_int 64));
+    let present = {{ drop `{56} (values@0) }};
+    llvm_precond {{ (present < 2) && ((present == 0) || (values@3 == 0)) }};
+    let policy = {{ reverse (split (values@5) : [8][8]) }};
+    llvm_precond {{ (policy@0 < 2) && (policy@1 < 2) && (policy@2 < 3) && (policy@3 < 2) }};
+    plan <- llvm_alloc (llvm_array 6 (llvm_int 64));
+    llvm_points_to plan (llvm_term values);
+    return (plan,values);
+};
+
+// A non-inline server diagnostic attached to a receive timeout.
+// Identity and extent matter here. Leave the pointed-to bytes unreadable.
+let pull_heap_error bytes buffer = do {
+    llvm_points_to_at_type (llvm_elem buffer 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+    llvm_points_to_at_type (llvm_elem buffer 1) (llvm_pointer (llvm_int 8)) bytes;
+    llvm_points_to_at_type (llvm_elem buffer 2) (llvm_array 2 (llvm_int 64))
+        (llvm_term {{ [24,32] : [2][64] }});
+    llvm_points_to_at_type (llvm_elem buffer 19) (llvm_int 8) (llvm_term {{ 13 : [8] }});
+    error_stage buffer {{ 9 : [8] }} {{ 1 : [8] }};
+};
+
+let stream_progress owner = llvm_cast_pointer (llvm_elem owner 260) (llvm_array 27 (llvm_int 64));
+let progress_failure progress = llvm_cast_pointer (llvm_elem progress 1) (llvm_array 26 (llvm_int 64));
+let pending_diagnostic bytes progress = do {
+    llvm_points_to_at_type (llvm_elem progress 0) (llvm_int 8) (llvm_term {{ 2 : [8] }});
+    pull_heap_error bytes (progress_failure progress);
+};

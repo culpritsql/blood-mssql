@@ -1,0 +1,54 @@
+// An ENVCHANGE at every nonterminal phase. After final DONE, any tag
+// or an empty source must fail before consuming a byte.
+set_path_sat_solver "yices";
+enable_what4_eval;
+let limit count seen = {{ count + ((zero : [63]) # seen) >= 256 }};
+environment <- verify_yices (reset_change true false limit);
+
+// Check every status, command, count and prefix. The ordinary reader
+// can store one count in private scratch before the reset gate rejects
+// that token. This extra frame provides a spare slot, not a heap model.
+statement <- verify_yices (do {
+    (reader, source, len, pos, memory) <- new_reader;
+    prior <- llvm_fresh_var "acknowledged" (llvm_int 1);
+    failed <- llvm_fresh_var "failed" (llvm_int 8);
+    fatal <- llvm_fresh_var "fatal" (llvm_int 8);
+    llvm_precond {{ (pos < len) && (arrayLookup memory pos == 0xfd)
+                    && (failed <= 1) && (fatal <= failed) }};
+    let left = {{ len - pos }};
+    let flags = {{ join (reverse (arrayRangeLookup memory (pos + 1) : [2][8])) }};
+    let rows = {{ join (reverse (arrayRangeLookup memory (pos + 5) : [8][8])) }};
+    let end = {{ pos + (if left >= 13 then 13 else if left >= 5 then 5 else if left >= 3 then 3 else 1) }};
+    let complete = {{ (left >= 13) && ((flags && 0xfee8) == 0) }};
+    let counted = {{ complete && ((flags && 0x0010) != 0) }};
+    let valid = {{ (left >= 13) && ((flags && 0xfefd) == 0) }};
+    let phase = {{ (if complete && ((flags && 1) == 0) then 3 else 0) : [8] }};
+    let nextFailure = {{ if complete && ((flags && 0x0102) != 0) then 1 else failed }};
+    let nextFatal = {{ if complete && ((flags && 0x0100) != 0) then 1 else fatal }};
+
+    old <- llvm_fresh_var "oldCount" (llvm_int 64);
+    slot <- llvm_alloc (llvm_int 64);
+    llvm_points_to slot (llvm_term old);
+    decoder <- llvm_alloc (llvm_array 42 (llvm_int 64));
+    let frame p f v used = do {
+        let bits = {{ (zero : [32]) # v # f # (zero : [16]) }};
+        let mode = {{ (zero : [16]) # p # (1 : [8]) # (zero : [32]) }};
+        let vector = llvm_struct_type [llvm_pointer (llvm_int 64), llvm_int 64, llvm_int 64];
+        let decoderSuffix = {{ (zero : [7][64]) # [bits] # (zero : [15][64]) # [mode] }};
+        llvm_points_to_at_type (llvm_elem decoder 0) (llvm_array 15 (llvm_int 64))
+            (llvm_term {{ zero : [15][64] }});
+        llvm_points_to_at_type (llvm_elem decoder 15) vector
+            (llvm_struct_value [slot,llvm_term used,llvm_term {{ 1 : [64] }}]);
+        llvm_points_to_at_type (llvm_elem decoder 18) (llvm_array 24 (llvm_int 64)) (llvm_term decoderSuffix);
+    };
+    frame {{ 0 : [8] }} failed fatal {{ 0 : [64] }};
+    out <- result_buffer 4;
+    llvm_execute_func [out,decoder,reader,llvm_term prior];
+    result_tag out {{ (if valid then 0 else 1) : [8] }};
+    llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8)
+        (llvm_term {{ if valid then (zero : [7]) # prior else 0 }});
+    reader_progress reader source len end;
+    llvm_points_to_array_prefix source memory len;
+    frame phase nextFailure nextFatal {{ (if counted then 1 else 0) : [64] }};
+    llvm_points_to slot (llvm_term {{ if counted then rows else old }});
+});

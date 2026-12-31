@@ -1,0 +1,69 @@
+/// The measurement child never runs in the checkout. The command owner
+/// releases the temporary executable, compiler store and fixtures together.
+namespace checks
+
+priv fn stage_benchmarks(ctx: Context, dst: str) needs { std.sys.Fs } fails { Failure } {
+    let source = "${ctx.root}/verification/performance"
+    stage_workspace(ctx, dst)?
+    copy_tree("$source/app", "$dst/driverbench")?
+    for package in ["tds", "mssql", "mssql.sql"] {
+        copy_tree("$source/$package", "$dst/$package/benchmarks")?
+    }
+    edit_manifest("$dst/workspace.blood", "\"mssql.sql\"]", "\"mssql.sql\", \"driverbench\"]")?
+}
+
+priv fn build_benchmarks(ctx: Context, dst: str, env: [str]) -> str from {}
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure }
+{
+    let lock = command(dst, ["blood", "pkg", "lock", "--offline"])?
+    lock.env = .Some(env.to_vec())
+    let _ = require_success(lock)?
+    if read_text("$dst/package.lock")? != read_text("${ctx.root}/package.lock")? {
+        fail .Evidence("benchmark dependencies changed")
+    }
+    let store = "$dst.store"
+    lint_in(env, ctx, dst, "bench-lint", ["--db", store.clone()])?
+    suite_in(env, ctx, dst, "bench-tests", ["tds/benchmarks", "--offline", "--db", store.clone()], ["--engine", "native", "--dev"])?
+    let program = "$dst.bin"
+    let build = command(dst, [
+        "blood", "build", "--release", "--frozen", "--offline", "--db", store.clone(), "-o", program.clone(), "driverbench.main",
+    ])?
+    build.timeout_ns = SUITE_TIMEOUT_NS
+    build.env = .Some(env.to_vec())
+    let _ = require_success(build)?
+    move program
+}
+
+priv fn require_measurement_scope() fails { Failure } {
+    if std.tasks.scope_cancelled() { fail .Action("benchmark cancelled") }
+}
+
+priv fn benchmark(ctx: Context, opts: Options)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Failure }
+{
+    require_measurement_scope()?
+    let dst = "${ctx.scratch}/measurement"
+    let entries = benchmark_catalog(read_text("${ctx.root}/verification/performance/inventory.json")?)?
+    let env = test_environment()?
+    stage_benchmarks(ctx, dst)?
+    let program = build_benchmarks(ctx, dst, env)?
+    let listing = command(dst, [program.clone(), "--list"])?
+    listing.env = .Some(env.clone())
+    let names = require_success(listing)?
+    let selected = select_benchmarks(entries, names, opts.focus)?
+    write_text("${ctx.reports}/bench-list.json", names)?
+    let summary = benchmark_header()
+    for i in selected {
+        require_measurement_scope()?
+        let entry = entries[i]
+        let file = "bench-$i.json"
+        let out = capture_in(env, dst, "${ctx.reports}/$file", [program.clone(), entry.name.clone()], CHILD_TIMEOUT_NS)?
+        if out.status != .Code(0) { fail .Action("benchmark ${entry.name} exited with ${out.status}") }
+        let report = checked_measurement(entry, out.stdout)?
+        record_benchmark(mut summary, entry, report, file)?
+        let stats = report.stats
+        say("${entry.name}  median ${stats.median_ns_per_iter} ns  p95 ${stats.p95_ns_per_iter} ns  ${stats.allocs_per_iter} allocations")?
+    }
+    require_measurement_scope()?
+    write_text("${ctx.reports}/bench.tsv", summary)?
+}

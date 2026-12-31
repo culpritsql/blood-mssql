@@ -1,0 +1,86 @@
+// Canonical UTF-8 bytes for every BMP scalar. Width and value
+// come from independent reader-specific preflight conditions.
+let utf8_bmp code = do {
+    let a = {{ drop `{8} code }};
+    let b = {{ drop `{8} (code >> 6) }};
+    let c = {{ drop `{8} (code >> 12) }};
+    let final = {{ (a && 63) || 128 }};
+    let middle = {{ (b && 63) || 128 }};
+    let bytes = {{ if code < 128 then [a,0,0] else if code < 2048 then [b || 192, final, 0]
+                   else [c || 224, middle, final] }};
+    return bytes;
+};
+
+// Heap-backed fields start just past the inline threshold. Each byte
+// can emit up to three UTF-8 bytes within the message size limit. Verify
+// an arbitrary probe in an initialized frame and writes in raw capacity.
+let text_destination size raw = do {
+    used <- llvm_fresh_var "used" (llvm_int 64);
+    room <- llvm_fresh_var "room" (llvm_int 64);
+    llvm_precond {{ (room >= 24) && (room <= 50331648) && (used <= room) && (size <= room - used) }};
+    prior <- llvm_fresh_cryptol_var "prior" {| Array [64] [8] |};
+    dest <- llvm_symbolic_alloc false 1 room;
+    if raw then return () else llvm_points_to_array_prefix dest prior room;
+    text <- llvm_alloc (llvm_array 7 (llvm_int 64));
+    let bytes = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64];
+    llvm_points_to_at_type text bytes (scalar_allocation dest room used);
+    probe <- llvm_fresh_var "probe" (llvm_int 64);
+    llvm_precond {{probe < room}};
+    let publish code = do {
+        encoded <- utf8_bmp code;
+        let expected = {{ if (used <= probe) && (probe < used + size) then encoded @ (probe - used)
+                          else arrayLookup prior probe }};
+        end <- llvm_fresh_cryptol_var "published" {| [64] |};
+        llvm_points_to_at_type text bytes (scalar_allocation dest room end);
+        llvm_postcond {{ (end == used + size) && (end <= room) }};
+        if raw then return () else do {
+            after <- llvm_fresh_cryptol_var "after" {| Array [64] [8] |};
+            llvm_points_to_array_prefix dest after room;
+            llvm_postcond {{ arrayLookup after probe == expected }};
+        };
+        return end;
+    };
+    return (text,used,room,publish);
+};
+
+// The short field is moved bit-for-bit, including the inline length tag.
+// Neither the payload bytes nor the unused in-place bytes are constrained.
+let inline_page = do {
+    owner <- llvm_alloc (llvm_array 7 (llvm_int 64));
+    marker <- llvm_fresh_var "size" (llvm_int 8);
+    image <- llvm_fresh_var "image" (llvm_array 23 (llvm_int 8));
+    llvm_precond {{ marker <= 23 }};
+    let data = llvm_term {{ image # [0x80 + marker] }};
+    llvm_points_to_at_type owner (llvm_array 56 (llvm_int 8))
+        (llvm_term {{ (zero : [32][8]) # image # [0x80 + marker] }});
+    return (owner,data);
+};
+
+// The first heap-backed size. A complete final two-byte scalar follows
+// 22 independent ASCII bytes. The allocation moves to the result unchanged.
+let external_page = do {
+    (scalar,utf8,_) <- scalar_encodings {{2 : [8]}};
+    prefix <- llvm_fresh_var "prefix" (llvm_array 22 (llvm_int 8));
+    llvm_precond {{ (prefix && (repeat 0x80 : [22][8])) == zero }};
+    let data = llvm_term {{ prefix # take `{2} utf8 }};
+    bytes <- llvm_alloc (llvm_array 24 (llvm_int 8));
+    llvm_points_to bytes data;
+    llvm_alloc_global "__blood_buf_empty";
+    llvm_points_to (llvm_global "__blood_buf_empty") (llvm_global_initializer "__blood_buf_empty");
+    let size = llvm_term {{24 : [64]}};
+    let zero = llvm_term {{0 : [64]}};
+    owner <- llvm_alloc (llvm_struct_type [
+        llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64,
+        llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64
+    ]);
+    llvm_points_to owner (llvm_struct_value [bytes,size,size,size,llvm_null,zero,zero]);
+    let publish out = do {
+        result_tag out {{0 : [8]}};
+        let fields = llvm_elem out 1;
+        llvm_points_to_at_type fields (llvm_pointer (llvm_int 8)) bytes;
+        llvm_points_to (llvm_elem fields 1) size;
+        llvm_points_to (llvm_elem fields 2) size;
+        llvm_points_to bytes data;
+    };
+    return (owner,publish);
+};

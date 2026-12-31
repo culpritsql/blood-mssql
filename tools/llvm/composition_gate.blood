@@ -1,0 +1,67 @@
+/// A single forward decision can return a prepared error or enter
+/// the allocation block. Both paths end at the same return instruction.
+namespace checks
+
+priv fn strip_terminator(body: str, suffix: str) -> str from {} fails { Failure } {
+    if !body.ends_with(suffix) || body.len() <= suffix.len() { fail .Evidence("invalid composition exit") }
+    body[..body.len() - suffix.len()].clone()
+}
+
+// Ignore only the LLVM printer's predecessor comment here. The exact
+// spelling of every line is still checked against the verified module.
+priv fn has_block_label(line: str, label: str) -> bool {
+    if line.contains("\n") { return false }
+    let .Ok(comment) = try std.text.split_once(line, ";") else { return line == "$label:" }
+    std.text.trim_view(comment.before) == "$label:" && comment.after.starts_with(" preds = ")
+}
+
+priv fn allocation_block(branch: str) -> str from {} fails { Failure } {
+    let .Ok(arm) = try std.text.split_once(branch, ", label %common.ret\n\n") else {
+        fail .Evidence("allocation guard must return on failure")
+    }
+    let label = arm.before
+    if !label.starts_with("bb") || label.len() == 2 { fail .Evidence("invalid allocation block") }
+    for i in 2..label.len() {
+        if !std.text.is_ascii_digit(label.byte(i)) { fail .Evidence("expected a forward allocation edge") }
+    }
+    // LLVM can print the common return before or after the allocation.
+    // Require exactly two blocks, joined at a single return in either order.
+    let .Ok(pair) = try std.text.split_once(arm.after, "\n\n") else {
+        fail .Evidence("missing composition exit")
+    }
+    let .Ok(first) = try std.text.split_once(pair.before, "\n") else {
+        fail .Evidence("missing first block")
+    }
+    let .Ok(second) = try std.text.split_once(pair.after, "\n") else {
+        fail .Evidence("missing second block")
+    }
+    if has_block_label(first.before, "common.ret") && first.after == "  ret void" &&
+        has_block_label(second.before, label) {
+        return strip_terminator(second.after, "\n  br label %common.ret")?
+    }
+    if has_block_label(second.before, "common.ret") && second.after == "  ret void" &&
+        has_block_label(first.before, label) {
+        return strip_terminator(first.after, "\n  br label %common.ret")?
+    }
+    fail .Evidence("unbound allocation or return edge")
+}
+
+priv fn require_guarded_edges(block: str, spec: CompositionProof, code: u16) fails { Failure } {
+    if spec.boundary != .FreshBytes || spec.regions.len() != 2 || !spec.propagate_admission ||
+        !spec.calls.is_empty() || code != 1 {
+        fail .Evidence("expected a guarded reservation with two regions")
+    }
+    let branch = "\n  %cond = icmp eq i16 %targetBlock, $code\n  br i1 %cond, label %"
+    let .Ok(gate) = try std.text.split_once(block, branch) else { fail .Evidence("wrong allocation decision") }
+    let (requested, layout) = reservation_inputs(spec, gate.before)?
+    let allocation = allocation_block(gate.after)?
+    let lines = allocation.split("\n")
+    if lines.len() != 11 { fail .Evidence("expected one reservation and one writer") }
+    let granted = require_byte_grant(lines[0..10], .Computed(move requested))?
+    let writer = spec.regions[1].name
+    let owner = "ptr nonnull %arg, ptr ${granted.data}, ptr nonnull ${layout.buffer}"
+    let fields = "i64 ${granted.room}, i64 ${granted.capacity}, ${layout.forwarded}"
+    if lines[10] != "  call void @\"<${writer}.call>\"($owner, $fields)" {
+        fail .Evidence("wrong arguments to the guarded writer")
+    }
+}

@@ -1,0 +1,146 @@
+namespace checks
+
+priv fn grouped_selection() -> ProofSelection {
+    .{
+        contracts: [
+            contract("tds.read_feature_ack", .Reader, 4, "a", "b", [], .Standard, [1, 3]),
+            observation("tds.read_feature_ack", contract("tds.observe_ack", .Reader, 1, "x", "y")),
+            contract("tds.unrelated", .Direct, 1, "p", "q"),
+        ],
+        regions: [.Loop(acknowledgement_loop())],
+    }
+}
+
+test "all proof registry entries are dispatchable and depend only on finished earlier entries" {
+    let selected = select_proofs(llvm_contracts(), outlined_proofs(), [])?
+    let plan = proof_plan(selected)?
+    let queue = proof_queue(plan)
+    let opened = queue.ready.len()
+    let preparations = 0u64
+    let inspections = 0u64
+    let outlines = 0u64
+    let direct = 0u64
+    for _ in 0..plan.len() {
+        let id = claim_proof(mut queue, plan)?
+        assert queue.states[id] == .Running
+        for parent in plan[id].requires_jobs {
+            assert parent < id && queue.states[parent] == .Finished
+            assert plan[parent].unlocks.contains(id)
+            assert plan[parent].priority > plan[id].priority
+        }
+        match plan[id].job {
+            .Prepare(_) => preparations += 1,
+            .PrepareLoop(index) => {
+                assert selected.regions[index] is .Loop(_)
+                assert direct == 0 && plan[id].requires_jobs.is_empty()
+                inspections += 1
+            },
+            .Verify(_) => direct += 1,
+            .Outline(index) => {
+                let prior = completed_parents(selected, plan, id)?
+                for name in outline_sources(selected.regions[index]) { assert prior.checked.contains(name) }
+                for name in prior_outlines(selected.regions[index]) {
+                    assert prior.loops.contains(name) || prior.releases.contains(name) || prior.continuations.contains(name)
+                }
+                outlines += 1
+            },
+        }
+        opened += finish_proof(mut queue, plan, id)?
+    }
+    assert queue.ready.is_empty() && opened == plan.len()
+    assert direct == definition_jobs(selected.contracts)?.len() && outlines == selected.regions.len()
+    let expected = 0u64
+    for spec in selected.contracts { if !spec.groups.is_empty() { expected += 1 } }
+    assert inspections == loop_proofs().len()
+    assert preparations == expected
+    assert (try claim_proof(mut queue, plan)).is_err()
+}
+
+test "a caller waits for every group and observation but may overlap an unrelated proof" {
+    let selected = grouped_selection()
+    let plan = proof_plan(selected)?
+    let queue = proof_queue(plan)
+    assert plan.len() == 7 && plan[0].job == .Prepare(0)
+    assert plan[5].job == .PrepareLoop(0) && plan[6].requires_jobs == [1, 2, 3, 5]
+    assert claim_proof(mut queue, plan)? == 5
+    assert finish_proof(mut queue, plan, 5)? == 0
+    assert claim_proof(mut queue, plan)? == 0
+    assert (try finish_proof(mut queue, plan, 1)).is_err()
+    assert finish_proof(mut queue, plan, 0)? == 2
+    assert (try finish_proof(mut queue, plan, 0)).is_err()
+    assert claim_proof(mut queue, plan)? == 1
+    assert claim_proof(mut queue, plan)? == 2
+    assert claim_proof(mut queue, plan)? == 3
+    assert claim_proof(mut queue, plan)? == 4
+    assert finish_proof(mut queue, plan, 3)? == 0
+    assert finish_proof(mut queue, plan, 2)? == 0
+    assert (try claim_proof(mut queue, plan)).is_err()
+    assert finish_proof(mut queue, plan, 1)? == 1
+    assert claim_proof(mut queue, plan)? == 6
+    assert queue.states[4] == .Running
+    assert finish_proof(mut queue, plan, 6)? == 0
+    assert finish_proof(mut queue, plan, 4)? == 0
+}
+
+test "preparing a loop only permits its own caller to use the module and never counts as a proof" {
+    let selected = grouped_selection()
+    let plan = proof_plan(selected)?
+    assert proof_job_name(selected, plan[5].job) == "inspect.tds.read_feature_ack"
+    assert proof_partition(selected, plan[5].job) == "-"
+    plan[6].requires_jobs = [5]
+    let prior = completed_parents(selected, plan, 6)?
+    assert !prior.checked.contains("tds.read_feature_ack") && prior.loops.is_empty()
+    plan[6].requires_jobs = [1, 2, 3]
+    assert (try completed_parents(selected, plan, 6)).is_err()
+    plan[6].requires_jobs = [1, 2, 3, 5, 5]
+    assert (try completed_parents(selected, plan, 6)).is_err()
+    plan[6].requires_jobs = [1, 2, 3, 5]
+    plan[5].job = .PrepareLoop(1)
+    assert (try completed_parents(selected, plan, 6)).is_err()
+}
+
+test "a missing or duplicate dependency never becomes a runnable proof" {
+    let selected = grouped_selection()
+    selected.contracts.clear()
+    assert (try proof_plan(selected)).is_err()
+    assert (try proof_plan(ProofSelection {})).is_err()
+    let plan: Vec<ProofNode> = []
+    assert (try append_proof(mut plan, .Prepare(0), 1, [0])).is_err()
+    append_proof(mut plan, .Prepare(0), 1)?
+    assert (try append_proof(mut plan, .Outline(0), 1, [0, 0])).is_err()
+    assert (try append_proof(mut plan, .Outline(0), 1, [0, 1])).is_err()
+    assert plan.len() == 1 && plan[0].unlocks.is_empty()
+    append_proof(mut plan, .Outline(0), 1, [0])?
+    assert plan[0].unlocks == [1]
+}
+
+test "proof results need all job identities and report failures in registration order" {
+    let batch = Batch { label: "proof", count: 2 }
+    let first = ProofResult { id: .Some(0), start: 6, end: 9 }
+    let second = ProofResult { id: .Some(1), start: 7, end: 8 }
+    check_proof_results(batch, [second.clone(), first.clone()])?
+    assert (try check_proof_results(batch, [first.clone()])).is_err()
+    assert (try check_proof_results(batch, [first.clone(), first.clone()])).is_err()
+    assert (try check_proof_results(batch, [first.clone(), .{}])).is_err()
+    let unclaimed = ProofResult { failure: .Some(.Action("cancelled")) }
+    assert (try check_proof_results(batch, [unclaimed.clone(), first.clone()])) == .Err(.Action("cancelled"))
+    second.failure = .Some(.Evidence("later"))
+    assert (try check_proof_results(batch, [unclaimed.clone(), second.clone()])) == .Err(.Evidence("later"))
+    first.failure = .Some(.Action("first"))
+    assert (try check_proof_results(batch, [second.clone(), first.clone()])) == .Err(.Action("first"))
+}
+
+test "proof durations retain the dispatched label and reject an inconsistent clock" {
+    let selected = grouped_selection()
+    let plan = proof_plan(selected)?
+    let proof = ProofResult { id: .Some(2), start: 14, end: 27 }
+    assert proof_timings(selected, plan, [proof.clone()], 10)? == "check\tstart_ns\tduration_ns\tpartition_law\ntds.read_feature_ack.part-2\t4\t13\t-\n"
+    selected.contracts[0].partition_law = .Some("tds.fields")
+    assert proof_timings(selected, plan, [proof.clone()], 10)?.ends_with("part-2\t4\t13\ttds.fields.part-2\n")
+    assert proof_partition(selected, .Prepare(0)) == "-"
+    assert (try proof_timings(selected, plan, [proof.clone()], 15)).is_err()
+    proof.end = 13
+    assert (try proof_timings(selected, plan, [proof.clone()], 0)).is_err()
+    proof.id = .None
+    assert (try proof_timings(selected, plan, [proof.clone()], 0)).is_err()
+}

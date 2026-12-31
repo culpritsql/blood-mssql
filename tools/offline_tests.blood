@@ -1,0 +1,117 @@
+namespace checks
+
+test "job counts are positive, bounded and only affect commands owning a worker pool" {
+    assert parse_options(["verify", "--jobs", "1"])?.jobs == .Some(1)
+    assert parse_options(["mutations", "--jobs", "$MAX_CHECK_WORKERS"])?.jobs == .Some(MAX_CHECK_WORKERS)
+    assert parse_options(["verify"])?.jobs.is_none()
+    assert offline_workers(.None, 0)? == 1
+    assert offline_workers(.None, 2)? == 2
+    assert offline_workers(.Some(4), 20)? == 4
+    assert offline_workers(.None, 20)? == DEFAULT_CHECK_WORKERS
+    for value in ["0", "", "01", "-1", " 2", "+2", "1.5", "${MAX_CHECK_WORKERS + 1}", "18446744073709551616"] {
+        assert (try parse_options(["verify", "--jobs", value.clone()])).is_err()
+    }
+    assert parse_options(["quick", "--jobs", "2"])?.jobs == .Some(2)
+    assert parse_options(["consumers", "--jobs", "2"])?.jobs == .Some(2)
+    assert (try parse_options(["live", "--jobs", "2"])).is_err()
+    assert (try parse_options(["verify", "--jobs"])).is_err()
+    assert (try parse_options(["verify", "--jobs", "1", "--jobs", "2"])).is_err()
+}
+
+test "parallel suites have unique report and store names and known execution modes" {
+    let labels: Vec<str> = []
+    for job in extended_suites() {
+        let _ = suite_mode(job.options)?
+        assert (job.backend == .Llvm) == (job.label is "native-llvm" | "seeds")
+        assert !job.label.starts_with("mutation-")
+        assert !labels.contains(job.label)
+        labels.push(job.label.clone())
+    }
+    for required in ["release", "seeds", "native-llvm", "tsan", "guard", "guard=underflow", "asan", "ubsan", "fuzz"] {
+        assert labels.contains(required)
+    }
+    assert labels.len() == 9
+}
+
+test "timings retain submission order independent of the order workers finish" {
+    let plan = OfflinePlan {
+        jobs: [.Tests(.{ label: "release", options: ["--engine", "native", "--release"] }), .Mutations(.{ label: "mutation-boundary" })],
+        env: [],
+    }
+    let times: Vec<JobResult> = [
+        .{ start: 5, end: 100, failure: .None },
+        .{ start: 7, end: 20, failure: .None },
+    ]
+    assert job_timings(plan, times, 3)? == "check\tstart_ns\tduration_ns\nrelease\t2\t95\nmutation-boundary\t4\t13\n"
+    assert (try job_timings(plan, times, 6)).is_err()
+    times[1].end = 6
+    assert (try job_timings(plan, times, 3)).is_err()
+}
+
+test "the core plan covers both tested packages before audit and distinguishes provider refusals" {
+    for task in [Task.Audit, .Mutations, .Consumers] { assert !requires_checkout(task) }
+    let audit = companion_jobs(.Audit)
+    assert audit.len() == 1 && audit[0] is .Adapter
+    assert companion_jobs(.Mutations).is_empty()
+    assert companion_jobs(.Consumers).is_empty()
+    let assert .Tests(native) = native_job()
+    assert native.label == "native" && native.options == ["--engine", "native", "--dev"]
+    for task in [Task.Quick, .Verify] {
+        let plan = OfflinePlan { jobs: companion_jobs(task), env: [] }
+        let labels: Vec<str> = []
+        for i in 0..plan.jobs.len() { labels.push(job_label(plan, i)) }
+        assert requires_checkout(task)
+        assert labels == ["adapter", "tools", "ownership", "proofs"]
+        let assert .Ownership(provider) = plan.jobs[2]
+        assert provider == (task == .Verify)
+    }
+}
+
+test "unchanged modes share a read-only store and preserve their selectors" {
+    let ctx = Context { root: "root", scratch: "work", reports: "reports", cache: "cache" }
+    let assert .Tests(job) = native_job()
+    let plan = OfflinePlan { jobs: [], env: ["BLOOD_NO_VERDICT_CACHE=1"], compilers: compiler_limits(14, 6) }
+    assert suite_selection(ctx, plan, job) == ["--offline", "--db", "work/native.store"]
+    plan.store = .Some(verified_store(ctx))
+    for suite in extended_suites() {
+        let expected = suite.selection.clone()
+        expected.append_move(["--offline", "--read-only-store", "--db", "work/checkout.store"])
+        assert suite_selection(ctx, plan, suite) == expected
+        if suite_mode(suite.options)?.source == "Seeds" { assert suite.selection == ["--tag", "seed,fuzz"] }
+    }
+    assert compiler_environment(plan, .Llvm).contains("BLOOD_DEV_BACKEND=llvm")
+    assert compiler_environment(plan) == ["BLOOD_NO_VERDICT_CACHE=1", "BLOOD_JOBS=3", "BLOOD_JOBSERVER_SLOTS=14"]
+    assert plan.env == ["BLOOD_NO_VERDICT_CACHE=1"]
+}
+
+test "nested compilers divide available workers without rounding down to zero" {
+    assert compiler_limits(0, 1) == CompilerLimits {}
+    assert compiler_limits(2, 8) == CompilerLimits { per_process: 1, shared: 2 }
+    assert compiler_limits(14, 6) == CompilerLimits { per_process: 3, shared: 14 }
+    assert compiler_limits(8, 2) == CompilerLimits { per_process: 4, shared: 8 }
+    assert compiler_limits(8, 1) == CompilerLimits { per_process: 8, shared: 8 }
+    assert compiler_limits(128, 1) == CompilerLimits { per_process: JOBSERVER_MAX_SLOTS, shared: JOBSERVER_MAX_SLOTS }
+}
+
+test "large native suites borrow compiler slots while edits and LLVM suites keep their fair share" {
+    let native = suite_mode(["--engine", "native", "--dev"])?
+    let threads = suite_mode(["--engine", "native", "--tsan"])?
+    let release = suite_mode(["--engine", "native", "--release"])?
+    let vm = suite_mode(["--engine", "vm"])?
+    let limits = compiler_limits(14, 7)
+    assert suite_parallelism(limits, .Default, native) == 4
+    assert suite_parallelism(limits, .Default, threads) == 4
+    assert suite_parallelism(limits, .Default, release) == 3
+    assert suite_parallelism(limits, .Default, vm) == 3
+    assert suite_parallelism(limits, .Llvm, native) == 2
+    let modes = [native, release]
+    for width in 0u64..=JOBSERVER_MAX_SLOTS + 1 {
+        for workers in 1u64..=MAX_CHECK_WORKERS {
+            let allocation = compiler_limits(width, workers)
+            for mode in modes {
+                let jobs = suite_parallelism(allocation, .Default, mode)
+                assert jobs >= allocation.per_process && jobs <= allocation.shared
+            }
+        }
+    }
+}

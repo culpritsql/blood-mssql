@@ -1,0 +1,198 @@
+// Ordinary and variant base types share the same fixed layouts.
+// DATE takes its own dispatch branch in ordinary TYPE_INFO.
+let metadata_fixed tag = do {
+    let kind = variant_kind tag;
+    let valid = {{ (kind < 7) || ((kind >= 15) && (kind <= 18)) }};
+    fields <- variant_scalar_fields {{True}} tag kind {{0 : [8]}} {{0 : [8]}};
+    return (valid, fields);
+};
+
+// The prefix is a byte count. Exactly twelve tag/count pairs are
+// admissible. Keep the invalid sentinel outside the SqlType domain.
+let metadata_nullable tag width = do {
+    let guid = {{ (tag == 0x24) && (width == 16) }};
+    let bit = {{ (tag == 0x68) && (width == 1) }};
+    let integer = {{ if width == 1 then 1 else if width == 2 then 2
+                      else if width == 4 then 3 else if width == 8 then 4 else 255 }};
+    let wide = {{ ((tag - 0x6d) < 3) && ((width == 4) || (width == 8)) }};
+    let first = {{ if tag == 0x6d then 5 else if tag == 0x6e then 15 else 17 }};
+    let kind = {{ if guid then 9 else if bit then 0 else if tag == 0x26 then integer
+                   else if wide then first + (if width == 8 then 1 else 0) else 255 }};
+    let fields = {{ [width,0,0,0,0,0,0,0,0,0,kind,0,0,21,0,tag] }};
+    return ({{kind != 255}}, fields);
+};
+
+// TYPE_INFO puts the data width first. The reader commits the width
+// before testing the MAX marker or touching the collation.
+let metadata_data tag width bytes remaining = do {
+    let binary = {{ (tag == 0xa5) || (tag == 0xad) }};
+    let variable = {{ (tag == 0xa5) || (tag == 0xa7) || (tag == 0xe7) }};
+    let maximum = {{ width == 0xffff }};
+    let admitted = {{ (width <= 8000) || (variable && maximum) }};
+    let complete = {{ (remaining >= 2) && admitted && (binary || (remaining >= 7)) }};
+    let advance = {{ if remaining < 2 then 0 else if complete && ~binary then 7 else 2 }};
+    let some = {{ (if binary then 0 else 1) : [8] }};
+    (_, fault, fields) <- variant_storage_fields tag width some bytes {{0xffff : [16]}};
+    let even = {{ (width && 1) == 0 }};
+    let valid = {{ complete && (fault == 0) && ((fields@13 != 2) || even || maximum) }};
+    let error = {{ if complete then fault else 0 }};
+    return (advance, valid, error, fields);
+};
+
+// Seven bytes suffice after the leading tag. Reading the reference
+// array does not allocate or expose additional bytes to the subject.
+let metadata_ordinary memory pos span = do {
+    let raw = {{ arrayRangeLookup memory pos : [8][8] }};
+    let tag = {{ raw@0 }};
+    let width = {{ raw@1 }};
+    let precision = {{ raw@2 }};
+    let scale = {{ raw@3 }};
+    let bytes = {{ drop `{3} raw }};
+    let kind = variant_kind tag;
+    let storage = {{ (kind == 7) || (kind == 8) }};
+    let decimal = {{ kind == 10 }};
+    let clock = {{ (kind - 12) < 3 }};
+    let date = {{ kind == 11 }};
+    let prefixed = {{ or [tag == x | x <- [0x24,0x26,0x68,0x6d,0x6e,0x6f]] }};
+    let available = {{ span > 0 }};
+    let after = {{ if available then span - 1 else 0 }};
+    (fixed, plain) <- metadata_fixed tag;
+    (nullable, single) <- metadata_nullable tag width;
+    temporal <- variant_scalar_fields {{False}} tag kind width {{0 : [8]}};
+    (progress, fits, fault, data) <- metadata_data tag {{precision # width}} bytes after;
+    let limit = {{ if width == 5 then 9 else if width == 9 then 19
+                   else if width == 13 then 28 else if width == 17 then 38 else 0 }};
+    let numeric = {{ (precision > 0) && (precision <= limit) && (scale <= precision) }};
+    let coefficient = {{ [width,0,0,0,0,0,0,0,0,0,10,precision,scale,21,0,tag] }};
+    let json = {{ tag == 0xf4 }};
+    let vector = {{ tag == 0xf5 }};
+    let document = {{ [255,255,0,0,0,0,0,0,0,0,25,0,0,4,0,0xf4] : [16][8] }};
+    (step, shaped, embedding) <- vector_metadata {{ precision # width }} scale after;
+    let unknown = {{ ~(fixed || date || storage || prefixed || clock || decimal || json || vector) }};
+    let extent = {{ if storage then progress else if decimal then 3
+                    else if vector then step else if prefixed || clock then 1 else 0 }};
+    let end = {{ if available then pos + 1 + (if after < extent then after else extent) else pos }};
+    let valid = {{ available && (if storage then fits else if decimal then (after >= 3) && numeric
+                  else if clock then (after >= 1) && (width < 8)
+                  else if prefixed then (after >= 1) && nullable
+                  else if vector then shaped else fixed || date || json) }};
+    let error = {{ if available && unknown then 1 else if storage then fault else 0 }};
+    let fields = {{ if json then document else if vector then embedding
+                    else if storage then data else if decimal then coefficient
+                    else if prefixed then single else if date || clock then temporal else plain }};
+    return (end, valid, error, fields);
+};
+
+// The row decoder starts with no optional metadata. This contract family
+// returns before a new Box could be installed.
+let metadata_slot = do {
+    extra <- llvm_alloc (llvm_int 64);
+    llvm_points_to extra (llvm_term {{ 0 : [64] }});
+    return extra;
+};
+
+// Read the first unresolved length at a known byte offset. Earlier
+// fields are empty. This covers an incomplete prefix and every first
+// truncated body without assuming the availability of any later byte.
+let metadata_name_step memory pos span prior wide = do {
+    let count = if wide then {{ join (reverse (arrayRangeLookup memory (pos + prior) : [2][8])) }}
+        else {{ (zero : [8]) # arrayLookup memory (pos + prior) }};
+    let prefix = if wide then {{ prior + 2 }} else {{ prior + 1 }};
+    let empty = {{ (span >= prefix) && (count == 0) }};
+    let missing = {{ span < prefix + ((zero : [48]) # count) * 2 }};
+    let advance = {{ if span >= prefix then prefix else prior }};
+    return (empty, missing, advance);
+};
+
+// Two or three B_VARCHAR names precede one US_VARCHAR name.
+let metadata_missing_name memory pos span short_count = do {
+    (empty0, missing0, end0) <- metadata_name_step memory pos span {{0 : [64]}} false;
+    (empty1, missing1, end1) <- metadata_name_step memory pos span {{1 : [64]}} false;
+    (empty2, missing2, end2) <- metadata_name_step memory pos span {{2 : [64]}} false;
+    (_, missing3, end3) <- metadata_name_step memory pos span short_count true;
+    let last = {{ (short_count == 2) || empty2 }};
+    let missing = {{ if ~empty0 then missing0 else if ~empty1 then missing1
+                     else if last then missing3 else missing2 }};
+    let progress = {{ if ~empty0 then end0 else if ~empty1 then end1
+                      else if last then end3 else end2 }};
+    return (missing, progress);
+};
+
+let metadata_xml memory pos span tag fixed = do {
+    llvm_precond {{ (tag == 0xf1) && (fixed == 0) }};
+    let flag = {{ arrayLookup memory pos }};
+    let typed = {{ (span >= 1) && (flag == 1) }};
+    let rest = {{ if typed then span - 1 else 0 }};
+    (missing, progress) <- metadata_missing_name memory {{ pos + 1 }} rest {{2 : [64]}};
+    llvm_precond {{ ~typed || missing }};
+    let advance = {{ if span == 0 then 0 else if typed then 1 + progress else 1 }};
+    let valid = {{ (span >= 1) && (flag == 0) }};
+    let fields = {{ [255,255,0,0,0,0,0,0,0,0,19,0,0,2,0,0xf1] : [16][8] }};
+    return (advance, valid, {{0 : [8]}}, fields);
+};
+
+let metadata_udt memory pos span tag fixed = do {
+    llvm_precond {{ tag == 0xf0 }};
+    let width = {{ join (reverse (arrayRangeLookup memory pos : [2][8])) }};
+    let sized = {{ (width > 0) && (width <= 8000) }};
+    let names = {{ (span >= 2) && (sized || ((width == 0xffff) && (fixed == 0))) }};
+    let rest = {{ if names then span - 2 else 0 }};
+    (missing, progress) <- metadata_missing_name memory {{ pos + 2 }} rest {{3 : [64]}};
+    llvm_precond {{ ~names || missing }};
+    let advance = {{ if span < 2 then 0 else if names then 2 + progress else 2 }};
+    return (advance, {{False}}, {{0 : [8]}}, {{zero : [16][8]}});
+};
+
+// The legacy reader allocates the parts vector only after the count
+// passes. IMAGE omits collation. NTEXT accepts every collation value.
+let metadata_legacy memory pos span tag fixed = do {
+    let image = {{ tag == 0x22 }};
+    let narrow = {{ tag == 0x23 }};
+    llvm_precond {{ (image || narrow || (tag == 0x63)) && (fixed == 0) }};
+    let width = {{ join (reverse (arrayRangeLookup memory pos : [4][8])) }};
+    let info = {{ join (reverse (arrayRangeLookup memory (pos + 4) : [4][8])) }};
+    let sort_id = {{ arrayLookup memory (pos + 8) }};
+    encoding <- collation_encoding info sort_id;
+    let fits = {{ (span >= 4) && (width <= 0x7fffffff) }};
+    let collated = {{ fits && ~image && (span >= 9) }};
+    let unsupported = {{ collated && narrow && (encoding == 1) }};
+    let body = {{ (if image then 4 else 9) : [64] }};
+    let count = {{ fits && ~unsupported && (span > body) }};
+    llvm_precond {{ ~count || (arrayLookup memory (pos + body) > 4) }};
+    let advance = {{ if count then body + 1 else if collated then 9
+                     else if span >= 4 then 4 else 0 }};
+    let error = {{ (if unsupported then 1 else 0) : [8] }};
+    return (advance, {{False}}, error, {{zero : [16][8]}});
+};
+
+let metadata_variant memory pos span tag fixed = do {
+    llvm_precond {{ (tag == 0x62) && (fixed == 0) }};
+    let bytes = {{ arrayRangeLookup memory pos : [4][8] }};
+    let valid = {{ (span >= 4) && (join (reverse bytes) <= 8009) }};
+    let advance = {{ (if span >= 4 then 4 else 0) : [64] }};
+    let fields = {{ bytes # [0,0,0,0,0,0,24,0,0,21,0,0x62] }};
+    return (advance, valid, {{0 : [8]}}, fields);
+};
+
+// Name prefixes of XML and UDT metadata have two or three byte-sized
+// lengths followed by a USHORT. Legacy names have 0..4 USHORT lengths.
+// No body bytes need to be present once the final length is known.
+let metadata_prefix_window short wide = do {
+    bytes <- llvm_fresh_cryptol_var "bytes" {| Array [64] [8] |};
+    len <- llvm_fresh_var "available" (llvm_int 64);
+    start <- llvm_fresh_var "offset" (llvm_int 64);
+    llvm_precond {{ (len <= 16777216 + 32767) && (start <= 11) }};
+    src <- llvm_symbolic_alloc true 1 len;
+    llvm_points_to_array_prefix src bytes len;
+    let size = {{ (zero # short) + (zero # wide) : [64] }};
+    let indexes = {{ [0..3] : [4][64] }};
+    let offsets = {{ scanl (\at i ->
+        if i >= size then at
+        else if i < (zero # short) then at + 1 + 2 * (zero # arrayLookup bytes at)
+        else at + 2 + 2 * (zero # arrayLookup bytes (at+1) # arrayLookup bytes at))
+        start indexes }};
+    let known = {{ and [ (i >= size) || (offsets@i + (if i < (zero # short) then 1 else 2) <= len)
+                           | i <- indexes ] }};
+    llvm_execute_func [src, llvm_term len, llvm_term start, llvm_term short, llvm_term wide];
+    return (known, offsets);
+};

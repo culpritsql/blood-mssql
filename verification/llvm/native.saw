@@ -1,0 +1,134 @@
+// SqlType remains three octets. JSON and VECTOR append tags 25 and 26.
+// Neither the permission check nor UserType dispatch needs payload fields.
+let native_sql = do {
+    sql <- llvm_fresh_var "sql" (llvm_array 3 (llvm_int 8));
+    llvm_precond {{ sql@0 < 27 }};
+    kind <- llvm_alloc_readonly (llvm_array 3 (llvm_int 8));
+    llvm_points_to kind (llvm_term sql);
+    return (kind, {{sql@0}});
+};
+
+let native_profile = do {
+    bits <- llvm_fresh_var "acknowledgements" (llvm_int 2);
+    native <- llvm_alloc_readonly (llvm_array 2 (llvm_int 8));
+    llvm_points_to native (llvm_term {{ [(zero : [7]) # [bits@0],(zero : [7]) # [bits@1]] }});
+    return (native, bits);
+};
+
+let native_permissions = do {
+    (native,bits) <- native_profile;
+    (kind, tag) <- native_sql;
+    let allowed = {{ if tag == 25 then bits@0 else if tag == 26 then bits@1 else True }};
+    return (native, kind, allowed);
+};
+
+let native_decision out valid fault = do {
+    result_tag out {{ (if valid then 0 else 1) : [8] }};
+    llvm_conditional_points_to_at_type {{~valid}} (llvm_elem out 1) (llvm_int 8) (llvm_term fault);
+};
+
+let vector_count_input = do {
+    count <- llvm_fresh_var "dimensions" (llvm_int 16);
+    pair <- llvm_alloc_readonly (llvm_array 2 (llvm_int 8));
+    llvm_points_to pair (llvm_term {{ reverse (split count : [2][8]) }});
+    return (pair, count);
+};
+
+// The returned condition is independent of the reserved bytes. The
+// signature is supplied at each call site so controls can vary it.
+let incoming_vector_frame signature = do {
+    (pair, count) <- vector_count_input;
+    size <- llvm_fresh_var "length" (llvm_int 64);
+    llvm_precond {{ size <= 16777216 }};
+    input <- llvm_fresh_cryptol_var "input" {| Array [64] [8] |};
+    data <- llvm_symbolic_alloc true 1 size;
+    llvm_points_to_array_prefix data input size;
+    let n = {{ (zero : [48]) # count }};
+    let prefix = {{ signature # reverse (split count : [2][8]) # [0] }};
+    let valid = {{ (size == 4 * (n + 2)) && (arrayRangeLookup input 0 == prefix) }};
+    return (pair, data, size, n, valid);
+};
+
+// Loop proofs start with an admitted dimension count. The decoded
+// owner can reserve additional words, bounded by signed byte extent.
+let vector_size = do {
+    n <- llvm_fresh_var "dimensions" (llvm_int 64);
+    llvm_precond {{ (n >= 1) && (n <= 1998) }};
+    return n;
+};
+let vector_capacity n = do {
+    room <- llvm_fresh_var "capacity" (llvm_int 64);
+    llvm_precond {{ (room >= n) && (room <= 0x1fffffffffffffff) }};
+    return room;
+};
+let vector_exponent data offset = {{
+    drop `{1} (arrayLookup data (offset + 3)) # take `{1} (arrayLookup data (offset + 2))
+}};
+
+// Section 2.2.5.5.7. Enumerate the admissible byte counts by stride,
+// then derive dimension count by removing the two header words.
+let vector_metadata width encoding available = do {
+    let count = {{ width / 4 - 2 }};
+    let complete = {{ available >= (3 : [64]) }};
+    let advance = {{ if complete then 3 else if available == 2 then 2 else 0 : [64] }};
+    let valid = {{ complete && (encoding == (0 : [8])) && (width >= 12) &&
+                   (width <= 8000) && (width % 4 == 0) }};
+    let fields = {{ reverse (split width : [2][8]) # (zero : [8][8]) #
+                    [26] # reverse (split count : [2][8]) # [0,0,0xf5] }};
+    return (advance, valid, fields);
+};
+
+// Every bit of every active IEEE 754 input, including signed zeros,
+// subnormals, infinities and all NaN payloads.
+let finite_words count = do {
+    input <- llvm_fresh_var "words" (llvm_array 4 (llvm_int 32));
+    data <- llvm_alloc_readonly (llvm_array 4 (llvm_int 32));
+    llvm_points_to data (llvm_term input);
+    let ok = {{ and [ (i >= count) || (take `{8} (drop `{1} (input @ i)) != 0xff)
+                     | i <- ([0..3] : [4][64]) ] }};
+    return (data, ok);
+};
+
+// A raw WireType with every supported discriminant, arbitrary payload
+// octets and both Boolean representations of nullable collation and CLR.
+let native_wire = do {
+    width <- llvm_fresh_var "width" (llvm_int 32);
+    descriptor <- llvm_fresh_var "descriptor" (llvm_array 12 (llvm_int 8));
+    let kind = {{ descriptor@6 }};
+    llvm_precond {{ (kind < 27) && (descriptor@0 < 2) && (descriptor@9 < 22) && (descriptor@10 < 2) }};
+    let unicode = {{ ((descriptor@11 == 0xe7) && (descriptor@9 == 2)) ||
+                     ((descriptor@11 == 0xa7) && (descriptor@9 == 4)) }};
+    let fallback = {{ (kind == 7) && (width == 65535) && unicode }};
+    wire <- llvm_alloc_readonly (llvm_struct_type [llvm_int 32, llvm_array 12 (llvm_int 8)]);
+    llvm_points_to wire (llvm_struct_value [llvm_term width, llvm_term descriptor]);
+    return (wire, width, descriptor, kind, fallback);
+};
+
+// Row and output declarations use the same permission gate. Generate
+// every representable choice, including the absence of an acknowledgment.
+let incoming_profile = do {
+    json <- llvm_fresh_var "jsonEncoding" (llvm_int 8);
+    vector <- llvm_fresh_var "vector" (llvm_int 8);
+    llvm_precond {{ (json < 3) && (vector <= 1) }};
+    profile <- llvm_alloc_readonly (llvm_array 2 (llvm_int 8));
+    llvm_points_to profile (llvm_term {{ [json,vector] }});
+    return (profile, json, vector);
+};
+
+// Reference rule for aliases and SQL Server's reserved UserType space.
+// Return the resolved layout before applying per-session permissions.
+let user_storage userType negotiated = do {
+    (wire,width,descriptor,kind,fallback) <- native_wire;
+    let alias = {{ (userType > 255) && (kind != 23) }};
+    let version = {{ (userType == 80) && (kind == 8) && (width == 8) }};
+    let system = {{ (userType == 255) && ((kind == 26) || (fallback && ~negotiated)) }};
+    let valid = {{ (userType == 0) || alias || version || system }};
+    let physical = {{ if version then update descriptor (9 : [8]) 1 else descriptor }};
+    let bytes = {{ reverse (split width : [4][8]) # physical }};
+    return (wire,kind,valid,bytes);
+};
+
+let expect_storage out valid bytes = do {
+    native_decision out valid {{ 0 : [8] }};
+    llvm_conditional_points_to_at_type valid (llvm_elem out 1) (llvm_array 16 (llvm_int 8)) (llvm_term bytes);
+};

@@ -1,0 +1,208 @@
+// Private writer. The caller has validated the sized profile and
+// reserved a distinct empty destination for the complete record.
+set_path_sat_solver "yices";
+enable_what4_eval;
+
+let put16 = {{ \(x:[64]) -> reverse (split (drop `{48} x) : [2][8]) }};
+let put32 = {{ \(x:[64]) -> reverse (split (drop `{32} x) : [4][8]) }};
+let location = {{ \(x:[64]) (n:[64]) -> put16 x # put16 (n / 2) }};
+let client_library = {{ [98,0,108,0,111,0,111,0,100,0,45,0,109,0,115,0,115,0,113,0,108,0] : [22][8] }};
+
+// A view is empty or contains one independently generated scalar of
+// the requested UTF-8 width. The returned length counts UTF-16 bytes.
+let profile_text login slot blank width = do {
+    let descriptor = llvm_cast_pointer (llvm_elem login slot)
+        (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64]);
+    if blank then do {
+        empty <- llvm_alloc_readonly (llvm_int 8);
+        llvm_points_to descriptor (llvm_struct_value [empty, llvm_term {{ 0 : [64] }}]);
+        return ({{ 0 : [64] }}, {{ zero : [4][8] }});
+    } else do {
+        (scalar, octets, units) <- scalar_encodings width;
+        llvm_precond {{ scalar != 0 }};
+        src <- llvm_alloc_readonly (llvm_array 4 (llvm_int 8));
+        llvm_points_to src (llvm_term octets);
+        let len = {{ (zero : [56]) # width }};
+        llvm_points_to descriptor (llvm_struct_value [llvm_elem src 0, llvm_term len]);
+        return (login_scalar_bytes width, units);
+    };
+};
+
+// Include every canonical nonzero scalar, keeping a zero-length SQL
+// password as its own case.
+let profile_secret login slot empty small = do {
+    width <- if empty then return {{ 0 : [8] }} else do {
+        n <- llvm_fresh_var "utf8_width" (llvm_int 8);
+        llvm_precond {{ (n >= 1) && (n <= 4) }};
+        return n;
+    };
+    (view, size, bytes) <- login_text_input empty small width;
+    if empty then return () else llvm_precond {{ (bytes@0 != 0) || (bytes@1 != 0) }};
+    let p = llvm_cast_pointer (llvm_elem login slot) (llvm_pointer (llvm_int 8));
+    llvm_points_to p (llvm_cast_pointer view (llvm_int 8));
+    return (size, bytes);
+};
+
+let profile_security login = do {
+    n <- llvm_fresh_var "initial" (llvm_int 64);
+    llvm_precond {{ (n > 0) && (n <= 131071) }};
+    proof <- llvm_fresh_cryptol_var "proof" {| Array [64] [8] |};
+    token <- llvm_symbolic_alloc true 1 n;
+    llvm_points_to_array_prefix token proof n;
+    let descriptor = llvm_cast_pointer (llvm_elem login 1)
+        (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64]);
+    llvm_points_to descriptor (llvm_struct_value [token, llvm_term n]);
+    return (n, token, proof);
+};
+
+let profile_destination size = do {
+    room <- llvm_fresh_var "capacity" (llvm_int 64);
+    llvm_precond {{ (room >= size) && (room <= 16777216) }};
+    memory <- llvm_fresh_cryptol_var "old" {| Array [64] [8] |};
+    data <- llvm_symbolic_alloc false 1 room;
+    llvm_points_to_array_prefix data memory room;
+    let byte = llvm_int 8;
+    buf <- llvm_alloc (llvm_struct_type [llvm_pointer byte, llvm_int 64, llvm_int 64, llvm_int 64]);
+    llvm_points_to buf (scalar_allocation data room {{ 0 : [64] }});
+    return (buf, data, room, memory);
+};
+
+let profile_options login method record_bytes = do {
+    let flag i = llvm_elem (llvm_cast_pointer login (llvm_array 104 (llvm_int 8))) i;
+    packet <- llvm_fresh_var "packet" (llvm_int 16);
+    intent <- llvm_fresh_var "intent" (llvm_int 8);
+    bulk <- llvm_fresh_var "bulk" (llvm_int 8);
+    llvm_precond {{ (packet >= 512) && (packet <= 32767) && (intent < 2) && (bulk < 2) }};
+    llvm_points_to (flag 0) (llvm_term method);
+    llvm_points_to (llvm_cast_pointer (llvm_elem login 12) (llvm_int 16)) (llvm_term packet);
+    llvm_points_to (flag 100) (llvm_term intent);
+    llvm_points_to (flag 101) (llvm_term bulk);
+    let prefix = {{ [4,0,0,0x74] # reverse (split packet : [2][8]) # (zero : [14][8]) }};
+    let features = {{ (method == 1) || (record_bytes != 0) }};
+    let options = {{ [if bulk == 1 then 0xe0 else 0xf0, if method == 2 then 0x83 else 3,
+                      if intent == 1 then 0x20 else 0, if features then 0x10 else 0] : [4][8] }};
+    return (features, {{ prefix # options # (zero : [8][8]) }});
+};
+
+// Only the active credential slots are initialized in the tagged input.
+let profile_authentication login integrated sql blank small = do {
+    let no_text = return ({{ 0 : [64] }}, {{ zero : [4][8] }});
+    (user, account) <- if sql then profile_text login 1 false {{ 1 : [8] }} else no_text;
+    (secret, credentials) <- if integrated then no_text
+        else if sql then profile_secret login 3 blank small
+        else profile_secret login 1 false small;
+    (n, token, proof) <- if integrated then profile_security login
+        else return ({{ 0 : [64] }}, llvm_null, {{ arrayConstant (0 : [8]) : Array [64] [8] }});
+    echo <- if integrated then return {{ 0 : [8] }}
+        else if sql then return {{ 0 : [8] }}
+        else do {
+            bit <- llvm_fresh_var "required" (llvm_int 8);
+            llvm_precond {{ bit < 2 }};
+            llvm_points_to (llvm_cast_pointer (llvm_elem login 2) (llvm_int 8)) (llvm_term bit);
+            return bit;
+        };
+    return (user, account, secret, credentials, n, token, proof, echo);
+};
+
+// Initialize every unassigned slot to zero. Later we fill only those
+// four-byte field slots assigned to this authentication method.
+let profile_header size options features pointer_at inter security n = do {
+    let pointer = {{ if features then put16 pointer_at # [4,0] else zero : [4][8] }};
+    let short = {{ put16 (if n < 65535 then n else 65535) }};
+    let extended = {{ put32 (if n < 65535 then 0 else n) }};
+    let sspi = {{ if n == 0 then zero else put16 security # short # (zero : [8][8]) # extended }};
+    let fixed = {{ put32 size # options # (zero : [20][8]) # pointer }};
+    let header = {{ fixed # location inter 22 # (zero : [14][8]) # sspi : [94][8] }};
+    return header;
+};
+
+let profile_suffix common method security proof n extension secret credentials echo capability utf json vector features = do {
+    let opaque = {{ if method == 2 then arrayCopy common security proof 0 n else common }};
+    let token_prefix = {{ [2] # put32 (secret + 5) # [2 + echo] # put32 secret }};
+    let payload = {{ if method != 1 then opaque
+                     else if secret == 4 then arrayRangeUpdate opaque extension (token_prefix # credentials)
+                     else arrayRangeUpdate opaque extension (token_prefix # take `{2} credentials) }};
+    finished <- offered_suffix payload capability utf json vector;
+    return {{ if features then finished else payload }};
+};
+
+// Bind the entire post-state at offset zero, then compare at an arbitrary
+// pre-state index. No range assumption or index-specific split is needed.
+let compare_image position buf data room end image = do {
+    llvm_points_to buf (scalar_allocation data room end);
+    check_buffer_byte data room position {{ arrayLookup image position }};
+};
+
+let profile_image integrated sql blank small login record_bytes utf json vector = do {
+    let method = if integrated then {{ 2 : [8] }} else if sql then {{ 0 : [8] }} else {{ 1 : [8] }};
+    (features, options) <- profile_options login method record_bytes;
+    (client, client_bytes) <- profile_text login 10 blank {{ 1 : [8] }};
+    (application, app_bytes) <- profile_text login 8 blank {{ 2 : [8] }};
+    (host, server_bytes) <- profile_text login 4 blank {{ 4 : [8] }};
+    (db, database_bytes) <- profile_text login 6 blank {{ 3 : [8] }};
+    (user, account, secret, credentials, n, token, proof, echo) <-
+        profile_authentication login integrated sql blank small;
+
+    // Derive every range directly from lengths, independent of the
+    // output bytes and of the writer's mutable cursor.
+    let account_at = {{ 94 + client }};
+    let password_at = {{ account_at + user }};
+    let app_at = {{ password_at + (if method == 0 then secret else 0) }};
+    let host_at = {{ app_at + application }};
+    let pointer_at = {{ host_at + host }};
+    let inter = {{ pointer_at + (if features then 4 else 0) }};
+    let db_at = {{ inter + 22 }};
+    let security = {{ db_at + db }};
+    let extension = {{ security + n }};
+    let capability = {{ extension + (if method == 1 then 10 + secret else 0) }};
+    let size = {{ capability + record_bytes + (if features then 1 else 0) }};
+    llvm_precond {{ size <= 131071 }};
+    (buf, data, room, memory) <- profile_destination size;
+    blame <- llvm_alloc_readonly (llvm_int 8);
+    site <- llvm_fresh_var "site" (llvm_int 32);
+
+    header <- profile_header size options features pointer_at inter security n;
+    let initial = {{ arrayRangeUpdate memory 0 header }};
+    let append image start slot len bytes = login_text_result image start slot len {{ len / 2 }} bytes;
+    named <- append initial {{ 94 : [64] }} {{ 36 : [64] }} client client_bytes;
+    authenticated <- if sql then do {
+        with_user <- append named account_at {{ 40 : [64] }} user account;
+        let masked = {{ [ ((v <<< 4) ^ 0xa5) | v <- credentials ] }};
+        append with_user password_at {{ 44 : [64] }} secret masked;
+    } else return named;
+    identified <- append authenticated app_at {{ 48 : [64] }} application app_bytes;
+    addressed <- append identified host_at {{ 52 : [64] }} host server_bytes;
+    let referenced = {{ if features then arrayRangeUpdate addressed pointer_at (put32 extension) else addressed }};
+    let library = {{ arrayRangeUpdate referenced inter client_library }};
+    common <- append library db_at {{ 68 : [64] }} db database_bytes;
+
+    image <- profile_suffix common method security proof n extension secret credentials echo capability utf json vector features;
+    position <- llvm_fresh_var "position" (llvm_int 64);
+    llvm_execute_func [buf, login, llvm_term size, blame, llvm_term site];
+    compare_image position buf data room size image;
+    if integrated then llvm_points_to_array_prefix token proof n else return ();
+    llvm_return (llvm_term {{ 0 : [8] }});
+};
+
+// Empty ordinary fields and the mixed-width profile exercise distinct
+// base offsets. Both nonempty secret types use either storage form.
+let integrated_layout blank =
+    verify_by_mask (if blank then 1 else 2) (profile_image true false blank false);
+let password_layout blank small =
+    verify_by_count (if blank then 3 else if small then 4 else 5) (profile_image false true blank small);
+let token_layout small =
+    verify_by_count (if small then 6 else 7) (profile_image false false small small);
+// proof group
+plain_sspi <- integrated_layout true;
+// proof group
+named_sspi <- integrated_layout false;
+// proof group
+no_password <- password_layout true false;
+// proof group
+inline_password <- password_layout false true;
+// proof group
+external_password <- password_layout false false;
+// proof group
+inline_token <- token_layout true;
+// proof group
+external_token <- token_layout false;

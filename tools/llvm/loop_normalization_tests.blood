@@ -1,0 +1,106 @@
+namespace checks
+
+test "loop preparation selects only known primary symbols and rejects duplicates" {
+    let source = "blood$$tds_tds.accept_order$$52df9902977d909331daf61bb084cb71"
+    let helper = "tds.scan_plp"
+    let modules = Modules { directory: "" }
+    let spec = loop_proofs()[1].clone()
+    assert inline_selection(spec, modules, source)? == ["--func=$source"]
+    assert iteration_passes(spec).contains(",sccp,")
+    spec.normalization = .RotateGroup
+    assert (try inline_selection(spec, modules, source)).is_err()
+    spec.inline_group.push(helper.clone())
+    assert (try inline_selection(spec, modules, source)).is_err()
+    modules.primary.insert(helper.clone(), .{ symbol: source.clone(), shard: "" })
+    assert (try inline_selection(spec, modules, source)).is_err()
+    modules.primary.insert(helper.clone(), .{ symbol: LOOP_OWNER.clone(), shard: "" })
+    assert inline_selection(spec, modules, source)? == ["--func=$source", "--func=$LOOP_OWNER"]
+    assert iteration_passes(spec).contains("loop(loop-rotate)")
+    spec.normalization = .RotateHelpers
+    assert (try inline_selection(spec, modules, source)).is_err()
+    spec.normalization = .RotateGroup
+    spec.inline_group.push(helper.clone())
+    assert (try inline_selection(spec, modules, source)).is_err()
+}
+
+test "a reserved writer keeps only distinct known loop bodies with its owner" {
+    let owner = "blood$$tds_tds.encode_rpc$$315eadbd42cb3ed52802f01014af8fed"
+    let helper = "tds.push_rpc_arguments"
+    let symbol = "blood$$tds_tds.push_rpc_arguments$$66572944eee6ca4f5f177f1205101d63"
+    let modules = Modules { directory: "" }
+    let spec = encode_rpc_loop()
+    assert spec.inline_group == [helper.clone()]
+    assert (try inline_selection(spec, modules, owner)).is_err()
+    modules.primary.insert(helper.clone(), .{ symbol: LOOP_OWNER.clone(), shard: "" })
+    assert (try inline_selection(spec, modules, owner)).is_err()
+    modules.primary.insert(helper.clone(), .{ symbol: symbol.clone(), shard: "" })
+    assert inline_selection(spec, modules, owner)? == ["--func=$owner", "--func=$symbol"]
+    spec.reserved_output = false
+    assert (try inline_selection(spec, modules, owner)).is_err()
+    spec.reserved_output = true
+    spec.inline_group.push(helper.clone())
+    assert (try inline_selection(spec, modules, owner)).is_err()
+}
+
+test "reader helper thresholds apply only when the loop has a separate reader module" {
+    let spec = begin_rows_loop()
+    assert spec.helper_inlining == .Reduced
+    let modules = Modules { directory: "" }
+    assert inline_selection(spec, modules, LOOP_OWNER)? == ["--func=$LOOP_OWNER"]
+    assert inlining_threshold(helper_profile(spec.normalization), spec.helper_inlining)? == 3000
+    for mode in [LoopNormalization.Plain, .Utf16Reader, .ColdBitcast, .BufferedHelpers, .RotateAggregate, .NaturalAggregate] {
+        spec.normalization = mode
+        assert (try inline_selection(spec, modules, LOOP_OWNER)).is_err()
+    }
+}
+
+test "a split loop header binds both the call and definition of the outlined function" {
+    let spec = loop_proofs()[0].clone()
+    spec.regions[0].split_header = true
+    let step = "$LOOP_OWNER.bb_1"
+    let split = "$step.split"
+    let reviewed = sample_control("<SUBJECT>", "<step.call>", "<step.definition>")
+    let ir = sample_control(LOOP_OWNER, split, split)
+    assert require_loop_control(ir, reviewed, spec, LOOP_OWNER)? == [split.clone()]
+    let original = sample_control(LOOP_OWNER, step, step)
+    assert (try require_loop_control(original, reviewed, spec, LOOP_OWNER)).is_err()
+    let mismatched = sample_control(LOOP_OWNER, split, step)
+    assert (try require_loop_control(mismatched, reviewed, spec, LOOP_OWNER)).is_err()
+}
+
+test "final inlining remains independent of helper staging and loop rotation" {
+    let spec = loop_proofs()[0].clone()
+    for mode in [LoopNormalization.Plain, .Helpers, .ColdHelpers, .ColdBitcast, .ComparedHelpers, .RotateHelpers, .ScalarResultHelpers, .RotateGroup, .RotateAggregate, .NaturalAggregate] {
+        spec.normalization = mode
+        spec.final_inlining = .Disabled
+        assert iteration_passes(spec).starts_with("-passes=function(")
+        spec.final_inlining = .Mandatory
+        assert iteration_passes(spec).starts_with("-passes=always-inline,function(")
+        spec.final_inlining = .Standard
+        let passes = iteration_passes(spec)
+        assert passes.starts_with("-passes=always-inline,cgscc(inline),function(")
+        assert passes.contains("loop(loop-rotate)") == (mode is .ColdHelpers | .ColdBitcast | .ComparedHelpers | .RotateHelpers | .ScalarResultHelpers | .RotateGroup | .RotateAggregate)
+        assert passes.ends_with(",function(jump-threading,gvn,simplifycfg,dce)") == (mode == .ScalarResultHelpers)
+        assert passes.contains("early-cse,jump-threading,instcombine,simplifycfg,adce,loop-simplify") == (mode == .NaturalAggregate)
+        let cold = mode is .ColdHelpers | .ColdBitcast
+        assert passes.contains(",hotcoldsplit,") == cold
+        assert passes.ends_with(",name-anon-globals") == cold
+        assert passes.contains("sroa,instsimplify,instcombine<max-iterations=16>),hotcoldsplit") == (mode == .ColdBitcast)
+        assert helper_profile(mode) == if mode == .ComparedHelpers { .ComparedReader } else { .AggregateReader }
+        spec.demote_registers = true
+        assert iteration_passes(spec).starts_with("-passes=always-inline,cgscc(inline),function(reg2mem),function(sroa,")
+        spec.demote_registers = false
+    }
+}
+
+test "whole aggregate rotation preserves the owner and refuses partial selections" {
+    let spec = loop_proofs()[0].clone()
+    spec.normalization = .RotateAggregate
+    let modules = Modules { directory: "" }
+    assert inline_selection(spec, modules, LOOP_OWNER)? == ["--func=$LOOP_OWNER"]
+    spec.inline_group.push("tds.utf16_units")
+    assert (try inline_selection(spec, modules, LOOP_OWNER)).is_err()
+    spec.inline_group.clear()
+    spec.reserved_output = true
+    assert (try inline_selection(spec, modules, LOOP_OWNER)).is_err()
+}

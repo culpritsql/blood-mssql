@@ -1,0 +1,124 @@
+/// One passing control can witness multiple independent production edits.
+/// Keep only the identity and provenance required by the changed execution.
+namespace checks
+
+@derive(Eq)
+priv struct MutationControl {
+    priv compiler_hash: str,
+    priv target: str,
+    priv head: str,
+    priv id: str,
+    priv cone: str,
+}
+
+priv fn mutation_identity(edit: Mutation) -> TestIdentity from {} {
+    .{ path: edit.test_file.clone(), name: edit.test_name.clone() }
+}
+
+priv fn check_witness(edit: Mutation, choice: TestChoice) fails { Failure } {
+    if choice.name != edit.test_name || choice.path != edit.test_file || choice.cases != 1 || choice.tape {
+        fail .Evidence("Wrong witness for ${edit.name}")
+    }
+}
+
+priv fn require_mutation_revision(report: TestReport, scope_name: str) fails { Failure } {
+    require_mode(report, .{ engine: "native" })?
+    if report.head != report.evaluated || report.scope != scope_name {
+        fail .Evidence("Wrong revision or execution profile for mutation test")
+    }
+}
+
+priv fn index_controls(edits: [Mutation], baseline: TestReport) -> Vec<MutationControl> from {} fails { Failure } {
+    require_mutation_revision(baseline, "Workspace")?
+    let index = test_index(baseline.choices)?
+    let controls: Vec<MutationControl> = Vec.with_capacity(edits.len())
+    for edit in edits {
+        let .Ok(at) = try index.get(mutation_identity(edit)) else {
+            fail .Evidence("Missing control for ${edit.name}")
+        }
+        let choice = baseline.choices[at]
+        check_witness(edit, choice)?
+        check_observation(choice, "native", true)?
+        controls.push(.{
+            compiler_hash: baseline.compiler_hash.clone(), target: baseline.target.clone(),
+            head: baseline.head.clone(), id: choice.id.clone(), cone: choice.cone.clone(),
+        })
+    }
+    move controls
+}
+
+priv struct ControlSelection {
+    priv arguments: Vec<str>,
+    priv count: u64,
+}
+
+priv fn control_selection(edits: [Mutation]) -> ControlSelection from {} {
+    let selected: Vec<str> = ["--exact"]
+    let seen = Map.new<TestIdentity, bool>()
+    for edit in edits {
+        let key = mutation_identity(edit)
+        if seen.contains(key) { continue }
+        seen.insert(move key, true)
+        selected.push("-k")
+        selected.push(edit.test_name.clone())
+    }
+    .{ arguments: move selected, count: seen.len() }
+}
+
+priv fn worker_selection(group: MutationGroup, dir: str) -> ControlSelection from {} {
+    let selected = control_selection(group.edits)
+    selected.arguments.append_move(["--offline", "--db", "$dir.store"])
+    move selected
+}
+
+// Each worker seals the unchanged source revision on its own store. A
+// single native run both checks the witnesses and warms compilation state.
+priv fn worker_controls(ctx: Context, env: [str], dir: str, group: MutationGroup)
+    -> Vec<MutationControl> from {} needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Failure }
+{
+    let selected = worker_selection(group, dir)
+    let label = "${group.label}-baseline"
+    suite_in(env, ctx, dir, label, selected.arguments, ["--engine", "native"])?
+    let report = run_report(read_text("${ctx.reports}/$label.json")?, true)?
+    if report.picked != selected.count { fail .Evidence("Unexpected mutation control inventory") }
+    index_controls(group.edits, report)?
+}
+
+// Workers can finish in any order. Require the complete native execution to
+// corroborate each worker's local baseline before accepting the whole run.
+priv fn confirm_worker_controls(ctx: Context, group: MutationGroup, baseline: TestReport)
+    needs { std.sys.Fs } fails { Failure }
+{
+    let report = run_report(read_text("${ctx.reports}/${group.label}-baseline.json")?, true)?
+    check_provenance(baseline, report)?
+    if index_controls(group.edits, report)? != index_controls(group.edits, baseline)? {
+        fail .Evidence("Mutation controls disagree with the workspace run")
+    }
+}
+
+// A read-only listing is refused by Blood if any source still differs from
+// the accepted checkout. Verify both the revision and the full witness set.
+priv fn confirm_restored(ctx: Context, env: [str], dir: str, group: MutationGroup)
+    needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    let selected = worker_selection(group, dir)
+    selected.arguments.push("--read-only-store")
+    let listing = test_args(selected.arguments, [], true)
+    let prefix = evidence_prefix(ctx, group.label)?
+    let plan = checked_list(capture_in(env, dir, "$prefix-restored.list.json", listing, CHILD_TIMEOUT_NS)?)?
+    let controls = run_report(read_text("$prefix-baseline.json")?, true)?
+    compare_inventory(plan, controls)?
+}
+
+// Blood leaves the accepted head pinned while testing an edited working
+// tree. Both the listing and the execution must identify the same distinct
+// evaluated revision. A fresh witness must depend on different input.
+priv fn compare_mutation_runs(control: MutationControl, changed: TestReport) fails { Failure } {
+    if control.compiler_hash != changed.compiler_hash || control.target != changed.target {
+        fail .Evidence("Mutation and baseline used different compilers or targets")
+    }
+    if control.id != changed.choices[0].id { fail .Evidence("Mutation changed the test declaration") }
+    if control.head != changed.head || control.head == changed.evaluated || control.cone == changed.choices[0].cone {
+        fail .Evidence("Unexpected mutation revision or test inputs")
+    }
+}

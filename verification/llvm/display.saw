@@ -1,0 +1,116 @@
+// Fixed disclosure policy. Length is in bytes. Zero padding keeps the
+// three matrices rectangular and is never part of a displayed label.
+let display_value_names = {{ [
+    (4, "Null" # (zero : [20][8])),
+    (3, "Bit" # (zero : [21][8])),
+    (7, "TinyInt" # (zero : [17][8])),
+    (8, "SmallInt" # (zero : [16][8])),
+    (3, "Int" # (zero : [21][8])),
+    (6, "BigInt" # (zero : [18][8])),
+    (4, "Real" # (zero : [20][8])),
+    (5, "Float" # (zero : [19][8])),
+    (4, "Text" # (zero : [20][8])),
+    (6, "Binary" # (zero : [18][8])),
+    (4, "Guid" # (zero : [20][8])),
+    (7, "Decimal" # (zero : [17][8])),
+    (4, "Date" # (zero : [20][8])),
+    (4, "Time" # (zero : [20][8])),
+    (9, "DateTime2" # (zero : [15][8])),
+    (14, "DateTimeOffset" # (zero : [10][8])),
+    (10, "SmallMoney" # (zero : [14][8])),
+    (5, "Money" # (zero : [19][8])),
+    (13, "SmallDateTime" # (zero : [11][8])),
+    (8, "DateTime" # (zero : [16][8])),
+    (3, "Xml" # (zero : [21][8])),
+    (10, "LegacyText" # (zero : [14][8])),
+    (5, "NText" # (zero : [19][8])),
+    (5, "Image" # (zero : [19][8])),
+    (3, "Udt" # (zero : [21][8])),
+    (7, "Variant" # (zero : [17][8])),
+    (4, "Json" # (zero : [20][8])),
+    (6, "Vector" # (zero : [18][8]))
+] : [28]([64],[24][8]) }};
+
+let display_wire_names = {{ [
+    (8, "Protocol" # (zero : [16][8])),
+    (11, "Unsupported" # (zero : [13][8])),
+    (5, "Limit" # (zero : [19][8])),
+    (5, "Value" # (zero : [19][8]))
+] : [4]([64],[24][8]) }};
+
+let display_cause_names = {{ [
+    (13, "Configuration" # (zero : [11][8])),
+    (3, "DNS" # (zero : [21][8])),
+    (19, "ErrorKind.NoAddress" # (zero : [5][8])),
+    (16, "ErrorKind.Random" # (zero : [8][8])),
+    (3, "I/O" # (zero : [21][8])),
+    (3, "TLS" # (zero : [21][8])),
+    (21, "ErrorKind.EndOfStream" # (zero : [3][8])),
+    (14, "ErrorKind.Alpn" # (zero : [10][8])),
+    (24, "ErrorKind.Authentication"),
+    (17, "routing requested" # (zero : [7][8])),
+    (20, "ErrorKind.NoProgress" # (zero : [4][8])),
+    (4, "Wire" # (zero : [20][8])),
+    (16, "ErrorKind.Server" # (zero : [8][8])),
+    (17, "ErrorKind.Timeout" # (zero : [7][8])),
+    (19, "ErrorKind.Cancelled" # (zero : [5][8])),
+    (11, "Transaction" # (zero : [13][8])),
+    (5, "Shape" # (zero : [19][8])),
+    (16, "ErrorKind.Closed" # (zero : [8][8])),
+    (23, "ErrorKind.StatementBusy" # (zero : [1][8]))
+] : [19]([64],[24][8]) }};
+
+// Allocate the full production argument, but only initialize its tag.
+// A classified label has a fixed visible length. That also bounds the
+// checked read from the compiler's string literal for this width.
+let verify_label_width words count names width = verify_reader (do {
+    tag <- llvm_fresh_var "discriminant" (llvm_int 8);
+    llvm_precond {{ (tag < `count) && ((names@tag).0 == `width) }};
+    arg <- llvm_alloc_readonly (llvm_array words (llvm_int 64));
+    llvm_points_to_at_type (llvm_elem arg 0) (llvm_int 8) (llvm_term tag);
+    llvm_execute_func [arg];
+    message <- llvm_fresh_pointer (llvm_int 8);
+    llvm_return (llvm_struct_value [message, llvm_term {{ `width : [64] }}, llvm_term {{0 : [64]}}]);
+    let expected = {{ take `{width} (names@tag).1 }};
+    llvm_points_to (llvm_cast_pointer message (llvm_array width (llvm_int 8))) (llvm_term expected);
+});
+
+// Prove the partitions cover every label and invoke the verifier from
+// that same list. Vacuity checking rejects a width with no matching tag.
+let display_widths words names widths = do {
+    let count = length (eval_list names);
+    let complete = {{ and [ (n > 0) && (n <= 24) && elem n widths | (n,_) <- names ] }};
+    if eval_bool complete then return () else fail "missing label length";
+    for (eval_list widths) (\w -> verify_label_width words count names (eval_int w));
+};
+
+// Compare an arbitrary output byte, including an old prefix and unused
+// capacity. The window of 32 bytes holds even the largest label.
+let append_display arg n spelling = do {
+    prefix <- llvm_fresh_var "prefix" (llvm_int 5);
+    let used = {{ (zero : [59]) # prefix }};
+    llvm_precond {{ n <= 32 - used }};
+    before <- llvm_fresh_var "before" (llvm_array 32 (llvm_int 8));
+    let room = {{ 32 : [64] }};
+    data <- llvm_symbolic_alloc false 1 room;
+    llvm_points_to_at_type data (llvm_array 32 (llvm_int 8)) (llvm_term before);
+    out <- llvm_alloc (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64]);
+    llvm_points_to out (signature_memory data room used);
+    offset <- llvm_fresh_var "offset" (llvm_int 5);
+    let probe = {{ (zero : [59]) # offset }};
+    let expected = {{ if (probe < used) || (probe >= used + n)
+                      then before@probe else spelling @ (probe - used) }};
+    llvm_execute_func [arg, out];
+    llvm_points_to out (signature_memory data room {{ used + n }});
+    after <- llvm_fresh_var "after" (llvm_array 32 (llvm_int 8));
+    llvm_points_to_at_type data (llvm_array 32 (llvm_int 8)) (llvm_term after);
+    llvm_postcond {{ after@probe == expected }};
+    llvm_return (llvm_term {{ 0 : [8] }});
+};
+let show_tag words count names = verify_reader (do {
+    tag <- llvm_fresh_var "discriminant" (llvm_int 8);
+    llvm_precond {{ tag < `count }};
+    arg <- llvm_alloc_readonly (llvm_array words (llvm_int 64));
+    llvm_points_to_at_type (llvm_elem arg 0) (llvm_int 8) (llvm_term tag);
+    append_display arg {{ (names@tag).0 }} {{ (names@tag).1 }};
+});

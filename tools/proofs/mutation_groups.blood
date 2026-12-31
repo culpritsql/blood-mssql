@@ -1,0 +1,49 @@
+/// One group owns a private checkout and compiler store. Its changes run
+/// serially. A distinct worker can never read a partially restored file.
+namespace checks
+
+priv struct MutationGroup {
+    priv label: str,
+    priv edits: Vec<Mutation> = [],
+}
+
+// Keep multiple edits using the same test on the same worker. Balance by
+// number of assigned mutations, with stable tie-breaking in registry order.
+priv fn group_mutations(edits: [Mutation], workers: u64)
+    -> Vec<MutationGroup> from {} fails { Failure }
+{
+    if workers == 0 { fail .Usage("Mutation checks need a worker") }
+    require_unique_mutations(edits)?
+    let groups: Vec<MutationGroup> = []
+    let owners = Map.new<TestIdentity, u64>()
+    for edit in edits {
+        let id = mutation_identity(edit)
+        let at = if (try owners.get(id)) is .Ok(index) { index } else {
+            if groups.len() < workers {
+                groups.push(.{ label: "mutation-worker-${groups.len() + 1}" })
+            }
+            let least = 0u64
+            for i in 1..groups.len() {
+                if groups[i].edits.len() < groups[least].edits.len() { least = i }
+            }
+            owners.insert(move id, least)
+            least
+        }
+        groups[at].edits.push(edit.clone())
+    }
+    move groups
+}
+
+priv fn check_group(ctx: Context, env: [str], group: MutationGroup, batch: Batch)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { Failure }
+{
+    let dir = "${ctx.scratch}/${group.label}"
+    stage_workspace(ctx, dir)?
+    let controls = worker_controls(ctx, env, dir, group)?
+    for i in 0..group.edits.len() {
+        if batch.stopping.load(.Acquire) { return }
+        if std.tasks.scope_cancelled() { fail .Action("mutation batch interrupted") }
+        check_variant(ctx, env, dir, group.edits[i], controls[i])?
+    }
+    confirm_restored(ctx, env, dir, group)?
+}

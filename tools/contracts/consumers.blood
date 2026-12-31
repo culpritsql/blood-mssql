@@ -1,0 +1,83 @@
+/// Resolve each consumer independently. The lock proves the selected graph,
+/// while pkg info binds each cached package to its Git source and privileges.
+namespace checks
+
+priv fn check_origin(fixture: PackageFixture, dep: LockedPackage, source: CachedSource) fails { Failure } {
+    if source.kind != "git" || source.commit != dep.rev || source.path != dep.path || source.hash != dep.hash {
+        fail .Evidence("cached package differs from the lock")
+    }
+    if dep.name is "tds" | "mssql" | "mssql.sql" {
+        if source.url != fixture.url || dep.rev != fixture.revision || dep.path != dep.name {
+            fail .Evidence("consumer did not resolve the local fixture")
+        }
+        return
+    }
+    for upstream in fixture.upstream.deps {
+        if upstream.name == dep.name && source.url == BLOOD_ORIGIN &&
+            upstream.rev == dep.rev && upstream.hash == dep.hash && upstream.path == dep.path {
+            return
+        }
+    }
+    fail .Evidence("consumer used a different upstream package")
+}
+
+priv fn check_package(fixture: PackageFixture, dep: LockedPackage, raw: str) fails { Failure } {
+    let .Ok(info) = try std.json.decode<CachedDependency>(raw) else { fail .Evidence("invalid package info JSON") }
+    if !info.ok || info.command != "info" || info.name != dep.name || !info.cached || info.test_only || info.allow_ffi {
+        fail .Evidence("invalid production package or unexpected privileges")
+    }
+    let .Ok(location) = try std.text.rsplit_once(info.cache_path, "/") else {
+        fail .Evidence("invalid consumer package path")
+    }
+    if location.before != "${fixture.root}/packages" || "blake3:${location.after}" != dep.hash {
+        fail .Evidence("consumer did not use the isolated cache")
+    }
+    check_origin(fixture, dep, info.source)?
+}
+
+priv fn consumer_lock(kind: Consumer, raw: str, file: str) -> LockReport from {} fails { Failure } {
+    let lock = lock_report(raw, false)?
+    let expected = consumer_packages(kind)
+    // The compiler's JSON views do not currently report callback grants.
+    if file.contains("allow_callbacks:") { fail .Evidence("consumer granted callbacks") }
+    if lock.deps.len() != expected.len() { fail .Evidence("unexpected consumer package count") }
+    for dep in lock.deps {
+        if !expected.contains(dep.name) { fail .Evidence("unexpected consumer package") }
+    }
+    move lock
+}
+
+priv fn consumer_build(lock: LockReport, report: CheckReport) fails { Failure } {
+    if !report.ok || !report.packages.contains("consumer") || report.packages.len() != lock.deps.len() + 1 {
+        fail .Evidence("consumer did not compile the expected packages")
+    }
+    for dep in lock.deps {
+        if !report.packages.contains(dep.name) { fail .Evidence("missing package in consumer build") }
+    }
+}
+
+priv fn check_consumer(ctx: Context, fixture: PackageFixture)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Failure }
+{
+    let kind = fixture.kind
+    let name = consumer_name(kind)
+    let work = "${fixture.root}/project"
+    let env = fixture.env.view_of()
+    create_dir(fixture.root)?
+    seed_consumer_cache(ctx, fixture)?
+    create_dir(work)?
+    write_text("$work/package.blood", consumer_manifest(kind, fixture.url))?
+    copy_tree("${ctx.root}/tests/consumers/$name.blood", "$work/main.blood")?
+    if kind == .Driver { copy_tree("${ctx.root}/examples/query.blood", "$work/query.blood")? }
+    let raw = fixture_run(work, env, ["blood", "pkg", "lock", "--json", "--offline"])?
+    write_text("${ctx.reports}/consumer-$name.json", raw)?
+    let lock = consumer_lock(kind, raw, read_text("$work/package.lock")?)?
+    for dep in lock.deps {
+        let info = fixture_run(work, env, ["blood", "pkg", "info", dep.name.clone(), "--json", "--frozen"])?
+        check_package(fixture, dep, info)?
+    }
+    let report = check_sources(env, ctx, work, "consumer-$name-check", "$work.store")?
+    consumer_build(lock, report)?
+    let _ = fixture_run(work, env, ["blood", "run", "--db", "$work.store", "--frozen", "--offline", "consumer.main"])?
+    say("Verified $name consumer")?
+}

@@ -1,0 +1,83 @@
+// At most six admitted fields. Only the current field is readable.
+// The running total starts at the end of the table and can increase
+// by at most one USHORT per processed record.
+set_path_sat_solver "z3";
+enable_what4_eval;
+let check_payload inspect_slice = verify_reader (do {
+    body <- llvm_fresh_cryptol_var "body" {| Array [64] [8] |};
+    len <- llvm_fresh_var "body_length" (llvm_int 64);
+    llvm_precond {{ len <= 0x7fffffffffffffff }};
+    src <- llvm_symbolic_alloc true 1 len;
+    llvm_points_to_array_prefix src body len;
+    count <- llvm_fresh_var "count" (llvm_int 64);
+    index <- llvm_fresh_var "index" (llvm_int 64);
+    covered <- llvm_fresh_var "covered" (llvm_int 64);
+    prior <- llvm_fresh_var "previous_flag" (llvm_int 8);
+    let base = {{ 5 * count + 1 }};
+    llvm_precond {{ (count <= 6) && (index <= count) && (prior <= 2) }};
+    llvm_precond {{ (base <= covered) && (covered <= base + 65535 * index) }};
+    position <- llvm_fresh_var "position" (llvm_int 16);
+    size <- llvm_fresh_var "size" (llvm_int 16);
+    tag <- llvm_fresh_var "token" (llvm_int 8);
+    llvm_precond {{ (tag <= 4) || (tag == 6) }};
+    let start = {{ (0 : [48]) # position }};
+    let width = {{ (0 : [48]) # size }};
+    let more = {{ index < count }};
+    let record = llvm_array 3 (llvm_int 64);
+    slots <- llvm_alloc_readonly (llvm_array 6 record);
+    let prepare i = do {
+        let active = {{ more && (index == `i) }};
+        let slot = llvm_elem slots i;
+        llvm_conditional_points_to active (llvm_elem slot 0) (llvm_term start);
+        llvm_conditional_points_to active (llvm_elem slot 1) (llvm_term width);
+        llvm_conditional_points_to active (llvm_cast_pointer (llvm_elem slot 2) (llvm_int 8))
+            (llvm_term tag);
+    };
+    loaded <- for [0,1,2,3,4,5] prepare;
+    let flag = {{ arrayLookup body start }};
+    let valid = {{ if tag == 0 then width == 6
+                   else if tag == 3 then (width == 0) || (width == 4)
+                   else if width != 1 then False
+                   else if tag == 1 then flag <= 3
+                   else flag == 0 }};
+    // Code 1 dispatches to fed_auth_requirement. Code 2 consumes an
+    // ordinary field. Code 5 publishes the previous option value.
+    let code = {{ (if ~more then (if covered == len then 5 else 4)
+                   else if start + width > len then 0
+                   else if tag == 6 then 1
+                   else if valid then 2 else 3) : [16] }};
+    let unsupported = {{ (code == 3) && (tag == 4) && (width == 1) && (flag == 1) }};
+    let reply = {{ if code == 5 then prior else if unsupported then 1 else 0 }};
+    let forward = {{ (code == 1) || (code == 2) }};
+    let next = {{ index + 1 }};
+    if inspect_slice then llvm_precond {{ code == 1 }} else return ();
+    out <- result_buffer 4;
+    let payload = llvm_elem out 1;
+    ordinary <- result_buffer 4;
+    cursor <- llvm_alloc (llvm_int 64);
+    amount <- llvm_alloc (llvm_int 64);
+    address <- llvm_alloc (llvm_pointer (llvm_int 8));
+    size_out <- llvm_alloc (llvm_int 64);
+    llvm_execute_func [llvm_term index, slots, llvm_term len, payload, out, src,
+        ordinary, llvm_term covered, payload, llvm_term prior, llvm_term count,
+        cursor, amount, address, size_out];
+    llvm_return (llvm_term code);
+    llvm_points_to_array_prefix src body len;
+    llvm_conditional_points_to more cursor (llvm_term next);
+    llvm_conditional_points_to more amount (llvm_term width);
+    llvm_conditional_points_to {{ code == 1 }} size_out (llvm_term width);
+    llvm_postcond {{ ~forward || ((next <= count) && (count - next + 1 == count - index)
+                       && (count - next < count - index) && (covered <= 31 + 65535 * 5)
+                       && (covered + width <= base + 65535 * next)) }};
+    if inspect_slice then do {
+        field <- llvm_fresh_pointer (llvm_int 8);
+        llvm_points_to address field;
+        let expected = {{ arrayCopy (arrayConstant (0 : [8])) 0 body start width }};
+        llvm_points_to_array_prefix field expected width;
+    } else do {
+        llvm_conditional_points_to {{ ~forward }} (llvm_elem out 0) (llvm_term {{ (if code == 5 then 0 else 1) : [8] }});
+        llvm_conditional_points_to {{ ~forward }} (llvm_cast_pointer payload (llvm_int 8)) (llvm_term reply);
+    };
+});
+decision <- check_payload false;
+fed_payload <- check_payload true;

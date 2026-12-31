@@ -1,0 +1,168 @@
+set_path_sat_solver "z3";
+enable_what4_eval;
+
+// Probe the production composition without a supplied CellPlan. The
+// transfer planner, prefix, selected payload and suffix all execute.
+let column_emit buf wire value ok error fallible = do {
+    (sentinel,initial) <- runtime_empty_bytes;
+    out <- result_buffer 4;
+    llvm_execute_func [out,buf,wire,value];
+    result_tag out {{ (if ok then 0 else 1) : [8] }};
+    if fallible then llvm_conditional_points_to_at_type {{~ok}} (llvm_elem out 1) (llvm_int 8)
+        (llvm_term error) else return ();
+    llvm_points_to sentinel initial;
+};
+let data_wire text plp = do {
+    short <- llvm_fresh_var "short_capacity" (llvm_int 32);
+    llvm_precond {{ (short > 0) && (short <= 8000) }};
+    let kind = {{ (if text then 7 else 8) : [8] }};
+    let format = {{ (if text then 4 else 0) : [8] }};
+    let width = {{ if plp then 65535 else short }};
+    wire <- llvm_alloc_readonly (llvm_struct_type [llvm_int 32, llvm_array 12 (llvm_int 8)]);
+    llvm_points_to (llvm_elem wire 0) (llvm_term width);
+    llvm_points_to_at_type (llvm_elem (llvm_elem wire 1) 6)
+        (llvm_array 4 (llvm_int 8)) (llvm_term {{ [kind,0,0,format] }});
+    return (wire, {{ (zero : [32]) # width }}, {{kind + 1}});
+};
+
+// Positive lengths exercise byte preservation across all legal charge
+// boundaries. UTF-8 transfer performs a byte copy and accepts arbitrary
+// contents at this level, including impossible str representations.
+let copy_payload text plp = verify_reader (do {
+    (wire, capacity, tag) <- data_wire text plp;
+    n <- llvm_fresh_var "bytes" (llvm_int 64);
+    llvm_precond {{ (n > 0) && (n <= (if plp then 16777200 else capacity)) }};
+    let charge = data_charge plp n;
+    (buf, data, memory, room, used) <- scalar_destination charge;
+    let end = {{ used + charge }};
+    payload <- llvm_fresh_cryptol_var "payload" {| Array [64] [8] |};
+    src <- llvm_symbolic_alloc true 1 n;
+    llvm_points_to_array_prefix src payload n;
+    let cap = {{ (zero : [40]) # (drop `{40} n) }};
+    value <- cell_content tag src n cap;
+    header <- transfer_prefix memory used n plp;
+    let body = {{ arrayCopy header (used + (if plp then 12 else 2)) payload 0 n }};
+    let frame = transfer_finish body end plp;
+    column_emit buf wire value {{True}} {{0 : [8]}} false;
+    scalar_appended buf data room end frame;
+});
+max_binary <- copy_payload {{False}} {{True}};
+max_text <- copy_payload {{True}} {{True}};
+short_binary <- copy_payload {{False}} {{False}};
+short_text <- copy_payload {{True}} {{False}};
+
+// Empty and NULL have disjoint representations. A PLP empty value
+// contains its zero total and the terminator with no chunk length.
+empty <- verify_reader (do {
+    text <- llvm_fresh_var "text" (llvm_int 1);
+    mode <- llvm_fresh_var "plp" (llvm_int 1);
+    let plp = {{ mode == 1 }};
+    (wire, _, tag) <- data_wire {{ text == 1 }} plp;
+    value <- string_value tag llvm_null {{0 : [64]}};
+    let size = data_charge plp {{0 : [64]}};
+    (buf, data, memory, room, used) <- scalar_destination size;
+    let end = {{ used + size }};
+    header <- transfer_prefix memory used {{0 : [64]}} plp;
+    let frame = transfer_finish header end plp;
+    column_emit buf wire value {{True}} {{0 : [8]}} false;
+    scalar_appended buf data room end frame;
+});
+
+// Every type pair, width and representation. A mismatched NULL or
+// fixed-width scalar must leave the entire destination untouched.
+// An admitted NULL can still fail the cumulative output budget.
+typed <- verify_reader (do {
+    (wire, width, kind, a, b, format) <- cell_column;
+    (value, sql) <- null_argument;
+    let same = same_type kind a b {{sql@0}} {{sql@1}} {{sql@2}};
+    let admitted = {{ same && (format != 20) }};
+    size <- cell_null_charge kind width format;
+    (buf, data, memory, room, used) <- scalar_destination {{0 : [64]}};
+    let end = {{used + size}};
+    let ok = {{ admitted && (end <= 16777216) }};
+    llvm_precond {{ ~ok || (end <= room) }};
+    let bytes = {{ if size == 8 then arrayRangeUpdate memory used [255,255,255,255,255,255,255,255]
+                   else if size == 4 then arrayRangeUpdate memory used [0,0,0,0]
+                   else if size == 2 then arrayRangeUpdate memory used [255,255]
+                   else arrayUpdate memory used 0 }};
+    let error = {{ (if admitted then 2 else 3) : [8] }};
+    index <- stored_index;
+    column_emit buf wire value ok error true;
+    stored_octet buf data room {{if ok then end else used}} {{if ok then bytes else memory}} index;
+});
+
+// In every rejection, validation precedes output admission. An oversized
+// PLP UTF-8 input can fail the byte-work guard before the data cap.
+refusal <- verify_reader (do {
+    text <- llvm_fresh_var "text" (llvm_int 1);
+    mode <- llvm_fresh_var "plp" (llvm_int 1);
+    let plp = {{ mode == 1 }};
+    (wire, capacity, tag) <- data_wire {{ text == 1 }} plp;
+    n <- llvm_fresh_var "bytes" (llvm_int 64);
+    llvm_precond {{ n < 0x8000000000000000 }};
+    value <- cell_bytes_value tag n n n;
+    (buf, data, memory, room, used) <- scalar_destination {{0 : [64]}};
+    let charge = data_charge plp n;
+    let bad = {{ if plp then (text == 1) && (n > 50331648) else n > capacity }};
+    llvm_precond {{ bad || (used + charge > 16777216) }};
+    let error = {{ (if bad then 3 else 2) : [8] }};
+    column_emit buf wire value {{False}} error true;
+    scalar_appended buf data room used memory;
+});
+
+wrong_type <- verify_reader (do {
+    (wire, _, kind, _, _, format) <- cell_column;
+    tag <- llvm_fresh_var "tag" (llvm_int 8);
+    let variable = {{ (tag == 8) || (tag == 9) || ((tag >= 20) && (tag <= 24)) || ((tag >= 26) && (tag <= 27)) }};
+    llvm_precond {{ (format < 20) && (tag > 0) && (tag < 28) && (~variable || (kind + 1 != tag)) }};
+    value <- argument_tag tag;
+    (buf, data, memory, room, used) <- scalar_destination {{0 : [64]}};
+    column_emit buf wire value {{False}} {{3 : [8]}} true;
+    scalar_appended buf data room used memory;
+});
+
+// XML and NVARCHAR must produce the scalar's little-endian UTF-16
+// bytes, including both surrogate halves for supplementary code points.
+let write_character xml plp small widths = verify_reader (do {
+    width <- widths;
+    declared <- llvm_fresh_var "declared_width" (llvm_int 32);
+    let capacity = {{ if xml || ~plp then declared else 65535 }};
+    let kind = {{ (if xml then 19 else 7) : [8] }};
+    let format = {{ 2 : [8] }};
+    wire <- llvm_alloc_readonly (llvm_struct_type [llvm_int 32, llvm_array 12 (llvm_int 8)]);
+    llvm_points_to (llvm_elem wire 0) (llvm_term capacity);
+    llvm_points_to_at_type (llvm_elem (llvm_elem wire 1) 6)
+        (llvm_array 4 (llvm_int 8)) (llvm_term {{ [kind,0,0,format] }});
+    (value, _, _, encoded) <- scalar_string {{kind + 1}} small width;
+    let n = {{ (if width == 4 then 4 else 2) : [64] }};
+    llvm_precond {{ plp || ((capacity <= 8000) && (((zero : [32]) # capacity) >= n)) }};
+    let size = data_charge plp n;
+    (buf, data, memory, room, used) <- scalar_destination size;
+    let end = {{used + size}};
+    let count = {{ drop `{56} n }};
+    let prefix = {{ [count,0,0,0,0,0,0,0,count,0,0,0] : [12][8] }};
+    let suffix = {{ [0,0,0,0] : [4][8] }};
+    let low = {{ take `{2} encoded }};
+    let frame = {{ if plp then
+                     if n == 4 then arrayRangeUpdate memory used (prefix # encoded # suffix)
+                     else arrayRangeUpdate memory used (prefix # low # suffix)
+                   else if n == 4 then arrayRangeUpdate memory used ([count,0] # encoded)
+                   else arrayRangeUpdate memory used ([count,0] # low) }};
+    index <- stored_index;
+    column_emit buf wire value {{True}} {{0 : [8]}} false;
+    stored_octet buf data room end frame index;
+});
+
+let character_fields xml plp = do {
+    layouts <- verify_scalar_layouts (write_character xml plp);
+    return {{ [[xml,plp]] # layouts }};
+};
+
+nvarchar <- character_fields {{False}} {{False}};
+nvarchar_max <- character_fields {{False}} {{True}};
+xml <- character_fields {{True}} {{True}};
+
+// XML and PLP flags in declaration order.
+prove_scalar_layouts "tds.column_widths.part-1"
+    {{ [nvarchar,nvarchar_max,xml] }}
+    {{ [[False,False],[False,True],[True,True]] }};

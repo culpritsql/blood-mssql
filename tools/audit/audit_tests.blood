@@ -1,0 +1,134 @@
+namespace checks
+
+priv const SAMPLE_REQUIREMENT: str = "| W01 | 2.2.3 | Packets |"
+
+test "verification note names stay inside the proof directory" {
+    for name in ["", "..", "/proof", "../other", "proof.md", "doc/other", "proof\\other"] {
+        assert (try check_scope("W01", name, SAMPLE_REQUIREMENT)) is .Err(.Evidence(_))
+    }
+    check_scope("W01", "client-wire", SAMPLE_REQUIREMENT)?
+}
+
+priv fn sample_obligations() -> Obligations {
+    .{
+        groups: [.{ source: "tds/wire.blood", members: "send", requirements: "W01", note: "client-wire", scope: "Example trace" }],
+        formatters: [.{ source: "tds/error.blood", symbol: "tds.Show_for_E", requirements: "W01", note: "server-wire",
+            path: "tds/error_tests.blood", name: "tds.format" }],
+    }
+}
+
+priv fn sample_declarations() -> Vec<Declaration> {
+    [
+        .{ file: "tds/wire.blood", kind: "fn", name: "tds.send", sig: "priv fn send()" },
+        .{ file: "tds/error.blood", kind: "impl", name: "tds.Show_for_E", sig: "impl std.Show for tds.E" },
+        .{ file: "tds/error.blood", kind: "impl", name: "tds.Eq_for_E", sig: "impl Eq for tds.E" },
+        .{ file: "tds/wire_tests.blood", kind: "fn", name: "tds.sample", sig: "priv fn sample()" },
+    ]
+}
+
+priv fn sample_graph() -> CallGraph {
+    .{ ok: true, count: 1, items: [.{
+        target: "tds.send", binding: "tds.send", mode: "all", edges: "calls", count: 3,
+        callers: [
+            .{ kind: "fn", name: "tds.encoder", binding: "tds.encoder", file: "tds/wire.blood", depth: 1 },
+            .{ kind: "test", name: "tds.indirect", binding: "tds.indirect", file: "tds/wire_tests.blood", depth: 2 },
+            .{ kind: "test", name: "tds.direct", binding: "tds.direct", file: "tds/wire_tests.blood", depth: 1 },
+        ],
+    }] }
+}
+
+priv fn audited_tests() -> Map<TestIdentity, u64> {
+    let calls = Map.new<TestIdentity, u64>()
+    calls.insert(.{ path: "tds/wire_tests.blood", name: "tds.indirect" }, 0)
+    calls.insert(.{ path: "tds/wire_tests.blood", name: "tds.direct" }, 1)
+    calls.insert(.{ path: "tds/error_tests.blood", name: "tds.format" }, 2)
+    move calls
+}
+
+test "audit distinguishes direct and indirect callers from explicit trait witnesses" {
+    let plan = sample_obligations()
+    let reviewed = check_outline(plan, SAMPLE_REQUIREMENT, sample_declarations())?
+    let graph = sample_graph()
+    let tests = audited_tests()
+    let direct = audit_report(plan, reviewed, graph, tests)?
+    assert direct.direct == 1 && direct.transitive == 0 && direct.explicit == 1
+    assert direct.table.contains("direct\t1\t2\ttds/wire_tests.blood\ttds.direct\n")
+    assert direct.table.contains("explicit\t-\t1\ttds/error_tests.blood\ttds.format\n")
+    graph.items[0].callers[2].depth = 3
+    let indirect = audit_report(plan, reviewed, graph, tests)?
+    assert indirect.direct == 0 && indirect.transitive == 1
+    assert indirect.table.contains("transitive\t2\t2\ttds/wire_tests.blood\ttds.indirect\n")
+}
+
+test "audit refuses undeclared, moved, retired or duplicate functions and implementations" {
+    let plan = sample_obligations()
+    let entries = sample_declarations()
+    assert (try check_outline(plan, "", entries)).is_err()
+    assert (try check_outline(plan, SAMPLE_REQUIREMENT, [])).is_err()
+    assert (try check_outline(plan, SAMPLE_REQUIREMENT, entries[1..])).is_err()
+    assert (try check_outline(plan, SAMPLE_REQUIREMENT, entries[..1])).is_err()
+    entries[3].file = "tds/example.blood"
+    assert (try check_outline(plan, SAMPLE_REQUIREMENT, entries)).is_err()
+    entries[3].name = "tds.send"
+    assert (try check_outline(plan, SAMPLE_REQUIREMENT, entries)).is_err()
+    entries[3].file = "tds/wire.blood"
+    assert (try check_outline(plan, SAMPLE_REQUIREMENT, entries)).is_err()
+    plan.groups[0].members = "send send"
+    assert (try expected_functions(plan, SAMPLE_REQUIREMENT)).is_err()
+}
+
+test "a detached result or malformed caller graph cannot count as a test" {
+    let plan = sample_obligations()
+    let reviewed = check_outline(plan, SAMPLE_REQUIREMENT, sample_declarations())?
+    let graph = sample_graph()
+    let tests = audited_tests()
+    graph.ok = false
+    assert (try check_targets(graph, reviewed)).is_err()
+    graph.ok = true
+    graph.items[0].target = "tds.replacement"
+    assert (try check_targets(graph, reviewed)).is_err()
+    graph.items[0].target = "tds.send"
+    graph.items[0].count = 4
+    assert (try audit_report(plan, reviewed, graph, tests)).is_err()
+    graph.items[0].count = 3
+    graph.items[0].callers[2].file = "tds/other_tests.blood"
+    assert (try audit_report(plan, reviewed, graph, tests)).is_err()
+    graph.items[0].callers[2].kind = "fn"
+    graph.items[0].callers[1].kind = "fn"
+    assert (try audit_report(plan, reviewed, graph, tests)).is_err()
+    plan.formatters[0].name = "tds.missing"
+    assert (try audit_report(plan, reviewed, sample_graph(), tests)).is_err()
+}
+
+test "an adapter witness must belong to a matching native run through the staged peer" {
+    let native = sample_report(true)
+    let adapter = sample_report(true)
+    adapter.scope = "Reaching"
+    assert (try executed_tests(native, adapter)).is_err()
+    adapter.choices[0].path = "mssql/adapter-peer/exchange_tests.blood"
+    assert executed_tests(native, adapter)?.len() == 2
+    adapter.compiler_hash = SAMPLE_HEAD
+    assert (try executed_tests(native, adapter)).is_err()
+}
+
+test "only a joined adapter job may supply the call graph and an audit requires exactly one" {
+    let source = sample_obligations()
+    let inputs = AuditInputs {
+        plan: source.clone(), reviewed: check_outline(source, SAMPLE_REQUIREMENT, sample_declarations())?, graph: sample_graph(),
+    }
+    let empty = JobResult { start: 0, end: 1, failure: .None }
+    let ready = JobResult { start: 0, end: 1, failure: .None, audit: .Some(move inputs) }
+    let plan = OfflinePlan { jobs: [native_job(), .Adapter], env: [], audit: true }
+    assert audit_owner(plan, [empty.clone(), ready.clone()])? == .Some(1u64)
+    assert (try audit_owner(plan, [empty.clone()])) is .Err(.Evidence(_))
+    assert (try audit_owner(plan, [ready.clone(), empty.clone()])) is .Err(.Evidence(_))
+    assert (try audit_owner(plan, [empty.clone(), empty.clone()])) is .Err(.Evidence(_))
+    plan.jobs[0] = .Adapter
+    assert (try audit_owner(plan, [ready.clone(), ready.clone()])) is .Err(.Evidence(_))
+    plan.jobs = [.Ownership(false)]
+    assert (try audit_owner(plan, [empty.clone()])) is .Err(.Evidence(_))
+    plan.audit = false
+    assert audit_owner(plan, [empty.clone()])?.is_none()
+    plan.jobs[0] = .Adapter
+    assert (try audit_owner(plan, [move ready])) is .Err(.Evidence(_))
+}

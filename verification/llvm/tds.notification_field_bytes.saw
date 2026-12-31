@@ -1,0 +1,113 @@
+// Count UTF-16LE bytes against every 16-bit cap. Before inspecting NUL,
+// compare twice the UTF-8 length with three times the even part of the
+// budget. Every supplied length is at most 2^63-1.
+set_path_sat_solver "yices";
+enable_what4_eval;
+
+let skips_scan = {{ \(n:[64]) (cap:[16]) -> 2 * n > 3 * ((0 : [48]) # (cap && 0xfffe)) }};
+let check_field can_succeed text cap n needed nul = do {
+    let empty = {{ n == 0 }};
+    let too_long = {{ skips_scan n cap }};
+    let embedded = {{ ~too_long && nul }};
+    let ok = {{ ~empty && ~too_long && ~nul && (needed <= cap) }};
+    let invalid = {{ empty || embedded }};
+    let class_tag = {{ (if invalid then 3 else 2) : [8] }};
+    let bytes = {{ (if empty then 24 else if embedded then 25 else 18) : [64] }};
+    out <- result_buffer 4;
+    llvm_execute_func [out, text, llvm_term cap];
+    result_tag out {{ (if ok then 0 else 1) : [8] }};
+    let payload = llvm_elem out 1;
+    if can_succeed then llvm_conditional_points_to_at_type ok payload (llvm_int 16) (llvm_term needed)
+        else return ();
+    llvm_conditional_points_to_at_type {{ ~ok }} payload (llvm_int 8) (llvm_term class_tag);
+    llvm_conditional_points_to {{ ~ok }} (llvm_elem payload 2) (llvm_term bytes);
+    llvm_conditional_points_to {{ ~ok }} (llvm_elem payload 3) (llvm_term {{ 0 : [64] }});
+    message <- llvm_fresh_pointer (llvm_int 8);
+    llvm_conditional_points_to_at_type {{ ~ok }} (llvm_elem payload 1) (llvm_pointer (llvm_int 8)) message;
+    llvm_conditional_points_to_at_type empty message (llvm_array 24 (llvm_int 8))
+        (llvm_term {{ "empty notification field" }});
+    llvm_conditional_points_to_at_type embedded message (llvm_array 25 (llvm_int 8))
+        (llvm_term {{ "NUL in notification field" }});
+    llvm_conditional_points_to_at_type {{ ~ok && ~invalid }} message (llvm_array 18 (llvm_int 8))
+        (llvm_term {{ "notification field" }});
+};
+
+let field_width = do {
+    width <- llvm_fresh_var "utf8_width" (llvm_int 8);
+    llvm_precond {{ (1 <= width) && (width <= 4) }};
+    return width;
+};
+
+// Every Unicode scalar, including U+0000 and all supplementary planes.
+let scalar_field small = verify_reader (do {
+    width <- field_width;
+    (text, scalar, _) <- one_code_point small width;
+    cap <- llvm_fresh_var "cap" (llvm_int 16);
+    let needed = {{ (if scalar < 65536 then 2 else 4) : [16] }};
+    check_field true text cap {{ (0 : [56]) # width }} needed {{ scalar == 0 }};
+});
+inline_scalar <- scalar_field true;
+external_scalar <- scalar_field false;
+
+// The bytes are unavailable. Empty or oversized external descriptors
+// must reject without loading their data, for any non-inline marker.
+unreadable <- verify_reader (do {
+    n <- llvm_fresh_var "octets" (llvm_int 64);
+    cap <- llvm_fresh_var "cap" (llvm_int 16);
+    marker <- llvm_fresh_var "marker" (llvm_int 64);
+    llvm_precond {{ (n <= 0x7fffffffffffffff) && (take `{3} marker != 4) }};
+    llvm_precond {{ (n == 0) || skips_scan n cap }};
+    text <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    llvm_points_to (llvm_elem text 1) (llvm_term n);
+    llvm_points_to (llvm_elem text 2) (llvm_term marker);
+    check_field false text cap n {{ 0 : [16] }} {{ False }};
+});
+
+// Every ASCII pattern, including NUL in any subset of the live prefix.
+let ascii_field small block = verify_reader (do {
+    cap <- llvm_fresh_var "cap" (llvm_int 16);
+    n <- llvm_fresh_var "octets" (llvm_int 64);
+    if block then (if small then llvm_precond {{ (16 <= n) && (n <= 23) }}
+                           else llvm_precond {{ (16 <= n) && (n <= 31) }})
+        else llvm_precond {{ n <= 15 }};
+    ascii <- llvm_fresh_var "ascii" (llvm_array 31 (llvm_int 7));
+    let bytes = {{ [ (0 : [1]) # b | b <- ascii ] }};
+    let memory = {{ arrayRangeUpdate (arrayConstant (0 : [8])) 0 bytes : Array [64] [8] }};
+    text <- symbolic_string small memory n;
+    let nul = {{ or [ (i < n) && (b == 0) | b <- ascii | i <- [0 .. 30] ] }};
+    check_field true text cap n {{ drop `{48} (2 * n) }} nul;
+});
+inline_short <- ascii_field true false;
+external_short <- ascii_field false false;
+inline_block <- ascii_field true true;
+external_block <- ascii_field false true;
+
+// A NUL anywhere in the first 16-byte probe must stop further loads.
+early_nul <- verify_reader (do {
+    cap <- llvm_fresh_var "cap" (llvm_int 16);
+    n <- llvm_fresh_var "octets" (llvm_int 64);
+    llvm_precond {{ (16 <= n) && (n <= 31) && ~(skips_scan n cap) }};
+    data <- llvm_symbolic_alloc true 1 n;
+    ascii <- llvm_fresh_var "first_block" (llvm_array 16 (llvm_int 7));
+    llvm_precond {{ or [ b == 0 | b <- ascii ] }};
+    llvm_points_to_at_type data (llvm_array 16 (llvm_int 8)) (llvm_term {{ [ (0 : [1]) # b | b <- ascii ] }});
+    text <- llvm_alloc_readonly (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64]);
+    llvm_points_to text (llvm_struct_value [data, llvm_term n, llvm_term {{ 0 : [64] }}]);
+    check_field false text cap n {{ 0 : [16] }} {{ True }};
+});
+
+// A canonical final scalar after ASCII A bytes, either crossing the SIMD
+// boundary at byte 16 or closing the largest input below the 32-byte probe.
+let final_scalar small n width = verify_reader (do {
+    w <- width;
+    (scalar, utf8, _) <- scalar_encodings w;
+    let prefix = {{ n - ((0 : [56]) # w) }};
+    let memory = {{ arrayRangeUpdate (arrayConstant (0x41 : [8])) prefix utf8 : Array [64] [8] }};
+    text <- symbolic_string small memory n;
+    cap <- llvm_fresh_var "cap" (llvm_int 16);
+    let units = {{ prefix + (if scalar < 65536 then 1 else 2) }};
+    check_field true text cap n {{ drop `{48} (2 * units) }} {{ scalar == 0 }};
+});
+inline_final <- final_scalar true {{ 17 : [64] }} field_width;
+external_final <- final_scalar false {{ 17 : [64] }} field_width;
+long_final <- final_scalar false {{ 31 : [64] }} field_width;

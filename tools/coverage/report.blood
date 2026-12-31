@@ -1,0 +1,68 @@
+/// An observed counter is evidence of execution of at least one compiled
+/// instance. Keep always-inlined functions explicit in the report.
+namespace checks
+
+priv struct Measurements {
+    priv table: str = "symbol\tevidence\tobserved_function\n",
+    priv direct: u64 = 0,
+    priv inlined: u64 = 0,
+}
+
+priv fn require_exclusive_parent(item: FunctionCallers, parent: str) fails { Failure } {
+    if item.target != item.binding || item.mode != "all" || item.edges != "calls" || item.count != item.callers.len() {
+        fail .Evidence("invalid caller inventory for ${item.target}")
+    }
+    let incoming = 0u64
+    for site in item.callers {
+        if site.depth == 0 { fail .Evidence("invalid caller depth") }
+        if site.depth != 1 { continue }
+        if site.name != parent || site.binding != parent || site.kind != "fn" {
+            fail .Evidence("${item.target} no longer belongs exclusively to $parent")
+        }
+        incoming += 1
+    }
+    if incoming != 1 { fail .Evidence("no unique incoming edge for ${item.target}") }
+}
+
+priv fn inline_witnesses(parent: str, hits: Map<str, bool>, graph: CallGraph) -> str from {} fails { Failure } {
+    // These private functions have no other direct callers. If a body is
+    // emitted with its own counters, those take precedence, including zero.
+    let helpers: Vec<str> = match parent {
+        "mssql.Conn.tx" => ["mssql.restore_transaction"],
+        "mssql.with_pinned" => ["mssql.claim_command"],
+        _ => fail .Evidence("missing counter for $parent"),
+    }
+    for helper in helpers {
+        if (try hits.get(helper)) != .Ok(true) { fail .Evidence("no runtime evidence for $helper") }
+        let found = false
+        for item in graph.items {
+            if item.target != helper { continue }
+            require_exclusive_parent(item, parent)?
+            found = true
+        }
+        if !found { fail .Evidence("missing graph for $helper") }
+    }
+    std.text.join(helpers, " ")
+}
+
+priv fn record_measurement(mut report: Measurements, name: str, hits: Map<str, bool>, graph: CallGraph) fails { Failure } {
+    match try hits.get(name) {
+        .Ok(true) => {
+            append_cells(mut report.table, [name.clone(), "counter", name.clone()])?
+            report.direct += 1
+        }
+        .Ok(false) => fail .Evidence("all measured counters are zero for $name"),
+        .Err(_) => {
+            append_cells(mut report.table, [name.clone(), "inlined", inline_witnesses(name, hits, graph)?])?
+            report.inlined += 1
+        }
+    }
+}
+
+priv fn measure_coverage(reviewed: Reviewed, graph: CallGraph, hits: Map<str, bool>) -> Measurements from {} fails { Failure } {
+    check_targets(graph, reviewed)?
+    let result = Measurements {}
+    for symbol in reviewed.functions { record_measurement(mut result, symbol, hits, graph)? }
+    for symbol in reviewed.formatters { record_measurement(mut result, symbol, hits, graph)? }
+    move result
+}

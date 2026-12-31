@@ -1,0 +1,94 @@
+/// Every fixture command runs in the disposable consumer tree. Git must
+/// not inherit an index, working tree or repository from the invoking process.
+namespace checks
+
+priv const BLOOD_ORIGIN: str = "https://github.com/anomalyco/blood.git"
+priv const FIXTURE_TAG: str = "v0.1.0"
+
+priv struct PackageFixture {
+    priv kind: Consumer,
+    priv root: str,
+    priv env: Vec<str>,
+    priv url: str,
+    priv revision: str,
+    priv upstream: LockReport,
+}
+
+priv fn fixture_environment(cache: str) -> Vec<str> from {} needs { std.sys.Env } fails { Failure } {
+    environment([
+        "BLOOD_PKG_CACHE=$cache", "BLOOD_PKG_ALLOW_LOCAL=1", "BLOOD_NO_VERDICT_CACHE=1",
+        "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=file",
+    ])?
+}
+
+priv fn fixture_command(cwd: str, env: [str], argv: [str]) -> std.sys.Command from {} fails { Failure } {
+    let cmd = command(cwd, argv)?
+    cmd.env = .Some(env.to_vec())
+    cmd
+}
+
+priv fn fixture_run(cwd: str, env: [str], argv: [str]) -> str from {}
+    needs { std.sys.Process } fails { Failure }
+{
+    require_success(fixture_command(cwd, env, argv)?)?
+}
+
+// Blood 0.0.28 rejects whitespace and percent escapes in local Git URLs.
+// The URL is also used as a quoted literal in generated package manifests.
+priv fn fixture_url(path: str) -> str from {} fails { Failure } {
+    if !path.starts_with("/") || path.starts_with("//") {
+        fail .Action("consumer fixture needs an absolute local path")
+    }
+    let bytes: [u8] = path
+    for byte in bytes {
+        if byte <= ' ' || byte == 127 || byte is '%' | '?' | '#' | '\\' | '"' | '$' {
+            fail .Action("choose a TMPDIR without spaces or special URL characters for the consumer fixture")
+        }
+    }
+    "file://$path"
+}
+
+priv fn tag_package_sources(repo: str, env: [str]) -> str from {}
+    needs { std.sys.Process } fails { Failure }
+{
+    let _ = fixture_run(repo, env, ["git", "init", "--quiet", "--template=", "-b", "main"])?
+    let _ = fixture_run(repo, env, ["git", "add", "."])?
+    let _ = fixture_run(repo, env, [
+        "git", "-c", "user.name=Package check", "-c", "user.email=package-check@invalid.example",
+        "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+        "commit", "--quiet", "-m", "Local packaging fixture",
+    ])?
+    let _ = fixture_run(repo, env, ["git", "-c", "tag.gpgsign=false", "tag", FIXTURE_TAG])?
+    let revision = fixture_run(repo, env, ["git", "rev-parse", "--verify", "HEAD"])?.trim()
+    if !lower_hex(revision, 40) { fail .Evidence("invalid fixture commit") }
+    revision
+}
+
+// A single tagged source supplies every project. Only a project's own
+// cache can receive refs, extracted packages or writes to the compiler store.
+priv fn package_fixtures(ctx: Context) -> Vec<PackageFixture> from {}
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Failure }
+{
+    let root = "${ctx.scratch}/consumers"
+    let repo = "$root/blood-mssql"
+    let url = fixture_url(repo)?
+    create_dir(root)?
+    stage_workspace(ctx, repo)?
+    for file in [".gitignore", ".gitattributes"] { copy_tree("${ctx.root}/$file", "$repo/$file")? }
+    let revision = tag_package_sources(repo, fixture_environment("$root/packages")?)?
+    consumer_projects(root, url, revision, workspace_lock(ctx.root)?)?
+}
+
+priv fn consumer_projects(root: str, url: str, revision: str, upstream: LockReport) -> Vec<PackageFixture> from {}
+    needs { std.sys.Env } fails { Failure }
+{
+    let projects: Vec<PackageFixture> = []
+    for kind in [Consumer.Combined, .Adapter, .Driver, .Codec] {
+        let project = "$root/${consumer_name(kind)}"
+        let env = fixture_environment("$project/packages")?
+        projects.push(.{
+            kind, root: move project, env: move env, url: url.clone(), revision: revision.clone(), upstream: upstream.clone(),
+        })
+    }
+    move projects
+}

@@ -1,0 +1,104 @@
+/// Each worker owns one job from claim through completion. The mutex only
+/// protects the state transitions. No solver or file operation holds it.
+namespace checks
+
+@derive(Copy, Eq)
+priv enum ProofState { Waiting(u64), Running, Finished }
+
+priv struct ProofQueue {
+    priv states: Vec<ProofState>,
+    priv ready: Vec<u64>,
+}
+
+priv fn proof_queue(plan: [ProofNode]) -> ProofQueue from {} {
+    let states: Vec<ProofState> = Vec.with_capacity(plan.len())
+    let ready: Vec<u64> = []
+    for i in 0..plan.len() {
+        let needed = plan[i].requires_jobs.len()
+        states.push(.Waiting(needed))
+        if needed == 0 { ready.push(i) }
+    }
+    .{ states: move states, ready: move ready }
+}
+
+// A changed wrapper can invalidate a long chain of work. Inspect these
+// modules first and use the existing critical path order within each tier.
+priv fn dispatch_before(candidate: ProofNode, current: ProofNode) -> bool {
+    let inspect = candidate.job is .PrepareLoop(_)
+    if inspect != (current.job is .PrepareLoop(_)) { return inspect }
+    candidate.priority > current.priority
+}
+
+priv fn claim_proof(mut queue: ProofQueue, plan: [ProofNode]) -> u64 fails { Failure } {
+    if queue.ready.is_empty() || queue.states.len() != plan.len() {
+        fail .Evidence("no proof ready for dispatch")
+    }
+    let best = 0u64
+    for i in 0..queue.ready.len() {
+        let candidate = queue.ready[i]
+        if candidate >= plan.len() || queue.states[candidate] != .Waiting(0) {
+            fail .Evidence("invalid proof queue entry")
+        }
+        let current = queue.ready[best]
+        if dispatch_before(plan[candidate], plan[current]) { best = i }
+    }
+    let .Some(id) = queue.ready.try_remove(best) else { fail .Evidence("lost proof queue entry") }
+    for parent in plan[id].requires_jobs {
+        if parent >= id || queue.states[parent] != .Finished { fail .Evidence("unproved prerequisite") }
+    }
+    queue.states[id] = .Running
+    id
+}
+
+priv fn finish_proof(mut queue: ProofQueue, plan: [ProofNode], id: u64) -> u64 fails { Failure } {
+    if id >= plan.len() || queue.states.len() != plan.len() || queue.states[id] != .Running {
+        fail .Evidence("unexpected proof completion")
+    }
+    let before = queue.ready.len()
+    queue.states[id] = .Finished
+    for child in plan[id].unlocks {
+        if child <= id || child >= plan.len() { fail .Evidence("invalid proof successor") }
+        let .Waiting(left) = queue.states[child] else { fail .Evidence("proof already dispatched") }
+        if left == 0 { fail .Evidence("proof already ready") }
+        queue.states[child] = .Waiting(left - 1)
+        if left == 1 { queue.ready.push(child) }
+    }
+    queue.ready.len() - before
+}
+
+priv struct ProofPool {
+    priv batch: Batch,
+    priv queue: std.sync.Mutex<ProofQueue>,
+    priv available: std.sync.Semaphore,
+}
+
+priv fn proof_pool(plan: [ProofNode]) -> ProofPool from {} fails { Failure } {
+    let queue = proof_queue(plan)
+    if queue.ready.is_empty() { fail .Evidence("proof plan has no starting point") }
+    let available = std.sync.Semaphore.new(queue.ready.len())
+    let batch = Batch { label: "proof", count: plan.len() }
+    .{ batch: move batch, queue: std.sync.Mutex.new(move queue), available: move available }
+}
+
+priv fn claim_ready_proof(pool: ProofPool, plan: [ProofNode]) -> Option<u64> fails { Failure } {
+    // A waiting sibling must observe scope cancellation even when every
+    // remaining ready job belongs to another worker.
+    while !pool.available.acquire_timeout(1, std.time.millis(100)) {
+        if pool.batch.stopping.load(.Acquire) { return .None }
+        if std.tasks.scope_cancelled() { fail .Action("proof batch cancelled") }
+    }
+    if pool.batch.stopping.load(.Acquire) { return .None }
+    let result = pool.queue.with(|mut queue: ProofQueue| { try claim_proof(mut queue, plan) })
+    match move result {
+        .Ok(id) => .Some(id),
+        .Err(reason) => fail reason,
+    }
+}
+
+priv fn complete_proof_job(pool: ProofPool, plan: [ProofNode], id: u64) fails { Failure } {
+    let result = pool.queue.with(|mut queue: ProofQueue| { try finish_proof(mut queue, plan, id) })
+    match move result {
+        .Ok(added) => { if added > 0 { pool.available.release(added) } },
+        .Err(reason) => fail reason,
+    }
+}

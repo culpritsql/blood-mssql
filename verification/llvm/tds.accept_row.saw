@@ -1,0 +1,63 @@
+// A suppressed, single INT or INTN column. Check every prefix, nullable
+// interpretation and NBC omission against exact cursor and call state.
+set_path_sat_solver "z3";
+enable_what4_eval;
+rule <- verify_reader (do {
+    (reader, source, len, pos, memory) <- new_reader;
+    compressed <- llvm_fresh_var "compressed" (llvm_int 1);
+    options <- llvm_fresh_var "decoding" (llvm_int 16);
+    kind <- llvm_fresh_var "kind" (llvm_int 8);
+    discard <- llvm_fresh_var "discard" (llvm_int 8);
+    failed <- llvm_fresh_var "failed" (llvm_int 8);
+    prior <- llvm_fresh_var "prior" (llvm_int 64);
+    rows <- llvm_fresh_var "rows" (llvm_int 64);
+    cells <- llvm_fresh_var "cells" (llvm_int 64);
+    maxRows <- llvm_fresh_var "maxRows" (llvm_int 64);
+    maxCells <- llvm_fresh_var "maxCells" (llvm_int 64);
+    format <- llvm_fresh_var "format" (llvm_int 8);
+    nullable <- llvm_fresh_var "nullable" (llvm_int 8);
+    llvm_precond {{ (options && 0xfefe) == 0 }};
+    llvm_precond {{ (kind > 0) && (kind < 5) && (failed <= 1) && (discard <= 1)
+                    && ((failed == 1) || (kind >= 3) || (discard == 1)) }};
+    llvm_precond {{ (prior >= 1) && (prior <= 3) && (nullable <= 1) && ((format == 20) || (format == 21)) }};
+    let within = {{ (rows < maxRows) && (cells < maxCells) }};
+    let nbc = {{ compressed == 1 }};
+    let bitmap = {{ within && nbc && (pos < len) }};
+    let omitted = {{ bitmap && ((arrayLookup memory pos && 1) == 1) }};
+    let field = {{ if bitmap then pos + 1 else pos }};
+    let fixed = {{ format == 20 }};
+    let present = {{ within && ~omitted && (field < len) }};
+    let prefix = {{ present && ~fixed }};
+    let code = {{ arrayLookup memory field }};
+    let start = {{ if prefix then field + 1 else field }};
+    let full = {{ present && (fixed || (code == 4)) && (len - start >= 4) }};
+    let legalNull = {{ (nullable == 1) && (omitted || (~nbc && prefix && (code == 0))) }};
+    let valid = {{ full || legalNull }};
+    let end = {{ if full then start + 4 else start }};
+    let tag = {{ (if fixed then 0x38 else 0x26) : [8] }};
+    let desc = {{ [4,tag # (zero : [8]) # format # (3 : [24]) # (zero : [16])] }};
+    let column = {{ [0,0,0,0,4,(zero : [56]) # nullable,nullable # (3 : [24]) # (zero : [24]) # tag] }};
+    cols <- llvm_alloc_readonly (llvm_array 7 (llvm_int 64));
+    wires <- llvm_alloc_readonly (llvm_array 2 (llvm_int 64));
+    llvm_points_to cols (llvm_term column);
+    llvm_points_to wires (llvm_term desc);
+    let vec = llvm_struct_type [llvm_pointer (llvm_int 8),llvm_int 64,llvm_int 64];
+    let span data = llvm_struct_value [llvm_elem data 0,llvm_term {{ 1 : [64] }},llvm_term {{ 1 : [64] }}];
+    let ty = llvm_struct_type [vec,llvm_array 5 (llvm_int 64),vec,llvm_int 64];
+    let pending phase = llvm_struct_value [span cols,llvm_term {{ zero : [5][64] }},span wires,llvm_term phase];
+    decoder <- llvm_alloc (llvm_struct_type [llvm_array 26 (llvm_int 64),ty,llvm_array 4 (llvm_int 64)]);
+    let reply = {{ (zero : [25][64]) # [(zero : [40]) # failed # (zero : [16])] }};
+    let counters = {{ [0,(zero : [8]) # discard # (zero : [8]) # kind # (zero : [16]) # options] : [2][64] }};
+    let state phase n c = llvm_struct_value [llvm_term reply,pending phase,llvm_term {{ [n,c] # counters }}];
+    llvm_points_to decoder (state prior rows cells);
+    limits <- llvm_alloc_readonly (llvm_array 2 (llvm_int 64));
+    llvm_points_to limits (llvm_term {{ [maxRows,maxCells] }});
+    out <- result_buffer 4;
+    llvm_execute_func [out,decoder,reader,llvm_term compressed,limits];
+    reader_progress reader source len end;
+    result_tag out {{ (if valid then 0 else 1) : [8] }};
+    llvm_conditional_points_to_at_type {{ ~valid }} (llvm_elem out 1) (llvm_int 8)
+        (llvm_term {{ (if within then 0 else 2) : [8] }});
+    let step = {{ if valid then 1 else 0 : [64] }};
+    llvm_points_to decoder (state {{ if valid then 3 else prior }} {{ rows + step }} {{ cells + step }});
+});

@@ -1,0 +1,162 @@
+/// Keep both sides of each split. LLVM may inline the helper side without
+/// erasing the loop and the call boundaries used by the induction.
+namespace checks
+
+@derive(Copy, Eq)
+priv enum LoopNormalization { Plain, Helpers, BufferedHelpers, ColdHelpers, ColdBitcast, ComparedHelpers, RotateHelpers, ScalarResultHelpers, RotateGroup, RotateAggregate, NaturalAggregate, Utf16Reader }
+
+@derive(Copy, Eq)
+priv enum LoopInlining { Disabled, Mandatory, Standard, ReaderBudget }
+
+priv fn splits_cold_helpers(mode: LoopNormalization) -> bool {
+    mode is .ColdHelpers | .ColdBitcast
+}
+
+priv fn iteration_passes(spec: LoopProof) -> str from {} {
+    let finish = "extract-blocks,function(simplifycfg,instsimplify,dce)"
+    let combine = "instcombine<max-iterations=16>"
+    let scalar = "sroa,$combine"
+    let prefix = match spec.final_inlining {
+        .Disabled => "",
+        .Mandatory => "always-inline,",
+        .Standard | .ReaderBudget => "always-inline,cgscc(inline),",
+    }
+    // Demote aggregate intermediates before SROA when an inlined
+    // slice result would leave a partially constructed LLVM value.
+    if spec.demote_registers { prefix.push("function(reg2mem),") }
+    // Keep block labels stable. Thread inactive payload branches only
+    // after extracting each region and the retained wrapper.
+    if spec.normalization == .ScalarResultHelpers { finish.push(",$SCALAR_RESULT_PASSES") }
+    if splits_cold_helpers(spec.normalization) {
+        // Keep vector reservation and fallback growth available as
+        // ordinary LLVM functions. Name cold blocks so the reviewed
+        // owner binds the original allocation and all its operands.
+        // Simplify inverse bitcasts before InstCombine can lower the
+        // exponent test to fabs. This preserves the word representation
+        // through a finite float load, test and store.
+        let simplify_bits = spec.normalization == .ColdBitcast
+        let first = if simplify_bits { "sroa,instsimplify,$combine" } else { scalar.clone() }
+        prefix.push("function($first),hotcoldsplit,")
+        finish.push(",name-anon-globals")
+    }
+    if spec.normalization == .Utf16Reader {
+        // Outline cold allocation edges before rotation. Naming every
+        // generated symbol preserves private callees across llvm-link.
+        prefix = "function($scalar,dce),hotcoldsplit,$prefix"
+        finish.push(",name-anon-globals")
+    }
+    if spec.normalization == .NaturalAggregate {
+        // Keep the first read inside the induction step. Eliminate dead
+        // aggregate payloads before cutting the unrotated backedge.
+        let simplify = "early-cse,jump-threading,instcombine,simplifycfg,adce"
+        let edges = "loop-simplify,break-crit-edges"
+        return "-passes=${prefix}function($scalar,simplifycfg,dce,$simplify,$edges),strip,function(instnamer),$finish"
+    }
+    if splits_cold_helpers(spec.normalization) || spec.normalization is .ComparedHelpers | .RotateHelpers | .ScalarResultHelpers | .RotateGroup | .RotateAggregate | .Utf16Reader {
+        // Rotation provides a distinct latch before the extraction pass.
+        return "-passes=${prefix}function($scalar,simplifycfg,dce,loop-simplify,loop(loop-rotate),break-crit-edges),strip,function(instnamer),$finish"
+    }
+    // With multiple setup gates the first conditional must remain
+    // separate from stack allocation, so it too can be verified.
+    let simplify = if spec.regions.len() > 1 { "sccp" } else { "simplifycfg" }
+    "-passes=${prefix}function($scalar,$simplify,dce,break-crit-edges),$finish"
+}
+
+priv fn inline_selection(spec: LoopProof, modules: Modules, symbol: str) -> Vec<str> from {} fails { Failure } {
+    let selected: Vec<str> = ["--func=$symbol"]
+    if spec.helper_inlining != .Standard &&
+        spec.normalization is .Plain | .Utf16Reader | .ColdBitcast | .BufferedHelpers | .RotateAggregate | .NaturalAggregate {
+        fail .Evidence("loop has no separate reader helper module")
+    }
+    if spec.reserved_output && spec.normalization != .ComparedHelpers {
+        fail .Evidence("reservation requires an independently optimized helper module")
+    }
+    if spec.normalization == .Utf16Reader && spec.subject != "tds.decode_utf16_units" {
+        fail .Evidence("wrong target for short conversion profile")
+    }
+    if spec.inline_group.is_empty() {
+        if spec.normalization == .RotateGroup { fail .Evidence("empty loop helper selection") }
+        return move selected
+    }
+    // RotateGroup optimizes the group first. A reserved writer keeps
+    // its loop body with the owner while other callees are optimized,
+    // so outlining still separates the reservation from each append.
+    if spec.normalization != .RotateGroup && !spec.reserved_output {
+        fail .Evidence("unexpected loop helper selection")
+    }
+    for name in spec.inline_group {
+        let .Ok(body) = try modules.primary.get(name) else { fail .Evidence("unknown inline helper $name") }
+        let arg = "--func=${body.symbol}"
+        if source_symbol(body.symbol) != .Some(name.clone()) || selected.contains(arg) {
+            fail .Evidence("invalid inline helper $name")
+        }
+        selected.push(move arg)
+    }
+    move selected
+}
+
+priv fn partition_loop(
+    dir: str, selected: [str], source: str, piece: str, remainder: str,
+) needs { std.sys.Process } fails { Failure } {
+    let args: Vec<str> = ["llvm-extract"]
+    for entry in selected { args.push(entry.clone()) }
+    let rest = args.clone()
+    args.append_move([source.clone(), "-o", piece.clone()])
+    rest.append_move(["--delete", source.clone(), "-o", remainder.clone()])
+    let _ = run(dir, args)?
+    let _ = run(dir, rest)?
+}
+
+// Label-bearing operations also need native LLVM expansion of byte
+// comparisons. Apply the profile only to the independently linked helpers.
+priv fn helper_profile(mode: LoopNormalization) -> Extraction {
+    if mode == .ComparedHelpers { .ComparedReader } else { .AggregateReader }
+}
+
+priv fn iteration_module(
+    spec: LoopProof, modules: Modules, symbol: str, path: str,
+) -> str from {} needs { std.sys.Process } fails { Failure } {
+    let source = "$path.linked.bc"
+    let selected = inline_selection(spec, modules, symbol)?
+    // Preserve the original bitcasts until the scalar helper has been inlined.
+    if spec.normalization is .Plain | .Utf16Reader | .ColdBitcast { return move source }
+    if spec.normalization is .RotateAggregate | .NaturalAggregate {
+        // Keep the scanner's loops and the preallocated writer's reserve
+        // and slice checks in the owner. Inlining before rotation also
+        // separates aggregate result slots for the region boundaries.
+        let inlined = "$path.inlined.bc"
+        let _ = run(modules.directory, optimizer(.AggregateReader, symbol, source, inlined)?)?
+        return move inlined
+    }
+    let optimize = "$path.selected.bc"
+    let keep = "$path.remaining.bc"
+    let dir = modules.directory
+    if spec.normalization == .RotateGroup {
+        partition_loop(dir, selected, source, optimize, keep)?
+    } else {
+        partition_loop(dir, selected, source, keep, optimize)?
+    }
+    if spec.normalization == .BufferedHelpers { return move keep }
+    let inlined = "$path.inlined.bc"
+    let _ = run(dir, optimizer(helper_profile(spec.normalization), symbol, optimize, inlined, spec.helper_inlining)?)?
+    let joined = "$path.joined.bc"
+    let _ = run(dir, ["llvm-link", keep, inlined, "-o", joined.clone()])?
+    move joined
+}
+
+// Retain the byte-vector helper profile used in direct append proofs.
+// Extract the owner first so its control-flow passes never rewrite the
+// copy branches. Prune only after the complete owner has been linked.
+priv fn link_buffer_regions(dir: str, symbol: str, path: str) needs { std.sys.Process } fails { Failure } {
+    let _ = run(dir, [
+        "opt", BUFFER_PASSES.clone(), "-hotcoldsplit-threshold=0",
+        "$path.selected.bc", "-o", "$path.inlined.bc",
+    ])?
+    let _ = run(dir, [
+        "llvm-link", "$path.outlined.bc", "$path.inlined.bc", "-o", "$path.joined.bc",
+    ])?
+    let _ = run(dir, [
+        "opt", "-passes=internalize,globaldce", "-internalize-public-api-list=$symbol",
+        "$path.joined.bc", "-o", "$path.bc",
+    ])?
+}

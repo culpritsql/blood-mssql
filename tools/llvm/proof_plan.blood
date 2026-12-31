@@ -1,0 +1,122 @@
+/// Every entry owns its output names. Edges point to earlier entries,
+/// so a worker can never wait on itself, directly or through a caller.
+namespace checks
+
+@derive(Copy, Eq)
+priv enum ProofJob {
+    Prepare(u64),
+    PrepareLoop(u64),
+    Verify(DefinitionJob),
+    Outline(u64),
+}
+
+priv struct ProofNode {
+    priv job: ProofJob,
+    priv requires_jobs: Vec<u64> = [],
+    priv unlocks: Vec<u64> = [],
+    priv priority: u64,
+}
+
+priv fn append_proof(
+    mut plan: Vec<ProofNode>, job: ProofJob, weight: u64, move parents: Vec<u64> = [],
+) fails { Failure } {
+    let next = plan.len()
+    // A rejected edge must leave the existing plan usable.
+    for i in 0..parents.len() {
+        let parent = parents[i]
+        if parent >= next { fail .Evidence("invalid proof dependency") }
+        for earlier in 0..i {
+            if parents[earlier] == parent { fail .Evidence("duplicate proof dependency") }
+        }
+    }
+    for parent in parents { plan[parent].unlocks.push(next) }
+    plan.push(.{ job, requires_jobs: move parents, priority: weight })
+}
+
+priv fn plan_definitions(mut plan: Vec<ProofNode>, contracts: [Contract]) fails { Failure } {
+    let preparation = 0u64
+    for part in definition_jobs(contracts)? {
+        let spec = contracts[part.contract_index]
+        let parents: Vec<u64> = []
+        if !spec.groups.is_empty() {
+            if part.group == 0 {
+                preparation = plan.len()
+                append_proof(mut plan, .Prepare(part.contract_index), 1)?
+            }
+            parents.push(preparation)
+        }
+        // Activate large families early, including all their parallel groups.
+        append_proof(mut plan, .Verify(part), spec.goals, move parents)?
+    }
+}
+
+priv fn outline_parents(
+    plan: [ProofNode], selected: ProofSelection, owner: OutlinedProof,
+) -> Vec<u64> from {} fails { Failure } {
+    let parents: Vec<u64> = []
+    let sources = outline_sources(owner)
+    let required = prior_outlines(owner)
+    let found = Map.new<str, bool>()
+    let prior = Map.new<str, bool>()
+    for i in 0..plan.len() {
+        match plan[i].job {
+            .Prepare(_) | .PrepareLoop(_) => {},
+            .Verify(part) => {
+                let name = contract_subject(selected.contracts[part.contract_index])
+                if !sources.contains(name) { continue }
+                // All observations and all groups for a subject must finish.
+                parents.push(i)
+                found.insert(move name, true)
+            },
+            .Outline(index) => {
+                let name = outline_subject(selected.regions[index])
+                if !required.contains(name) { continue }
+                parents.push(i)
+                prior.insert(move name, true)
+            },
+        }
+    }
+    for source in sources {
+        if !found.contains(source) { fail .Evidence("missing contract for $source") }
+    }
+    for source in required {
+        if !prior.contains(source) { fail .Evidence("missing prerequisite region for $source") }
+    }
+    move parents
+}
+
+priv fn region_weight(spec: OutlinedProof) -> u64 {
+    let parts = match spec {
+        .Loop(loop_spec) => loop_spec.regions,
+        .Composition(composition) => composition.regions,
+        .Continuation(continuation) => continuation.regions,
+    }
+    let count = 0u64
+    for part in parts { count = std.u64.saturating_add(count, part.goals) }
+    count
+}
+
+// The longest remaining chain of obligations is a scheduling hint only.
+// It has no effect on the claims, solver budgets or final evidence order.
+priv fn proof_plan(selected: ProofSelection) -> Vec<ProofNode> from {} fails { Failure } {
+    let plan: Vec<ProofNode> = []
+    plan_definitions(mut plan, selected.contracts)?
+    for i in 0..selected.regions.len() {
+        let owner = selected.regions[i]
+        let parents = outline_parents(plan, selected, owner)?
+        if owner is .Loop(_) {
+            parents.push(plan.len())
+            append_proof(mut plan, .PrepareLoop(i), 1)?
+        }
+        append_proof(mut plan, .Outline(i), region_weight(owner), move parents)?
+    }
+    if plan.is_empty() { fail .Evidence("empty proof plan") }
+    let i = plan.len()
+    while i > 0 {
+        i -= 1
+        let longest = 0u64
+        for child in plan[i].unlocks { longest = std.num.max(longest, plan[child].priority) }
+        plan[i].priority = std.u64.saturating_add(plan[i].priority, longest)
+    }
+    move plan
+}

@@ -1,0 +1,83 @@
+namespace checks
+
+// Report per-declaration costs alongside the verified execution evidence.
+priv const SLOW_TEST_LIMIT: u64 = 24
+
+// Includes compilation of instrumented builds and execution of large suites.
+priv const SUITE_TIMEOUT_NS: u64 = 600_000_000_000
+// The VM interprets the complete finite field domains, including millions
+// of boundary cases. Keep an independent ceiling for this slower engine.
+priv const VM_SUITE_TIMEOUT_NS: u64 = 2_400_000_000_000
+
+priv fn evidence_prefix(ctx: Context, label: str) -> str from {} fails { Failure } {
+    if label.is_empty() { fail .Usage("Missing suite label") }
+    for i in 0..label.len() {
+        let c = label.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' && c != '=' {
+            fail .Usage("Invalid suite label")
+        }
+    }
+    "${ctx.reports}/$label"
+}
+
+// Read the process environment once on the owner. Workers receive only
+// immutable values and cannot access or change their parent's environment.
+priv fn test_environment(overrides: [str] = []) -> Vec<str> from {} needs { std.sys.Env } fails { Failure } {
+    let settings = overrides.to_vec()
+    settings.push("BLOOD_NO_VERDICT_CACHE=1")
+    environment(settings)?
+}
+
+priv fn capture_report(
+    cwd: str, file: str, argv: [str], timeout_ns: u64 = SUITE_TIMEOUT_NS, overrides: [str] = [],
+) -> std.sys.Output from {}
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { Failure }
+{
+    capture_in(test_environment(overrides)?, cwd, file, argv, timeout_ns)?
+}
+
+priv fn capture_in(
+    env: [str], cwd: str, file: str, argv: [str], timeout_ns: u64,
+) -> std.sys.Output from {} needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let cmd = command(cwd, argv)?
+    if timeout_ns == 0 { fail .Usage("A deadline is required for verification") }
+    cmd.timeout_ns = timeout_ns
+    cmd.env = .Some(env.to_vec())
+    let out = execute(cmd)?
+    write_text(file, out.stdout)?
+    move out
+}
+
+priv fn test_args(selection: [str], options: [str], listing: bool) -> Vec<str> from {} {
+    let args: Vec<str> = ["blood", "test", "--frozen", "--json"]
+    if listing { args.push("--list") }
+    for item in selection { args.push(item.clone()) }
+    if !listing {
+        for item in options { args.push(item.clone()) }
+        args.append_move(["--slowest", "$SLOW_TEST_LIMIT"])
+    }
+    move args
+}
+
+priv fn suite(ctx: Context, cwd: str, label: str, selection: [str], options: [str], overrides: [str] = [])
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { Failure }
+{
+    suite_in(test_environment(overrides)?, ctx, cwd, label, selection, options)?
+}
+
+priv fn suite_in(env: [str], ctx: Context, cwd: str, label: str, selection: [str], options: [str])
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { Failure }
+{
+    let prefix = evidence_prefix(ctx, label)?
+    say("Checking $label")?
+    let mode = suite_mode(options)?
+    let listing = test_args(selection, options, true)
+    let plan = checked_list(capture_in(env, cwd, "$prefix.list.json", listing, SUITE_TIMEOUT_NS)?)?
+    let args = test_args(selection, options, false)
+    let budget = if mode.engine == "vm" { VM_SUITE_TIMEOUT_NS } else { SUITE_TIMEOUT_NS }
+    let result = checked_run(capture_in(env, cwd, "$prefix.json", args, budget)?, true)?
+    require_mode(result, mode)?
+    compare_inventory(plan, result)?
+    let cases = total_cases(result)?
+    say("Passed ${result.passed} tests, $cases cases in $label")?
+}

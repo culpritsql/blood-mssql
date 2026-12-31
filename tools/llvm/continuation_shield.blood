@@ -1,0 +1,60 @@
+// The generated defer saves the low word of the thread-local control slot,
+// increments it with saturation and restores it after the channel handoff.
+// Bind the SSA values on both sides. The runtime owns the upper word.
+namespace checks
+
+priv const THREAD_CONTROL: str = "call align 16 ptr @llvm.threadlocal.address.p0(ptr @__blood_rt_tls)"
+
+priv fn control_slot(lines: [str]) -> (str, str) from {} fails { Failure } {
+    if lines.len() != 3 { fail .Evidence("incomplete thread control load") }
+    let thread = release_value(lines[0], THREAD_CONTROL)?
+    let slot = release_value(lines[1], "getelementptr inbounds nuw i8, ptr $thread, i64 280")?
+    let word = release_value(lines[2], "load i64, ptr $slot, align 8")?
+    (move slot, move word)
+}
+
+priv fn enter_shield(lines: [str]) -> str from {} fails { Failure } {
+    if lines.len() != 10 { fail .Evidence("missing defer entry") }
+    let (slot, word) = control_slot(lines[..3])?
+    let low = release_value(lines[3], "and i64 $word, 4294967295")?
+    let full = release_value(lines[4], "icmp eq i64 $low, 4294967295")?
+    let incremented = release_value(lines[5], "add nuw nsw i64 $low, 1")?
+    let depth = release_value(lines[6], "select i1 $full, i64 4294967295, i64 $incremented")?
+    let high = release_value(lines[7], "and i64 $word, -4294967296")?
+    let entered = release_value(lines[8], "or i64 $high, $depth")?
+    if lines[9] != "  store i64 $entered, ptr $slot, align 8" { fail .Evidence("missing defer state") }
+    move word
+}
+
+priv fn leave_shield(lines: [str], saved: str) fails { Failure } {
+    if lines.len() != 7 { fail .Evidence("missing defer exit") }
+    let (slot, word) = control_slot(lines[..3])?
+    let high = release_value(lines[3], "and i64 $word, -4294967296")?
+    let low = release_value(lines[4], "and i64 $saved, 4294967295")?
+    let restored = release_value(lines[5], "or disjoint i64 $high, $low")?
+    if lines[6] != "  store i64 $restored, ptr $slot, align 8" { fail .Evidence("wrong defer restoration") }
+}
+
+// The channel moved into release_exchange must be the one returned by
+// the effect. The connection must be that effect's still-owned borrower.
+priv fn require_release_handoff(lines: [str], owner: str, channel: str, outgoing: str) fails { Failure } {
+    if lines.len() != 21 { fail .Evidence("incomplete deferred release") }
+    let saved = enter_shield(lines[..10])?
+    require_slot_transfer(lines[10..14], outgoing, channel, 576)?
+    let call = "call fastcc i8 @\"<mssql.release_exchange.effect>\"(ptr $owner, ptr $outgoing, ptr %arg2)"
+    let _ = release_value(lines[12], call)?
+    leave_shield(lines[14..], saved)?
+}
+
+// A lifetime interval contains one complete copy followed by exactly one
+// consuming operation. Its caller checks that operation's other operands.
+priv fn require_slot_transfer(lines: [str], out: str, source: str, size: u64) fails { Failure } {
+    if lines.len() != 4 { fail .Evidence("incomplete owner transfer") }
+    let pointer = "ptr noundef nonnull align 8 dereferenceable($size)"
+    if lines[0] != "  call void @llvm.lifetime.start.p0(i64 $size, ptr nonnull $out)" ||
+        lines[1] != "  call void @llvm.memcpy.p0.p0.i64($pointer $out, $pointer $source, i64 $size, i1 false)" ||
+        lines[3] != "  call void @llvm.lifetime.end.p0(i64 $size, ptr nonnull $out)"
+    {
+        fail .Evidence("unexpected transferred owner")
+    }
+}

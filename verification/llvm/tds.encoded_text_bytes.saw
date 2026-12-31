@@ -1,0 +1,63 @@
+set_path_sat_solver "z3";
+enable_what4_eval;
+
+// Every external input length, without readable bytes. The fast
+// failure guard precedes any conversion, including the UTF-8 path.
+let measure_guard over = verify_reader (do {
+    encoding <- llvm_fresh_var "encoding" (llvm_int 8);
+    len <- llvm_fresh_var "len" (llvm_int 64);
+    width <- llvm_fresh_var "width" (llvm_int 32);
+    let maximum = {{ 3 * ((zero : [32]) # width) }};
+    llvm_precond {{ (encoding < 20) && (len < 0x8000000000000000) }};
+    llvm_precond (if over then {{len > maximum}} else {{(encoding == 4) && (len <= maximum)}});
+    data <- llvm_symbolic_alloc true 1 len;
+    view <- llvm_alloc_readonly (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64]);
+    llvm_points_to view (llvm_struct_value [data,llvm_term len,llvm_term {{0 : [64]}}]);
+    out <- result_buffer 4;
+    llvm_execute_func [out,view,llvm_term encoding,llvm_term width];
+    if over then do {
+        result_tag out {{1 : [8]}};
+        llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8) (llvm_term {{3 : [8]}});
+    } else do {
+        result_tag out {{0 : [8]}};
+        llvm_points_to (llvm_elem (llvm_elem out 1) 0) (llvm_term len);
+    };
+});
+over <- measure_guard true;
+raw_utf8 <- measure_guard false;
+
+// Every legal scalar for UTF-16. For ASCII all other tags use a
+// single byte. This helper measures before final column-width admission.
+let measure_scalar small n = verify_reader (do {
+    (view,scalar,_) <- one_code_point small n;
+    encoding <- llvm_fresh_var "encoding" (llvm_int 8);
+    width <- llvm_fresh_var "width" (llvm_int 32);
+    llvm_precond {{ (encoding < 20) && ((encoding == 2) || (scalar < 128)) }};
+    llvm_precond {{ (width >= 2) || ((width == 1) && (n <= 3)) }};
+    let size = {{ if encoding != 2 then 1 else if scalar < 65536 then 2 else 4 : [64] }};
+    out <- result_buffer 4;
+    llvm_execute_func [out,view,llvm_term encoding,llvm_term width];
+    result_tag out {{0 : [8]}};
+    llvm_points_to (llvm_elem (llvm_elem out 1) 0) (llvm_term size);
+});
+inline1 <- measure_scalar true {{1 : [8]}};
+inline2 <- measure_scalar true {{2 : [8]}};
+inline3 <- measure_scalar true {{3 : [8]}};
+inline4 <- measure_scalar true {{4 : [8]}};
+external1 <- measure_scalar false {{1 : [8]}};
+external2 <- measure_scalar false {{2 : [8]}};
+external3 <- measure_scalar false {{3 : [8]}};
+external4 <- measure_scalar false {{4 : [8]}};
+
+// Exercise the table path after the ASCII scan finds non-ASCII.
+let measure_table small = verify_reader (do {
+    (view,encoding,ok,size,_) <- dbcs_text small true false;
+    width <- llvm_fresh_var "width" (llvm_int 32);
+    llvm_precond {{ (encoding >= 16) && (width >= 3) }};
+    out <- result_buffer 4;
+    llvm_execute_func [out,view,llvm_term encoding,llvm_term width];
+    dbcs_encoded out ok true false;
+    llvm_conditional_points_to ok (llvm_elem (llvm_elem out 1) 0) (llvm_term size);
+});
+inline_table <- measure_table true;
+external_table <- measure_table false;

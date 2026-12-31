@@ -1,0 +1,119 @@
+// Verify the argument and result data flow in the acyclic row wrapper.
+// The complete control file also pins the skipped allocation and lifetime
+// markers, every intrinsic, and the SSA and block names.
+namespace checks
+
+priv const RESULT_SET_CALL: str = "tds.QueryResult.into_first_result"
+priv const ROW_TUPLE: str = "{ i64, i64, i64 }"
+
+priv fn row_operations(block: str) -> Vec<str> from {} fails { Failure } {
+    let instructions: Vec<str> = []
+    for line in block.split("\n") {
+        if line.starts_with("  call void @llvm.lifetime.start.p0(") ||
+            line.starts_with("  call void @llvm.lifetime.end.p0(") { continue }
+        if line.starts_with("  %") && composition_operation(line)?.starts_with("alloca ") { continue }
+        instructions.push(line.clone())
+    }
+    move instructions
+}
+
+priv fn row_clear(storage: str, size: u64) -> str from {} {
+    let target = "ptr noundef nonnull align 8 dereferenceable($size) $storage"
+    "  call void @llvm.memset.p0.i64($target, i8 0, i64 $size, i1 false)"
+}
+
+priv fn copied_descriptor(line: str, source: str, size: u64) -> str from {} fails { Failure } {
+    let pointer = "ptr noundef nonnull align 8 dereferenceable($size)"
+    let prefix = "  call void @llvm.memcpy.p0.p0.i64($pointer "
+    let value = strip_terminator(line, ", $pointer $source, i64 $size, i1 false)")?
+    let names = region_inputs(value, prefix, 1)?
+    if names[0] == source { fail .Evidence("self-copy in row transfer") }
+    names[0].clone()
+}
+
+priv fn select_result_set(reviewed: str, entry: [str], set: str) -> (str, str, str) from {} fails { Failure } {
+    if entry.len() != 6 || entry[0] != row_clear(set, 64) { fail .Evidence("invalid row setup") }
+    let call = "  call fastcc void @\"<$RESULT_SET_CALL.call>\"(ptr sret(%1) align 8 "
+    let args = region_inputs(strip_terminator(entry[1], ")")?, call, 2)?
+    let owner = "define hidden fastcc $ROW_TUPLE @\"<SUBJECT>\"("
+    if !reviewed.contains("${owner}ptr noalias nonnull align 8 dereferenceable(80) ${args[1]}) #") {
+        fail .Evidence("wrong row request operand")
+    }
+    let slot = copied_descriptor(entry[2], args[0], 72)?
+    let tag = release_value(entry[3], "load i8, ptr $slot, align 1, !range !0, !noundef !1")?
+    let decision = release_value(entry[4], "trunc nuw i8 $tag to i1")?
+    let (active, absent) = release_edge(entry[5], decision)?
+    (move slot, move active, move absent)
+}
+
+priv fn row_words(lines: [str], addresses: [str]) -> Vec<str> from {} fails { Failure } {
+    let words: Vec<str> = []
+    for i in 0..3 {
+        words.push(release_value(lines[i], "load i64, ptr ${addresses[i]}, align 8")?)
+    }
+    move words
+}
+
+priv fn empty_row_field(i: u64) -> str from {} {
+    if i == 2 { "-1" } else { "0" }
+}
+
+priv fn publish_row_fields(lines: [str], args: Vec<str>) -> Vec<str> from {} fails { Failure } {
+    let fields = row_words(lines[6..9], args[4..])?
+    if lines[9] != "  call void @<runtime.call>(ptr nonnull ${args[1]})" {
+        fail .Evidence("wrong remaining row vector")
+    }
+    let prefix = "  call void @\"<publish.call>\"(ptr ${args[2]}, ptr ${args[1]}"
+    for i in 0..3 {
+        let select = "select i1 %targetBlock, i64 ${empty_row_field(i)}, i64 ${fields[i]}"
+        let value = release_value(lines[10+i], select)?
+        prefix = "$prefix, i64 $value"
+    }
+    let outputs = region_inputs(strip_terminator(lines[13], ")")?, "$prefix, ptr ", 3)?
+    for output in outputs {
+        if args.contains(output) { fail .Evidence("aliased publication slot") }
+    }
+    row_words(lines[14..17], outputs)?
+}
+
+priv fn merged_row(block: str, active: str, absent: str, fields: [str]) -> str from {} fails { Failure } {
+    let lines = block.split("\n")
+    if lines.len() != 8 { fail .Evidence("invalid row result") }
+    let .Ok(label) = try std.text.split_once(lines[0], ":") else { fail .Evidence("missing row merge") }
+    let finish = label.before
+    if !has_block_label(lines[0], finish) || !local_value("%$finish") || finish is "bb" ||
+        finish == active || finish == absent { fail .Evidence("invalid row merge label") }
+    let tuple = "poison"
+    for i in 0..3 {
+        let phi = "phi i64 [ ${empty_row_field(i)}, %$absent ], [ ${fields[i]}, %$active ]"
+        let field = release_value(lines[1+i], phi)?
+        tuple = release_value(lines[4+i], "insertvalue $ROW_TUPLE $tuple, i64 $field, $i")?
+    }
+    if lines[7] != "  ret $ROW_TUPLE $tuple" { fail .Evidence("wrong row return") }
+    "  br label %$finish"
+}
+
+priv fn require_row_edges(spec: CompositionProof, reviewed: str) fails { Failure } {
+    if spec.subject != "tds.QueryResult.into_row" || spec.calls.len() != 1 ||
+        spec.calls[0].subject != RESULT_SET_CALL || spec.calls[0].loop_required {
+        fail .Evidence("unexpected row dependency")
+    }
+    let body = composition_body(reviewed)?
+    let blocks = body.split("\n\n")
+    if blocks.len() != 4 { fail .Evidence("invalid row guard") }
+    let transfer = row_operations(blocks[1])?
+    let missing = row_operations(blocks[2])?
+    if transfer.len() != 18 || missing.len() != 2 { fail .Evidence("unexpected row path") }
+    let args = removal_inputs(transfer[5])?
+    let set = args[0]
+    let (slot, active, absent) = select_result_set(reviewed, row_operations(blocks[0])?, set)?
+    let payload = release_value(transfer[1], "getelementptr inbounds nuw i8, ptr $slot, i64 8")?
+    if copied_descriptor(transfer[2], payload, 64)? != set ||
+        transfer[3] != "  call void @<columns.release>(ptr nonnull $set)" || transfer[4] != row_clear(set, 24) {
+        fail .Evidence("invalid column release")
+    }
+    let fields = publish_row_fields(transfer, args)?
+    let finish = merged_row(blocks[3], active, absent, fields)?
+    if !has_block_label(transfer[0], active) || !has_block_label(missing[0], absent) ||
+        transfer[17] != finish || missing[1] != finish { fail .Evidence("incorrect row join") }
+}

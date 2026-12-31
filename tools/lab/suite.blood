@@ -1,0 +1,88 @@
+/// Live tests never run in the developer's checkout or accept a remote host.
+/// Only this command creates credentials or starts a database.
+namespace checks
+
+priv const LIVE_SUITE_NS: u64 = 360_000_000_000
+// Keep CPU and engine capacity available for the independent request sampler
+// when large row, column and LOB fixtures run beside timed interruptions.
+priv const LIVE_CLIENT_JOBS: u64 = 4
+
+priv fn stage_live(ctx: Context, dst: str, provider: bool, env: [str])
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure }
+{
+    stage_workspace(ctx, dst)?
+    copy_tree("${ctx.root}/tests/live", "$dst/mssql.sql/live")?
+    copy_tree("${ctx.root}/tests/live_driver", "$dst/mssql/live")?
+    if provider {
+        stage_provider(ctx, dst)?
+        let fixture = "live_provider_tests.blood"
+        copy_tree("${ctx.root}/tests/provider/$fixture", "$dst/mssql.sql/live/$fixture")?
+    }
+    let _ = check_sources(env, ctx, dst, "live-check", "$dst.store")?
+    lint_in(env, ctx, dst, "live-lint", ["mssql/live", "mssql.sql/live", "--db", "$dst.store"])?
+}
+
+priv fn client_command(dst: str, env: [str]) -> std.sys.Command from {} fails { Failure } {
+    let cmd = command(dst, [
+        "blood", "test", "mssql/live", "mssql.sql/live", "--db", "$dst.store", "--frozen", "--engine", "native", "--tag", "live", "--json",
+    ])?
+    let vars = env.to_vec()
+    vars.push("BLOOD_JOBS=$LIVE_CLIENT_JOBS")
+    cmd.env = .Some(move vars)
+    cmd.timeout_ns = LIVE_SUITE_NS
+    move cmd
+}
+
+priv fn client_report(dst: str, env: [str]) -> std.sys.Output from {} needs { std.sys.Process } fails { Failure } {
+    execute(client_command(dst, env)?)?
+}
+
+priv fn exercise_lab(ctx: Context, lab: Lab, dst: str, provider: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { Failure }
+{
+    say("Starting the pinned SQL Server image on a private loopback port")?
+    let id = create_container(lab)?
+    let port = initialize_lab(ctx, lab, id)?
+    let env = test_environment([
+        "BLOOD_TEST_PORT=$port", "BLOOD_TEST_PASSWORD=${lab.app.expose()}",
+        "BLOOD_TEST_ROOT=${lab.dir}/root.crt", "BLOOD_TEST_OTHER_ROOT=${lab.dir}/other.crt",
+    ])?
+    let result = client_report(dst, env)?
+    if result.stdout.contains(lab.app.expose()) || result.stdout.contains(lab.admin.expose()) {
+        fail .Evidence("sensitive content detected in client report")
+    }
+    write_text("${ctx.reports}/live.json", result.stdout)?
+    check_live_output(result, provider, false)?
+    readback(ctx, lab, id, provider)?
+}
+
+priv fn prepare_live(ctx: Context, provider: bool, env: [str]) -> str from {}
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure }
+{
+    let dst = "${ctx.scratch}/live"
+    stage_live(ctx, dst, provider, env)?
+    let dir = "${ctx.scratch}/certificates"
+    create_dir(dir)?
+    make_certificates(dir)?
+    move dst
+}
+
+priv fn check_preflight(ctx: Context, provider: bool, env: [str])
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure }
+{
+    let dst = prepare_live(ctx, provider, env)?
+    let result = client_report(dst, env)?
+    write_text("${ctx.reports}/preflight.json", result.stdout)?
+    check_live_output(result, provider, true)?
+}
+
+priv fn check_live(ctx: Context, provider: bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Failure }
+{
+    let dst = prepare_live(ctx, provider, test_environment()?)?
+    let lab = new_lab("${ctx.scratch}/certificates")?
+    let result = try exercise_lab(ctx, lab, dst, provider)
+    let cleanup = try close_lab(move lab)
+    combine_results(move result, cleanup)?
+    say("Confirmed container removal")?
+}

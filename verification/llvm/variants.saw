@@ -1,0 +1,234 @@
+// WireType is a 16-byte record. VariantInstance puts its eight-byte length
+// first, followed by WireType and the property count. The properties
+// writer receives only the embedded record.
+let variant_wire_argument prefix wire count =
+    if prefix then do {
+        extent <- llvm_fresh_var "length" (llvm_int 64);
+        padding <- llvm_fresh_var "padding" (llvm_int 56);
+        instance <- llvm_alloc_readonly (llvm_struct_type [
+            llvm_int 64, llvm_array 16 (llvm_int 8), llvm_int 64
+        ]);
+        llvm_points_to instance (llvm_struct_value [
+            llvm_term extent, llvm_term wire, llvm_term {{padding # count}}
+        ]);
+        return instance;
+    } else do {
+        descriptor <- llvm_alloc_readonly (llvm_array 4 (llvm_int 32));
+        llvm_points_to_at_type descriptor (llvm_array 16 (llvm_int 8)) (llvm_term wire);
+        return descriptor;
+    };
+
+// Keep the header count independent of the derived property count.
+// The writer forwards the count supplied by its caller. Group zero
+// covers all scalars and unused arms, group one covers uncollated
+// storage and group two covers the five-byte collation copy.
+let variant_write_args prefix destination group = do {
+    width <- llvm_fresh_var "width" (llvm_int 32);
+    tag <- llvm_fresh_var "tag" (llvm_int 8);
+    kind <- llvm_fresh_var "kind" (llvm_int 8);
+    a <- llvm_fresh_var "precisionOrScale" (llvm_int 8);
+    b <- llvm_fresh_var "decimalScale" (llvm_int 8);
+    some <- llvm_fresh_var "has_collation" (llvm_int 8);
+    bytes <- llvm_fresh_var "collation" (llvm_array 5 (llvm_int 8));
+    format <- llvm_fresh_var "format" (llvm_int 8);
+    clr <- llvm_fresh_var "fixed_clr" (llvm_int 8);
+    count <- llvm_fresh_var "property_count" (llvm_int 8);
+    llvm_precond {{ (kind < 27) && (some < 2) && (format < 22) && (clr < 2) }};
+    let size = {{ reverse (split width : [4][8]) }};
+    let wire = {{ size # [some] # bytes # [kind,a,b,format,clr,tag] }};
+    let decimal = {{ kind == 10 }};
+    let scaled = {{ kind - 12 < 3 }};
+    let data = {{ (kind == 7) || (kind == 8) }};
+    let collated = {{ data && (some == 1) }};
+    let branch = {{ (if collated then 2 else if data then 1 else 0) : [8] }};
+    llvm_precond {{ branch == group }};
+    let properties = {{ (if scaled then 1 else if decimal then 2 else if collated then 7
+                         else if data then 2 else 0) : [64] }};
+    let start = if prefix then {{2 : [64]}} else {{0 : [64]}};
+    (buf, dst, memory, capacity, used) <- destination {{start + properties}};
+    let frame = if prefix then {{arrayRangeUpdate memory used [tag,count]}} else memory;
+    let pos = {{used + start}};
+    let pair = {{take `{2} size}};
+    let expected = {{ if scaled then arrayUpdate frame pos a
+                      else if decimal then arrayRangeUpdate frame pos [a,b]
+                      else if collated then arrayRangeUpdate frame pos (bytes # pair)
+                      else if data then arrayRangeUpdate frame pos pair else frame }};
+    argument <- variant_wire_argument prefix wire count;
+    return (buf, argument, dst, capacity, {{pos + properties}}, expected);
+};
+
+// A fixed-size readback can follow the five-byte collation copy or
+// the inline string copy. Initial cursor and contents remain symbolic.
+let variant_fixed_output count size = do {
+    used <- llvm_fresh_var "used" (llvm_int 64);
+    let room = {{ `count : [64] }};
+    llvm_precond {{ (used <= room) && (room - used >= size) }};
+    memory <- llvm_fresh_cryptol_var "memory" {| Array [64] [8] |};
+    storage <- llvm_alloc (llvm_array count (llvm_int 8));
+    llvm_points_to storage (llvm_term {{ arrayRangeLookup memory 0 : [count][8] }});
+    let data = llvm_elem storage 0;
+    buf <- llvm_alloc (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64]);
+    llvm_points_to buf (scalar_allocation data room used);
+    return (buf, data, memory, room, used);
+};
+
+let variant_collated_output prefix fixed = verify_reader (do {
+    let destination = if fixed then variant_fixed_output 20 else scalar_destination;
+    (buf, argument, dst, capacity, end, frame) <- variant_write_args prefix destination {{2 : [8]}};
+    llvm_execute_func [buf, argument];
+    llvm_points_to buf (scalar_allocation dst capacity end);
+    if fixed then llvm_points_to_at_type dst (llvm_array 20 (llvm_int 8))
+        (llvm_term {{ arrayRangeLookup frame 0 : [20][8] }}) else return ();
+    llvm_return (llvm_term {{ 0 : [8] }});
+});
+
+// The outer dispatch owns base-tag selection. This rule covers even
+// tags the caller excludes. Only two tags request binary storage.
+let variant_storage_fields tag width some bytes limit = do {
+    let binary = {{ (tag == 0xa5) || (tag == 0xad) }};
+    let national = {{ (tag == 0xe7) || (tag == 0xef) || (tag == 0x63) }};
+    let info = {{ join (reverse (take `{4} bytes)) }};
+    encoding <- collation_encoding info {{ bytes @ 4 }};
+    let format = {{ if binary then 0 else if national then 2 else encoding }};
+    let header = {{ (width <= limit) && (binary == (some == 0)) }};
+    let ok = {{ header && (format != 1) && ((format != 2) || ((width && 1) == 0)) }};
+    let fault = {{ (if header && (format == 1) then 1 else 0) : [8] }};
+    let size = {{ reverse (split width : [2][8]) }};
+    let kind = {{ (if binary then 8 else 7) : [8] }};
+    let collation = {{ if binary then (zero : [6][8]) else [1] # bytes }};
+    let fields = {{ size # [0,0] # collation # [kind,0,0,format,0,tag] }};
+    return (ok, fault, fields);
+};
+
+let variant_wire_result out ok fault fields = do {
+    result_tag out {{ (if ok then 0 else 1) : [8] }};
+    let payload = llvm_elem (llvm_elem out 1) 0;
+    llvm_conditional_points_to_at_type ok payload (llvm_array 16 (llvm_int 8)) (llvm_term fields);
+    llvm_conditional_points_to_at_type {{~ok}} payload (llvm_int 8) (llvm_term fault);
+};
+
+let variant_storage_input = do {
+    tag <- llvm_fresh_var "tag" (llvm_int 8);
+    width <- llvm_fresh_var "width" (llvm_int 16);
+    some <- llvm_fresh_var "present" (llvm_int 8);
+    bytes <- llvm_fresh_var "collation" (llvm_array 5 (llvm_int 8));
+    llvm_precond {{ some <= 1 }};
+    collation <- llvm_alloc_readonly (llvm_array 6 (llvm_int 8));
+    llvm_points_to collation (llvm_term {{[some] # bytes}});
+    return (tag, width, some, bytes, collation);
+};
+
+// Map the 24 admitted physical tags to the nineteen base kinds.
+// The out-of-range value 255 distinguishes an unsupported base.
+let variant_kind tag = {{
+    (if tag == 0x32 then 0 else if tag == 0x30 then 1
+     else if tag == 0x34 then 2 else if tag == 0x38 then 3
+     else if tag == 0x7f then 4 else if tag == 0x3b then 5
+     else if tag == 0x3e then 6 else if or [tag == x | x <- [0xa7,0xaf,0xe7,0xef]] then 7
+     else if (tag == 0xa5) || (tag == 0xad) then 8 else if tag == 0x24 then 9
+     else if (tag == 0x6a) || (tag == 0x6c) then 10
+     else if tag - 0x28 < 4 then tag - 0x28 + 11
+     else if tag == 0x7a then 15 else if tag == 0x3c then 16
+     else if tag == 0x3a then 17 else if tag == 0x3d then 18 else 255) : [8]
+}};
+
+let variant_scalar_fields fixed tag kind first second = do {
+    let decimal = {{ kind == 10 }};
+    let scaled = {{ kind - 12 < 3 }};
+    let a = {{ if decimal || scaled then first else 0 }};
+    let b = {{ if decimal then second else 0 }};
+    let limbs = {{ (if a < 10 then 5 else if a < 20 then 9 else if a < 29 then 13 else 17) : [8] }};
+    let ticks = {{ (if a < 3 then 3 else if a < 5 then 4 else 5) : [8] }};
+    let index = {{ if kind <= 18 then kind else 0 }};
+    let width = {{ [1,1,2,4,8,4,8,0,0,16,limbs,3,ticks,ticks+3,ticks+5,4,8,4,8] @ index }};
+    let format = {{ (if fixed && ((kind < 7) || (kind > 14)) then 20 else 21) : [8] }};
+    return {{ [width,0,0,0,0,0,0,0,0,0,kind,a,b,format,0,tag] }};
+};
+
+// A property-count mismatch differs from a well-formed count whose
+// indicated bytes are not all available in the bounded base span.
+let variant_header_fields memory pos span = do {
+    let bytes = {{arrayRangeLookup memory pos : [9][8]}};
+    let tag = {{bytes @ 0}};
+    let count = {{bytes @ 1}};
+    let kind = variant_kind tag;
+    let text = {{kind == 7}};
+    let binary = {{kind == 8}};
+    let decimal = {{kind == 10}};
+    let scaled = {{kind - 12 < 3}};
+    let expected = {{ if text then 7 else if binary || decimal then 2 else if scaled then 1 else 0 }};
+    let header = {{ (span >= 2) && (kind != 255) && (count == expected) }};
+    let extent = {{ (2 + ((zero : [56]) # count)) : [64] }};
+    let complete = {{ header && (span >= extent) }};
+    return (bytes, tag, kind, header, complete, extent);
+};
+
+// A complete property list yields metadata or its precise failure.
+// Missing properties are a separate structural error in both readers.
+let variant_properties_result bytes tag kind = do {
+    let text = {{kind == 7}};
+    let binary = {{kind == 8}};
+    let decimal = {{kind == 10}};
+    let scaled = {{kind - 12 < 3}};
+    let first = {{bytes @ 2}};
+    let second = {{bytes @ 3}};
+    let precision = {{ (first >= 1) && (first <= 38) && (second <= first) }};
+    let scalar_ok = {{ if decimal then precision else if scaled then first < 8 else True }};
+    scalar <- variant_scalar_fields {{True}} tag kind first second;
+    let width = {{ if text then (bytes @ 8) # (bytes @ 7) else second # first }};
+    let collation = {{ take `{5} (drop `{2} bytes) }};
+    let some = {{ (if text then 1 else 0) : [8] }};
+    (data_ok, fault, data) <- variant_storage_fields tag width some collation {{8000 : [16]}};
+    let variable = {{text || binary}};
+    let valid = {{ if variable then data_ok else scalar_ok }};
+    let fields = {{ if variable then data else scalar }};
+    let error = {{ if variable then fault else 0 }};
+    return (valid, error, fields);
+};
+
+// Empty Box handles have their low bit set. No cell access, allocation
+// or payload inspection is permitted before returning the Value error.
+let empty_variant words = do {
+    (tag, width, some, bytes, collation) <- variant_storage_input;
+    handle <- llvm_fresh_var "empty_handle" (llvm_int 64);
+    llvm_precond {{ (handle && 1) == 1 }};
+    box <- llvm_alloc_readonly (llvm_int 64);
+    llvm_points_to box (llvm_term handle);
+    out <- result_buffer words;
+    llvm_execute_func [out, box, llvm_term tag, llvm_term width, collation];
+    result_tag out {{ 1 : [8] }};
+    return (llvm_elem out 1);
+};
+
+// Only a narrow text payload needs the UTF-8 collation here.
+// Binary and scalar payloads ignore both outer metadata fields.
+let variant_output_input text = do {
+    (tag, _, some, bytes, collation) <- variant_storage_input;
+    if text then llvm_precond {{ (some == 1) && ((tag == 0xa7) || (tag == 0xaf)) &&
+                                 (((bytes @ 3) && 4) != 0) && ((bytes @ 4) == 0) }}
+    else return ();
+    return (llvm_term tag, collation);
+};
+
+// Inline text stores at most 23 bytes followed by a length marker.
+let variant_inline_input = do {
+    (tag, collation) <- variant_output_input true;
+    n <- llvm_fresh_var "inline_bytes" (llvm_int 64);
+    llvm_precond {{ n < 24 }};
+    raw <- llvm_fresh_cryptol_var "raw" {| Array [64] [8] |};
+    let marker = {{ (4 : [3]) # (drop `{59} n) }};
+    value <- llvm_alloc_readonly (llvm_array 4 (llvm_int 64));
+    let bytes = {{ (arrayRangeLookup raw 0 : [23][8]) # [marker] }};
+    llvm_points_to (llvm_elem value 0) (llvm_term {{ 8 : [64] }});
+    llvm_points_to_at_type (llvm_elem value 1) (llvm_array 24 (llvm_int 8)) (llvm_term bytes);
+    return (tag, collation, value, raw, n);
+};
+
+// Empty vectors and empty views use the same runtime sentinel.
+let runtime_empty_bytes = do {
+    llvm_alloc_global "__blood_buf_empty";
+    let sentinel = llvm_global "__blood_buf_empty";
+    let initial = llvm_global_initializer "__blood_buf_empty";
+    llvm_points_to sentinel initial;
+    return (sentinel, initial);
+};

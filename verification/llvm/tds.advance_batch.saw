@@ -1,0 +1,132 @@
+// Ordered SQLBatch. The queue contains a token prefix or a complete
+// token followed by arbitrary bytes. No following byte belongs to this
+// observation, even if an earlier statement failed.
+set_path_sat_solver "z3";
+enable_what4_eval;
+
+let batch_queue bytes len closed = do {
+    llvm_precond {{ (len <= 17) && (closed <= 256) }};
+    source <- llvm_alloc_readonly (llvm_array 17 (llvm_int 8));
+    llvm_points_to source (llvm_term bytes);
+    let room = llvm_term {{ 17 : [64] }};
+    let queue = llvm_struct_value [llvm_elem source 0, room, room, llvm_term len];
+    let buffer = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64];
+    stream <- llvm_alloc (llvm_struct_type [
+        llvm_array 52 (llvm_int 64), buffer, llvm_array 4 (llvm_int 64)
+    ]);
+    let word index = llvm_elem (llvm_elem stream 0) index;
+    let suffix = llvm_elem stream 2;
+    let zero64 = llvm_term {{ 0 : [64] }};
+    llvm_points_to_at_type (word 42) (llvm_array 5 (llvm_int 64)) (llvm_term {{ zero : [5][64] }});
+    llvm_points_to (llvm_elem stream 1) queue;
+    llvm_points_to suffix (llvm_term {{ [0,0,len,closed] }});
+    let frontier position count = do {
+        llvm_points_to_at_type (word 42) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+        llvm_points_to (word 45) zero64;
+        llvm_points_to (word 46) zero64;
+        llvm_points_to (llvm_elem stream 1) queue;
+        llvm_points_to suffix (llvm_term {{ [0,position,len,count] }});
+        llvm_points_to source (llvm_term bytes);
+    };
+    return (stream,word,frontier);
+};
+
+// One spare entry for each result vector. Empty owned descriptors allow
+// observation of the close and pop paths without a live heap release.
+completion <- verify_reader (do {
+    phase <- llvm_fresh_var "phase" (llvm_int 8);
+    pending <- llvm_fresh_var "rowPhase" (llvm_int 8);
+    failed <- llvm_fresh_var "failed" (llvm_int 8);
+    fatal <- llvm_fresh_var "fatal" (llvm_int 8);
+    tag <- llvm_fresh_var "completion" (llvm_int 8);
+    flags <- llvm_fresh_var "flags" (llvm_int 16);
+    command <- llvm_fresh_var "command" (llvm_int 16);
+    rows <- llvm_fresh_var "rows" (llvm_int 64);
+    rest <- llvm_fresh_var "suffix" (llvm_array 4 (llvm_int 8));
+    len <- llvm_fresh_var "available" (llvm_int 64);
+    closed <- llvm_fresh_var "sets" (llvm_int 64);
+    llvm_precond {{ (tag >= 0xfd) && (phase < 4) && (pending < 4) && (failed <= 1) && (fatal <= failed)
+                    && ((pending == 0) || (closed < 256)) }};
+    let bytes = {{ [tag] # reverse (split (rows # command # flags) : [12][8]) # rest }};
+    (stream,word,frontier) <- batch_queue bytes len closed;
+    let mode = {{ \p -> (zero : [16]) # p # (1 : [8]) # (zero : [32]) }};
+    let results = {{ \f v -> v # f # (zero : [16]) }};
+    let zero64 = llvm_term {{ 0 : [64] }};
+    let one = llvm_term {{ 1 : [64] }};
+    sets <- llvm_alloc (llvm_array 8 (llvm_int 64));
+    counts <- llvm_alloc (llvm_int 64);
+    let pointer = llvm_pointer (llvm_int 8);
+    llvm_points_to_at_type (word 12) pointer (llvm_elem sets 0);
+    llvm_points_to (word 13) zero64;
+    llvm_points_to (word 14) one;
+    llvm_points_to_at_type (word 15) pointer counts;
+    llvm_points_to (word 16) zero64;
+    llvm_points_to (word 17) one;
+    llvm_points_to_at_type (word 25) (llvm_int 32) (llvm_term {{ results failed fatal }});
+    llvm_points_to_at_type (word 26) (llvm_array 11 (llvm_int 64)) (llvm_term {{ zero : [11][64] }});
+    llvm_points_to_at_type (word 37) (llvm_int 8) (llvm_term pending);
+    llvm_points_to (word 41) (llvm_term {{ mode phase }});
+
+    let more = {{ (flags && 1) != 0 }};
+    let counted = {{ (flags && 16) != 0 }};
+    let placed = {{ ((phase != 2) || (tag == 0xfe)) && ((tag != 0xff) || more) }};
+    let reject = {{ ((len > 0) && (phase == 3)) || ((len >= 13) && (~placed || ((flags && 0xfee8) != 0))) }};
+    let consumed = {{ (len >= 13) && ~reject }};
+    let closedNow = {{ consumed && (pending != 0) }};
+    let append = {{ consumed && counted && (tag != 0xfe) }};
+    let trouble = {{ if consumed && ((flags && 0x0102) != 0) then 1 else failed }};
+    let severe = {{ if consumed && ((flags && 0x0100) != 0) then 1 else fatal }};
+    let after = {{ if ~consumed then phase else if ~more then 3 else if tag == 0xff then 1 else 0 }};
+    out <- result_buffer 13;
+    llvm_execute_func [out,stream];
+    result_tag out {{ (if reject then 1 else 0) : [8] }};
+    let event n = llvm_elem (llvm_elem out 1) n;
+    llvm_points_to_at_type (event 0) (llvm_int 8) (llvm_term {{ (if consumed then 1 else 0) : [8] }});
+    llvm_conditional_points_to_at_type consumed (event 1) (llvm_int 8) (llvm_term {{ 2 : [8] }});
+    llvm_conditional_points_to consumed (event 2) (llvm_term {{ if counted then 1 else 0 : [64] }});
+    llvm_conditional_points_to {{ consumed && counted }} (event 3) (llvm_term rows);
+    let fields = {{ (if closedNow then 1 else 0 : [8]) # (tag - 0xfd) # command # flags }};
+    llvm_conditional_points_to_at_type consumed (event 4) (llvm_int 48) (llvm_term fields);
+    llvm_points_to_at_type (word 12) pointer (llvm_elem sets 0);
+    llvm_points_to (word 13) zero64;
+    llvm_points_to (word 14) one;
+    llvm_points_to_at_type (word 15) pointer counts;
+    llvm_points_to (word 16) (llvm_term {{ if append then 1 else 0 : [64] }});
+    llvm_points_to (word 17) one;
+    llvm_conditional_points_to append counts (llvm_term rows);
+    llvm_points_to_at_type (word 25) (llvm_int 32) (llvm_term {{ results trouble severe }});
+    llvm_points_to_at_type (word 37) (llvm_int 8) (llvm_term {{ if closedNow then 0 else pending }});
+    llvm_points_to (word 41) (llvm_term {{ mode after }});
+    frontier {{ (if consumed then 13 else 0) : [64] }} {{ if closedNow then closed + 1 else closed }};
+});
+
+status <- verify_reader (do {
+    phase <- llvm_fresh_var "phase" (llvm_int 8);
+    pending <- llvm_fresh_var "rowPhase" (llvm_int 8);
+    failed <- llvm_fresh_var "failed" (llvm_int 8);
+    prior <- llvm_fresh_var "previousStatus" (llvm_int 64);
+    value <- llvm_fresh_var "newStatus" (llvm_int 32);
+    rest <- llvm_fresh_var "suffix" (llvm_array 12 (llvm_int 8));
+    len <- llvm_fresh_var "available" (llvm_int 64);
+    closed <- llvm_fresh_var "sets" (llvm_int 64);
+    llvm_precond {{ (phase < 4) && (pending < 4) && (failed <= 1) && ((drop `{56} prior) <= 1) }};
+    let bytes = {{ [0x79] # reverse (split value : [4][8]) # rest }};
+    (stream,word,frontier) <- batch_queue bytes len closed;
+    let mode = {{ \p -> (zero : [16]) # p # (1 : [8]) # (zero : [32]) }};
+    llvm_points_to (word 21) (llvm_term prior);
+    llvm_points_to_at_type (word 25) (llvm_int 32) (llvm_term {{ (zero : [8]) # failed # (zero : [16]) }});
+    llvm_points_to_at_type (word 37) (llvm_int 8) (llvm_term pending);
+    llvm_points_to (word 41) (llvm_term {{ mode phase }});
+    let reject = {{ ((len > 0) && (phase == 3)) || ((len >= 5) && ((phase == 2) || (pending != 0))) }};
+    let consumed = {{ (len >= 5) && ~reject }};
+    out <- result_buffer 13;
+    llvm_execute_func [out,stream];
+    result_tag out {{ (if reject then 1 else 0) : [8] }};
+    let event n = llvm_elem (llvm_elem out 1) n;
+    llvm_points_to_at_type (event 0) (llvm_int 8) (llvm_term {{ (if consumed then 1 else 0) : [8] }});
+    llvm_conditional_points_to_at_type consumed (event 1) (llvm_int 8) (llvm_term {{ 5 : [8] }});
+    llvm_conditional_points_to_at_type consumed (event 2) (llvm_int 32) (llvm_term value);
+    llvm_points_to (word 41) (llvm_term {{ mode (if consumed then 2 else phase) }});
+    llvm_points_to (word 21) (llvm_term {{ if consumed then value # (1 : [32]) else prior }});
+    frontier {{ (if consumed then 5 else 0) : [64] }} closed;
+});

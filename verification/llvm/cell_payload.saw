@@ -1,0 +1,210 @@
+// Distinguish the discriminant from the active SQL payload. Invalid
+// scales and precisions are valid test inputs to the wire planner.
+let null_argument = do {
+    sql <- llvm_fresh_var "null_type" (llvm_array 3 (llvm_int 8));
+    llvm_precond {{ sql@0 < 27 }};
+    value <- llvm_alloc_readonly (llvm_array 4 (llvm_int 64));
+    llvm_points_to_at_type (llvm_elem value 0) (llvm_int 8) (llvm_term {{0 : [8]}});
+    llvm_points_to_at_type (llvm_elem value 1) (llvm_array 3 (llvm_int 8)) (llvm_term sql);
+    return (value, sql);
+};
+let argument_tag tag = do {
+    value <- llvm_alloc_readonly (llvm_array 4 (llvm_int 64));
+    llvm_points_to_at_type (llvm_elem value 0) (llvm_int 8) (llvm_term tag);
+    return value;
+};
+let missing_base = do {
+    arg <- llvm_fresh_var "argument" (llvm_array 4 (llvm_int 64));
+    let bytes = {{ reverse (split (join (reverse arg)) : [32][8]) }};
+    llvm_precond {{ (bytes@0 == 25) && (((bytes@8) && 1) == 1) && (bytes@20 < 2) }};
+    value <- llvm_alloc_readonly (llvm_array 4 (llvm_int 64));
+    llvm_points_to value (llvm_term arg);
+    return value;
+};
+
+// Value.Text and its relatives carry the string after the first word.
+// Both layouts hold the same canonical code point and UTF-16 wire octets.
+let string_value tag src n = cell_content tag src n {{0 : [64]}};
+let scalar_string tag small width = do {
+    (point, utf8, utf16) <- scalar_encodings width;
+    let n = {{ (zero : [56]) # width }};
+    value <- if small then scalar_argument tag {{ (zero : [32]) # join (reverse utf8) }}
+        {{0 : [64]}} {{ (0x80 + width) # (0 : [56]) }}
+    else do {
+        src <- llvm_alloc_readonly (llvm_array 4 (llvm_int 8));
+        llvm_points_to src (llvm_term utf8);
+        string_value tag src n;
+    };
+    let octets = {{ (if point < 65536 then 2 else 4) : [64] }};
+    return (value, n, octets, utf16);
+};
+let string_cases check = do {
+    inline <- for [1,2,3,4] (\k -> check true {{ `k : [8] }});
+    external <- for [1,2,3,4] (\k -> check false {{ `k : [8] }});
+    return ();
+};
+let scalar_case kind = llvm_precond {{ (kind > 0) && (kind < 20) && (kind != 8) && (kind != 9) }};
+
+// Bulk may supply a separate destination type and encoding. Ordinary
+// column planning always takes both directly from its descriptor.
+let transfer_column = do {
+    (wire, width, kind, a, b, format) <- cell_column;
+    flag <- llvm_fresh_var "fixed_clr" (llvm_int 8);
+    llvm_precond {{ flag < 2 }};
+    llvm_points_to (llvm_elem (llvm_elem wire 1) 10) (llvm_term flag);
+    return (wire, width, kind, a, b, format, flag);
+};
+let transfer_origin direct = do {
+    (wire, width, kind, _, _, format, flag) <- transfer_column;
+    (sql, nominal, encoding) <- if direct then do {
+        (sql, nominal, _, _) <- nominal_target;
+        encoding <- llvm_fresh_var "encoding" (llvm_int 8);
+        llvm_precond {{ encoding < 20 }};
+        return (sql, nominal, encoding);
+    } else do {
+        llvm_precond {{ format < 20 }};
+        return (wire, kind, format);
+    };
+    let plp = cell_plp kind width;
+    let capacity = {{ (zero : [32]) # width }};
+    let exact = {{ (flag == 1) && (nominal == 23) }};
+    return (wire, sql, nominal, encoding, plp, capacity, exact);
+};
+
+let column_projection out ok error size = do {
+    result_tag out {{ (if ok then 0 else 1) : [8] }};
+    let payload = llvm_elem (llvm_elem out 1) 0;
+    llvm_conditional_points_to ok payload (llvm_term size);
+    llvm_conditional_points_to_at_type {{~ok}} payload (llvm_int 8) (llvm_term error);
+};
+let transfer_invoke direct wire encoding sql value = do {
+    out <- if direct then result_buffer 7 else result_buffer 4;
+    if direct then llvm_execute_func [out,wire,llvm_term encoding,sql,value]
+        else llvm_execute_func [out,wire,value];
+    return out;
+};
+
+// Only fixed CLR uses exact equality. Its width is irrelevant when the
+// physical layout uses PLP. Validation that bounds conversion work takes
+// precedence over the PLP aggregate limit.
+let transfer_check direct source value tag n early = do {
+    let (wire, sql, nominal, encoding, plp, capacity, exact) = source;
+    let charged = data_charge plp n;
+    let matches = {{ nominal + 1 == tag }};
+    let bounded = {{ (n <= capacity) && (~exact || (n == capacity)) }};
+    let fits = {{ if plp then charged <= 16777216 else bounded }};
+    let ok = {{ matches && ~early && fits }};
+    let error = {{ (if matches && plp && ~early then 2 else 3) : [8] }};
+    out <- transfer_invoke direct wire encoding sql value;
+    if direct then cell_result out ok error n charged
+        else column_projection out ok error charged;
+};
+
+let transfer_binary direct = verify_reader (do {
+    source <- transfer_origin direct;
+    tag <- llvm_fresh_var "binary_tag" (llvm_int 8);
+    n <- llvm_fresh_var "bytes" (llvm_int 64);
+    llvm_precond {{ ((tag == 9) || (tag == 23) || (tag == 24)) && (n < 0x8000000000000000) }};
+    value <- cell_bytes_value tag n n n;
+    transfer_check direct source value tag n {{False}};
+});
+let transfer_utf8 direct = verify_reader (do {
+    source <- transfer_origin direct;
+    let (_, _, _, encoding, plp, capacity, _) = source;
+    tag <- llvm_fresh_var "text_tag" (llvm_int 8);
+    llvm_precond {{ ((tag == 8) || (tag == 21) || (tag == 22) || (tag == 26)) && (encoding == 4) }};
+    bytes <- llvm_fresh_var "bytes_or_inline_contents" (llvm_int 64);
+    meta <- llvm_fresh_var "allocation_or_inline_marker" (llvm_int 64);
+    let inline = {{ take `{3} meta == 4 }};
+    let n = {{ if inline then ((meta >> 56) && 31) else bytes }};
+    llvm_precond {{ (n < 0x8000000000000000) && (~inline || (n < 24)) }};
+    let early = {{ n > 3 * (if plp then 16777216 else capacity) }};
+    value <- cell_bytes_value tag n bytes meta;
+    transfer_check direct source value tag n early;
+});
+let transfer_utf16 direct small width = verify_reader (do {
+    source <- transfer_origin direct;
+    let (_, _, _, encoding, _, _, _) = source;
+    tag <- llvm_fresh_var "text_tag" (llvm_int 8);
+    llvm_precond {{ (tag == 20) || (((tag == 8) || (tag == 21) || (tag == 22) || (tag == 26)) && (encoding == 2)) }};
+    (value, _, n, _) <- scalar_string tag small width;
+    transfer_check direct source value tag n {{False}};
+});
+
+// No payload is initialized for a mismatched tag. Exclude typed NULL
+// only in the public wrapper, which handles it before selecting Data.
+let transfer_mismatch direct = verify_reader (do {
+    (wire, sql, nominal, encoding, _, _, _) <- transfer_origin direct;
+    tag <- llvm_fresh_var "tag" (llvm_int 8);
+    let data = {{ (tag == 8) || (tag == 9) || ((tag >= 20) && (tag <= 24)) || ((tag >= 26) && (tag <= 27)) }};
+    llvm_precond {{ (tag < 28) && (~data || (nominal + 1 != tag)) }};
+    if direct then return () else llvm_precond {{ tag != 0 }};
+    value <- argument_tag tag;
+    out <- transfer_invoke direct wire encoding sql value;
+    plan_rejected out {{3 : [8]}};
+});
+
+// XML reaches the parameter byte guard independently of the column
+// width. A wrong destination still wins over an oversized string.
+let transfer_xml direct limit = verify_reader (do {
+    (wire, sql, nominal, encoding, _, _, _) <- transfer_origin direct;
+    n <- llvm_fresh_var "bytes" (llvm_int 64);
+    llvm_precond {{ (n > 25165824) && (n < 0x8000000000000000) }};
+    value <- cell_bytes_value {{20 : [8]}} n n n;
+    out <- transfer_invoke direct wire encoding sql value;
+    plan_rejected out {{ if nominal == 19 then limit else 3 }};
+});
+// A dimension mismatch must reject before touching any element. For
+// fitting short inputs compare every IEEE-754 bit and the full charge.
+let vector_argument n = do {
+    (sentinel,initial) <- runtime_empty_bytes;
+    (source,finite) <- finite_words n;
+    value <- cell_content {{27 : [8]}} source n n;
+    let bytes = {{ 4 * (n + 2) }};
+    return (value,finite,bytes,sentinel,initial);
+};
+let vector_source direct = do {
+    (wire,width,kind,a,b,format,_) <- transfer_column;
+    llvm_precond {{ format < 20 }};
+    (sql,nominal,x,y) <- if direct then nominal_target else return (wire,kind,a,b);
+    let plp = cell_plp kind width;
+    let count = {{ (zero : [48]) # y # x }};
+    return (wire,sql,nominal,format,count,width,plp);
+};
+let vector_mismatch direct = verify_reader (do {
+    (wire,sql,nominal,encoding,declared,_,_) <- vector_source direct;
+    n <- llvm_fresh_var "dimensions" (llvm_int 64);
+    llvm_precond {{ (n <= 0x1fffffffffffffff) && (n != declared) && (nominal == 26) }};
+    source <- llvm_symbolic_alloc true 4 {{n * 4}};
+    value <- cell_content {{27 : [8]}} source n n;
+    out <- transfer_invoke direct wire encoding sql value;
+    plan_rejected out {{3 : [8]}};
+});
+let vector_elements direct n = verify_reader (do {
+    (wire,sql,nominal,encoding,declared,width,plp) <- vector_source direct;
+    llvm_precond {{ (nominal == 26) && (declared == n) }};
+    (value,finite,bytes,sentinel,initial) <- vector_argument n;
+    let size = data_charge plp bytes;
+    let valid = {{ finite && (plp || (bytes <= ((zero : [32]) # width))) }};
+    out <- transfer_invoke direct wire encoding sql value;
+    llvm_points_to sentinel initial;
+    if direct then cell_result out valid {{3 : [8]}} bytes size
+        else column_projection out valid {{3 : [8]}} size;
+});
+
+let transfer_cases direct = do {
+    count <- vector_mismatch direct;
+    vectors <- for [1,2,3,4] (\k -> vector_elements direct {{ `k : [64] }});
+    mismatch <- transfer_mismatch direct;
+    binary <- transfer_binary direct;
+    utf8 <- transfer_utf8 direct;
+    utf16 <- string_cases (transfer_utf16 direct);
+    return ();
+};
+
+// Compare only the active logical attributes, including both decimal
+// or vector bytes but just the first byte for temporal scale.
+let same_type kind a b actual x y = {{
+    (actual == kind) && (if (kind == 10) || (kind == 26) then (a == x) && (b == y)
+                         else if kind - 12 < 3 then a == x else True)
+}};

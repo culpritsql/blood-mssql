@@ -1,0 +1,116 @@
+namespace checks
+
+// The VM must exercise exactly the complement of the native-only tags.
+// An accidentally narrowed selector cannot shrink the offline verification.
+priv fn vm_inventory(baseline: TestReport, omitted: TestReport) -> Vec<TestChoice> from {} fails { Failure } {
+    check_provenance(baseline, omitted)?
+    if !omitted.listing || omitted.source != "Default" { fail .Evidence("Expected explicit VM omissions") }
+    let exclusions = test_index(omitted.choices)?
+    let selected: Vec<TestChoice> = []
+    for item in baseline.choices {
+        if (try exclusions.get(identity_of(item))) is .Ok(at) {
+            if omitted.choices[at].id != item.id { fail .Evidence("Different VM exclusion identity") }
+        } else {
+            selected.push(item.clone())
+        }
+    }
+    if exclusions.len() != baseline.choices.len() - selected.len() {
+        fail .Evidence("VM omission outside native baseline")
+    }
+    move selected
+}
+
+priv fn compare_vm_partition(baseline: TestReport, omitted: TestReport, runs: [TestReport]) fails { Failure } {
+    let expected = vm_inventory(baseline, omitted)?
+    let choices: Vec<TestChoice> = Vec.with_capacity(expected.len())
+    for run in runs {
+        require_mode(run, TestMode { engine: "vm" })?
+        check_provenance(baseline, run)?
+        for item in run.choices { choices.push(item.clone()) }
+    }
+    // A duplicate declaration across two workers fails the same uniqueness
+    // check as a duplicate within one report.
+    compare_choices(expected, false, "Default", choices)?
+}
+
+// VM instruction counts separate the work of a test from time spent
+// waiting for a core. Only report executed observations, never a listing.
+priv struct VmProfile {
+    priv table: str,
+    priv costs: Vec<VmCost>,
+}
+
+priv fn vm_profile(runs: [TestReport]) -> VmProfile from {} fails { Failure } {
+    let costs: Vec<VmCost> = []
+    let table = "group\tpath\tname\tcases\tsteps\n"
+    for i in 0..runs.len() {
+        for item in runs[i].choices {
+            let .Some(observed) = item.observation else { fail .Evidence("missing VM observation") }
+            if observed.engine != "vm" { fail .Evidence("unexpected VM observation engine") }
+            if observed.steps >= VM_HISTORY_MINIMUM {
+                costs.push(.{ path: item.path.clone(), name: item.name.clone(), steps: observed.steps })
+            }
+            append_cells(mut table, [
+                "${i + 1}", item.path.clone(), item.name.clone(), "${observed.ran}", "${observed.steps}",
+            ])?
+        }
+    }
+    .{ table: move table, costs: move costs }
+}
+
+priv fn check_vm_runs(ctx: Context, baseline: TestReport, jobs: [OfflineJob])
+    needs { std.sys.Fs } fails { Failure }
+{
+    let omitted = parse_report(read_text("${ctx.reports}/native-only.list.json")?)?
+    let runs: Vec<TestReport> = []
+    for item in jobs {
+        let .Tests(job) = item else { continue }
+        if job.options != ["--engine", "vm"] { continue }
+        runs.push(run_report(read_text("${ctx.reports}/${job.label}.json")?, true)?)
+    }
+    compare_vm_partition(baseline, omitted, runs)?
+    let profile = vm_profile(runs)?
+    write_text("${ctx.reports}/vm-steps.tsv", profile.table)?
+    write_text("${ctx.reports}/vm-costs.json", vm_cost_table(move profile.costs))?
+}
+
+// Run every seed for a declaration in one process. Test costs affect
+// placement only. The compiler's inventory still controls selection.
+priv const VM_GROUPS: u64 = 3
+
+priv fn vm_suites(choices: [TestChoice], workers: u64, costs: Map<TestIdentity, u64>)
+    -> Vec<OfflineSuite> from {} fails { Failure }
+{
+    let groups = std.num.min(workers, std.num.min(VM_GROUPS, choices.len()))
+    if groups == 0 { fail .Evidence("Empty VM test partition") }
+    let jobs: Vec<OfflineSuite> = []
+    for group in 0..groups {
+        let label = if groups == 1 { "vm" } else { "vm-${group + 1}" }
+        jobs.push(.{
+            label: move label, selection: ["--skip-tag", NATIVE_ONLY_TAGS, "--exact"], options: ["--engine", "vm"],
+        })
+    }
+    let assigned = vm_assignment(choices, costs, groups)?
+    for i in 0..choices.len() {
+        let group = assigned[i]
+        jobs[group].selection.push("-k")
+        jobs[group].selection.push(choices[i].name.clone())
+    }
+    move jobs
+}
+
+priv fn plan_vm(ctx: Context, workers: u64) -> Vec<OfflineSuite> from {}
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Failure }
+{
+    let selection = read_only_store(verified_store(ctx))
+    selection.push("--offline")
+    let all = test_args(selection, [], true)
+    let listed = checked_list(capture_report(ctx.root, "${ctx.reports}/workspace.list.json", all)?)?
+    let exclusions: Vec<str> = ["--tag", NATIVE_ONLY_TAGS]
+    exclusions.append_move(move selection)
+    let omitted = checked_list(capture_report(
+        ctx.root, "${ctx.reports}/native-only.list.json", test_args(exclusions, [], true),
+    )?)?
+    let costs = vm_estimates(read_text("${ctx.root}/verification/performance/vm-costs.json")?)?
+    vm_suites(vm_inventory(listed, omitted)?, workers, costs)?
+}

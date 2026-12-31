@@ -1,0 +1,67 @@
+/// Each check must succeed on its own. The full command combines the same
+/// gates, keeping live database creation an explicit operation.
+namespace checks
+
+priv fn check_adapter(ctx: Context, provider: bool, env: [str]) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let label = if provider { "dialect" } else { "adapter" }
+    let dst = "${ctx.scratch}/$label"
+    stage_workspace(ctx, dst)?
+    if provider { stage_provider(ctx, dst)? }
+    stage_adapter_tests(ctx, dst, provider)?
+    let _ = check_sources(env, ctx, dst, "$label-check", "$dst.store")?
+    let selected: Vec<str> = ["mssql/adapter-peer", "--db", "$dst.store"]
+    if provider { selected.append_move(["pkg/sql", "mssql.sql", "mssql/provider-peer"]) }
+    lint_in(env, ctx, dst, "$label-lint", selected.view_of())?
+    // The pinned sql package uses deterministic fibers for a savepoint
+    // ordering proof. Blood must choose the VM for that specific test.
+    let mode: Vec<str> = if provider { [] } else { ["--engine", "native", "--dev"] }
+    suite_in(env, ctx, dst, label, selected.view_of(), mode.view_of())?
+}
+
+priv fn check_proofs(ctx: Context, env: [str]) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    write_text("${ctx.reports}/solver", run(ctx.root, ["z3", "-version"])?)?
+    proofs(ctx, env)?
+}
+
+priv fn check_tools(ctx: Context, env: [str]) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let dir = "${ctx.root}/tools"
+    lint_in(env, ctx, dir, "tool-lint", [])?
+    suite_in(env, ctx, dir, "tool", [], ["--engine", "native", "--dev"])?
+}
+
+// Accept the source tree once. Lint and every subsequent suite must
+// observe that exact head before executing any tests.
+priv fn check_checkout(ctx: Context, env: [str]) -> str from {}
+    needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Failure }
+{
+    let store = verified_store(ctx)
+    let _ = check_sources(env, ctx, ctx.root, "workspace-check", store)?
+    lint_in(env, ctx, ctx.root, "lint", read_only_store(store))?
+    move store
+}
+
+// A failed graph or owner audit must prevent the launch of the database,
+// solver workers, coverage instrumentation and the offline test matrix.
+priv fn architecture_first(task: Task) -> bool {
+    task is .Quick | .Verify | .Audit | .Coverage | .Symbolic | .Live
+}
+
+priv fn perform(ctx: Context, opts: Options)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Failure }
+{
+    if architecture_first(opts.task) { architecture(ctx)? }
+    match opts.task {
+        .Quick | .Verify | .Audit | .Mutations | .Consumers => offline_checks(ctx, opts)?,
+        .Bench => benchmark(ctx, opts)?,
+        .Live => check_live(ctx, opts.provider)?,
+        .Preflight => check_preflight(ctx, opts.provider, test_environment()?)?,
+        .Architecture => architecture(ctx)?,
+        .Coverage => coverage(ctx)?,
+        .Ownership => refusals(ctx, opts.provider)?,
+        .Adapter => check_adapter(ctx, false, test_environment()?)?,
+        .Dialect => check_adapter(ctx, true, test_environment()?)?,
+        .Proofs => check_proofs(ctx, environment([])?)?,
+        .Symbolic => symbolic(ctx, opts)?,
+        .Help => say(usage())?,
+    }
+}

@@ -1,0 +1,75 @@
+// A previously authorized INT output in the middle of three owned
+// slots. Both neighbours contain arbitrary words and must survive.
+// A short field, wrong physical length or unexpected NULL must leave
+// all slots and bookkeeping unchanged. Successful receipt moves the
+// complete column and the exact scalar into the newly occupied slot.
+set_path_sat_solver "z3";
+enable_what4_eval;
+let receipt publish = verify_reader (do {
+    (reader, source, len, pos, memory) <- new_reader;
+    format <- llvm_fresh_var "format" (llvm_int 8);
+    nullable <- llvm_fresh_var "nullable" (llvm_int 8);
+    flags <- llvm_fresh_var "flags" (llvm_int 16);
+    user <- llvm_fresh_var "userType" (llvm_int 32);
+    policy <- llvm_fresh_var "decoding" (llvm_int 16);
+    llvm_precond {{ (nullable <= 1) && ((format == 20) || (format == 21)) && ((policy && 0xfefe) == 0) }};
+    let fixed = {{ format == 20 }};
+    let tag = {{ (if fixed then 0x38 else 0x26) : [8] }};
+    let prefix = {{ ~fixed && (pos < len) }};
+    let first = {{ arrayLookup memory pos }};
+    let start = {{ if prefix then pos + 1 else pos }};
+    let absent = {{ prefix && (first == 0) }};
+    let full = {{ (fixed || (prefix && (first == 4))) && (len - start >= 4) }};
+    let end = {{ if full then start + 4 else start }};
+    let valid = {{ full || (absent && (nullable == 1)) }};
+    if publish then llvm_precond valid else llvm_precond {{ ~valid }};
+    let number = {{ join (reverse (arrayRangeLookup memory start : [4][8])) }};
+
+    let column = {{ [0,0,0,0, user # (4 : [32]), (zero : [48]) # flags,
+                       nullable # (3 : [24]) # (zero : [24]) # tag] }};
+    let wire = {{ [4,tag # (zero : [8]) # format # (3 : [24]) # (zero : [16])] }};
+    header <- llvm_alloc (llvm_array 10 (llvm_int 64));
+    llvm_points_to header (llvm_term {{ column # wire # [1] }});
+    decoding <- llvm_alloc_readonly (llvm_int 16);
+    llvm_points_to decoding (llvm_term policy);
+    left <- llvm_fresh_var "left" (llvm_array 13 (llvm_int 64));
+    right <- llvm_fresh_var "right" (llvm_array 13 (llvm_int 64));
+    let entry = llvm_array 13 (llvm_int 64);
+    slots <- llvm_alloc (llvm_array 3 entry);
+    llvm_points_to slots (llvm_term {{ [left,zero,right] }});
+    let record = llvm_elem slots 1;
+    count <- llvm_fresh_var "received" (llvm_int 64);
+    prior <- llvm_fresh_var "previous" (llvm_int 16);
+    llvm_precond {{ count <= 2 }};
+    let present = {{ (if count == 0 then 0 else 1) : [8] }};
+    let vec = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64];
+    let span = llvm_struct_value [llvm_elem slots 0,llvm_term {{ 3 : [64] }},llvm_term {{ 3 : [64] }}];
+    let ty = llvm_struct_type [vec,llvm_int 64,llvm_int 8,llvm_int 16,llvm_int 8];
+    values <- llvm_alloc ty;
+    let state n active index = llvm_struct_value [span,llvm_term n,llvm_term active,llvm_term index,llvm_term {{ 0 : [8] }}];
+    llvm_points_to values (state count present prior);
+    out <- result_buffer 4;
+    llvm_execute_func [out,reader,header,values,decoding];
+    reader_progress reader source len end;
+    result_tag out {{ (if valid then 0 else 1) : [8] }};
+    llvm_points_to values (state {{ if valid then count + 1 else count }}
+                                {{ if valid then 1 else present }} {{ if valid then 1 else prior }});
+    llvm_points_to (llvm_elem slots 0) (llvm_term left);
+    llvm_points_to (llvm_elem slots 2) (llvm_term right);
+    if publish then do {
+        let at n = llvm_elem record n;
+        llvm_conditional_points_to_at_type valid (at 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+        llvm_conditional_points_to_at_type valid (at 1) (llvm_array 7 (llvm_int 64)) (llvm_term column);
+        llvm_conditional_points_to_at_type valid (at 8) (llvm_int 8)
+            (llvm_term {{ (if absent then 0 else 4) : [8] }});
+        llvm_conditional_points_to_at_type full (at 9) (llvm_int 32) (llvm_term number);
+        llvm_conditional_points_to_at_type {{ valid && absent }} (at 9)
+            (llvm_array 3 (llvm_int 8)) (llvm_term {{ [3,0,0] : [3][8] }});
+        llvm_conditional_points_to_at_type valid (at 12) (llvm_int 16) (llvm_term {{ 1 : [16] }});
+    } else do {
+        llvm_points_to record (llvm_term {{ zero : [13][64] }});
+        llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    };
+});
+accepted <- receipt true;
+refused <- receipt false;

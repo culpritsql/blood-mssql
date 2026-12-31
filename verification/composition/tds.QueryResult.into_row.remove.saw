@@ -1,0 +1,104 @@
+set_path_sat_solver "z3";
+enable_what4_eval;
+// A returned row is a vector, with -1 capacity reserved for absence.
+let remove_row data n capacity = do {
+    first <- llvm_alloc (llvm_array 8 (llvm_int 64));
+    named_view first 3 4 data n;
+    llvm_points_to (llvm_elem first 5) (llvm_term capacity);
+    remainder <- llvm_alloc (llvm_array 3 (llvm_int 64));
+    staging <- llvm_alloc (llvm_array 3 (llvm_int 64));
+    scratch <- llvm_alloc (llvm_array 3 (llvm_int 64));
+    address <- llvm_alloc (llvm_int 64);
+    count <- llvm_alloc (llvm_int 64);
+    room <- llvm_alloc (llvm_int 64);
+    llvm_execute_func [first,remainder,staging,scratch,address,count,room];
+    llvm_return (llvm_term {{ [n == 0] }});
+    llvm_points_to_at_type (llvm_elem first 3) (llvm_array 3 (llvm_int 64)) (llvm_term {{ zero : [3][64] }});
+    llvm_points_to_at_type remainder (llvm_pointer (llvm_int 8)) data;
+    llvm_points_to (llvm_elem remainder 1) (llvm_term {{ if n == 0 then 0 else n - 1 }});
+    llvm_points_to (llvm_elem remainder 2) (llvm_term capacity);
+    return (address,count,room);
+};
+
+// Limit the backing allocation to a signed 64-bit byte count.
+let fits_rows capacity = {{ capacity <= 0x7fffffffffffffff / 24 }};
+let selected many = verify_reader (do {
+    n <- llvm_fresh_var "rows" (llvm_int 64);
+    capacity <- llvm_fresh_var "capacity" (llvm_int 64);
+    if many then llvm_precond {{ (n >= 2) && (n <= 100000) }} else llvm_precond {{ n == 1 }};
+    llvm_precond {{ n <= capacity }};
+    llvm_precond (fits_rows capacity);
+    let size = {{ capacity * 24 }};
+    memory <- llvm_fresh_cryptol_var "items" {| Array [64] [8] |};
+    let word base = {{ join [arrayLookup memory (base + k) | k <- ([7,6..0] : [8][64])] }};
+    let data = word {{ 0 : [64] }};
+    let available = word {{ 16 : [64] }};
+    llvm_precond {{ available != (-1) }};
+    rows <- llvm_symbolic_alloc false 8 size;
+    llvm_points_to_array_prefix rows memory size;
+    (address,count,room) <- remove_row rows n capacity;
+    llvm_points_to address (llvm_term data);
+    llvm_points_to count (llvm_term (word {{ 8 : [64] }}));
+    llvm_points_to room (llvm_term available);
+    // If any elements remain, the last replaces the selected first.
+    // Quantify every byte of the replacement using little-endian words.
+    let replacement = {{ [ join [arrayLookup memory ((n - 1) * 24 + field * 8 + byte)
+                                 | byte <- ([7,6..0] : [8][64])]
+                        | field <- ([0..2] : [3][64])] }};
+    if many then llvm_points_to_at_type rows (llvm_array 3 (llvm_int 64)) (llvm_term replacement)
+            else return ();
+});
+multiple <- selected true;
+single <- selected false;
+let no_rows data capacity = do {
+    (address,count,room) <- remove_row data {{ 0 : [64] }} capacity;
+    llvm_points_to address (llvm_term {{ 0 : [64] }});
+    llvm_points_to count (llvm_term {{ 0 : [64] }});
+    llvm_points_to room (llvm_term {{ -1 : [64] }});
+};
+empty <- verify_reader (no_rows llvm_null {{ 0 : [64] }});
+reserved <- verify_reader (do {
+    capacity <- llvm_fresh_var "reserved" (llvm_int 64);
+    llvm_precond {{ capacity > 0 }};
+    llvm_precond (fits_rows capacity);
+    rows <- llvm_symbolic_alloc false 8 {{ capacity * 24 }};
+    no_rows rows capacity;
+});
+
+one <- verify_reader (do {
+    used <- llvm_fresh_var "columns" (llvm_int 64);
+    capacity <- llvm_fresh_var "value capacity" (llvm_int 64);
+    llvm_precond {{ (used <= 4096) && (used <= capacity) && (capacity > 0) && (capacity < (1 << 58)) }};
+    values <- llvm_symbolic_alloc false 8 {{ capacity * 32 }};
+    rows <- llvm_alloc (llvm_array 3 (llvm_int 64));
+    named_view rows 0 1 values used;
+    llvm_points_to (llvm_elem rows 2) (llvm_term capacity);
+    (address,count,room) <- remove_row rows {{ 1 : [64] }} {{ 1 : [64] }};
+    llvm_points_to_at_type address (llvm_pointer (llvm_int 8)) values;
+    llvm_points_to count (llvm_term used);
+    llvm_points_to room (llvm_term capacity);
+});
+
+// Preserve a selected allocation's identity, including the distinction
+// between an empty first row and an absent row.
+let transfer empty_first = verify_reader (do {
+    rows <- llvm_alloc (llvm_array 2 (llvm_array 3 (llvm_int 64)));
+    values <- llvm_alloc (llvm_array 8 (llvm_int 64));
+    later <- llvm_alloc (llvm_array 4 (llvm_int 64));
+    let initial = if empty_first then llvm_null else values;
+    let used = if empty_first then {{ 0 : [64] }} else {{ 2 : [64] }};
+    let first = llvm_elem rows 0;
+    let second = llvm_elem rows 1;
+    named_view first 0 1 initial used;
+    llvm_points_to (llvm_elem first 2) (llvm_term used);
+    named_view second 0 1 later {{ 1 : [64] }};
+    llvm_points_to (llvm_elem second 2) (llvm_term {{ 1 : [64] }});
+    (address,count,room) <- remove_row rows {{ 2 : [64] }} {{ 2 : [64] }};
+    llvm_points_to_at_type address (llvm_pointer (llvm_int 8)) initial;
+    llvm_points_to count (llvm_term used);
+    llvm_points_to room (llvm_term used);
+    named_view first 0 1 later {{ 1 : [64] }};
+    llvm_points_to (llvm_elem first 2) (llvm_term {{ 1 : [64] }});
+});
+allocated_row <- transfer false;
+empty_row <- transfer true;

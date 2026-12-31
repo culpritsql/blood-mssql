@@ -1,0 +1,73 @@
+namespace checks
+
+// Process.Test would accept every nonempty command. A positive control
+// ensures refusals are due to the launch gate, independent of the host.
+priv fn accepts_solver(batch: Batch) -> bool needs { std.sys.Process } fails { Failure } {
+    try {
+        let out = launch_solver(batch, std.sys.command("saw"))?
+        out.status == .Code(0)
+    } catch {
+        ProofStopped {} => false,
+        reason => fail reason,
+    }
+}
+
+priv fn check_stopped_launches(batch: Batch)
+    needs { std.test.Asserts, std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    assert !accepts_solver(batch)?
+    let run = ProofRun { root: "", directory: "", env: [] }
+    let spec = scan_plp_loop()
+    let blocked = try {
+        prove_fragment(batch, run, .{}, spec.regions[0], "", spec.subject, .Loop)?
+        false
+    } catch {
+        ProofStopped {} => true,
+        reason => fail reason,
+    }
+    assert blocked
+}
+
+@tag("host")
+test "a cancelled scope and a failed sibling prevent further regions and solver launches" {
+    let batch = Batch { label: "proof", count: 2 }
+    provide { std.sys.Process.Test, std.sys.SystemFs, std.tasks.PoolTasks } {
+        assert accepts_solver(batch)?
+        scope {
+            std.tasks.scope_token().cancel()
+            check_stopped_launches(batch)?
+        }
+        assert accepts_solver(batch)?
+        let issue = attempt(batch) { .Err(.Evidence("sibling failed")) }
+        check_stopped_launches(batch)?
+        let outcomes = [ProofResult {}, ProofResult { id: .Some(1), failure: move issue }]
+        assert (try check_proof_results(batch, outcomes)) == .Err(.Evidence("sibling failed"))
+    }
+}
+
+@tag("host")
+test "cancellation after a queue claim cannot hide a real failure with a later registration" {
+    let selected = grouped_selection()
+    // Put the preparation first, alongside an independently runnable
+    // observer. An outline would introduce a higher-priority inspection.
+    selected.regions.clear()
+    let plan = proof_plan(selected)?
+    let pool = proof_pool(plan)?
+    let workspace = ProofWorkspace {
+        run: .{ root: "", directory: "", env: [] }, modules: .{ directory: "" }, shared: .{},
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope {
+            std.tasks.scope_token().cancel()
+            let pending = ProofResult {}
+            let outcome = try dispatch_proof(pool, workspace, selected, plan, mut pending)
+            assert outcome == .Err(.Action("proof batch cancelled")) && pending.id.is_none()
+            pending.failure = outcome.err()
+            let failed = ProofResult { id: .Some(3), failure: .Some(.Evidence("missing function")) }
+            assert (try check_proof_results(pool.batch, [pending, failed])) == .Err(.Evidence("missing function"))
+        }
+        let final = std.sync.Mutex.into_inner(move pool.queue)
+        assert final.states[0] == .Running && final.states[1] == .Waiting(1)
+        assert final.states[3] == .Waiting(0)
+    }
+}

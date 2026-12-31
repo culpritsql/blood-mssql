@@ -1,0 +1,180 @@
+// Benchmark input only. These rows are built independently of the codecs.
+// Construct a fixture once outside the timed interval. Reuse its body, check
+// every returned checksum, and keep row and field ownership in the interval.
+namespace tds
+
+@derive(Copy, Eq, Show)
+pub enum RowLoad { Fixed, Nullable, Bitmap, Mixed, Wide, Temporal }
+
+@derive(Copy, Eq, Show)
+pub enum RowOutcome { Complete, Cancel, Truncated }
+
+pub struct RowFixture {
+    body: std.bytes.Bytes,
+    digest: u64,
+}
+
+priv const CANCELLED_ROWS: u64 = 1
+priv const TRUNCATED_ROWS: u64 = 2
+
+priv fn fixture_type(shape: RowLoad, index: u64) -> u8 {
+    if shape == .Temporal { return 0x29 }
+    if shape == .Mixed && index % 4 == 2 { return 0xe7 }
+    if shape == .Mixed && index % 4 == 3 { return 0xa5 }
+    if shape is .Fixed | .Wide { return 0x38 }
+    0x26
+}
+
+priv fn fixture_columns(mut body: std.bytes.Bytes, shape: RowLoad, width: u64) {
+    body.push_byte(0x81)
+    body.push_u16_le(width.to_u16())
+    for i in 0..width {
+        let tag = fixture_type(shape, i)
+        body.push_u32_le(0)
+        body.push_u16_le(1)
+        body.push_byte(tag)
+        if tag == 0x29 { body.push_byte(i.to_u8()) }
+        if tag == 0x26 { body.push_byte(4) }
+        if tag == 0xe7 || tag == 0xa5 { body.push_u16_le(64) }
+        if tag == 0xe7 { body.push_bytes([9u8, 4, 208, 0, 52]) }
+        body.push_byte(1)
+        body.push_u16_le((i + 97).to_u16())
+    }
+}
+
+// All eight scales occur in each row. At 16,384 rows the largest
+// whole-second value is 49,156, safely within one day.
+priv fn fixture_time(mut body: std.bytes.Bytes, row: u64, scale: u64) -> u64 {
+    let factors: [u64; 8] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000]
+    let factor = factors[scale]
+    let units = (row * 3 + scale) * factor + (row * 4719 + scale * 7) % factor
+    let bytes = if scale < 3 { 3u64 } else if scale < 5 { 4u64 } else { 5u64 }
+    body.push_byte(bytes.to_u8())
+    for i in 0..bytes { body.push_byte((units >> (i * 8)).to_u8()) }
+    units * (10000000 / factor) + scale
+}
+
+// Digest the original values as we construct the wire. The nullable and
+// compressed projections describe the same rows using different encodings.
+priv fn fixture_row(mut body: std.bytes.Bytes, shape: RowLoad, row: u64, width: u64) -> u64 {
+    let mask: u8 = if row % 4 == 0 { 0xaa } else if row % 4 == 1 { 0x13 } else { 0x48 }
+    body.push_byte(if shape == .Bitmap { 0xd2 } else { 0xd1 })
+    if shape == .Bitmap { body.push_byte(mask) }
+    let digest = 0u64
+    for i in 0..width {
+        if shape is .Bitmap | .Nullable && (mask & (1u8 << i.to_u8())) != 0 {
+            if shape == .Nullable { body.push_byte(0) }
+            digest += 1
+            continue
+        }
+        let tag = fixture_type(shape, i)
+        if tag == 0x29 {
+            digest += fixture_time(mut body, row, i)
+        } else if tag == 0xe7 {
+            body.push_u16_le(8)
+            for c in [73u16, 110, 251, 47] { body.push_u16_le(c) }
+            digest += 5
+        } else if tag == 0xa5 {
+            body.push_u16_le(4)
+            body.push_u32_le((row + i).to_u32())
+            digest += row + i
+        } else {
+            if tag == 0x26 { body.push_byte(4) }
+            let value = row * 33 + i
+            body.push_u32_le(value.to_u32())
+            digest += value
+        }
+    }
+    digest
+}
+
+pub fn row_fixture(shape: RowLoad, count: u64, outcome: RowOutcome) -> RowFixture {
+    let width = if shape == .Wide { 16u64 } else { 8u64 }
+    let body = std.bytes.Bytes.with_capacity(count * width * 10 + 480)
+    fixture_columns(mut body, shape, width)
+    let digest = width + count
+    for i in 0..count { digest += fixture_row(mut body, shape, i, width) }
+    body.push_byte(0xfd)
+    body.push_u16_le(if outcome == .Cancel { 0x20 } else { 0x10 })
+    body.push_u16_le(0xc1)
+    body.push_u64_le(if outcome == .Cancel { 0 } else { count })
+    if outcome == .Cancel { digest = CANCELLED_ROWS }
+    if outcome == .Truncated {
+        body.truncate(body.len() - 1)
+        digest = TRUNCATED_ROWS
+    }
+    RowFixture { body, digest }
+}
+
+priv fn fixture_digest(row: [Value]) -> u64 {
+    let digest = 0u64
+    for value in row {
+        digest += match value {
+            .Int(x) => x.to_u64(),
+            .Time { ticks, scale } => ticks + scale.to_u64(),
+            .Null(.Int) => 1,
+            .Text(x) if x == "Inû/" => x.len(),
+            .Binary(x) if x.len() == 4 => std.bytes.load_u32_le(x, 0).to_u64(),
+            _ => return 0,
+        }
+    }
+    digest
+}
+
+priv fn buffered_rows(data: [u8], outcome: RowOutcome) -> u64 fails { ReplyFailure } {
+    let reply = decode_reply_detailed(data, if outcome == .Cancel { .Cancel } else { .Query })?
+    if reply.failed || reply.fatal || reply.server_error.is_some() { return 0 }
+    let result = reply.result
+    if outcome == .Cancel {
+        if !reply.attention_ack || !result.sets.is_empty() || !result.counts.is_empty() { return 0 }
+        return CANCELLED_ROWS
+    }
+    if reply.attention_ack || outcome != .Complete || result.sets.len() != 1 { return 0 }
+    let set = result.sets[0]
+    if set.row_count != .Some(set.rows.len()) { return 0 }
+    let digest = set.columns.len() + set.rows.len()
+    for row in set.rows { digest += fixture_digest(row) }
+    digest
+}
+
+priv fn streamed_rows(data: [u8], chunk: u64, outcome: RowOutcome) -> u64 fails { ReplyFailure } {
+    let stream = ReplyStream.new(.Query)?
+    if outcome == .Cancel { stream.interrupt()? }
+    let pos = 0u64
+    let digest = 0u64
+    let rows = 0u64
+    while pos < data.len() {
+        let end = if data.len() - pos > chunk { pos + chunk } else { data.len() }
+        stream.push(data[pos..end])?
+        pos = end
+        while stream.next()? is .Some(event) {
+            if outcome == .Cancel { return 0 }
+            digest += match move event {
+                .Metadata(columns) => columns.len(),
+                .Row(row) => { rows += 1; fixture_digest(row) },
+                .EndSet(count) if count == .Some(rows) => rows,
+                _ => return 0,
+            }
+        }
+    }
+    let reply = stream.finish()?
+    if reply.failed || reply.fatal || reply.server_error.is_some() || !reply.result.sets.is_empty() { return 0 }
+    if reply.attention_ack != (outcome == .Cancel) { return 0 }
+    if outcome == .Cancel { return CANCELLED_ROWS }
+    if outcome != .Complete { return 0 }
+    digest
+}
+
+// Chunk zero selects buffered parsing. Never turn an arbitrary early error
+// into an apparently fast truncation verdict.
+pub fn row_checksum(data: [u8], chunk: u64, outcome: RowOutcome) -> u64 {
+    let answer = if chunk == 0 { try buffered_rows(data, outcome) } else { try streamed_rows(data, chunk, outcome) }
+    match answer {
+        .Ok(digest) => digest,
+        .Err(error) if outcome == .Truncated && error.server.is_none() => {
+            let expected = if chunk == 0 { "truncated unsigned long" } else { "truncated response token" }
+            if error.cause == .Protocol(expected) { TRUNCATED_ROWS } else { 0 }
+        },
+        _ => 0,
+    }
+}

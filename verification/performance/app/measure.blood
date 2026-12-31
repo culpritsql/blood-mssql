@@ -1,0 +1,82 @@
+/// Checks remain inside calibration, warmup and timed iterations. Each
+/// operation releases its output before the next iteration begins.
+namespace driverbench
+
+@derive(Copy, Show)
+priv enum MeasurementError { InvalidFixture, WrongResult, UnknownCase }
+
+priv fn measure(name: str, expected: u64, bytes: u64, operation: || -> u64)
+    -> std.perf.BenchReport from {} fails { MeasurementError }
+{
+    if expected == 0 || bytes == 0 { fail .InvalidFixture }
+    let timer = std.perf.Bencher.with_config(name, .{ samples: 25, bytes_per_iter: .Some(bytes) })
+    let counters = std.perf.HwCounters.open()
+    defer counters.close()
+    while timer.step_hw(counters) {
+        let observed = std.u64.black_box(operation())
+        if observed != expected { fail .WrongResult }
+    }
+    let report = timer.finish()
+    report.checksum = expected
+    move report
+}
+
+priv const DESCRIPTOR: u64 = 0x0807060504030201
+
+priv fn measure_rpc(name: str, step: RequestStep, count: u64) -> std.perf.BenchReport from {} fails { MeasurementError } {
+    let values = tds.rpc_values(count)
+    let size = tds.rpc_expected_bytes(count)
+    let expected = if step == .Plan { size } else { tds.rpc_expected_checksum(count, DESCRIPTOR) }
+    measure(name, expected, size) {
+        let result = if step == .Plan { try tds.rpc_plan_checksum(values) }
+            else { try tds.rpc_encode_checksum(values, DESCRIPTOR) }
+        match result { .Ok(digest) => digest, .Err(_) => 0u64 }
+    }?
+}
+
+priv fn measure_procedure(name: str, step: RequestStep, shape: tds.ProcedureWorkload, count: u64)
+    -> std.perf.BenchReport from {} fails { MeasurementError }
+{
+    let params = tds.procedure_arguments(shape, count)
+    let size = tds.procedure_expected_bytes(shape, count)
+    let expected = if step == .Plan { size } else { tds.procedure_expected_checksum(shape, count, DESCRIPTOR) }
+    measure(name, expected, size) {
+        let result = if step == .Plan { try tds.procedure_plan_checksum(params) }
+            else { try tds.procedure_encode_checksum(params, DESCRIPTOR) }
+        match result { .Ok(digest) => digest, .Err(_) => 0u64 }
+    }?
+}
+
+priv fn run_case(scenario: Scenario) -> std.perf.BenchReport from {} fails { MeasurementError } {
+    let name = scenario.name
+    match scenario.work {
+        .Rows(shape, outcome, chunk) => {
+            let count = if shape is .Wide | .Mixed { 8192u64 } else { 16384u64 }
+            let fixture = tds.row_fixture(shape, count, outcome)
+            if !tds.row_preflight(shape, count, outcome, chunk, fixture) { fail .InvalidFixture }
+            measure(name, fixture.digest, fixture.body.len()) {
+                tds.row_checksum(fixture.body.view_of(), chunk, outcome)
+            }?
+        },
+        .Utf16(shape, count) => {
+            let fixture = tds.utf16_fixture(shape, count)
+            measure(name, fixture.digest, fixture.body.len()) { tds.utf16_checksum(fixture.body.view_of()) }?
+        },
+        .Bulk(mode, width, count) => {
+            let .Ok(fixture) = try mssql.bulk_fixture(width, count) else { fail .InvalidFixture }
+            measure(name, fixture.digest, fixture.bytes) {
+                let result = match mode {
+                    .Owned => try mssql.bulk_checksum(fixture, count),
+                    .Reuse => try mssql.reused_bulk_checksum(fixture, count),
+                }
+                match result { .Ok(digest) => digest, .Err(_) => 0u64 }
+            }?
+        },
+        .Bind(indexed, count) => {
+            let fixture = mssql.sql.binding_fixture(indexed, count)
+            measure(name, fixture.expected.len(), fixture.source.len()) { mssql.sql.binding_checksum(fixture) }?
+        },
+        .Rpc(step, count) => measure_rpc(name, step, count)?,
+        .Procedure(step, shape, count) => measure_procedure(name, step, shape, count)?,
+    }
+}

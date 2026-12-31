@@ -1,0 +1,135 @@
+/// Memory management is a trusted boundary. Pin each runtime ABI and
+/// command precisely. No direct or inductive proof is credited for it.
+namespace checks
+
+priv const FRESH_BYTES_SYMBOL: str = "blood$$std.rt.buf_regrow_u8_val$$4ef43770e626996a578fa49f8855c20c"
+priv const BOX_ALLOC_SYMBOL: str = "blood$$std.rt.box_alloc$$481552240d2834ee47d82ee78949ff34"
+
+priv const FREE_PAYLOAD_SYMBOL: str = "blood$$std.rt.buf_free_sized$$1203f36ed98341213441a5574d6ba7e6"
+priv const DROP_SETS_SYMBOL: str = "__blood_drop_t_b81dbdcc317e2f5601ab787e5e25f043"
+
+priv const DROP_COLUMNS_SYMBOL: str = "__blood_drop_t_2cd44f637e1037b345c08d56100ba15e"
+priv const DROP_ROWS_SYMBOL: str = "__blood_drop_t_194530b05fc480609cfc7bf9f5c5a5bb"
+
+priv fn releases_vector(boundary: RuntimeBoundary) -> bool {
+    boundary is .DropSets | .DropRows
+}
+
+priv fn requires_wipe(boundary: RuntimeBoundary) -> bool {
+    boundary is .WipeAndDrop | .ReleaseEncoder | .ReplaceBytes
+}
+
+priv fn runtime_symbol(boundary: RuntimeBoundary) -> str from {} fails { Failure } {
+    match boundary {
+        .VerifiedResult => fail .Evidence("verified result has no runtime symbol"),
+        .FreshBytes | .ReplaceBytes => FRESH_BYTES_SYMBOL.clone(),
+        .BoxAllocation => BOX_ALLOC_SYMBOL.clone(),
+        .DropSets => DROP_SETS_SYMBOL.clone(),
+        .DropBytes => FREE_PAYLOAD_SYMBOL.clone(),
+        .DropRows => DROP_ROWS_SYMBOL.clone(),
+        .WipeAndDrop | .ReleaseEncoder => DROP_BYTES_SYMBOL.clone(),
+    }
+}
+
+priv fn runtime_declaration(boundary: RuntimeBoundary) -> str from {} fails { Failure } {
+    let name = runtime_symbol(boundary)?
+    match boundary {
+        .VerifiedResult => fail .Evidence("verified result has no runtime declaration"),
+        .FreshBytes | .ReplaceBytes => "declare hidden fastcc { i64, i64, i64 } @\"$name\"(i64 noundef, i64 noundef, i64 noundef, i64 noundef, i64 noundef, i1 noundef, i64 noundef)",
+        .DropBytes => "declare hidden fastcc i8 @\"$name\"(i64 noundef, i64 noundef, i64 noundef)",
+        .DropSets | .DropRows | .WipeAndDrop | .ReleaseEncoder => "declare hidden void @$name(ptr nonnull captures(none))",
+        .BoxAllocation => "declare hidden fastcc noundef i64 @\"$name\"(i64 noundef, i64 noundef, i64 noundef)",
+    }
+}
+
+priv fn require_runtime_declaration(ir: str, boundary: RuntimeBoundary) fails { Failure } {
+    if boundary == .ReplaceBytes {
+        require_declaration(ir, "${runtime_declaration(.WipeAndDrop)?} #", "")?
+        require_declaration(ir, "declare hidden void @__blood_blame(ptr, ptr, i32) #", "")?
+        require_declaration(ir, "declare hidden void @__blood_trap_requires_violation(ptr) #", "")?
+    }
+    if boundary == .ReleaseEncoder {
+        require_declaration(ir, "${runtime_declaration(.DropBytes)?} #", " align 64")?
+    }
+    if requires_wipe(boundary) {
+        require_declaration(ir, "declare hidden fastcc i8 @\"$WIPE_BYTES_SYMBOL\"(ptr noalias nonnull align 8 dereferenceable(32)) #", "")?
+    }
+    if boundary == .DropRows {
+        require_declaration(ir, "declare hidden void @$DROP_COLUMNS_SYMBOL(ptr nonnull captures(none)) #", "")?
+    }
+    let aligned = boundary is .FreshBytes | .BoxAllocation | .DropBytes | .ReplaceBytes
+    let suffix = if aligned { " align 64" } else { "" }
+    require_declaration(ir, "${runtime_declaration(boundary)?} #", suffix)?
+}
+
+priv struct BufferAllocation {
+    priv address: str,
+    priv room: str,
+}
+
+// The standard buffer free takes an integer address, a capacity in
+// elements and the byte width of each element. Inlined release arms
+// also carry LLVM noalias metadata.
+priv fn require_sized_release(
+    line: str, marker: str, allocation: BufferAllocation, width: u64, inlined: bool,
+) fails { Failure } {
+    let call = composition_operation(line)?
+    let prefix = "call fastcc i8 @\"<$marker>\"(i64 ${allocation.address}, i64 ${allocation.room}, i64 $width) #"
+    if !call.starts_with(prefix) { fail .Evidence("wrong buffer release operands") }
+    let at = prefix.len()
+    while at < call.len() && std.text.is_ascii_digit(call.byte(at)) { at += 1 }
+    if at == prefix.len() { fail .Evidence("missing buffer release attributes") }
+    if inlined { return release_call(call, call[..at])? }
+    if at != call.len() { fail .Evidence("unexpected buffer release suffix") }
+}
+
+priv fn require_result_set_call(ir: str, modules: Modules) fails { Failure } {
+    let .Ok(body) = try modules.primary.get(RESULT_SET_CALL) else { fail .Evidence("missing set transfer") }
+    let result = "ptr noalias nonnull sret(%1) align 8 dereferenceable(72)"
+    let source = "ptr noalias nonnull align 8 dereferenceable(80)"
+    require_declaration(ir, "declare hidden fastcc void @\"${body.symbol}\"($result, $source) #", "")?
+}
+
+priv fn require_declaration(ir: str, prefix: str, suffix: str) fails { Failure } {
+    let found = false
+    for line in ir.split("\n") {
+        if !line.starts_with(prefix) { continue }
+        if found || !line.ends_with(suffix) || line.len() <= prefix.len() + suffix.len() {
+            fail .Evidence("ambiguous runtime ABI")
+        }
+        // LLVM numbers attribute groups independently in each module.
+        for i in prefix.len()..(line.len() - suffix.len()) {
+            if !std.text.is_ascii_digit(line.byte(i)) { fail .Evidence("invalid runtime attributes") }
+        }
+        found = true
+    }
+    if !found { fail .Evidence("missing runtime declaration") }
+}
+
+priv fn local_value(name: str) -> bool {
+    if name.len() < 2 || !name.starts_with("%") { return false }
+    for i in 1..name.len() {
+        let c = name.byte(i)
+        if c != '.' && c != '_' && !std.text.is_ascii_alnum(c) { return false }
+    }
+    true
+}
+
+priv fn is_runtime_call(op: str, boundary: RuntimeBoundary, grant: Option<GrantSize> = .None) -> bool {
+    if releases_vector(boundary) || requires_wipe(boundary) || boundary == .DropBytes { return false }
+    // Fresh Bytes uses the requested length as its logical backing
+    // length, even when the allocator rounds the physical capacity up.
+    if boundary == .FreshBytes {
+        let start = "call fastcc { i64, i64, i64 } @\"<runtime.call>\"(i64 0, i64 0, i64 0, i64 0, i64 "
+        if !op.starts_with(start) { return false }
+        let .Ok(target) = try std.text.split_once(op[start.len()..], ", ") else { return false }
+        let matches = match grant {
+            .None => local_value(target.before),
+            .Some(.Fixed(size)) => target.before == "$size",
+            .Some(.Computed(value)) => local_value(value) && target.before == value,
+        }
+        return matches &&
+            target.after.starts_with("i1 true, i64 ptrtoint (ptr @.site_.fn_f4a1ac4bbb2627aa9b6124368d6a8989_7 to i64)) ")
+    }
+    boundary == .BoxAllocation && op.starts_with("call fastcc i64 @\"<runtime.call>\"(i64 176, i64 8, i64 ptrtoint (ptr @.site_.fn_c078a656ff7089702d1b0cde2ba354b6_-1 to i64)), ")
+}

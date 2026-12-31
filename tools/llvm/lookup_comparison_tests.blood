@@ -1,0 +1,89 @@
+namespace checks
+
+priv fn sample_lookup(action: str) -> str from {} {
+    let owner = "define hidden i1 @\"owner\"(ptr %left, ptr %right, i64 %n) {\n"
+    let enter = "entry:\n  br label %compare.i\n\ncompare.i: ; preds = %entry\n"
+    let call = "  %raw = call i32 @memcmp(ptr %left, ptr %right, i64 %n)\n"
+    let equal = "  %eq = icmp eq i32 %raw, 0\n"
+    let exit = if action.starts_with("br i1 ") {
+        "done:\n  ret i1 true\n\nmore:\n  ret i1 false"
+    } else { "join:\n  ret i1 %eq" }
+    "$owner$enter$call$equal  $action\n\n$exit\n}\n"
+}
+
+test "lookup isolation accepts only one complete byte comparison in the selected owner" {
+    let split = "br i1 %eq, label %done, label %more"
+    let ir = sample_lookup(split)
+    assert lookup_block(ir, "owner")? == "compare.i"
+    assert lookup_block(sample_lookup("br label %join"), "owner")? == "compare.i"
+    assert (try lookup_block(ir, "other")).is_err()
+    for changed in [
+        "$ir$ir",
+        replace_once(ir, "@memcmp(", "@bcmp(")?,
+        replace_once(ir, "ptr %left, ptr %right, i64 %n)\n", "ptr %left, ptr %right, i64 %left)\n")?,
+        replace_once(ir, "  $split", "  %bad = $split")?,
+        replace_once(ir, "  $split", "  $split\n  call void @other()")?,
+        replace_once(ir, "  $split", "  ret i1 %eq")?,
+        replace_once(ir, "  $split", "  br i1 %eq, label %done")?,
+        replace_once(ir, "  %raw =", "  call void @other()\n  %raw =")?,
+        replace_once(ir, "  $split", "  store i1 %eq, ptr %left\n  $split")?,
+        replace_once(ir, "ptr %right, i64 %n)\n", "ptr %left, i64 %n)\n")?,
+        replace_once(ir, "ptr %right, i64 %n)\n", "ptr %right, i64 1)\n")?,
+        replace_once(ir, "icmp eq", "icmp ne")?,
+        replace_once(ir, "%raw, 0", "%other, 0")?,
+        replace_once(ir, "%raw, 0", "%raw, 1")?,
+        replace_once(ir, "br i1 %eq", "br i1 %other")?,
+        replace_once(ir, "label %more", "label %done")?,
+        replace_once(ir, "compare.i:", "bad;name:")?,
+    ] { assert (try lookup_block(changed, "owner")).is_err() }
+}
+
+priv fn lookup_snapshot(text: str, caller: str) -> LookupUnit from {} {
+    LookupUnit { text: text.clone(), caller: caller.clone() }
+}
+
+test "lookup isolation preserves the caller and requires one direct call to the outlined comparator" {
+    let entry = "define hidden i1 @\"owner\"(ptr %l, ptr %r, i64 %n) {\nentry:\n"
+    let invoke = "  %ans = call i1 @\"part\"(ptr %l, ptr %r, i64 %n)\n"
+    let caller = "$entry$invoke  ret i1 %ans\n}\n"
+    let signature = "i1 @\"part\"(ptr %l, ptr %r, i64 %n)"
+    let call = "  %raw = call i32 @memcmp(ptr %l, ptr %r, i64 %n)\n"
+    let helper = "define internal $signature {\nentry:\n$call  %eq = icmp eq i32 %raw, 0\n  ret i1 %eq\n}\n"
+    let declaration = "declare hidden i1 @\"part\"(ptr, ptr, i64) #1\n"
+    let body = "$caller$declaration"
+    let full = lookup_snapshot("$caller$helper", body)
+    let isolated = lookup_snapshot(body, body)
+    check_lookup_unit(full, isolated, "owner", "part")?
+    let changed = replace_once(body, "ret i1 %ans", "ret i1 false")?
+    assert (try check_lookup_unit(full, lookup_snapshot(changed, changed), "owner", "part")).is_err()
+    assert (try check_lookup_unit(full, isolated, "owner", "different")).is_err()
+    for wrong in [
+        caller.clone(), "$caller$helper", "$body$declaration", "$body$invoke",
+        replace_once(body, "ptr, ptr, i64)", "ptr, ptr, i32)")?,
+        replace_once(body, "declare hidden i1", "declare hidden void")?,
+        replace_once(body, "declare hidden i1 @\"part\"", "declare hidden i1 @\"other\"")?,
+        replace_once(body, "call i1", "call void")?,
+        replace_once(body, "#1", "#1 extra")?,
+    ] { assert (try check_lookup_unit(full, lookup_snapshot(wrong, body), "owner", "part")).is_err() }
+    for wrong in [
+        body.clone(), "$helper$helper",
+        replace_once(helper, "@memcmp(", "@other(")?,
+        replace_once(helper, call, "$call$call")?,
+    ] { assert (try check_lookup_unit(lookup_snapshot(wrong, body), isolated, "owner", "part")).is_err() }
+}
+
+test "lookup isolation checks the comparison output slot and declaration for a shared exit" {
+    let entry = "define hidden void @\"owner\"(ptr %l, ptr %r, i64 %n, ptr %out) {\nentry:\n"
+    let invoke = "  call void @\"part\"(ptr %l, ptr %r, i64 %n, ptr %out)\n"
+    let caller = "$entry$invoke  ret void\n}\n"
+    let signature = "void @\"part\"(ptr %l, ptr %r, i64 %n, ptr %out)"
+    let call = "  %raw = call i32 @memcmp(ptr %l, ptr %r, i64 %n)\n"
+    let compare = "  %eq = icmp eq i32 %raw, 0\n  store i1 %eq, ptr %out, align 1\n"
+    let helper = "define internal $signature {\nentry:\n$call$compare  ret void\n}\n"
+    let declaration = "declare hidden void @\"part\"(ptr, ptr, i64, ptr) #2\n"
+    let body = "$caller$declaration"
+    let full = lookup_snapshot("$caller$helper", body)
+    check_lookup_unit(full, lookup_snapshot(body, body), "owner", "part")?
+    let missing = replace_once(body, "i64, ptr)", "i64)")?
+    assert (try check_lookup_unit(full, lookup_snapshot(missing, body), "owner", "part")).is_err()
+}

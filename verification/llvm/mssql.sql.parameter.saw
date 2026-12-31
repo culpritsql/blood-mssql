@@ -1,0 +1,97 @@
+set_path_sat_solver "z3";
+enable_what4_eval;
+// Each input supplies only the active payload. The budget ranges over
+// every word, including zero and values above the adapter's input cap.
+let parameter_input tag = do {
+    input <- llvm_alloc_readonly (llvm_array 6 (llvm_int 64));
+    llvm_points_to_at_type (llvm_elem input 0) (llvm_int 8) (llvm_term tag);
+    left <- llvm_fresh_var "remaining" (llvm_int 64);
+    budget <- llvm_alloc (llvm_int 64);
+    llvm_points_to budget (llvm_term left);
+    out <- result_buffer 4;
+    let call charge = do {
+        llvm_execute_func [out,input,budget];
+        llvm_points_to budget (llvm_term {{ left - charge }});
+        return out;
+    };
+    return (llvm_elem input 1,left,call);
+};
+let usage out = adapter_error out {{ 11 : [64] }};
+let unchanged = {{ 0 : [64] }};
+
+real <- verify_reader (do {
+    (payload,_,call) <- parameter_input {{ 3 : [8] }};
+    bits <- llvm_fresh_var "double_bits" (llvm_int 64);
+    llvm_points_to payload (llvm_term bits);
+    let finite = {{ ((bits >> 52) && 0x00000000000007ff) != 0x00000000000007ff }};
+    out <- call unchanged;
+    result_tag out {{ (if finite then 0 else 1) : [8] }};
+    llvm_points_to_at_type (adapter_field out 0) (llvm_int 8) (llvm_term {{ (if finite then 7 else 11) : [8] }});
+    llvm_points_to (adapter_field out 1) (llvm_term {{ if finite then bits else 0 }});
+});
+integer <- verify_reader (do {
+    (payload,_,call) <- parameter_input {{ 2 : [8] }};
+    number <- llvm_fresh_var "integer" (llvm_int 64);
+    llvm_points_to payload (llvm_term number);
+    out <- call unchanged;
+    adapter_value out {{ 5 : [8] }};
+    llvm_points_to (adapter_field out 1) (llvm_term number);
+});
+boolean <- verify_reader (do {
+    (payload,_,call) <- parameter_input {{ 1 : [8] }};
+    flag <- llvm_fresh_var "boolean" (llvm_int 8);
+    llvm_precond {{ flag < 2 }};
+    llvm_points_to_at_type payload (llvm_int 8) (llvm_term flag);
+    out <- call unchanged;
+    adapter_value out {{ 1 : [8] }};
+    llvm_points_to_at_type (adapter_field out 1) (llvm_int 8) (llvm_term flag);
+});
+unsupported <- verify_reader (do {
+    kind <- llvm_fresh_var "null_or_extension" (llvm_int 8);
+    llvm_precond {{ (kind == 0) || (kind == 6) }};
+    (_,_,call) <- parameter_input kind;
+    out <- call unchanged;
+    usage out;
+});
+
+// The first word can be arbitrary inline bytes or an opaque address.
+// Neither a rejection nor the admitted shallow copies need backing data.
+let header_kind binary = if binary then {{ 5 : [8] }} else {{ 4 : [8] }};
+let header_input binary = do {
+    (payload,left,call) <- parameter_input (header_kind binary);
+    header <- llvm_fresh_var "descriptor" (llvm_array 3 (llvm_int 64));
+    llvm_points_to_at_type payload (llvm_array 3 (llvm_int 64)) (llvm_term header);
+    (n,small) <- if binary then do {
+        llvm_precond {{ header@1 < 0x0001000000000000 }};
+        return ({{ header@1 }},{{ False }});
+    } else adapter_text_size {{ header@1 }} {{ header@2 }};
+    let allowed = if binary then {{ (n <= left) && (n <= 16777216) }} else {{ n <= left }};
+    return (header,n,small,allowed,call);
+};
+let over_budget binary = verify_reader (do {
+    (_,_,_,allowed,call) <- header_input binary;
+    llvm_precond {{ ~allowed }};
+    out <- call unchanged;
+    usage out;
+});
+text_limit <- over_budget false;
+byte_limit <- over_budget true;
+
+let shallow_copy binary inline = verify_reader (do {
+    (header,n,small,allowed,call) <- header_input binary;
+    llvm_precond allowed;
+    if inline then llvm_precond small else llvm_precond {{ header@2 == 0 }};
+    out <- call n;
+    adapter_value out (if binary then {{ 9 : [8] }} else {{ 8 : [8] }});
+    llvm_points_to_at_type (adapter_field out 1) (llvm_array 3 (llvm_int 64)) (llvm_term header);
+});
+inline_text <- shallow_copy false true;
+static_text <- shallow_copy false false;
+static_bytes <- shallow_copy true false;
+empty_bytes <- verify_reader (do {
+    (header,n,_,_,call) <- header_input true;
+    llvm_precond {{ (header@2 > 0) && (n == 0) }};
+    out <- call unchanged;
+    adapter_value out {{ 9 : [8] }};
+    llvm_points_to_at_type (adapter_field out 1) (llvm_array 3 (llvm_int 64)) (llvm_term {{ zero : [3][64] }});
+});

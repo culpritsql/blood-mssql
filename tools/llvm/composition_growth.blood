@@ -1,0 +1,122 @@
+/// A checked row may reuse its storage, allocate for the first time, or
+/// destroy an empty prior allocation before reserving a larger one.
+namespace checks
+
+priv const ROW_GROWTH: str = "tds.reserve_bulk_row"
+
+priv fn encoder_growth() -> CompositionProof {
+    .{
+        subject: ROW_GROWTH.clone(), boundary: .ReplaceBytes,
+        inline_selection: ["--rfunc=^blood[$$]std[.]bytes[.]Bytes[.](cap|new|with_capacity)[$$]"],
+        regions: [
+            .{
+                name: "capacity", blocks: "bb9;bb10;bb16;bb14;bb17;bb42;bb43;bb45;bb48;bb49;bb50;bb25;bb19", goals: 2,
+                transition: .{ expected: "then 16777216 else desired", incorrect: "then 16777215 else desired" },
+            },
+        ],
+    }
+}
+
+priv struct GrowthExits {
+    priv failed: str,
+    priv wipe: str,
+    priv allocate: str,
+}
+
+priv fn growth_label(line: str) -> str from {} fails { Failure } {
+    let .Ok(label) = try std.text.split_once(line, ":") else { fail .Evidence("missing growth destination") }
+    let name = label.before
+    if !name.starts_with("bb") || !decimal_id(name[2..]) || !has_block_label(line, name) {
+        fail .Evidence("invalid growth destination")
+    }
+    name.clone()
+}
+
+// The verified decision returns 0 on contract failure, 1 on reuse,
+// 2 on replacement and 3 on the first reservation.
+priv fn growth_switch(body: str, exits: GrowthExits) -> str from {} fails { Failure } {
+    let lines = body.split("\n")
+    if lines.len() != 10 || exits.failed == exits.wipe || exits.failed == exits.allocate || exits.wipe == exits.allocate {
+        fail .Evidence("invalid growth dispatch")
+    }
+    let slot = release_value(lines[0], "alloca i64, align 8")?
+    let at = 1u64
+    expect_llvm_line(lines, mut at, "  call void @llvm.lifetime.start.p0(i64 -1, ptr nonnull $slot)")?
+    let args = "i64 %arg6, ptr nonnull %arg, ptr nonnull $slot"
+    expect_llvm_line(lines, mut at, "  %targetBlock = call i16 @\"<capacity.call>\"($args)")?
+    let requested = release_value(lines[3], "load i64, ptr $slot, align 8")?
+    at = 4
+    expect_llvm_line(lines, mut at, "  call void @llvm.lifetime.end.p0(i64 -1, ptr nonnull $slot)")?
+    expect_llvm_line(lines, mut at, "  switch i16 %targetBlock, label %${exits.allocate} [")?
+    expect_llvm_line(lines, mut at, "    i16 0, label %${exits.failed}")?
+    expect_llvm_line(lines, mut at, "    i16 1, label %common.ret")?
+    expect_llvm_line(lines, mut at, "    i16 2, label %${exits.wipe}")?
+    expect_llvm_line(lines, mut at, "  ]")?
+    move requested
+}
+
+priv fn growth_failure(lines: [str]) fails { Failure } {
+    let blame = "  call void @__blood_blame(ptr nonnull @.blame_caller, ptr nonnull %arg7, i32 %arg8)"
+    if lines.len() != 4 || lines[1] != blame || lines[3] != "  unreachable" {
+        fail .Evidence("unchecked capacity precondition")
+    }
+    let site = "@.site_.fn_d1a5a5555f5641eec0dc8866ae35622d_0"
+    require_declaration(lines[2], "  call void @__blood_trap_requires_violation(ptr nonnull $site) #", "")?
+}
+
+priv fn growth_cleanup(lines: [str], destination: str) fails { Failure } {
+    if lines.len() != 5 { fail .Evidence("invalid storage cleanup") }
+    let _ = release_value(lines[1], "call fastcc i8 @\"<wipe.call>\"(ptr %arg)")?
+    let at = 2u64
+    expect_llvm_line(lines, mut at, "  call void @<old.release>(ptr nonnull %arg)")?
+    let owner = "ptr noundef nonnull align 8 dereferenceable(32) %arg"
+    expect_llvm_line(lines, mut at, "  call void @llvm.memset.p0.i64($owner, i8 0, i64 32, i1 false)")?
+    expect_llvm_line(lines, mut at, "  br label %$destination")?
+}
+
+// The old descriptor is empty on both incoming edges. The fresh
+// runtime call must receive the computed size and no retained payload.
+priv fn growth_allocation(lines: [str], move requested: str) fails { Failure } {
+    if lines.len() != 20 { fail .Evidence("unexpected row allocation") }
+    let grant = require_byte_grant(lines[1..11], .Computed(move requested))?
+    let at = 11u64
+    expect_llvm_line(lines, mut at, "  call void @<empty.release>(ptr nonnull %arg)")?
+    expect_llvm_line(lines, mut at, "  store ptr ${grant.data}, ptr %arg, align 8")?
+    let offset = 8u64
+    for word in [grant.room.clone(), grant.capacity.clone(), "0"] {
+        let slot = release_value(lines[at], "getelementptr inbounds nuw i8, ptr %arg, i64 $offset")?
+        at += 1
+        expect_llvm_line(lines, mut at, "  store i64 $word, ptr $slot, align 8")?
+        offset += 8
+    }
+    expect_llvm_line(lines, mut at, "  br label %common.ret")?
+}
+
+priv fn require_growth_edges(spec: CompositionProof, reviewed: str) fails { Failure } {
+    if spec.subject != ROW_GROWTH || spec.fixed_capacity.is_some() || spec.success_code.is_some() ||
+        spec.propagate_admission || !spec.calls.is_empty() || !spec.helpers.is_empty() ||
+        spec.regions.len() != 1 || spec.regions[0].name != "capacity" || spec.regions[0].split_header {
+        fail .Evidence("invalid row growth profile")
+    }
+    let descriptor = "%0 = type { { ptr, i64, i64 }, i64 }"
+    let output = "ptr noalias nonnull align 8 dereferenceable(32) %arg"
+    let args = "$output, i64 noundef %arg6, ptr nonnull %arg7, i32 %arg8"
+    let header = "define hidden fastcc i8 @\"<SUBJECT>\"($args) #"
+    if !reviewed.starts_with("$descriptor\n$header") { fail .Evidence("wrong row growth owner") }
+    let blocks = composition_body(reviewed)?.split("\n\n")
+    if blocks.len() != 5 { fail .Evidence("incomplete growth control") }
+    let done = blocks[1].split("\n")
+    if done.len() != 2 || !has_block_label(done[0], "common.ret") || done[1] != "  ret i8 0" {
+        fail .Evidence("missing allocation exit")
+    }
+    let wipe = blocks[2].split("\n")
+    let reserve = blocks[3].split("\n")
+    let failure = blocks[4].split("\n")
+    let exits = GrowthExits {
+        failed: growth_label(failure[0])?, wipe: growth_label(wipe[0])?, allocate: growth_label(reserve[0])?,
+    }
+    let requested = growth_switch(blocks[0], exits)?
+    growth_failure(failure)?
+    growth_cleanup(wipe, exits.allocate)?
+    growth_allocation(reserve, move requested)?
+}

@@ -1,0 +1,312 @@
+namespace checks
+
+priv const SAMPLE_IR_NAME: str = "blood$$tds_tds.send$$04d9fa94892967de2e5a746cb2d84e9f"
+priv const SAMPLE_SPEC: str = "tds.send.saw"
+priv const IR_TRACE_HEADER: str = "Loading file \"tds.send.saw\"\n"
+priv const IR_SIMULATION: str = "Verifying sym...\nSimulating sym...\n"
+priv const IR_PROOF: str = "Checking proof obligations sym...\nProof succeeded! sym\n"
+priv const IR_NEGATIVE: str = "Checking proof obligations sym...\nSubgoal failed: sym tds.send.saw:1:1: error: in llvm_points_to\n"
+
+priv fn sample_proof(goals: u64, controls: u64 = 0) -> ProofExpectation from {} {
+    .{ file: SAMPLE_SPEC, symbol: "sym", goals, controls }
+}
+
+priv fn proof_output(verdict: str) -> std.sys.Output from {} {
+    .{ status: .Code(0), stdout: "$IR_TRACE_HEADER$IR_SIMULATION$verdict", stderr: "" }
+}
+
+test "symbolic proof requires complete success on exactly the configured number of partitions" {
+    let result = proof_output("$IR_PROOF$IR_SIMULATION$SIDE_CONDITIONS\n$IR_PROOF")
+    check_symbolic_result(result, sample_proof(2))?
+    for goals in [0u64, 1, 3] {
+        assert (try check_symbolic_result(result, sample_proof(goals))).is_err()
+    }
+    let different = sample_proof(2)
+    different.symbol = "other"
+    assert (try check_symbolic_result(result, different)).is_err()
+    different = sample_proof(2)
+    different.file = "stale.saw"
+    assert (try check_symbolic_result(result, different)).is_err()
+    assert (try check_symbolic_result(result, sample_proof(2, 1))).is_err()
+    result.stderr = "solver warning"
+    assert (try check_symbolic_result(result, sample_proof(2))).is_err()
+    result.stderr = ""
+    result.timed_out = true
+    assert (try check_symbolic_result(result, sample_proof(2))).is_err()
+}
+
+test "registered partition coverage requires exactly one matching proof after all compiled checks" {
+    let spec = contract("tds.a", .Reader, 4, "x", "y", [], .Standard, [2, 2], .Some("example.masks"))
+    let proof = sample_proof(2)
+    proof.partition_law = partition_label(spec, 0)
+    let marker = "BLOOD_PARTITION example.masks.part-1\n"
+    let coverage = "${marker}Valid\n"
+    let pair = "$IR_PROOF$IR_SIMULATION$IR_PROOF"
+    let verified = proof_output("$pair$coverage")
+    check_symbolic_result(verified, proof)?
+    assert (try check_symbolic_result(verified, sample_proof(2))).is_err()
+    let repeat = sample_proof(2)
+    repeat.partition_law = partition_label(spec, 1)
+    assert (try check_symbolic_result(verified, repeat)).is_err()
+    for incomplete in [
+        pair.clone(), "$pair$marker", "${pair}Valid\n", "${pair}BLOOD_PARTITION other.masks.part-1\nValid\n",
+        "$pair$coverage$coverage", "$IR_PROOF$coverage$IR_SIMULATION$IR_PROOF",
+        "$pair${marker}Invalid: []\n", "$pair${marker}Unfinished: 1 goals remaining\n",
+    ] {
+        assert (try check_symbolic_result(proof_output(incomplete), proof)).is_err()
+    }
+}
+
+priv const TEST_TERMS: str = "Expected term: \nbvNat 8 0\nActual term:\nbvNat 8 1\n\n"
+
+priv fn sample_witness() -> str {
+    let detail = "Literal equality postcondition\n${TEST_TERMS}Goal size 12. Provers used: SBV->Z3\n"
+    "$IR_NEGATIVE$detail$COUNTEREXAMPLE  size: 512${TRACE}   (builtin) in z3\n   tds.send.saw:2:1 in (callback)\n   (builtin) in llvm_verify\n   (builtin) in fails\n   tds.send.saw:3:1-3:4 (at top level)\nProof failed.\n"
+}
+
+priv fn with_control(witness: str) -> std.sys.Output from {} {
+    proof_output("${IR_PROOF}BLOOD_CONTROL_1\n$IR_SIMULATION$witness\nBLOOD_CONTROL_END\n")
+}
+
+test "an LLVM error or missing solver never qualifies as a postcondition counterexample" {
+    let proof = sample_proof(1, 1)
+    let failure = sample_witness()
+    check_symbolic_result(with_control(failure), proof)?
+    let array_goal = replace_once(failure, "SBV->Z3", "W4 ->z3")?
+    assert (try check_symbolic_result(with_control(array_goal), proof)).is_err()
+    let array_witness = replace_once(array_goal, "in z3", "in w4")?
+    check_symbolic_result(with_control(array_witness), proof)?
+    let observed = replace_once(
+        array_witness, "in llvm_points_to\nLiteral equality postcondition\n$TEST_TERMS", "in llvm_postcond\npostcondition\n",
+    )?
+    check_symbolic_result(with_control(observed), proof)?
+    let from_loop = replace_once(failure, "tds.send.saw:1:1: error: in llvm_points_to", "internal: error: in _SAW_LLVM_withMethodSpec (in builtin)")?
+    check_symbolic_result(with_control(from_loop), proof)?
+    for invalid in [
+        replace_once(from_loop, "tds.send.saw:2", "other.saw:2")?,
+        replace_once(observed, "in llvm_postcond", "in llvm_precond")?,
+        replace_once(observed, "\npostcondition", "\nUndefined behavior encountered")?,
+        replace_once(observed, "\npostcondition", "\nLiteral equality postcondition")?,
+        "", "parse error", IR_NEGATIVE, "$IR_PROOF$failure",
+        replace_once(failure, "Literal equality postcondition", "Undefined behavior encountered")?,
+        replace_once(failure, "  size: 512", "")?,
+        replace_once(failure, "in z3", "in another solver")?,
+        replace_once(failure, "Proof failed.", "Unknown")?,
+        replace_once(failure, "tds.send.saw:1", "other.saw:1")?,
+        replace_once(failure, "in fails", "in fail")?,
+        replace_once(failure, "== Anticipated failure message ==\n", "")?,
+        replace_once(failure, COUNTEREXAMPLE, "$COUNTEREXAMPLE$COUNTEREXAMPLE")?,
+    ] {
+        assert (try check_symbolic_result(with_control(invalid), proof)).is_err()
+    }
+}
+
+test "a combined run requires ordered independent controls and an explicit end marker" {
+    let witness = sample_witness()
+    let proof = sample_proof(1, 2)
+    let result = with_control(witness)
+    assert (try check_symbolic_result(result, proof)).is_err()
+    let second = "BLOOD_CONTROL_2\n$IR_SIMULATION$witness\nBLOOD_CONTROL_END"
+    let complete = replace_once(result.stdout, "BLOOD_CONTROL_END", second)?
+    result.stdout = complete.clone()
+    check_symbolic_result(result, proof)?
+    assert (try check_symbolic_result(result, sample_proof(1, 1))).is_err()
+    assert (try check_symbolic_result(result, sample_proof(1, 3))).is_err()
+    for partial in [
+        replace_once(complete, "BLOOD_CONTROL_1", "BLOOD_CONTROL_2")?,
+        replace_once(complete, "BLOOD_CONTROL_2", "BLOOD_CONTROL_1")?,
+        replace_once(complete, "BLOOD_CONTROL_END", "")?,
+        "$complete\nextra", replace_once(complete, second, "BLOOD_CONTROL_2\nBLOOD_CONTROL_END")?,
+    ] {
+        result.stdout = partial.clone()
+        assert (try check_symbolic_result(result, proof)).is_err()
+    }
+    result.stdout = complete
+    result.status = .Code(2)
+    assert (try check_symbolic_result(result, proof)).is_err()
+}
+
+test "Yices progress must be paired and its model must match the selected proof backend" {
+    let proof = sample_proof(1, 1)
+    let detail = replace_once(sample_witness(), "SBV->Z3", "W4 ->yices")?
+    let model = replace_once(detail, "in z3", "in w4_unint_yices")?
+    let pair = "$YICES_CALL\nRunning check sat\n"
+    let calls = replace_once(model, "Subgoal failed:", "$pair${pair}Subgoal failed:")?
+    let result = with_control(calls)
+    assert (try check_symbolic_result(result, proof)).is_err()
+    proof.yices = true
+    check_symbolic_result(result, proof)?
+    let start = "${IR_TRACE_HEADER}Verifying sym...\n"
+    result.stdout = replace_once(result.stdout, start, "$start$pair")?
+    check_symbolic_result(result, proof)?
+    assert (try check_symbolic_result(with_control(detail), proof)).is_err()
+    assert (try check_symbolic_result(with_control(sample_witness()), proof)).is_err()
+    for invalid in ["$YICES_CALL\n", "Running check sat\n", "${pair}Unknown\n", "Warning: Contradiction detected!\n"] {
+        let wrong = replace_once(model, "Subgoal failed:", "${invalid}Subgoal failed:")?
+        assert (try check_symbolic_result(with_control(wrong), proof)).is_err()
+    }
+}
+
+test "symbolic verification binds a unique emitted body, ignoring references and imported copies" {
+    let wanted = RequestedModules {}
+    wanted.bodies.insert("tds.send", true)
+    let modules = Modules { directory: "ir" }
+    let body = "fastcc i64 @$SAMPLE_IR_NAME(i64 %arg_0) {"
+    index_shard(mut modules, "import.ll", "declare $body\ndefine available_externally $body", wanted)?
+    assert !modules.primary.contains("tds.send")
+    index_shard(mut modules, "main.ll", "define hidden $body", wanted)?
+    let selected = modules.primary.get("tds.send")?
+    assert selected.shard == "main.ll" && selected.symbol == SAMPLE_IR_NAME
+    let proof = contract("tds.send", .Direct, 1, "X", "Y")
+    assert instantiated_contract(proof, selected, "common", "proof")?.contains("tds.send.bc")
+    proof.name = "tds.recv"
+    assert (try instantiated_contract(proof, selected, "common", "proof")).is_err()
+    assert (try index_shard(mut modules, "duplicate.ll", "define internal $body", wanted)).is_err()
+}
+
+test "LLVM goals, sources and negative controls have a closed inventory" {
+    let specs = llvm_contracts()
+    let reviewed = Reviewed {}
+    let files: Vec<std.sys.DirEntry> = [
+        .{ name: "display.saw", kind: .File },
+        .{ name: "common.saw", kind: .File }, .{ name: "readers.saw", kind: .File }, .{ name: "sessions.saw", kind: .File },
+        .{ name: "cells.saw", kind: .File }, .{ name: "declarations.saw", kind: .File }, .{ name: "column_names.saw", kind: .File }, .{ name: "cell_plans.saw", kind: .File }, .{ name: "cell_payload.saw", kind: .File }, .{ name: "cell_writers.saw", kind: .File }, .{ name: "sql_declarations.saw", kind: .File }, .{ name: "adapter.saw", kind: .File }, .{ name: "properties.saw", kind: .File },
+        .{ name: "validation.saw", kind: .File }, .{ name: "variants.saw", kind: .File }, .{ name: "native.saw", kind: .File }, .{ name: "metadata.saw", kind: .File },
+        .{ name: "scalar_writers.saw", kind: .File }, .{ name: "scalars.saw", kind: .File }, .{ name: "login.saw", kind: .File }, .{ name: "prelogin.saw", kind: .File }, .{ name: "framing.saw", kind: .File },
+        .{ name: "login_fields.saw", kind: .File }, .{ name: "request_admission.saw", kind: .File }, .{ name: "notification.saw", kind: .File },
+        .{ name: "incoming.saw", kind: .File }, .{ name: "single_bytes.saw", kind: .File }, .{ name: "chunk.saw", kind: .File }, .{ name: "access.saw", kind: .File }, .{ name: "double_bytes.saw", kind: .File }, .{ name: "append_bmp.saw", kind: .File }, .{ name: "utf8_fields.saw", kind: .File }, .{ name: "utf16_blocks.saw", kind: .File },
+        .{ name: "collation.saw", kind: .File }, .{ name: "rpc_layout.saw", kind: .File }, .{ name: "response.saw", kind: .File }, .{ name: "exchanges.saw", kind: .File },
+    ]
+    let total = 0u64
+    for spec in specs {
+        reviewed.group_of.insert(contract_subject(spec), 0)
+        files.push(.{ name: "${spec.name}.saw", kind: .File })
+        assert spec.expected != spec.incorrect && !spec.expected.is_empty()
+        total += spec.goals
+    }
+    assert total == 2422 && specs.len() == 565
+    check_contracts(specs, reviewed, files)?
+    assert (try check_contracts(specs, reviewed, files[1..])).is_err()
+    assert (try check_contracts(specs, Reviewed {}, files)).is_err()
+    files[1].kind = .Symlink
+    assert (try check_contracts(specs, reviewed, files)).is_err()
+    files[1].kind = .File
+    files[1].name = "stale.saw"
+    assert (try check_contracts(specs, reviewed, files)).is_err()
+}
+
+test "an observation must come from a fixture caller of one reviewed target" {
+    let caller = "mssql.sql.observe_byte"
+    let subject = "tds.receive"
+    let wrapper = "blood$$mssql.sql_mssql.sql.observe_byte$$1234"
+    let direct = "blood$$tds_tds.receive$$1234"
+    let proof = observation(subject, contract(caller, .Packet, 1, "prefix", "allocation"))
+    let reviewed = Reviewed {}
+    assert !reviewed_subject(proof, reviewed)
+    reviewed.group_of.insert(subject.clone(), 0)
+    assert reviewed_subject(proof, reviewed)
+    let inner = observation(subject, contract("tds.observe_byte", .Packet, 1, "prefix", "allocation"))
+    assert reviewed_subject(inner, reviewed)
+    let fake = observation(subject, contract("other.observe_byte", .Packet, 1, "prefix", "allocation"))
+    assert !reviewed_subject(fake, reviewed)
+    reviewed.group_of.insert("mssql.send", 0)
+    let driver = observation("mssql.send", contract("mssql.observe_byte", .Packet, 1, "prefix", "allocation"))
+    assert reviewed_subject(driver, reviewed)
+    let foreign = observation(subject, contract("mssql.observe_byte", .Packet, 1, "prefix", "allocation"))
+    assert !reviewed_subject(foreign, reviewed)
+    reviewed.group_of.insert("mssql.sql.build", 0)
+    let adapter = observation("mssql.sql.build", contract("mssql.observe_byte", .Packet, 1, "prefix", "allocation"))
+    assert !reviewed_subject(adapter, reviewed)
+    let wrong = observation("mssql.send", contract("tds.observe_byte", .Packet, 1, "prefix", "allocation"))
+    assert !reviewed_subject(wrong, reviewed)
+    reviewed.group_of.insert(caller.clone(), 0)
+    assert !reviewed_subject(proof, reviewed)
+
+    let call = "  %v = call fastcc i8 @$direct(ptr %x)"
+    let header = "define hidden fastcc i8 @$wrapper(ptr %x) {"
+    assert calls_subject("$header\n$call\n}", wrapper, direct)
+    assert !calls_subject("$header\n}\n$call", wrapper, direct)
+    assert !calls_subject("$header\n; $call\n}", wrapper, direct)
+    assert !calls_subject("$header\n$call\n}", wrapper, "${direct}0")
+    assert !calls_subject("$header\n$call\n}", wrapper, "another")
+    let other = "  %v = call fastcc i8 @other(ptr @$direct(ptr %x))"
+    assert !calls_subject("$header\n$other\n}", wrapper, direct)
+    let indirect = "  %v = call fastcc i8 %fp(ptr @$direct(ptr %x))"
+    assert !calls_subject("$header\n$indirect\n}", wrapper, direct)
+    let inline_text = "  %v = call fastcc i8 asm \"@$direct(\", \"\"()"
+    assert !calls_subject("$header\n$inline_text\n}", wrapper, direct)
+}
+
+test "helpers can select dependencies but cannot replace the root or output" {
+    check_selectors(["--rfunc=^called", "--rglob=^table", "--glob=__runtime"])?
+    for entry in ["-o", "--func=other", "--rfunc=^", "--rglob=^", "--glob=__", "--recursive", "elsewhere.bc"] {
+        assert (try check_selectors([entry.clone()])).is_err()
+    }
+    assert (try check_selectors(["--rfunc=^same", "--rfunc=^same"])).is_err()
+}
+
+// Body checks reject all duplicates. Opaque effect attribution instead
+// requires one direct, caller-specific callee from the emitted definitions.
+test "the exact opaque specialization is selected only at its owner's direct call" {
+    let targets = RequestedModules {}
+    targets.effects.insert("tds.send", true)
+    let modules = Modules { directory: "ir" }
+    let left = SAMPLE_IR_NAME.clone()
+    let right = "blood$$tds_tds.send$$00000000000000000000000000000000"
+    let primary = "define hidden fastcc void @$left(i64 %x) {"
+    let other = "define internal fastcc void @$right(i64 %x) {"
+    index_shard(mut modules, "wire.ll", "$primary\n}\n$other\n}", targets)?
+    assert !modules.primary.contains("tds.send")
+    assert (try index_shard(mut modules, "duplicate.ll", primary, targets)).is_err()
+    let first = "  call fastcc void @\"$left\"(i64 3)"
+    let second = "  call fastcc void @\"$right\"(i64 7)"
+    let caller = "define internal fastcc void @\"outer\"() {"
+    let before = "define internal fastcc void @\"other\"() {\n$first\n}\n$caller"
+    assert effect_symbol("$before\n$second\n}", "outer", "tds.send", modules)? == right
+    assert (try effect_symbol("$before\n$first\n$second\n}", "outer", "tds.send", modules)).is_err()
+    assert (try effect_symbol("$before\n;$first\n}", "outer", "tds.send", modules)).is_err()
+    let indirect = "  call fastcc void %handler(ptr @\"$left\"(i64 3))"
+    assert (try effect_symbol("$before\n$indirect\n}", "outer", "tds.send", modules)).is_err()
+    let missing = Modules { directory: "ir" }
+    assert (try effect_symbol("$before\n$second\n}", "outer", "tds.send", missing)).is_err()
+}
+
+test "counterexample models accept closed claims, anonymous fields, wrapped vectors and sparse arrays" {
+    let proof = sample_proof(1, 1)
+    for model in [
+        EVERY_ASSIGNMENT,
+        "  bytes: [0,\n 1,\n 2]\n  : 34",
+        "  reply flags: [0, 3, 5]\n  utf-16: [11 := 23, <default> := 0]",
+        "  changes: [ opaque array, sorry ]",
+    ] {
+        check_symbolic_result(with_control(replace_once(sample_witness(), "  size: 512", model)?), proof)?
+    }
+}
+
+test "unknown, truncated or mixed negative evidence cannot satisfy a compiled proof" {
+    let proof = sample_proof(1, 1)
+    let witness = sample_witness()
+    for model in [
+        "Unknown", "  size: Unknown", "  size: ", "  : 0", "  size: 12\nUnknown", "  size: [0,",
+        "  size: [1, Unknown]", "  size: [0 := 7]", "  size: [<default> := 2, 0 := 3]",
+        "  source: 4\n  expected: [0, 1]\nProof failed.", "  size: 4\n$EVERY_ASSIGNMENT",
+    ] {
+        let changed = replace_once(witness, "  size: 512", model)?
+        assert (try check_symbolic_result(with_control(changed), proof)).is_err()
+    }
+    for defect in [
+        replace_once(witness, "Goal size 12.", "Subgoal failed: other other.saw:1:1: error\nUndefined behavior encountered\nGoal size 12.")?,
+        replace_once(witness, "Goal size 12.", "Simulating sym...\nGoal size 12.")?,
+        replace_once(witness, "Goal size 12.", "Goal size n.")?,
+        replace_once(witness, "Actual term:", "Expected term:")?,
+        replace_once(witness, "bvNat 8 0", "")?,
+        replace_once(witness, "bvNat 8 1", "Warning: vacuous precondition")?,
+        replace_once(witness, "saw:1:1", "saw:1:bad")?,
+        replace_once(witness, "in llvm_points_to", "in llvm_precond")?,
+        replace_once(witness, "in fails", "in fails\n   (builtin) in fails")?,
+        replace_once(witness, "in llvm_verify", "in llvm_verify\n   (builtin) in llvm_verify")?,
+        replace_once(witness, "in fails", "in fails\nUnknown")?,
+        replace_once(witness, "in fails", "in fails\nProof failed.")?,
+        replace_once(witness, "(at top level)", "in unrelated")?,
+    ] { assert (try check_symbolic_result(with_control(defect), proof)).is_err() }
+}

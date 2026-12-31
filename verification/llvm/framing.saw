@@ -1,0 +1,108 @@
+// The only slice constraint imposed by Blood is a nonnegative signed extent.
+// Use distinct alternatives for inputs rejected by the value and size checks.
+// Both can fail simultaneously. The configuration error has precedence.
+let frame_arguments admitted = do {
+    kind <- llvm_fresh_var "kind" (llvm_int 8);
+    len <- llvm_fresh_var "length" (llvm_int 64);
+    size <- llvm_fresh_var "packet_size" (llvm_int 16);
+    llvm_precond {{ (kind < 9) && (len <= 0x7fffffffffffffff) }};
+    let handshake = {{ (kind == 0) || (kind == 1) || (kind == 7) }};
+    let invalid = {{ (size < 512) || (size > 32767) || (handshake && (size > 4096))
+                     || ((kind == 4) && (len != 0)) }};
+    let allowed = {{ ~invalid && (len <= 16777216) }};
+    let error = {{ (if invalid then 3 else 2) : [8] }};
+    if admitted then llvm_precond allowed else llvm_precond {{ ~allowed }};
+    bytes <- llvm_fresh_cryptol_var "payload" {| Array [64] [8] |};
+    src <- llvm_symbolic_alloc true 1 len;
+    llvm_points_to_array_prefix src bytes len;
+    return (kind, src, len, size, error);
+};
+let frame_denied words outcome = verify_reader (do {
+    (kind, src, len, size, error) <- frame_arguments false;
+    out <- result_buffer words;
+    llvm_execute_func [out, llvm_term kind, src, llvm_term len, llvm_term size];
+    result_tag out outcome;
+    llvm_points_to_at_type (llvm_elem (llvm_elem out 1) 0) (llvm_int 8) (llvm_term error);
+});
+
+// The descriptor is moved into the sole cleanup slot. Runtime erasure
+// and destruction follow outside the region. All bits in the extra
+// packetizer state can vary, including any padding and the issued flag.
+let transfer_packet hasState observedSize = verify_reader (do {
+    extent <- llvm_fresh_var "accessible length" (llvm_int 64);
+    room <- llvm_fresh_var "capacity" (llvm_int 64);
+    used <- llvm_fresh_var "visible length" (llvm_int 64);
+    llvm_precond {{ (extent >= 512) && (extent <= 32767) && (used >= 8) && (used <= extent) }};
+    llvm_precond {{ (room >= extent) && (room <= 0x7fffffffffffffff) }};
+    data <- llvm_symbolic_alloc true 1 extent;
+    let payload = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64];
+    let descriptor = llvm_struct_value [data, llvm_term extent, llvm_term room, llvm_term used];
+    let owner = if hasState then llvm_struct_type [payload, llvm_int 64] else llvm_struct_type [payload];
+    source <- llvm_alloc_readonly owner;
+    llvm_points_to (llvm_elem source 0) descriptor;
+    state <- llvm_fresh_var "packetizer state" (llvm_int 64);
+    if hasState then llvm_points_to (llvm_elem source 1) (llvm_term state) else return ();
+    scratch <- llvm_alloc owner;
+    cleanup <- llvm_alloc payload;
+    llvm_execute_func [scratch, source, cleanup];
+    llvm_points_to cleanup (llvm_struct_value [
+        data, llvm_term extent, llvm_term room, llvm_term (observedSize used)
+    ]);
+    llvm_points_to_at_type (llvm_elem scratch 0) (llvm_array 4 (llvm_int 64)) (llvm_term {{ zero : [4][64] }});
+    if hasState then llvm_points_to (llvm_elem scratch 1) (llvm_term state) else return ();
+});
+
+// Bytes exposes room bytes. Its private backing Vec may have a larger
+// physical capacity. Only addressable storage participates in the proof.
+let row_allocation reserved = do {
+    room <- llvm_fresh_var "accessible capacity" (llvm_int 64);
+    backing <- llvm_fresh_var "backing capacity" (llvm_int 64);
+    llvm_precond {{ (room <= 16777216) && (room <= backing) }};
+    data <- if reserved then do {
+        llvm_precond {{ room > 0 }};
+        llvm_symbolic_alloc false 1 room;
+    } else do {
+        llvm_precond {{ backing == 0 }};
+        return llvm_null;
+    };
+    prior <- llvm_fresh_cryptol_var "prior" {| Array [64] [8] |};
+    if reserved then llvm_points_to_array_prefix data prior room else return ();
+    let allocation = \used -> llvm_struct_value [
+        data, llvm_term room, llvm_term backing, llvm_term used
+    ];
+    return (data,room,prior,allocation);
+};
+
+let row_buffer_type = llvm_struct_type [
+    llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64
+];
+
+// No plan payload is needed on these paths. Model the accessible slots
+// and allow the backing capacity to exceed the projection width.
+let row_plan_storage fields = do {
+    capacity <- llvm_fresh_var "plan capacity" (llvm_int 64);
+    llvm_precond {{ capacity >= fields }};
+    plans <- llvm_symbolic_alloc false 8 {{ fields * 56 }};
+    let vector = \used -> llvm_struct_value [plans,llvm_term used,llvm_term capacity];
+    return vector;
+};
+
+// An idle encoder has no initialized payload. Include partial preflight
+// rollback before emission with or without a reusable byte allocation.
+let idle_encoder reserved = do {
+    fields <- llvm_fresh_var "projection width" (llvm_int 64);
+    planned <- llvm_fresh_var "planned" (llvm_int 64);
+    llvm_precond {{ (fields >= 1) && (fields <= 4096) && (planned <= fields) }};
+    layout <- llvm_symbolic_alloc true 4 {{ fields * 24 }};
+    plans <- row_plan_storage fields;
+    (data,room,prior,allocation) <- row_allocation reserved;
+    let ptr = llvm_pointer (llvm_int 8);
+    let u64 = llvm_int 64;
+    let vector = llvm_struct_type [ptr,u64,u64];
+    owner <- llvm_alloc (llvm_struct_type [row_buffer_type,vector,ptr,u64]);
+    let state = \cells -> llvm_struct_value [
+        allocation {{ 0 : [64] }}, plans cells, layout, llvm_term fields
+    ];
+    llvm_points_to owner (state planned);
+    return (owner,state,fields,data,room,prior);
+};

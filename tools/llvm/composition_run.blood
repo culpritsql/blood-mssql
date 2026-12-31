@@ -1,0 +1,59 @@
+/// Expose the memory operation in the caller, outline the checked
+/// regions, then reconnect their dependencies in one verified LLVM module.
+namespace checks
+
+priv const COMPOSITION_PASSES: str = "-passes=always-inline,cgscc(inline),function(sroa,instcombine<max-iterations=16>,dce,sccp,break-crit-edges),strip,function(instnamer),extract-blocks,function(simplifycfg,instsimplify,dce)"
+
+// A fresh buffer usually has a zero-length bypass. For an owner whose
+// admission already excludes zero, propagate that range after outlining.
+// Forward the size stored by a fallible helper before propagating the
+// nonzero bound. Both owners still require the same checked forward edge.
+priv fn composition_passes(spec: CompositionProof) -> str from {} fails { Failure } {
+    if requires_wipe(spec.boundary) && !spec.propagate_admission {
+        // Collapse intermediate copies before checking the final descriptor handoff.
+        return "${COMPOSITION_PASSES},function(memcpyopt,dse,sroa,instcombine<max-iterations=16>,dce)"
+    }
+    // Share an identical release after both arms of the set transfer.
+    if spec.boundary == .DropSets && !spec.propagate_admission {
+        return replace_once(COMPOSITION_PASSES, "simplifycfg,", "simplifycfg<sink-common-insts>,")?
+    }
+    // Reuse existing descriptor fields across the transfer and cleanup arms.
+    if (spec.boundary is .DropRows | .DropBytes) && !spec.propagate_admission {
+        return "${COMPOSITION_PASSES},function(gvn,simplifycfg)"
+    }
+    if !spec.propagate_admission { return COMPOSITION_PASSES.clone() }
+    if spec.boundary != .FreshBytes || spec.success_code == .None {
+        fail .Evidence("range propagation requires guarded allocation")
+    }
+    "${COMPOSITION_PASSES},function(gvn,jump-threading,instcombine),ipsccp,function(simplifycfg)"
+}
+
+priv fn extract_composition(
+    modules: Modules, results: str, spec: CompositionProof, body: Definition,
+) -> str from {} needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let plan = OutlinePlan {
+        subject: spec.subject.clone(), artifact: "composition", regions: spec.regions.clone(),
+        inline_selection: spec.inline_selection.clone(), helpers: spec.helpers.clone(),
+        final_profile: spec.final_profile, passes: composition_passes(spec)?,
+    }
+    extract_regions(modules, results, plan, body)?
+}
+
+priv fn prove_composition(
+    batch: Batch, modules: Modules, session: ProofRun, shared: SawLibrary, spec: CompositionProof, reviewed: str,
+) -> RegionEvidence from {} needs { std.sys.Fs, std.sys.Process } fails { Failure, ProofStopped } {
+    let .Ok(body) = try modules.primary.get(spec.subject) else { fail Failure.Evidence("missing composition target") }
+    let ir = extract_composition(modules, session.directory, spec, body)?
+    if spec.boundary == .VerifiedResult {
+        require_row_declaration(ir, modules)?
+    } else {
+        require_runtime_declaration(ir, spec.boundary)?
+        if spec.boundary == .DropRows { require_result_set_call(ir, modules)? }
+    }
+    let names = require_region_control(ir, reviewed, spec.subject, spec.regions, body.symbol)?
+    for i in 0..names.len() {
+        let part = spec.regions[i]
+        prove_fragment(batch, session, shared, part, names[i], spec.subject, .Composition)?
+    }
+    .{ symbol: body.symbol.clone(), targets: move names }
+}

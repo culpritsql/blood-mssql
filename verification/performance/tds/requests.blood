@@ -1,0 +1,137 @@
+/// Request benchmarks use counts 1 through 2,098. Construct each
+/// fixture before the timed loop and keep it immutable throughout.
+namespace tds
+
+@derive(Copy, Show)
+pub enum ProcedureWorkload { Positional, Named, LongNamed, Output, Tables, Rows, SingleColumn }
+
+pub fn rpc_values(count: u64) -> Vec<Value> {
+    let values = Vec.with_capacity<Value>(count)
+    for i in 0..count { values.push(.Int(i.to_i32())) }
+    move values
+}
+
+priv fn request_int_table(count: u64) -> TableParameter {
+    let rows = Vec.with_capacity<Vec<Value>>(count)
+    for i in 0..count { rows.push([.Int(i.to_i32())]) }
+    TableParameter {
+        type_name: "i",
+        columns: [.{ name: "i", sql_type: .Int, nullable: false }],
+        rows: move rows,
+    }
+}
+
+priv fn request_mixed_table(count: u64) -> TableParameter {
+    let rows = Vec.with_capacity<Vec<Value>>(count)
+    for i in 0..count { rows.push([.Int(i.to_i32()), .Text("abc"), .Bit(i % 2 == 0)]) }
+    TableParameter {
+        schema: "dbo", type_name: "valueset",
+        columns: [
+            .{ name: "i", sql_type: .Int, nullable: false },
+            .{ name: "s", sql_type: .Text, nullable: true },
+            .{ name: "b", sql_type: .Bit, nullable: false },
+        ],
+        rows: move rows,
+    }
+}
+
+// Rows and SingleColumn measure height. Tables measures argument count
+// by supplying that many independent one-row table parameters.
+pub fn procedure_arguments(kind: ProcedureWorkload, count: u64) -> Vec<ProcedureParam> {
+    if kind is .Rows { return [.Table { name: "@rows", table: request_mixed_table(count) }] }
+    if kind is .SingleColumn { return [.Table { name: "@rows", table: request_int_table(count) }] }
+    let params = Vec.with_capacity<ProcedureParam>(count)
+    for i in 0..count {
+        let v = i.to_i32()
+        match kind {
+            .Positional => params.push(.Input { name: "", value: .Int(v) }),
+            .Named => params.push(.Input { name: "@P${i + 1}", value: .Int(v) }),
+            .LongNamed => params.push(.Input { name: "@OrderParameterForWarehouse${i + 1}", value: .Int(v) }),
+            .Output => params.push(.Output {
+                column: .{ name: "@P${i + 1}", sql_type: .Int, nullable: true }, initial: .Null(.Int),
+            }),
+            .Tables => params.push(.Table { name: "", table: request_int_table(1) }),
+            .Rows | .SingleColumn => {},
+        }
+    }
+    move params
+}
+
+pub fn rpc_plan_checksum(values: [Value]) -> u64 fails { Error } {
+    let plan = plan_rpc("select @P1", values)?
+    plan.size
+}
+
+pub fn procedure_plan_checksum(params: [ProcedureParam]) -> u64 fails { Error } {
+    let table_types = Vec.new<WireType>()
+    let plan = plan_procedure("dbo.f", params, mut table_types)?
+    plan.budget.bytes
+}
+
+// Observe the payload size, the low transaction descriptor byte and
+// the last four wire bytes. This keeps verification work independent
+// of request length. Each fixture fits in 18 bits of payload length.
+priv fn request_checksum(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    if n < 11 || n >= (1u64 << 18) { return 0 }
+    let last = bytes[n - 4].to_u64() | (bytes[n - 3].to_u64() << 8)
+        | (bytes[n - 2].to_u64() << 16) | (bytes[n - 1].to_u64() << 24)
+    (last << 26) | (n << 8) | bytes[10].to_u64()
+}
+
+pub fn rpc_encode_checksum(values: [Value], descriptor: u64) -> u64 fails { Error } {
+    let payload = encode_rpc("select @P1", values, descriptor)?
+    request_checksum(payload.view_of())
+}
+
+pub fn procedure_encode_checksum(params: [ProcedureParam], descriptor: u64) -> u64 fails { Error } {
+    let request = encode_procedure("dbo.f", params, descriptor)?
+    request_checksum(request.payload.view_of())
+}
+
+// Independent lengths for the fixture shapes. Count the extra digit
+// in each ordinal starting at 10, 100 and 1,000.
+priv fn request_digits(count: u64) -> u64 {
+    let digits = count
+    if count >= 10 { digits += count - 9 }
+    if count >= 100 { digits += count - 99 }
+    if count >= 1000 { digits += count - 999 }
+    digits
+}
+
+pub fn rpc_expected_bytes(count: u64) -> u64 {
+    let digits = request_digits(count)
+    // 72 fixed bytes, comma-delimited "@Pn int" declarations and
+    // INTN arguments. MAX text adds 14 bytes of extra PLP framing.
+    let signature = 2 * (7 * count - 1 + digits)
+    let extra = if signature > 8000 { 14u64 } else { 0u64 }
+    72 + signature + extra + 13 * count + 2 * digits
+}
+
+pub fn procedure_expected_bytes(kind: ProcedureWorkload, count: u64) -> u64 {
+    // All calls to dbo.f start with 36 bytes including ALL_HEADERS.
+    match kind {
+        .Positional => 36 + 9 * count,
+        .Named => 36 + 13 * count + 2 * request_digits(count),
+        .LongNamed => 36 + 63 * count + 2 * request_digits(count),
+        .Output => 36 + 9 * count + 2 * request_digits(count),
+        .Tables => 36 + 27 * count,
+        .Rows => 111 + 16 * count,
+        .SingleColumn => 67 + 6 * count,
+    }
+}
+
+pub fn rpc_expected_checksum(count: u64, descriptor: u64) -> u64 {
+    ((count - 1) << 26) | (rpc_expected_bytes(count) << 8) | (descriptor & 255)
+}
+
+pub fn procedure_expected_checksum(kind: ProcedureWorkload, count: u64, descriptor: u64) -> u64 {
+    let last: u64 = match kind {
+        .Positional | .Named | .LongNamed => count - 1,
+        .Output => 0x00042601, // BYREF, INTN, width 4, NULL.
+        .Tables => 0, // High bytes of the last integer and TVP_END.
+        .Rows => if count % 2 == 1 { 0x00010100 } else { 0x00000100 },
+        .SingleColumn => (count - 1) >> 8,
+    }
+    (last << 26) | (procedure_expected_bytes(kind, count) << 8) | (descriptor & 255)
+}

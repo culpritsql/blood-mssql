@@ -1,0 +1,86 @@
+namespace checks
+
+test "non-ready release must retire the live session and hand off only its original channel" {
+    let choice = "  %ok = call i1 @\"<select.call>\"(ptr %arg)\n  br i1 %ok, label %ready, label %drop"
+    let session = "drop:\n  %slot = getelementptr inbounds nuw i8, ptr %arg, i64 800"
+    let retire = "  %x = call fastcc i8 @\"<mssql.retire.call>\"(ptr %slot)"
+    let discard = "  %y = call fastcc i8 @\"<mssql.discard_channel.effect>\"(ptr %arg, ptr %arg1, ptr %arg2)"
+    let ready = "ready:\n  %z = call fastcc i8 @\"<mssql.replace_channel.effect>\"(ptr %arg, ptr %i, ptr %arg2)"
+    let exit = "  br label %exit"
+    let control = "$choice\n\n$session\n$retire\n$discard\n$exit\n\n$ready\n$exit\n\nexit:\n  ret i8 0"
+    require_exchange_edges(control)?
+    for bad in [
+        replace_once(control, "label %ready, label %drop", "label %drop, label %ready")?,
+        replace_once(control, "i64 800", "i64 936")?,
+        replace_once(control, "(ptr %slot)", "(ptr %arg)")?,
+        replace_once(control, "$retire\n$discard", "$discard\n$retire")?,
+        replace_once(control, "ptr %arg1,", "ptr %i,")?,
+        replace_once(control, "ptr %i,", "ptr %arg1,")?,
+        replace_once(control, "$discard\n$exit", "$discard\n  br label %ready")?,
+    ] {
+        assert (try require_exchange_edges(bad)).is_err()
+    }
+}
+
+test "shutdown saves the actual forced close outcome after disposing a previous cause" {
+    let call = "  call fastcc void @\"<mssql.release_channel.effect>\"(ptr sret(%0) align 8 %temp, ptr %arg1, i1 false, ptr %arg2)"
+    let destination = "  %slot = getelementptr inbounds nuw i8, ptr %arg, i64 936"
+    let guard = "  %tag = load i8, ptr %slot, align 1\n  %set = icmp eq i8 %tag, 1\n  br i1 %set, label %drop, label %save"
+    let prior = "drop:\n  call void @$DROP_CHANNEL_ERROR(ptr nonnull %slot)\n  br label %save"
+    let finish = "save:\n  call void @\"<record.call>\"(ptr %slot, ptr %temp)\n  ret i8 0"
+    let control = "$call\n$destination\n$guard\n\n$prior\n\n$finish"
+    require_shutdown_edges(control)?
+    for bad in [
+        replace_once(control, "i1 false", "i1 true")?,
+        replace_once(control, "i64 936", "i64 800")?,
+        replace_once(control, "i64 936", "i64 880")?,
+        replace_once(control, "icmp eq", "icmp ne")?,
+        replace_once(control, "label %drop, label %save", "label %save, label %drop")?,
+        replace_once(control, DROP_CHANNEL_ERROR, "__different_drop")?,
+        replace_once(control, "(ptr %slot, ptr %temp)", "(ptr %temp, ptr %slot)")?,
+    ] {
+        assert (try require_shutdown_edges(bad)).is_err()
+    }
+}
+
+priv fn probe_receive_call(name: str, record: str, slot: str, ready: str, failed: str) -> str {
+    let inputs = if name == "mssql.read_reply" { "ptr %arg2)" }
+        else { "ptr %arg2, ptr %consumed, ptr %arg6)\n  call void @llvm.lifetime.end.p0(i64 208, ptr nonnull %consumed)" }
+    let call = "  call fastcc void @\"<$name.effect>\"(ptr sret($record) align 8 $slot, $inputs"
+    let get = "  %tag = load i8, ptr $slot, align 1, !range !2, !noundef !1\n  %bit = trunc nuw i8 %tag to i1"
+    "$call\n$get\n  %ok = icmp eq i1 %bit, false\n  br i1 %ok, label %$ready, label %$failed, !prof !3"
+}
+
+test "read failure recovery rejoins the same error and only completion publishes" {
+    let read = probe_receive_call("mssql.read_reply", "%11", "%start", "finish", "check")
+    let accept = probe_receive_call("mssql.finish_response", "%0", "%end", "publish", "withhold")
+    let copy = "finish:\n  call void @\"<copy.call>\"(ptr %start, ptr %reply)\n$accept"
+    let check = "check:\n  %eligible = call i1 @\"<recover.call>\"(ptr %start, ptr %scratch, ptr %error, ptr %arg4, ptr %arg3)\n  br i1 %eligible, label %recover, label %failure"
+    let attempt = "recover:\n  %x = call fastcc i8 @\"<mssql.recover_interruption.effect>\"(ptr %arg2, ptr %error, ptr %arg6)\n  br label %failure"
+    let fail_read = "failure:\n  call void @\"<failed.call>\"(ptr %arg, ptr %error)"
+    let publish = "publish:\n  call void @\"<publish.call>\"(ptr %arg, ptr %end, ptr %scratch, ptr %reply)"
+    let withhold = "withhold:\n  call void @\"<withhold.call>\"(ptr %arg, ptr %end, ptr %reply)"
+    let control = "$read\n\n$copy\n\n$check\n\n$attempt\n\n$fail_read\n\n$publish\n\n$withhold"
+    require_receive_edges(control)?
+    for bad in [
+        replace_once(control, "label %finish, label %check", "label %check, label %finish")?,
+        replace_once(control, "label %publish, label %withhold", "label %withhold, label %publish")?,
+        replace_once(control, "label %recover, label %failure", "label %failure, label %recover")?,
+        replace_once(control, "nonnull %consumed", "nonnull %reply")?,
+        replace_once(control, "br i1 %eligible", "br i1 %ok")?,
+        replace_once(control, "ptr %error, ptr %arg6", "ptr %other, ptr %arg6")?,
+        replace_once(control, "(ptr %arg, ptr %error)", "(ptr %arg, ptr %other)")?,
+        replace_once(control, "ptr %scratch, ptr %reply", "ptr %scratch, ptr %other")?,
+        replace_once(control, "ptr %end, ptr %reply", "ptr %end, ptr %other")?,
+    ] {
+        assert (try require_receive_edges(bad)).is_err()
+    }
+}
+
+test "the schedule requires verified cleanup before using the shutdown slot" {
+    let contracts = llvm_contracts()
+    assert (try check_continuation_plan(contracts, [release_decision(), shutdown_record()])).is_err()
+    assert (try check_continuation_plan(contracts, [receive_handoff(), result_check(), cleanup_attempt()])).is_err()
+    check_continuation_plan(contracts, [shutdown_record(), release_decision()])?
+    check_continuation_plan(contracts, [result_check(), cleanup_attempt(), receive_handoff()])?
+}

@@ -1,0 +1,180 @@
+namespace checks
+
+priv fn extended_baseline() -> TestReport {
+    let report = sample_report(true)
+    report.choices[0].name = "q.number with spaces"
+    report.choices[0].cases = 8
+    for name in ["q.one unseeded", "q.tape"] {
+        let choice = sample_choice(name, "q/example_tests.blood", true)
+        choice.id = name.clone()
+        report.choices.push(move choice)
+    }
+    report.choices[2].cases = 8
+    report.choices[2].tape = true
+    report.picked = 3
+    report.executed = 3
+    report.passed = 3
+    move report
+}
+
+priv fn extended_case(choice: TestChoice, mode: TestMode) -> TestChoice from {} {
+    let result = choice.clone()
+    result.cases = mode.cases
+    result.engine = mode.engine.clone()
+    result.observation = .Some(TestObservation {
+        engine: mode.engine.clone(), stop: "Complete", ran: mode.cases, steps: 0, budget_reached: false, detail: "",
+    })
+    move result
+}
+
+priv fn extended_report(baseline: TestReport, mode: TestMode) -> TestReport from {} {
+    let report = sample_report(true)
+    report.scope = "Declarations"
+    report.source = mode.source.clone()
+    report.requested_engine = mode.engine.clone()
+    report.choices[0] = extended_case(baseline.choices[2], mode)
+    if mode.source == "Seeds" {
+        report.choices.push(extended_case(baseline.choices[0], mode))
+        report.picked = 2
+        report.executed = 2
+        report.passed = 2
+    }
+    move report
+}
+
+test "the native execution independently determines required seed and fuzz declarations" {
+    let baseline = extended_baseline()
+    assert expected_choice(baseline.choices[0], "Seeds")
+    assert !expected_choice(baseline.choices[1], "Seeds")
+    assert expected_choice(baseline.choices[2], "Seeds")
+    assert expected_choice(baseline.choices[2], "Search")
+    for mode in [seed_mode(), fuzz_mode()] {
+        let report = extended_report(baseline, mode)
+        let run = checked_run(sample_output(report), true)?
+        require_mode(run, mode)?
+        compare_inventory(baseline, run)?
+        report.choices[0].cases -= 1
+        assert (try require_mode(report, mode)).is_err()
+    }
+}
+
+test "extended inventories reject missing, extra and reclassified baseline choices" {
+    let baseline = extended_baseline()
+    let seeds = extended_report(baseline, seed_mode())
+    seeds.choices[0].cone = SAMPLE_HEAD
+    assert (try compare_inventory(baseline, seeds)).is_err()
+    seeds.choices[0].cone = SAMPLE_CONE
+    let _ = seeds.choices.try_pop()
+    seeds.picked = 1
+    assert (try compare_inventory(baseline, seeds)).is_err()
+    let fuzz = extended_report(baseline, fuzz_mode())
+    fuzz.choices[0].tape = false
+    assert (try require_mode(fuzz, fuzz_mode())).is_err()
+    assert (try compare_inventory(baseline, fuzz)).is_err()
+    fuzz.choices[0].tape = true
+    let unexpected = extended_case(baseline.choices[0], fuzz_mode())
+    unexpected.tape = true
+    fuzz.choices.push(move unexpected)
+    fuzz.picked = 2
+    assert (try compare_inventory(baseline, fuzz)).is_err()
+}
+
+test "the VM and native-only declarations partition the complete baseline with identical case counts" {
+    let baseline = extended_baseline()
+    let vm = baseline.clone()
+    vm.requested_engine = "vm"
+    let omitted = sample_listing()
+    omitted.choices[0] = baseline.choices[2].clone()
+    let _ = vm.choices.try_pop()
+    vm.picked = 2
+    compare_vm_partition(baseline, omitted, [vm.clone()])?
+    omitted.choices[0] = baseline.choices[0].clone()
+    assert (try compare_vm_partition(baseline, omitted, [vm.clone()])).is_err()
+    omitted.choices[0].name = "q.another test"
+    assert (try compare_vm_partition(baseline, omitted, [vm.clone()])).is_err()
+    omitted.choices[0] = baseline.choices[2].clone()
+    vm.choices[0].cases -= 1
+    assert (try compare_vm_partition(baseline, omitted, [vm.clone()])).is_err()
+    vm.choices[0].cases += 1
+    omitted.choices[0].id = "stale"
+    assert (try compare_vm_partition(baseline, omitted, [vm.clone()])).is_err()
+    assert (try compare_inventory(baseline, vm)).is_err()
+}
+
+test "the VM scheduler keeps full declarations and rejects an empty or overlapping partition" {
+    let baseline = extended_baseline()
+    let omitted = sample_listing()
+    omitted.choices[0] = baseline.choices[2].clone()
+    let eligible = vm_inventory(baseline, omitted)?
+    assert eligible.len() == 2
+    let costs = vm_estimates("[]")?
+    let serial = vm_suites(eligible, 1, costs)?
+    assert serial.len() == 1 && serial[0].label == "vm"
+    assert serial[0].selection == ["--skip-tag", NATIVE_ONLY_TAGS, "--exact", "-k", "q.number with spaces", "-k", "q.one unseeded"]
+    let jobs = vm_suites(eligible, 8, costs)?
+    assert jobs.len() == 2 && jobs[0].label != jobs[1].label
+    for i in 0..jobs.len() {
+        assert jobs[i].options == ["--engine", "vm"]
+        assert jobs[i].selection == ["--skip-tag", NATIVE_ONLY_TAGS, "--exact", "-k", eligible[i].name.clone()]
+    }
+    assert (try vm_suites([], 1, costs)).is_err()
+    assert (try vm_suites(eligible, 0, costs)).is_err()
+    let left = sample_report(true)
+    left.choices[0] = eligible[0].clone()
+    left.requested_engine = "vm"
+    let right = left.clone()
+    right.choices[0] = eligible[1].clone()
+    compare_vm_partition(baseline, omitted, [right.clone(), left.clone()])?
+    assert (try compare_vm_partition(baseline, omitted, [])).is_err()
+    assert (try compare_vm_partition(baseline, omitted, [left.clone()])).is_err()
+    assert (try compare_vm_partition(baseline, omitted, [left.clone(), left.clone()])).is_err()
+    right.head = SAMPLE_CONE
+    assert (try compare_vm_partition(baseline, omitted, [left.clone(), right.clone()])).is_err()
+}
+
+test "a seed run requires the full native inventory and a fresh backend-matched input control" {
+    let baseline = extended_baseline()
+    let controls = baseline.clone()
+    let seeds = extended_report(baseline, seed_mode())
+    verify_seed_runs(baseline, controls, seeds)?
+    // Another native backend may change the input digest. It must still be
+    // stable from the control through the complete sweep.
+    controls.choices[2].cone = SAMPLE_HEAD
+    assert (try verify_seed_runs(baseline, controls, seeds)).is_err()
+    seeds.choices[0].cone = SAMPLE_HEAD
+    verify_seed_runs(baseline, controls, seeds)?
+    let missing = controls.clone()
+    let _ = missing.choices.try_pop()
+    assert (try verify_seed_runs(baseline, missing, seeds)).is_err()
+    let extra = controls.clone()
+    extra.choices.push(baseline.choices[1].clone())
+    assert (try verify_seed_runs(baseline, extra, seeds)).is_err()
+    controls.choices[1].cases -= 1
+    assert (try verify_seed_runs(baseline, controls, seeds)).is_err()
+    controls.choices[1].cases += 1
+    controls.choices[1].id = "stale"
+    assert (try verify_seed_runs(baseline, controls, seeds)).is_err()
+}
+
+test "VM step profiles retain the group, exact identity and executed case counts" {
+    let run = sample_report(true)
+    assert (try vm_profile([run.clone()])).is_err()
+    run.choices[0].observation = .None
+    assert (try vm_profile([run.clone()])).is_err()
+    let mode = TestMode { engine: "vm", cases: 8 }
+    let item = extended_case(run.choices[0], mode)
+    let assert .Some(observed) = item.observation.take()
+    observed.steps = 1234567
+    item.observation = .Some(move observed)
+    run.choices[0] = move item
+    let second = run.clone()
+    second.choices[0].name = "q.another test"
+    let header = "group\tpath\tname\tcases\tsteps\n"
+    let first = "1\tq/example_tests.blood\tq.example\t8\t1234567\n"
+    let next = "2\tq/example_tests.blood\tq.another test\t8\t1234567\n"
+    let profile = vm_profile([run.clone(), second.clone()])?
+    assert profile.costs.is_empty()
+    assert profile.table == "$header$first$next"
+    second.choices[0].path = "ambiguous\tpath"
+    assert (try vm_profile([second.clone()])).is_err()
+}

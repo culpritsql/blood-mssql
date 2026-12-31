@@ -1,0 +1,97 @@
+/// A single block or one terminating allocation guard can join proofs
+/// without a rank. Every instruction must also match the reviewed CFG.
+namespace checks
+
+priv fn known_intrinsic(op: str, boundary: RuntimeBoundary) -> bool {
+    if op.starts_with("call void @llvm.lifetime.start.p0(") ||
+        op.starts_with("call void @llvm.lifetime.end.p0(") ||
+        op.starts_with("call void @llvm.memcpy.p0.p0.i64(") { return true }
+    boundary == .FreshBytes && op.starts_with("call void @llvm.assume(")
+}
+
+priv fn composition_call(op: str) -> str from {} fails { Failure } {
+    let .Ok(target) = try std.text.split_once(op, " @\"") else { fail .Evidence("indirect composition call") }
+    if !(target.before is "call void" | "call fastcc void") { fail .Evidence("unsupported composition call") }
+    let .Ok(args) = try std.text.split_once(target.after, "\"(") else { fail .Evidence("malformed call") }
+    move args.before
+}
+
+priv fn composition_operation(line: str) -> str from {} fails { Failure } {
+    if !line.starts_with("  ") || line.contains(";") { fail .Evidence("unexpected composition control flow") }
+    let instruction = line[2..]
+    if !instruction.starts_with("%") { return instruction.clone() }
+    let .Ok(value) = try std.text.split_once(instruction, " = ") else { fail .Evidence("malformed assignment") }
+    if !local_value(value.before) { fail .Evidence("unexpected composition assignment") }
+    move value.after
+}
+
+priv fn require_composition_operation(
+    op: str, boundary: RuntimeBoundary, mut pending: Vec<str>,
+) fails { Failure } {
+    if op.starts_with("alloca ") || op.starts_with("load ") || op.starts_with("getelementptr ") ||
+        op.starts_with("extractvalue ") || op.starts_with("inttoptr ") || op.starts_with("icmp uge ") ||
+        known_intrinsic(op, boundary) { return }
+    let edge = if is_runtime_call(op, boundary) { "<runtime.call>" } else { composition_call(op)? }
+    let .Ok(at) = try pending.index_of(edge) else { fail .Evidence("unregistered or duplicate composition call") }
+    let _ = pending.try_remove(at)
+}
+
+priv fn composition_body(reviewed: str) -> str from {} fails { Failure } {
+    let .Ok(owner) = try std.text.split_once(reviewed, "@\"<SUBJECT>\"(") else {
+        fail .Evidence("missing composition owner")
+    }
+    let .Ok(body) = try std.text.split_once(owner.after, "\n") else { fail .Evidence("missing composition body") }
+    let .Ok(block) = try std.text.split_once(body.after, "\n}") else { fail .Evidence("unterminated composition") }
+    let entry = "bb:\n"
+    if !block.before.starts_with(entry) { fail .Evidence("missing composition entry") }
+    block.before[entry.len()..].clone()
+}
+
+priv fn require_composition_edges(spec: CompositionProof, reviewed: str) fails { Failure } {
+    if spec.boundary == .ReleaseEncoder { return require_encoder_edges(spec, reviewed)? }
+    if spec.boundary == .ReplaceBytes { return require_growth_edges(spec, reviewed)? }
+    if spec.fixed_capacity is .Some(size) { return require_fixed_edges(spec, reviewed, size)? }
+    if spec.boundary == .DropBytes { return require_plp_edges(spec, reviewed)? }
+    if spec.boundary == .WipeAndDrop { return require_cleanup_edges(spec, reviewed)? }
+    if releases_vector(spec.boundary) { return require_release_edges(spec, reviewed)? }
+    if spec.boundary == .VerifiedResult { return require_row_result(spec, reviewed)? }
+    let block = composition_body(reviewed)?
+    if spec.success_code is .Some(code) { return require_guarded_edges(block, spec, code)? }
+    if spec.propagate_admission { fail .Evidence("missing admission decision") }
+    let middle = strip_terminator(block, "\n  ret void")?
+    let pending: Vec<str> = ["<runtime.call>"]
+    for part in spec.regions { pending.push("<${part.name}.call>") }
+    for call in spec.calls { pending.push("<${call.subject}.call>") }
+    for line in middle.split("\n") {
+        require_composition_operation(composition_operation(line)?, spec.boundary, mut pending)?
+    }
+    if !pending.is_empty() { fail .Evidence("missing composition call") }
+}
+
+priv fn bind_composition(
+    spec: CompositionProof, reviewed: str, modules: Modules, checked: Map<str, bool>, completed: Vec<str>,
+    completed_releases: Vec<str> = [],
+) -> str from {} fails { Failure } {
+    require_release_source(spec, checked, completed_releases)?
+    require_composition_edges(spec, reviewed)?
+    let bound = bind_verified_calls(spec.subject, spec.calls, reviewed, modules, checked, completed)?
+    if spec.boundary == .VerifiedResult { return move bound }
+    let caller = replace_once(bound, "<runtime.call>", runtime_symbol(spec.boundary)?)?
+    if spec.boundary == .DropBytes {
+        let empty = replace_once(caller, "<empty.release>", FREE_PAYLOAD_SYMBOL)?
+        return replace_once(empty, "<invalid.release>", FREE_PAYLOAD_SYMBOL)?
+    }
+    if requires_wipe(spec.boundary) {
+        let wiped = replace_once(caller, "<wipe.call>", WIPE_BYTES_SYMBOL)?
+        if spec.boundary == .ReleaseEncoder { return replace_once(wiped, "<plans.release>", FREE_PAYLOAD_SYMBOL)? }
+        if spec.boundary == .ReplaceBytes {
+            let released = replace_once(wiped, "<old.release>", DROP_BYTES_SYMBOL)?
+            return replace_once(released, "<empty.release>", DROP_BYTES_SYMBOL)?
+        }
+        return move wiped
+    }
+    if spec.boundary == .DropRows {
+        return replace_once(caller, "<columns.release>", DROP_COLUMNS_SYMBOL)?
+    }
+    move caller
+}

@@ -1,0 +1,260 @@
+// A fixed key lets LLVM expand the comparison into scalar reads. Each
+// candidate still has its own arbitrary size and arbitrary inline bytes.
+let lookup_label address output mode = do {
+    bytes <- llvm_fresh_var "inline bytes" (llvm_array 23 (llvm_int 8));
+    len <- llvm_fresh_var "inline length" (llvm_int 8);
+    llvm_precond {{ len <= 23 }};
+    llvm_points_to_at_type address (llvm_array 24 (llvm_int 8))
+        (llvm_term {{ bytes # [len + 0x80] }});
+    let matches = if output then {{ (len == 2) && (bytes@0 == 0x40) && (bytes@1 == 0x41) }}
+        else {{ (len == 1) && ((bytes@0 == 0x41) || ((mode == (1 : [8])) && (bytes@0 == 0x61))) }};
+    return matches;
+};
+let lookup_labels output mode = do {
+    let width = if output then 12 else 7;
+    data <- llvm_alloc_readonly (llvm_array 3 (llvm_array width (llvm_int 64)));
+    first <- lookup_label (llvm_elem data 0) output mode;
+    second <- lookup_label (llvm_elem data 1) output mode;
+    third <- lookup_label (llvm_elem data 2) output mode;
+    let index = {{ (if first then 0 else if second then 1 else if third then 2 else 3) : [64] }};
+    return (data,index);
+};
+let lookup_mode = do {
+    mode <- llvm_fresh_var "column comparison" (llvm_int 8);
+    llvm_precond {{ mode <= 1 }};
+    return mode;
+};
+let named_view owner offset used data n = do {
+    llvm_points_to_at_type (llvm_elem owner offset) (llvm_pointer (llvm_int 8)) data;
+    llvm_points_to_at_type (llvm_elem owner used) (llvm_int 64) (llvm_term n);
+};
+
+// External descriptors are distinguished by the high three bits of
+// the last word. Aliasing and ownership bits are immaterial to a read.
+let external_label descriptor content n = do {
+    capacity <- llvm_fresh_var "storage word" (llvm_int 64);
+    llvm_precond {{ take `{3} capacity != 4 }};
+    named_view descriptor 0 1 content n;
+    llvm_points_to (llvm_elem descriptor 2) (llvm_term capacity);
+};
+
+// No allocated vectors. Both the optional status tag and all of the
+// status payload bits may vary without introducing a row or a set.
+let no_sets = do {
+    status <- llvm_fresh_var "status" (llvm_int 64);
+    llvm_precond {{ (drop `{56} status : [8]) <= 1 }};
+    result <- llvm_alloc (llvm_array 10 (llvm_int 64));
+    llvm_points_to result (llvm_term {{ (zero : [9][64]) # [status] }});
+    return result;
+};
+
+// A selected label occupies the first three words of Column and
+// OutputParameter. Short strings carry the byte length in their final
+// octet. The external representation carries a pointer and a length.
+// Output names use exact matching. Column and cell lookups additionally
+// pass a comparison tag and a temporary for the borrowed key descriptor.
+let query_shape small = do {
+    query <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    if small then do {
+        bytes <- llvm_fresh_var "query bytes" (llvm_array 23 (llvm_int 8));
+        len <- llvm_fresh_var "query length" (llvm_int 8);
+        llvm_precond {{ len <= 23 }};
+        llvm_points_to_at_type query (llvm_array 24 (llvm_int 8))
+            (llvm_term {{ bytes # [len+0x80] }});
+        return (query,query,{{ (zero : [56]) # len }});
+    } else do {
+        n <- llvm_fresh_var "query length" (llvm_int 64);
+        llvm_precond {{ n < 0x8000000000000000 }};
+        content <- llvm_symbolic_alloc true 1 n;
+        external_label query content n;
+        return (query,content,n);
+    };
+};
+let lookup_frame output source n = do {
+    if output then do {
+        result <- llvm_alloc_readonly (llvm_array 13 (llvm_int 64));
+        named_view result 10 11 source n;
+        return result;
+    } else return source;
+};
+let invoke_lookup output owner i query cursor left measured right = do {
+    if output then llvm_execute_func [llvm_term i,owner,query,cursor,left,measured,right]
+    else do {
+        view <- llvm_alloc (llvm_array 3 (llvm_int 64));
+        llvm_execute_func [owner,llvm_term i,view,query,llvm_term {{ 0 : [8] }},left,measured,right,cursor];
+    };
+};
+let folded_lookup_step decreases = verify_reader (do {
+    i <- llvm_fresh_var "current" (llvm_int 64);
+    n <- llvm_fresh_var "columns" (llvm_int 64);
+    llvm_precond {{ (i < n) && (n <= 4096) }};
+    cursor <- llvm_alloc (llvm_int 64);
+    // The folded branch delegates both label and key to the caller.
+    // No contents or exact-comparison outputs may be touched here.
+    llvm_execute_func [llvm_null,llvm_term i,llvm_null,llvm_null,llvm_term {{ 1 : [8] }},
+                       llvm_null,llvm_null,llvm_null,cursor];
+    llvm_return (llvm_term {{ 3 : [16] }});
+    next <- llvm_fresh_var "next" (llvm_int 64);
+    llvm_points_to cursor (llvm_term next);
+    llvm_postcond (decreases i next n);
+});
+let check_lookup_step output inline_key inline_value decide decreases = verify_reader (do {
+    n <- llvm_fresh_var "records" (llvm_int 64);
+    i <- llvm_fresh_var "current" (llvm_int 64);
+    let stride = if output then {{ 96 : [64] }} else {{ 56 : [64] }};
+    let limit = if output then {{ 2100 : [64] }} else {{ 4096 : [64] }};
+    llvm_precond {{ (i < n) && (n <= limit) }};
+    let size = {{ n * stride }};
+    let base = {{ i * stride }};
+    memory <- llvm_fresh_cryptol_var "records" {| Array [64] [8] |};
+    source <- llvm_symbolic_alloc true 8 size;
+    llvm_points_to_array_prefix source memory size;
+    let marker = {{ arrayLookup memory (base + 23) }};
+    let saved = {{ join [arrayLookup memory (base + k) | k <- ([7,6..0] : [8][64])] }};
+    let width = {{ join [arrayLookup memory (base + k) | k <- ([15,14..8] : [8][64])] }};
+    if inline_value then llvm_precond {{ (marker >= 0x80) && (marker <= 0x97) }}
+                    else llvm_precond {{ ((marker < 0x80) || (marker >= 0xa0)) && (width < 0x8000000000000000) }};
+    let used = if inline_value then {{ (zero : [56]) # (marker - 0x80) }} else width;
+    (query,key,q) <- query_shape inline_key;
+    owner <- lookup_frame output source n;
+    cursor <- llvm_alloc (llvm_int 64);
+    left <- llvm_alloc (llvm_pointer (llvm_int 8));
+    measured <- llvm_alloc (llvm_int 64);
+    right <- llvm_alloc (llvm_pointer (llvm_int 8));
+    invoke_lookup output owner i query cursor left measured right;
+    llvm_return (llvm_term (decide used q));
+    llvm_points_to right key;
+    llvm_points_to measured (llvm_term used);
+    if inline_value then do {
+        label <- llvm_fresh_pointer (llvm_int 8);
+        llvm_points_to left label;
+        let expected = {{ arrayCopy (arrayConstant (0:[8])) 0 memory base 24 }};
+        llvm_points_to_array_prefix label expected {{ 24 : [64] }};
+    } else llvm_points_to_at_type left (llvm_int 64) (llvm_term saved);
+    next <- llvm_fresh_var "next" (llvm_int 64);
+    llvm_points_to cursor (llvm_term next);
+    llvm_postcond (decreases i next n);
+});
+
+// The raw-array cases above quantify all address bits. Keep an actual
+// non-null allocation in the selected descriptor for the pointer case.
+let check_lookup_pointer output inline_key decide = verify_reader (do {
+    width <- llvm_fresh_var "external length" (llvm_int 64);
+    llvm_precond {{ (width > 0) && (width < 0x8000000000000000) }};
+    content <- llvm_symbolic_alloc true 1 width;
+    let words = if output then 12 else 7;
+    record <- llvm_alloc_readonly (llvm_array words (llvm_int 64));
+    external_label record content width;
+    (query,key,q) <- query_shape inline_key;
+    owner <- lookup_frame output record {{ 1 : [64] }};
+    cursor <- llvm_alloc (llvm_int 64);
+    left <- llvm_alloc (llvm_pointer (llvm_int 8));
+    measured <- llvm_alloc (llvm_int 64);
+    right <- llvm_alloc (llvm_pointer (llvm_int 8));
+    invoke_lookup output owner {{ 0 : [64] }} query cursor left measured right;
+    llvm_return (llvm_term (decide width q));
+    llvm_points_to left content;
+    llvm_points_to right key;
+    llvm_points_to measured (llvm_term width);
+    llvm_points_to cursor (llvm_term {{ 1 : [64] }});
+});
+
+// Compare every byte of the borrowed element at every in-range position.
+// No pointer into the descriptor or data is writable.
+let checked_lookup_view total stride frame address = verify_reader (do {
+    n <- llvm_fresh_var "items" (llvm_int 64);
+    i <- llvm_fresh_var "index" (llvm_int 64);
+    k <- llvm_fresh_var "byte" (llvm_int 64);
+    llvm_precond {{ (i < n) && (n <= total) && (k < stride) }};
+    let size = {{ n * stride }};
+    source <- llvm_symbolic_alloc true 8 size;
+    memory <- llvm_fresh_cryptol_var "memory" {| Array [64] [8] |};
+    llvm_points_to_array_prefix source memory size;
+    owner <- frame source n;
+    destination <- llvm_alloc (llvm_pointer (llvm_int 8));
+    llvm_execute_func [owner,llvm_term i,destination];
+    borrowed <- llvm_fresh_pointer (llvm_int 8);
+    llvm_points_to destination borrowed;
+    copied <- llvm_fresh_cryptol_var "borrowed" {| Array [64] [8] |};
+    llvm_points_to_array_prefix borrowed copied stride;
+    let offset = address i k;
+    llvm_postcond {{ (offset < size) && (arrayLookup copied k == arrayLookup memory offset) }};
+});
+let rejected_lookup_view total frame = verify_reader (do {
+    n <- llvm_fresh_var "items" (llvm_int 64);
+    i <- llvm_fresh_var "index" (llvm_int 64);
+    llvm_precond {{ (i >= n) && (n <= total) }};
+    owner <- frame llvm_null n;
+    destination <- llvm_alloc (llvm_pointer (llvm_int 8));
+    llvm_execute_func [owner,llvm_term i,destination];
+    llvm_points_to destination llvm_null;
+});
+
+// Direct lookups keep nonempty equal-length exact comparisons outside
+// symbolic execution. The caller proof above uses a lowered fixed key.
+let inline_name slot = do {
+    text <- llvm_fresh_var "inline bytes" (llvm_array 23 (llvm_int 8));
+    len <- llvm_fresh_var "inline length" (llvm_int 8);
+    llvm_precond {{ len <= 23 }};
+    llvm_points_to_at_type (llvm_elem slot 0) (llvm_array 24 (llvm_int 8)) (llvm_term {{ text # [len + 0x80] }});
+    return (text,len);
+};
+let inline_hit positions slot mode key width = do {
+    (bytes,n) <- inline_name slot;
+    llvm_precond {{ (mode == 1) || (n != width) || (n == 0) }};
+    // Two different bytes are equivalent only if they differ just at
+    // bit five and their lowercase spelling is an ASCII letter.
+    let same = {{ \x y -> (x == y) || (((x ^ y) == 0x20)
+                                  && ((x || 0x20) >= 97) && ((x || 0x20) <= 122)) }};
+    let hit = {{ foldl (\ok i -> ok && ((i >= width) || same (bytes@i) (key@i)))
+                       True positions }};
+    return {{ (n == width) && hit }};
+};
+let inline_search stride mode = do {
+    key <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    (bytes,n) <- inline_name key;
+    llvm_precond {{ (mode == 0) || (n <= 2) }};
+    let positions = {{ [0..1] : [2][8] }};
+    items <- llvm_alloc_readonly (llvm_array 3 (llvm_array stride (llvm_int 64)));
+    first <- inline_hit positions (llvm_elem items 0) mode bytes n;
+    second <- inline_hit positions (llvm_elem items 1) mode bytes n;
+    last <- inline_hit positions (llvm_elem items 2) mode bytes n;
+    let index = {{ (if first then 0 else if second then 1 else if last then 2 else 3) : [64] }};
+    return (items,key,index);
+};
+
+// All scalar and word comparison lengths for one independently
+// chosen label. The longer SIMD path is outside this proof.
+let folded_pair = do {
+    key <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    (bytes,n) <- inline_name key;
+    llvm_precond {{ n <= 15 }};
+    let positions = {{ [0..14] : [15][8] }};
+    item <- llvm_alloc_readonly (llvm_array 7 (llvm_int 64));
+    hit <- inline_hit positions item {{ 1 : [8] }} bytes n;
+    return (item,key,hit);
+};
+
+// A length mismatch must not inspect either external string's contents.
+let unequal_search stride = do {
+    items <- llvm_alloc_readonly (llvm_array stride (llvm_int 64));
+    (key,_,n) <- query_shape false;
+    width <- llvm_fresh_var "other length" (llvm_int 64);
+    llvm_precond {{ (width != n) && (width < 0x8000000000000000) }};
+    data <- llvm_symbolic_alloc true 1 width;
+    external_label items data width;
+    return (items,key);
+};
+
+// Only the initial empty label is initialized. A first match must
+// terminate the scan without reading any further descriptor.
+let initial_match stride bound = do {
+    key <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    let empty = {{ [0,0,0x8000000000000000] : [3][64] }};
+    llvm_points_to key (llvm_term empty);
+    items <- llvm_alloc_readonly (llvm_array bound (llvm_array stride (llvm_int 64)));
+    llvm_points_to_at_type items (llvm_array 3 (llvm_int 64)) (llvm_term empty);
+    size <- llvm_fresh_var "labels" (llvm_int 64);
+    llvm_precond {{ (size > 0) && (size <= `bound) }};
+    return (items,key,size);
+};

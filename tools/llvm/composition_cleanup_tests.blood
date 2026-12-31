@@ -1,0 +1,93 @@
+namespace checks
+
+// Alternate register names force the checker to follow each transfer.
+priv fn cleanup_wrapper(discard: bool) -> str from {} {
+    let n = if discard { 40u64 } else { 32u64 }
+    let arg = "ptr noalias nonnull align 8 dereferenceable($n) %arg"
+    let text = "define hidden fastcc i8 @\"<SUBJECT>\"($arg) #3 {\nbb:\n"
+    if discard { text.push("  %final = alloca %0, align 8\n") }
+    let kind = if discard { "%1" } else { "%0" }
+    text.push("  %scratch = alloca $kind, align 8\n  %moved = alloca %0, align 8\n")
+    let place = "ptr noundef nonnull align 8 dereferenceable($n) %scratch"
+    text.push("  call void @llvm.memset.p0.i64($place, i8 0, i64 $n, i1 false)\n")
+    text.push("  call void @\"<transfer.call>\"(ptr nonnull %scratch, ptr nonnull %arg, ptr nonnull %moved)\n")
+    if discard {
+        let address = "ptr noundef nonnull align 8 dereferenceable(32)"
+        text.push("  call void @llvm.lifetime.start.p0(i64 32, ptr nonnull %final)\n")
+        text.push("  call void @llvm.memcpy.p0.p0.i64($address %final, $address %moved, i64 32, i1 false)\n")
+    }
+    let slot = if discard { "%final" } else { "%moved" }
+    let flags = if discard { ", !noalias !3" } else { "" }
+    text.push("  %unit = call fastcc i8 @\"<wipe.call>\"(ptr $slot)$flags\n")
+    text.push("  call void @<runtime.call>(ptr nonnull $slot)$flags\n")
+    if discard { text.push("  call void @llvm.lifetime.end.p0(i64 32, ptr nonnull %final)\n") }
+    text.push("  ret i8 %unit\n}\n")
+    move text
+}
+
+test "packet cleanup binds the moved owner to a single ordered wipe and destructor" {
+    for discard in [false, true] {
+        let spec = packet_cleanup(discard)
+        let control = cleanup_wrapper(discard)
+        require_composition_edges(spec, control)?
+        let slot = if discard { "%final" } else { "%moved" }
+        for bad in [
+            replace_once(control, " %arg) #3", " %other) #3")?,
+            replace_once(control, "  %scratch =", "  %moved =")?,
+            replace_once(control, "ptr nonnull %arg,", "ptr nonnull %scratch,")?,
+            replace_once(control, "ptr nonnull %arg,", "ptr nonnull %other,")?,
+            replace_once(control, "%arg, ptr nonnull %moved)", "%arg, ptr nonnull %scratch)")?,
+            replace_once(control, "i8 0, i64", "i8 1, i64")?,
+            replace_once(control, "<transfer.call>", "<wipe.call>")?,
+            replace_once(control, "(ptr $slot)", "(ptr %scratch)")?,
+            replace_once(control, "<wipe.call>", "<runtime.call>")?,
+            replace_once(control, "@<runtime.call>(ptr nonnull $slot)", "@<runtime.call>(ptr nonnull %arg)")?,
+            replace_once(control, "  ret i8 %unit", "  ret i8 0")?,
+            replace_once(control, "  ret i8", "  call void @other()\n  ret i8")?,
+            replace_once(control, "  %unit =", "  call void @<runtime.call>(ptr nonnull $slot)\n  %unit =")?,
+        ] {
+            assert (try require_composition_edges(spec, bad)).is_err()
+        }
+        spec.propagate_admission = true
+        assert (try composition_passes(spec)).is_err()
+        assert (try require_composition_edges(spec, control)).is_err()
+    }
+}
+
+test "abandoning a partial packet requires an exact inlined copy and lifetime" {
+    let spec = packet_cleanup(true)
+    let control = cleanup_wrapper(true)
+    for bad in [
+        replace_once(control, " %moved, i64 32", " %moved, i64 24")?,
+        replace_once(control, " %moved, i64 32", " %scratch, i64 32")?,
+        replace_once(control, " %final, ptr", " %moved, ptr")?,
+        replace_once(control, "lifetime.start", "lifetime.end")?,
+        replace_once(control, "lifetime.end", "lifetime.start")?,
+        replace_once(control, "ptr %final), !noalias !3", "ptr %final), !noalias !x")?,
+    ] {
+        assert (try require_composition_edges(spec, bad)).is_err()
+    }
+}
+
+test "packet cleanup needs both runtime signatures and the single transfer" {
+    let drop = "${runtime_declaration(.WipeAndDrop)?} #3"
+    let wipe = "declare hidden fastcc i8 @\"$WIPE_BYTES_SYMBOL\"(ptr noalias nonnull align 8 dereferenceable(32)) #31"
+    let ir = "$wipe\n$drop"
+    require_runtime_declaration(ir, .WipeAndDrop)?
+    for bad in [
+        drop.clone(), wipe.clone(), "$ir\n$drop", "$ir\n$wipe",
+        replace_once(ir, "dereferenceable(32)", "dereferenceable(24)")?,
+        replace_once(ir, WIPE_BYTES_SYMBOL, "unknown")?,
+        replace_once(ir, DROP_BYTES_SYMBOL, DROP_SETS_SYMBOL)?,
+        replace_once(ir, "fastcc i8", "fastcc i64")?,
+        replace_once(ir, "captures(none)", "")?,
+    ] {
+        assert (try require_runtime_declaration(bad, .WipeAndDrop)).is_err()
+    }
+    let spec = packet_cleanup(false)
+    let reviewed = cleanup_wrapper(false)
+    let bound = bind_composition(spec, reviewed, Modules { directory: "" }, Map.new(), [])?
+    assert bound == replace_once(replace_once(reviewed, "<wipe.call>", WIPE_BYTES_SYMBOL)?, "<runtime.call>", DROP_BYTES_SYMBOL)?
+    spec.regions[0].name = "other"
+    assert (try require_composition_edges(spec, reviewed)).is_err()
+}

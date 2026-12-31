@@ -1,0 +1,83 @@
+/// A successful proof run still leaves functions without direct contracts.
+/// Match by the qualified compiler name and keep those rows visible.
+namespace checks
+
+priv struct ProofStatus {
+    priv table: str = "source\tsymbol\trequirements\tproof_note\tcontract\tproved_partitions\tcounterexamples\n",
+    priv tds: ContractCounts = .{},
+    priv client: ContractCounts = .{},
+    priv adapter: ContractCounts = .{},
+}
+
+@derive(Copy)
+priv struct ProofSubject {
+    priv source: view str,
+    priv symbol: view str,
+    priv requirements: view str,
+    priv note: view str,
+}
+
+// Each script carries one separately checked control. Several scripts
+// may refer to different emitted bodies for the same generic function.
+priv struct DirectProof {
+    priv paths: Vec<str> = [],
+    priv goals: u64 = 0,
+}
+
+priv fn record_direct(mut proved: Map<str, DirectProof>, spec: Contract, body: Definition) fails { Failure } {
+    if spec.observes.is_some() { return }
+    if spec.specialization.is_some() && !contract_body(spec, body.symbol) {
+        fail .Evidence("wrong specialized evidence for ${spec.name}")
+    }
+    let source = contract_subject(spec)
+    let proof = proved.remove(source) ?? DirectProof {}
+    let path = "verification/llvm/${spec.name}.saw"
+    if proof.paths.contains(path) || spec.goals == 0 { fail .Evidence("invalid proof count for $source") }
+    proof.goals += spec.goals
+    proof.paths.push(move path)
+    proved.insert(move source, move proof)
+}
+
+priv fn record_status(mut status: ProofStatus, subject: ProofSubject, counts: Map<str, DirectProof>) fails { Failure } {
+    let (proved, contract_path, controls) = match counts.get_cloned_str(subject.symbol) {
+        .Some(proof) => {
+            if proof.paths.is_empty() || proof.goals < proof.paths.len() {
+                fail .Evidence("empty proof for ${subject.symbol}")
+            }
+            (proof.goals, std.text.join(proof.paths, ", "), proof.paths.len())
+        }
+        .None => (0u64, "-", 0u64),
+    }
+    append_cells(mut status.table, [
+        subject.source.to_owned(), subject.symbol.to_owned(), subject.requirements.to_owned(), "docs/proofs/${subject.note}.md",
+        contract_path, "$proved", "$controls",
+    ])?
+    if subject.source.starts_with("tds/") { count_contract(mut status.tds, proved > 0) }
+    else if subject.source.starts_with("mssql/") { count_contract(mut status.client, proved > 0) }
+    else if subject.source.starts_with("mssql.sql/") { count_contract(mut status.adapter, proved > 0) }
+    else { fail .Evidence("unclassified source for ${subject.symbol}") }
+}
+
+priv fn proof_status(
+    plan: Obligations, reviewed: Reviewed, proved: Map<str, DirectProof>,
+) -> ProofStatus from {} fails { Failure } {
+    let status = ProofStatus {}
+    for symbol in reviewed.functions {
+        let .Ok(at) = try reviewed.group_of.get(symbol) else { fail .Evidence("unreviewed symbolic target") }
+        if at >= plan.groups.len() { fail .Evidence("unknown symbolic group") }
+        let group = plan.groups[at]
+        record_status(mut status, .{
+            source: group.source, symbol, requirements: group.requirements, note: group.note,
+        }, proved)?
+    }
+    for item in plan.formatters {
+        record_status(mut status, .{
+            source: item.source, symbol: item.symbol, requirements: item.requirements, note: item.note,
+        }, proved)?
+    }
+    let totals = contract_totals(status)
+    if totals.targeted != proved.len() || totals.targeted == 0 {
+        fail .Evidence("symbolic and production inventories disagree")
+    }
+    move status
+}

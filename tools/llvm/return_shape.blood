@@ -1,0 +1,116 @@
+/// SAW 1.6 tries to evaluate the initial poison immediately. Only a
+/// complete, private insertvalue chain makes its seed irrelevant. The
+/// verifier reads opt's canonical LLVM, never a user-supplied fragment.
+namespace checks
+
+@derive(Copy, Eq, Show)
+priv enum ReturnShape { Pair, Triple, Slice, StringDescriptor }
+
+priv fn assembled_return(shape: ReturnShape, move proof: Contract) -> Contract from {} {
+    proof.return_shape = .Some(shape)
+    move proof
+}
+
+priv fn aggregate_type(shape: ReturnShape) -> str from {} {
+    match shape {
+        .Pair => "{ i64, i64 }",
+        .Triple => "{ i64, i64, i64 }",
+        .Slice => "{ ptr, i64 }",
+        .StringDescriptor => "{ ptr, i64, i64 }",
+    }
+}
+
+// Both the definition and the single use are checked by the chain.
+// A local named %result is distinct from %result.field or %result1.
+// Only bare SSA identifiers from LLVM's canonical printer are accepted.
+priv fn require_private_value(body: str, name: str) fails { Failure } {
+    if !local_value(name) || body.contains("%\"${name[1..]}\"") {
+        fail .Evidence("unexpected aggregate intermediate name")
+    }
+    let parts = body.split(name)
+    let occurrences = 0u64
+    for suffix in parts[1..] {
+        if suffix.is_empty() || !identifier_byte(suffix.byte(0)) { occurrences += 1 }
+    }
+    if occurrences != 2 { fail .Evidence("aggregate intermediate is not private") }
+}
+
+// LLVM prints constant i64 lanes in canonical signed decimal.
+// Reject other spellings and any expression that could observe the seed.
+priv fn literal_word(operand: str) -> bool {
+    let parsed: Option<i64> = try std.num.parse_i64(operand)
+    let .Some(value) = parsed else { return false }
+    operand == "$value"
+}
+
+priv fn inserted_field(line: str, previous: str, shape: ReturnShape, index: u64) -> str from {} fails { Failure } {
+    let kind = if (shape is .Slice | .StringDescriptor) && index == 0 { "ptr" } else { "i64" }
+    let marker = " = insertvalue ${aggregate_type(shape)} $previous, $kind "
+    let .Ok(step) = try std.text.split_once(line, marker) else { fail .Evidence("wrong aggregate input") }
+    let .Ok(source) = try std.text.split_once(step.after, ", ") else { fail .Evidence("missing aggregate index") }
+    let valid_source = local_value(source.before) || (kind == "i64" && literal_word(source.before))
+    if !step.before.starts_with("  %") || !valid_source || source.after != "$index" {
+        fail .Evidence("unexpected aggregate field or index")
+    }
+    step.before[2..].clone()
+}
+
+// Interleaved scalar loads must not observe a partially built aggregate.
+// A block boundary or any transfer of control is rejected.
+priv fn field_preparation(line: str) -> bool {
+    if !line.starts_with("  %") { return false }
+    let .Ok(parts) = try std.text.split_once(line, " = ") else { return false }
+    if !local_value(parts.before[2..]) { return false }
+    parts.after.starts_with("load ") || parts.after.starts_with("getelementptr ") || parts.after.starts_with("zext ")
+}
+
+priv fn return_seed(body: str, shape: ReturnShape) -> str from {} fails { Failure } {
+    let kind = aggregate_type(shape)
+    let marker = " = insertvalue $kind poison, "
+    if body.split(marker).len() != 2 || body.split("\n  ret ").len() != 2 {
+        fail .Evidence("expected one aggregate seed and one return")
+    }
+    let fields = if shape is .Triple | .StringDescriptor { 3u64 } else { 2u64 }
+    let previous = "poison"
+    let count = 0u64
+    let seed = ""
+    for line in body.split("\n") {
+        if count == 0 && !line.contains(marker) { continue }
+        if count == fields {
+            if line != "  ret $kind $previous" { fail .Evidence("aggregate return does not match the final field") }
+            return move seed
+        }
+        if count > 0 && field_preparation(line) { continue }
+        let next = inserted_field(line, previous, shape, count)?
+        require_private_value(body, next)?
+        if count == 0 { seed = line.clone() }
+        previous = move next
+        count += 1
+    }
+    fail .Evidence("incomplete aggregate return")
+}
+
+priv fn normalize_return(ir: str, symbol: str, shape: ReturnShape) -> str from {} fails { Failure } {
+    let signature = "\ndefine hidden fastcc ${aggregate_type(shape)} @\"$symbol\"("
+    let .Ok(owner) = try std.text.split_once(ir, signature) else { fail .Evidence("unexpected aggregate signature") }
+    let .Ok(body) = try std.text.split_once(owner.after, "\n}") else { fail .Evidence("missing aggregate function end") }
+    if owner.after.contains(signature) { fail .Evidence("ambiguous aggregate owner") }
+    let seed = return_seed(body.before, shape)?
+    let complete = replace_once(seed, " poison, ", " zeroinitializer, ")?
+    let checked = replace_once(body.before, "\n$seed\n", "\n$complete\n")?
+    "${owner.before}$signature$checked\n}${body.after}"
+}
+
+priv fn prepare_return(dir: str, name: str, symbol: str, shape: ReturnShape)
+    needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    let original = "$name.original.ll"
+    let complete = "$name.complete.ll"
+    let _ = run(dir, ["opt", "-passes=verify", "-preserve-ll-uselistorder", "-S", "$name.bc", "-o", original.clone()])?
+    let ir = read_text("$dir/$original")?
+    let expected = normalize_return(ir, symbol, shape)?
+    write_text("$dir/$complete", expected)?
+    let _ = run(dir, ["opt", "-passes=verify", "-preserve-bc-uselistorder", complete, "-o", "$name.bc"])?
+    let verified = run(dir, ["opt", "-passes=verify", "-preserve-ll-uselistorder", "-S", "$name.bc", "-o", "-"])?
+    if verified != expected { fail .Evidence("assembled return failed LLVM round trip for $name") }
+}

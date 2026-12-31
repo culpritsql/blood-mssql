@@ -1,0 +1,122 @@
+namespace checks
+
+priv struct Definition {
+    priv shard: str,
+    priv symbol: str,
+}
+
+priv struct Modules {
+    priv directory: str,
+    priv primary: Map<str, Definition> = Map.new<str, Definition>(),
+    priv effects: Map<str, bool> = Map.new<str, bool>(),
+    priv shards: Vec<str> = [],
+}
+
+priv fn primary_symbol(line: str) -> Option<str> from {} {
+    if !line.starts_with("define hidden ") && !line.starts_with("define internal ") { return .None }
+    let .Ok(definition) = try std.text.split_once(line, "@") else { return .None }
+    let .Ok(args) = try std.text.split_once(definition.after, "(") else { return .None }
+    .Some(move args.before)
+}
+
+priv struct RequestedModules {
+    priv instances: Map<str, Map<str, str>> = Map.new<str, Map<str, str>>(),
+    priv bodies: Map<str, bool> = Map.new<str, bool>(),
+    priv effects: Map<str, bool> = Map.new<str, bool>(),
+}
+
+priv fn index_shard(mut modules: Modules, path: str, ir: str, requested: RequestedModules) fails { Failure } {
+    for line in ir.split("\n") {
+        let .Some(symbol) = primary_symbol(line) else { continue }
+        let .Some(name) = source_symbol(symbol) else { continue }
+        if requested.effects.contains(name) {
+            if modules.effects.contains(symbol) { fail .Evidence("duplicate LLVM effect for $name") }
+            modules.effects.insert(symbol.clone(), true)
+        }
+        let .Some(alias) = requested_body(requested, name, symbol)? else { continue }
+        if modules.primary.contains(alias) { fail .Evidence("ambiguous LLVM body for $alias") }
+        modules.primary.insert(move alias, Definition { shard: path.clone(), symbol })
+    }
+    modules.shards.push(path.clone())
+}
+
+// Blood emits a direct fastcc call to a bare global symbol. Restrict
+// observations to that spelling and to the named caller's own body.
+priv fn calls_subject(ir: str, caller: str, subject: str) -> bool {
+    let inside = false
+    let token = "$subject("
+    for line in ir.split("\n") {
+        if !inside {
+            let .Some(symbol) = primary_symbol(line) else { continue }
+            inside = symbol == caller
+            continue
+        }
+        if line == "}" { return false }
+        let .Ok(call) = try std.text.split_once(line, " call fastcc ") else { continue }
+        if line.contains(";") || line.contains("\"") { continue }
+        let .Ok(callee) = try std.text.split_once(call.after, "@") else { continue }
+        if callee.after.starts_with(token) && !callee.before.contains("(") { return true }
+    }
+    false
+}
+
+priv fn check_observed_call(modules: Modules, caller: str, subject: str) needs { std.sys.Fs } fails { Failure } {
+    let .Ok(body) = try modules.primary.get(caller) else { fail .Evidence("missing symbolic caller") }
+    let .Ok(target) = try modules.primary.get(subject) else { fail .Evidence("missing observed function $subject") }
+    let ir = read_text("${modules.directory}/${body.shard}")?
+    if !calls_subject(ir, body.symbol, target.symbol) { fail .Evidence("$caller does not call $subject") }
+}
+
+priv fn llvm_modules(dir: str, contracts: [Contract]) -> Modules from {} needs { std.sys.Fs } fails { Failure } {
+    let listing = try { std.sys.Fs.list_lossless(dir)? } catch { _ => fail .Action("could not list emitted LLVM") }
+    if !listing.invalid.is_empty() { fail .Evidence("invalid path in emitted LLVM") }
+    let requested = RequestedModules {}
+    for spec in contracts { request_contract(mut requested, spec)? }
+    // A helper folded into its caller can have no standalone contract.
+    // Bind that helper by the same primary symbol as a direct target.
+    for spec in loop_proofs() {
+        for name in spec.inline_group { requested.bodies.insert(name.clone(), true) }
+    }
+    for spec in composition_proofs() { requested.bodies.insert(spec.subject.clone(), true) }
+    requested.bodies.insert(QUERY_CANCEL.clone(), true)
+    for spec in continuation_proofs() {
+        requested.bodies.insert(spec.subject.clone(), true)
+        for effect in opaque_calls(spec) { requested.effects.insert(effect.clone(), true) }
+    }
+    let modules = Modules { directory: dir.clone() }
+    for entry in listing.entries {
+        if !entry.name.ends_with(".ll") { continue }
+        if entry.kind != .File { fail .Evidence("expected a regular LLVM shard") }
+        index_shard(mut modules, entry.name, read_text("$dir/${entry.name}")?, requested)?
+    }
+    for spec in contracts {
+        if spec.observes is .Some(subject) { check_observed_call(modules, spec.name, subject)? }
+        if !modules.primary.contains(spec.name) { fail .Evidence("missing emitted primary definition for ${spec.name}") }
+    }
+    move modules
+}
+
+priv fn emit_modules(ctx: Context, contracts: [Contract], plan: Obligations) -> (Modules, Reviewed) from {}
+    needs { std.sys.Fs, std.sys.Process } fails { Failure }
+{
+    let stage = "${ctx.scratch}/symbolic"
+    let source = "${ctx.root}/verification/llvm"
+    stage_workspace(ctx, stage)?
+    let reviewed = reviewed_workspace(ctx, stage, plan)?
+    let specs = try { std.sys.Fs.list_lossless(source)? } catch { _ => fail .Action("could not list contracts") }
+    if !specs.invalid.is_empty() { fail .Evidence("invalid contract path") }
+    check_contracts(contracts, reviewed, specs.entries)?
+    check_proof_plan(contracts, loop_proofs(), composition_proofs())?
+    check_continuation_plan(contracts, continuation_proofs())?
+    copy_tree("$source/reachable_mssql.blood", "$stage/mssql/reachable_mssql.blood")?
+    copy_tree("$source/reachable_tds.blood", "$stage/tds/reachable_tds.blood")?
+    copy_tree("$source/reachable.blood", "$stage/mssql.sql/reachable.blood")?
+    let ir = "${ctx.scratch}/ir"
+    let _ = run(stage, [
+        "blood", "build", "mssql.sql.main", "--frozen", "--dev", "--emit", "ir", "--db", "$stage.store", "-o", ir.clone(),
+    ])?
+    let manifest = read_text("$ir/MANIFEST.txt")?
+    require_native_platform(manifest, std.os.target())?
+    write_text("${ctx.reports}/llvm-manifest.txt", manifest)?
+    (llvm_modules(ir, contracts)?, move reviewed)
+}

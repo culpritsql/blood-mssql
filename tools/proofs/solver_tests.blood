@@ -1,0 +1,78 @@
+namespace checks
+
+test "SMT inventory is complete, unique and restricted to regular suite files" {
+    let suites = solver_suites()
+    let files: Vec<std.sys.DirEntry> = [.{ name: "README.md", kind: .File }]
+    let properties = 0u64
+    let mutants = 0u64
+    for suite in suites {
+        files.push(.{ name: "${suite.name}.smt2", kind: .File })
+        let labels: Vec<str> = []
+        for label in suite.labels {
+            let name = label.strip_suffix("+") ?? label.clone()
+            assert !name.is_empty() && !labels.contains(name)
+            labels.push(move name)
+            properties += 1
+            if label.ends_with("+") { mutants += 1 }
+        }
+    }
+    assert suites.len() == 38 && properties == 281 && mutants == 261
+    check_solver_files(suites, files)?
+    assert (try check_solver_files(suites, files[1..4])).is_err()
+    files[1].kind = .Symlink
+    assert (try check_solver_files(suites, files)).is_err()
+    files[1].kind = .File
+    files[1].name = "stale.smt2"
+    assert (try check_solver_files(suites, files)).is_err()
+    files.push(.{ name: "cursor.smt2", kind: .File })
+    assert (try check_solver_files(suites, files)).is_err()
+    files[1].name = "cursor.smt2"
+    assert (try check_solver_files(suites, files)).is_err()
+}
+
+test "SMT evidence requires exact ordering, nonempty guards and a counterexample for each mutant" {
+    let suite = SolverSuite { name: "pack", labels: ["split+", "join"] }
+    let complete = "pack.split\nsat\nunsat\nsat\npack.join\nsat\nunsat\n"
+    let output = std.sys.Output { status: .Code { code: 0 }, stdout: complete.clone(), stderr: "" }
+    assert check_solver_output(suite, output)? == 1
+    for wrong in [
+        "", "pack.split\nsat\nunsat\nsat\n", "pack.join\nsat\nunsat\npack.split\nsat\nunsat\nsat\n",
+        "pack.split\nunsat\nunsat\nsat\npack.join\nsat\nunsat\n",
+        "pack.split\nsat\nunsat\nunsat\npack.join\nsat\nunsat\n",
+        "pack.split\nsat\nunsat\nsat\npack.join\nsat\nunsat",
+        complete.replace("pack.join", "pack.stale"), complete.replace("unsat", "unknown"),
+        complete.replace("unsat", "sat"), "$complete\n", "${complete}sat\n",
+    ] {
+        output.stdout = wrong.clone()
+        assert (try check_solver_output(suite, output)).is_err()
+    }
+    output.stdout = complete
+    output.stderr = "warning"
+    assert (try check_solver_output(suite, output)).is_err()
+    output.stderr = ""
+    output.timed_out = true
+    assert (try check_solver_output(suite, output)).is_err()
+    output.timed_out = false
+    output.status = .Code { code: 1 }
+    assert (try check_solver_output(suite, output)).is_err()
+    output.status = .Signal { number: 9 }
+    assert (try check_solver_output(suite, output)).is_err()
+}
+
+test "SMT reports the first mismatch without exposing external diagnostics" {
+    let want = "pack.split\nsat\nunsat\n"
+    for (response, reason) in [
+        ("unknown", "unknown"), ("timeout", "timeout"),
+        ("sat", "unexpected sat"), ("DO_NOT_LOG", "invalid transcript"),
+    ] {
+        let failure = solver_mismatch("pack", want, "pack.split\nsat\n$response\n")
+        let .Evidence(message) = failure else { assert false; return }
+        assert message == "Z3 pack.smt2 line 3 returned $reason"
+    }
+    assert solver_mismatch("pack", want, "pack.split\nsat\nunsat") is
+        .Evidence("Z3 pack.smt2 line 4 returned incomplete transcript")
+    assert solver_mismatch("pack", want, "pack.split\nunsat\nunknown\n") is
+        .Evidence("Z3 pack.smt2 line 2 returned unexpected unsat")
+    assert SMT_QUERY_MS < SMT_SUITE_SECONDS * 1_000
+    assert SMT_SUITE_SECONDS * 1_000_000_000 < CHILD_TIMEOUT_NS
+}

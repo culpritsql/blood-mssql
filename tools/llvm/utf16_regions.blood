@@ -1,0 +1,59 @@
+// SAW 1.6 evaluates inactive poison fields in LLVM aggregate assembly.
+// Inline the one cold, short UTF-16 helper into the retained conversion
+// regions. Leave the loop owner and every other attribute unchanged.
+namespace checks
+
+priv const SHORT_CONVERSION: str = "blood$$std.utf16.utf16_to_utf8_short_slow$$94a1098a4d6cf1ba858ea2387cd6feea"
+
+priv fn conversion_group(ir: str) -> str from {} fails { Failure } {
+    let name = "@\"$SHORT_CONVERSION\"("
+    let group: Option<str> = .None
+    let used = false
+    for line in ir.split("\n") {
+        if !line.contains(name) { continue }
+        if line.contains(" call ") { used = true }
+        if !line.starts_with("define ") { continue }
+        if group.is_some() { fail .Evidence("duplicate short conversion") }
+        let .Ok(head) = try std.text.split_once(line, ") #") else { fail .Evidence("missing short conversion attributes") }
+        let .Ok(id) = try std.text.split_once(head.after, " {") else { fail .Evidence("malformed short conversion attributes") }
+        if !decimal_id(id.before) || !id.after.is_empty() { fail .Evidence("invalid short conversion attributes") }
+        group = .Some(id.before.clone())
+    }
+    let .Some(id) = move group else { fail .Evidence("missing short conversion") }
+    if !used { fail .Evidence("short conversion has no direct caller") }
+    move id
+}
+
+priv fn check_short_conversion(ir: str) fails { Failure } {
+    let id = conversion_group(ir)?
+    let attributes: Option<str> = .None
+    let prefix = "attributes #$id = { "
+    for line in ir.split("\n") {
+        if !line.starts_with(prefix) { continue }
+        if attributes.is_some() { fail .Evidence("duplicate short conversion attributes") }
+        attributes = .Some(line[prefix.len()..].clone())
+    }
+    let .Some(flags) = move attributes else { fail .Evidence("missing short conversion attributes") }
+    if !flags.starts_with("cold minsize noinline nounwind ") {
+        fail .Evidence("expected a cold, non-inlined short conversion")
+    }
+}
+
+priv fn inline_utf16_regions(dir: str, symbol: str, path: str)
+    needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    let owner = "$path.owner.bc"
+    let regions = "$path.regions.bc"
+    partition_loop(dir, ["--func=$symbol"], "$path.outlined.bc", owner, regions)?
+    let rendered = "$path.regions.ll"
+    let _ = run(dir, ["opt", "-S", "-passes=verify", regions.clone(), "-o", rendered.clone()])?
+    check_short_conversion(read_text(rendered)?)?
+    let prepared = "$path.conversion.bc"
+    let _ = run(dir, [
+        "opt", "-passes=forceattrs", "-force-remove-attribute=$SHORT_CONVERSION:noinline",
+        regions, "-o", prepared.clone(),
+    ])?
+    let inlined = "$path.inlined.bc"
+    let _ = run(dir, optimizer(.AggregateReader, symbol, prepared, inlined)?)?
+    let _ = run(dir, ["llvm-link", owner, inlined, "-o", "$path.bc"])?
+}

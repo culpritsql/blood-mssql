@@ -1,0 +1,110 @@
+/// Compile the unmodified workspace first, then change only a private copy.
+/// Every negative program must account for exactly one compiler diagnostic.
+namespace checks
+
+priv const PRIVATE_FUNCTION: str = "priv fn "
+priv const MISUSE_PREFIX: str = "misuse_"
+priv const MISUSE_FILE: str = "mssql.sql/ownership.blood"
+
+@derive(Eq)
+priv struct Refusal {
+    priv name: str,
+    priv rule: str,
+}
+
+priv fn refusal_identifier(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c != '_' && !std.text.is_ascii_lower(c) { return false }
+    }
+    true
+}
+
+priv fn refusal_expectations(source: str) -> Vec<Refusal> from {} fails { Failure } {
+    let expected: Vec<Refusal> = []
+    let pending: Option<str> = .None
+    for raw in source.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("// expect") {
+            let .Ok(rule) = try std.text.strip_prefix(line, "// expect ") else {
+                fail .Evidence("malformed compiler rule annotation")
+            }
+            if pending.is_some() || !refusal_identifier(rule) { fail .Evidence("ambiguous compiler rule annotation") }
+            pending = .Some(rule.clone())
+        } else if line.starts_with("$PRIVATE_FUNCTION$MISUSE_PREFIX") {
+            let .Some(rule) = pending.take() else { fail .Evidence("missing compiler rule annotation") }
+            let .Ok(header) = try std.text.split_once(line, "(") else { fail .Evidence("invalid refusal function") }
+            let name = header.before[PRIVATE_FUNCTION.len()..]
+            if !refusal_identifier(name[MISUSE_PREFIX.len()..]) { fail .Evidence("invalid refusal function name") }
+            for prior in expected {
+                if prior.name == name { fail .Evidence("duplicate refusal function") }
+            }
+            expected.push(.{ name: name.clone(), rule })
+        } else if pending.is_some() && !line.is_empty() {
+            fail .Evidence("compiler rule detached from refusal function")
+        }
+    }
+    if pending.is_some() || expected.is_empty() { fail .Evidence("incomplete compiler refusal inventory") }
+    move expected
+}
+
+// Ignore diagnostic source excerpts. A reference to the expected function in
+// the excerpt cannot substitute for its exact qualified name in the heading.
+priv fn refusal_matches(diagnostic: str, expected: Refusal) -> bool {
+    let end = diagnostic.find("\n") ?? diagnostic.len()
+    let heading = diagnostic[0..end]
+    let rule = expected.rule
+    let name = expected.name
+    let .Ok(location) = try std.text.rsplit_once(heading, ") at ") else { return false }
+    if !location.after.starts_with("$MISUSE_FILE:") { return false }
+    let access = heading.starts_with("[access] rejected $rule: ") &&
+        location.before.ends_with("(mssql.sql:mssql.sql.$name")
+    let check = heading.starts_with("[check] rejected $rule: ") &&
+        location.before.ends_with("(mssql.sql.$name")
+    access || check
+}
+
+priv fn verify_refusals(
+    baseline: CheckReport, status: std.sys.Exit, raw: str, expected: [Refusal],
+) fails { Failure } {
+    if !(status is .Code { code: 1 }) { fail .Evidence("unexpected refusal compiler exit") }
+    let report = check_report(raw)?
+    // A failed check leaves HEAD at the last successful generation.
+    if !baseline.ok || !baseline.packages.contains("mssql.sql") || report.ok || report.head != baseline.head ||
+        report.evaluated == baseline.evaluated ||
+        report.packages != baseline.packages || expected.is_empty() || report.diagnostics.len() != expected.len() {
+        fail .Evidence("unexpected compiler refusal inventory or source generation")
+    }
+    for item in expected {
+        let found = 0u64
+        for diagnostic in report.diagnostics {
+            if refusal_matches(diagnostic, item) { found += 1 }
+        }
+        if found != 1 { fail .Evidence("missing or duplicate refusal for ${item.name} under ${item.rule}") }
+    }
+}
+
+priv fn refusals(ctx: Context, provider: bool)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { Failure }
+{
+    let label = if provider { "refusals-provider" } else { "refusals" }
+    let work = "${ctx.scratch}/$label"
+    stage_workspace(ctx, work)?
+    if provider { stage_provider(ctx, work)? }
+    let check = command(work, ["blood", "check", "--db", "$work.store", "--frozen", "--json"])?
+    let before = check_report(require_success(check)?)?
+    if !before.ok { fail .Evidence("clean refusal fixture failed to compile") }
+    let cases = "${ctx.root}/tests/refusals"
+    let source = read_text("$cases/ownership.blood")?
+    if provider {
+        source.push("\n")
+        source.push(read_text("$cases/provider.blood")?)
+    }
+    let expected = refusal_expectations(source)?
+    write_text("$work/$MISUSE_FILE", source)?
+    let result = execute(check)?
+    write_text("${ctx.reports}/$label.json", result.stdout)?
+    verify_refusals(before, result.status, result.stdout, expected.view_of())?
+    say("Verified ${expected.len()} compiler refusals")?
+}

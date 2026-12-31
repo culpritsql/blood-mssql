@@ -1,0 +1,179 @@
+// Every valid combination of failure, stage, outcome and diagnostic tag.
+// Number and severity are symbolic. The adapter may not inspect message
+// text to classify a server failure. All other storage is unconstrained.
+let adapter_codes = do {
+    cause <- llvm_fresh_cryptol_var "cause" {| [26][64] |};
+    let has = {{ drop `{56} (cause@0) }};
+    let number = {{ drop `{32} (cause@10) }};
+    let severity = {{ drop `{56} ((cause@11) >> 8) }};
+    let kind = {{ drop `{56} (cause@19) }};
+    let phase = {{ drop `{56} (cause@25) }};
+    let outcome = {{ drop `{56} ((cause@25) >> 8) }};
+    llvm_precond {{ (has < 2) && (error_kind_tag kind) && (phase < 13) && (outcome < 3) }};
+    let server = {{ (if (phase == 6) || (outcome == 1) then 0
+                    else if has == 0 then 12
+                    else if (severity >= 20) || (number == 18456) then 0
+                    else if (number == 2601) || (number == 2627) then 3
+                    else if (number == 515) || (number == 547) then 5
+                    else if number == 1205 then 1
+                    else if number == 1222 then 2 else 12) : [64] }};
+    let code = {{ if kind == 12 then server
+                  else if (kind == 0) || ((kind == 11) && (phase == 7)) then 11
+                  else if (kind == 13) || (kind == 14) then 2
+                  else if kind == 18 then 1
+                  else if kind == 15 then 9 else if kind == 16 then 8 else 0 }};
+    return (cause, server, code);
+};
+let adapter_classification serverOnly uniqueCode = do {
+    (cause, server, code) <- adapter_codes;
+    let classification = if serverOnly then server else code;
+    let expected = {{ if classification == 3 then uniqueCode else classification }};
+    err <- llvm_alloc_readonly (llvm_array 26 (llvm_int 64));
+    llvm_points_to err (llvm_term cause);
+    return (err,expected);
+};
+let returned_code serverOnly uniqueCode = verify_reader (do {
+    (err,expected) <- adapter_classification serverOnly uniqueCode;
+    llvm_execute_func [err];
+    llvm_return (llvm_struct_value [llvm_term expected,llvm_term {{ 0 : [64] }}]);
+});
+let observed_code serverOnly uniqueCode = verify_reader (do {
+    (err,expected) <- adapter_classification serverOnly uniqueCode;
+    out <- llvm_alloc (llvm_array 2 (llvm_int 64));
+    llvm_execute_func [err,out];
+    llvm_points_to out (llvm_term {{ [expected,0] }});
+    llvm_return (llvm_term {{ 0 : [8] }});
+});
+
+// Inline strings store their length alongside the last payload bytes.
+// For external strings the middle word is the logical byte count.
+let adapter_text_size middle cap = do {
+    let small = {{ (cap >= 0x8000000000000000) && (cap < 0xa000000000000000) }};
+    let n = {{ if small then (cap >> 56) && 31 else middle }};
+    llvm_precond {{ (n <= 0x7fffffffffffffff) && (~small || (n <= 23)) }};
+    return (n,small);
+};
+
+// Length-only guards may inspect any valid string header, including an
+// inline value. No payload address or backing allocation is supplied.
+let length_guard_header n = do {
+    middle <- llvm_fresh_var "bytes_or_length" (llvm_int 64);
+    layout <- llvm_fresh_var "layout" (llvm_int 64);
+    (size,_) <- adapter_text_size middle layout;
+    llvm_precond {{ size == n }};
+    buf <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    llvm_points_to (llvm_elem buf 1) (llvm_term middle);
+    llvm_points_to (llvm_elem buf 2) (llvm_term layout);
+    return buf;
+};
+
+// On success the final return word belongs to the inactive error.
+// On failure the complete portable error has two words.
+let adapter_payload valid value error = do {
+    let status = {{ (if valid then 0 else 1) : [64] }};
+    let expected = {{ if valid then value else error }};
+    detail <- llvm_fresh_cryptol_var "error offset" {| [64] |};
+    llvm_return (llvm_struct_value [llvm_term status,llvm_term expected,llvm_term detail]);
+    llvm_postcond {{ valid || (detail == 0) }};
+};
+let adapter_unit failed code offset = do {
+    let status = {{ (if failed then 1 else 0) : [64] }};
+    first <- llvm_fresh_cryptol_var "error code" {| [64] |};
+    second <- llvm_fresh_cryptol_var "error offset" {| [64] |};
+    llvm_return (llvm_struct_value [llvm_term status,llvm_term first,llvm_term second]);
+    llvm_postcond {{ ~failed || ((first == code) && (second == offset)) }};
+};
+
+// For a symbolic probe, any byte outside the selected slot must
+// survive the update. This includes every unused byte of capacity.
+let adapter_bitmap capacity bits = do {
+    storage <- llvm_symbolic_alloc false 1 capacity;
+    llvm_points_to_array_prefix storage bits capacity;
+    let check valid selected probe = do {
+        after <- llvm_fresh_cryptol_var "after" {| Array [64] [8] |};
+        llvm_points_to_array_prefix storage after capacity;
+        let bit = {{ if valid && (probe == selected) then 1 else arrayLookup bits probe }};
+        llvm_postcond {{ (probe >= capacity) || (arrayLookup after probe == bit) }};
+    };
+    return (storage,capacity,check);
+};
+
+// Supply the allocation policy and the actual ABI call separately.
+// Only a selected bitmap byte has to be a boolean. Unselected bytes
+// and the payload of an absent explicit ordinal remain arbitrary.
+let adapter_claim allocate invoke first = verify_reader (do {
+    n <- llvm_fresh_var "slots" (llvm_int 64);
+    marked <- llvm_fresh_var "marked" (llvm_int 64);
+    mode <- llvm_fresh_var "style" (llvm_int 8);
+    explicit <- llvm_fresh_var "indexed" (llvm_int 64);
+    requested <- llvm_fresh_var "ordinal" (llvm_int 64);
+    llvm_precond {{ (mode < 3) && (explicit <= 1) && (marked <= n) && (n <= 2098) }};
+    let style = {{ (if explicit == 0 then 1 else 2) : [8] }};
+    let index = {{ if explicit == 0 then marked + 1 else requested }};
+    let consistent = {{ (mode == 0) || (mode == style) }};
+    let valid = {{ consistent && (index > 0) && (index <= n) }};
+    let selected = {{ index - 1 }};
+    bits <- llvm_fresh_cryptol_var "bits" {| Array [64] [8] |};
+    let prior = {{ arrayLookup bits selected }};
+    llvm_precond {{ ~valid || (prior <= 1) }};
+    let fresh = first valid prior;
+    let next = {{ if fresh then marked + 1 else marked }};
+    (storage,capacity,check) <- allocate n bits;
+    slots <- llvm_alloc (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64, llvm_int 8]);
+    llvm_points_to slots (llvm_struct_value [storage,llvm_term n,llvm_term capacity,llvm_term marked,llvm_term mode]);
+    which <- llvm_alloc_readonly (llvm_array 2 (llvm_int 64));
+    llvm_points_to which (llvm_term {{ [explicit,requested] }});
+    probe <- llvm_fresh_var "probe" (llvm_int 64);
+    invoke slots which valid index;
+    llvm_points_to slots (llvm_struct_value [storage,llvm_term n,llvm_term capacity,llvm_term next,llvm_term {{ if valid then style else mode }}]);
+    check valid selected probe;
+});
+
+// These tagged returns carry a first payload word at offset eight.
+// A value has its own one-byte tag. A portable error fills two words.
+let adapter_field out i = llvm_elem (llvm_elem out 1) i;
+let adapter_value out kind = do {
+    result_tag out {{ 0 : [8] }};
+    llvm_points_to_at_type (adapter_field out 0) (llvm_int 8) (llvm_term kind);
+};
+let adapter_error out code = do {
+    result_tag out {{ 1 : [8] }};
+    llvm_points_to (adapter_field out 0) (llvm_term code);
+    llvm_points_to (adapter_field out 1) (llvm_term {{ 0 : [64] }});
+};
+
+let adapter_text small = do {
+    n <- llvm_fresh_var "bytes" (llvm_int 64);
+    text <- llvm_fresh_cryptol_var "text" {| Array [64] [8] |};
+    if small then llvm_precond {{ n <= 23 }} else llvm_precond {{ n <= 0x7fffffffffffffff }};
+    value <- if small then do {
+        llvm_precond {{ arrayLookup text 23 == ((4 : [3]) # (drop `{59} n)) }};
+        header <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+        llvm_points_to_array_prefix header text {{ 24 : [64] }};
+        return header;
+    } else symbolic_string false text n;
+    return (value,text,n);
+};
+
+// Observe the guard before creating statement storage or reading parameters.
+// A sql.Val occupies 48 bytes. Neither the backing bytes of the SQL
+// string nor parameter contents are initialized. Distinguish an empty
+// null slice from an arbitrary addressable slice, including length zero.
+let rejected_statement launch empty expected = verify_reader (do {
+    n <- llvm_fresh_var "bytes" (llvm_int 64);
+    count <- llvm_fresh_var "slots" (llvm_int 64);
+    llvm_precond {{ (count > 2098) || (n > 25165824) }};
+    llvm_precond {{ count <= 0x02aaaaaaaaaaaaaa }};
+    text <- length_guard_header n;
+    values <- if empty then do {
+        llvm_precond {{ count == 0 }};
+        return llvm_null;
+    } else llvm_symbolic_alloc true 8 {{ count * 48 }};
+    out <- result_buffer 29;
+    launch out text values (llvm_term count);
+    result_tag out {{ 1 : [8] }};
+    let field i = llvm_elem (llvm_elem out 1) i;
+    llvm_points_to_at_type (field 0) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    llvm_points_to (field 27) (llvm_term expected);
+    llvm_points_to (field 28) (llvm_term {{ 0 : [64] }});
+});

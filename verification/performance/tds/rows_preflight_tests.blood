@@ -1,0 +1,66 @@
+// Swapping adjacent spans leaves the timing sum unchanged. Keep those
+// responses syntactically valid so the decoder reaches the ordinal checks.
+namespace tds
+
+priv fn exchange_row_spans(fixture: RowFixture, start: u64, size: u64) -> RowFixture {
+    let source = fixture.body.view_of()
+    let body = std.bytes.Bytes.with_capacity(source.len())
+    let mid = start + size
+    let end = mid + size
+    body.push_bytes(source[0..start])
+    body.push_bytes(source[mid..end])
+    body.push_bytes(source[start..mid])
+    body.push_bytes(source[end..])
+    RowFixture { body: move body, digest: fixture.digest }
+}
+
+test "row preflight checks every shape and outcome with independent cell expectations" {
+    for shape in [RowLoad.Fixed, .Nullable, .Bitmap, .Mixed, .Wide, .Temporal] {
+        for outcome in [RowOutcome.Complete, .Cancel, .Truncated] {
+            let fixture = row_fixture(shape, 17, outcome)
+            for chunk in [0u64, 1, 504, 4088] {
+                assert row_preflight(shape, 17, outcome, chunk, fixture)
+            }
+        }
+    }
+}
+
+test "row preflight rejects valid reordered fields or rows with the same timing sum" {
+    for shape in [RowLoad.Fixed, .Temporal] {
+        for outcome in [RowOutcome.Complete, .Cancel, .Truncated] {
+            let source = row_fixture(shape, 2, outcome)
+            let changed = if shape == .Fixed {
+                // Three-byte COLMETADATA, eight ten-byte descriptors and a ROW tag.
+                exchange_row_spans(source, 3 + 8 * 10 + 1, 4)
+            } else {
+                // Each TIME declaration adds a scale byte. Each ROW contains
+                // its tag, eight lengths and three, two and three values of 3, 4 and 5 bytes.
+                exchange_row_spans(source, 3 + 8 * 11, 1 + 8 + 3 * 3 + 2 * 4 + 3 * 5)
+            }
+            assert changed.body.view_of() != source.body.view_of()
+            for chunk in [0u64, 1, 4088] {
+                assert row_preflight(shape, 2, outcome, chunk, source)
+                assert row_checksum(changed.body.view_of(), chunk, outcome) == source.digest
+                assert !row_preflight(shape, 2, outcome, chunk, changed)
+            }
+        }
+    }
+}
+
+test "row preflight rejects metadata order, row count, digest and truncation drift" {
+    let source = row_fixture(.Fixed, 2, .Complete)
+    let changed = exchange_row_spans(source, 3, 10)
+    let bad_digest = row_fixture(.Fixed, 2, .Complete)
+    bad_digest.digest += 1
+    let short = row_fixture(.Fixed, 2, .Cancel)
+    short.body.truncate(1)
+    for chunk in [0u64, 4088] {
+        assert row_preflight(.Fixed, 2, .Complete, chunk, source)
+        assert row_checksum(changed.body.view_of(), chunk, .Complete) == source.digest
+        assert !row_preflight(.Fixed, 2, .Complete, chunk, changed)
+        assert !row_preflight(.Fixed, 3, .Complete, chunk, source)
+        assert !row_preflight(.Fixed, 2, .Complete, chunk, bad_digest)
+        assert !row_preflight(.Fixed, 2, .Cancel, chunk, short)
+        assert !row_preflight(.Fixed, 2, .Truncated, chunk, source)
+    }
+}

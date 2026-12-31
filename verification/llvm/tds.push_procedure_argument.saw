@@ -1,0 +1,73 @@
+// A short named argument may be stored inline or in an external
+// string. Only the plan selects the by-reference status bit.
+set_path_sat_solver "z3";
+enable_what4_eval;
+let labeled_argument small = do {
+    suffix <- llvm_fresh_var "ascii" (llvm_int 8);
+    llvm_precond {{ (suffix > 0) && (suffix < 128) }};
+    let name = {{ arrayRangeUpdate (arrayConstant (0 : [8])) 0 [64, suffix] : Array [64] [8] }};
+    (parameter, tag) <- request_parameter small {{ 2 : [64] }} name;
+    let header = {{ [2,64,0,suffix,0] : [5][8] }};
+    return (parameter, tag, header);
+};
+
+// Every mismatched discriminant pair must leave exactly the header in
+// the private staging buffer. It cannot consume the argument payload.
+let mismatched small = verify_reader (do {
+    (parameter, tag, header) <- labeled_argument small;
+    selected <- llvm_fresh_var "plan" (llvm_int 8);
+    llvm_precond {{ (selected < 3) && (tag != selected) }};
+    plan <- llvm_alloc_readonly (llvm_array 11 (llvm_int 64));
+    llvm_points_to_at_type (llvm_elem plan 0) (llvm_int 8) (llvm_term selected);
+    let status = {{ (if selected == 1 then 1 else 0) : [8] }};
+    (buf, data, memory, room, used) <- scalar_destination {{ 6 : [64] }};
+    let expected = {{ arrayRangeUpdate memory used (header # [status]) }};
+    out <- result_buffer 4;
+    workspace <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    llvm_execute_func [out, buf, parameter, plan, workspace];
+    request_error out {{ 0 : [8] }} 33 {{"procedure parameter plan mismatch"}};
+    scalar_appended buf data room {{ used + 6 }} expected;
+});
+inline_mismatch <- mismatched true;
+external_mismatch <- mismatched false;
+
+// INTN(4), initialized with a typed NULL. The input reuses a complete
+// plan. The output computes its size again from the wire descriptor.
+let write_null small output = verify_reader (do {
+    (parameter, tag, header) <- labeled_argument small;
+    let status = if output then {{ 1 : [8] }} else {{ 0 : [8] }};
+    llvm_precond {{ tag == status }};
+    let fields = llvm_cast_pointer parameter (llvm_array 16 (llvm_int 64));
+    let offset = if output then 8 else 4;
+    let value = llvm_cast_pointer (llvm_elem fields offset) (llvm_array 4 (llvm_int 64));
+    llvm_points_to_at_type (llvm_elem value 0) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    llvm_points_to_at_type (llvm_elem value 1) (llvm_array 3 (llvm_int 8)) (llvm_term {{ [3,0,0] : [3][8] }});
+    plan <- llvm_alloc_readonly (llvm_array 11 (llvm_int 64));
+    llvm_points_to_at_type (llvm_elem plan 0) (llvm_int 8) (llvm_term status);
+    (_, _, _, _, wire) <- rpc_layout {{ [3,0,0] : [3][8] }} {{ 8000 : [16] }};
+    if output then
+        llvm_points_to_at_type (llvm_elem plan 1) (llvm_array 16 (llvm_int 8)) (llvm_term wire)
+    else do {
+        llvm_points_to_at_type (llvm_elem plan 1) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+        llvm_points_to (llvm_elem plan 6) (llvm_term {{ 0 : [64] }});
+        llvm_points_to (llvm_elem plan 7) (llvm_term {{ 1 : [64] }});
+        llvm_points_to (llvm_elem plan 8) (llvm_term {{ 3 : [64] }});
+        llvm_points_to_at_type (llvm_elem plan 9) (llvm_array 16 (llvm_int 8)) (llvm_term wire);
+    };
+    let room = {{ 9 : [64] }};
+    destination <- llvm_alloc (llvm_array 9 (llvm_int 8));
+    let data = llvm_elem destination 0;
+    buf <- llvm_alloc (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64]);
+    llvm_points_to buf (scalar_allocation data room {{ 0 : [64] }});
+    let expected = {{ header # [status,0x26,4,0] }};
+    out <- result_buffer 4;
+    workspace <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+    llvm_execute_func [out, buf, parameter, plan, workspace];
+    result_tag out {{ 0 : [8] }};
+    llvm_points_to buf (scalar_allocation data room room);
+    llvm_points_to destination (llvm_term expected);
+});
+inline_input <- write_null true false;
+external_input <- write_null false false;
+inline_output <- write_null true true;
+external_output <- write_null false true;

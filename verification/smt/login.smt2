@@ -1,0 +1,406 @@
+; tds/opening/{login,authentication,login_prelogin}.blood. Position and
+; length accounting only. The driver enforces stronger credential policy.
+(set-logic QF_LIA)
+(define-fun fixed () Int 94)
+(declare-const i Int)
+(declare-const j Int)
+
+; Fixed header writes and reservations in ascending byte order. Include
+; all conditional slots, grouping each offset/length pair as four bytes.
+(define-fun slot ((k Int)) Int
+    (ite (< k 3) (* k 4)
+    (ite (< k 7) (+ 21 k)
+    (ite (< k 14) (+ 36 (* 4 (- k 7)))
+    (ite (= k 14) 68 (ite (= k 15) 78 (ite (= k 16) 80 90)))))))
+(define-fun span ((k Int)) Int
+    (ite (<= 3 k 6) 1 (ite (<= 15 k 16) 2 4)))
+(push 1)
+(assert (and (<= 0 i) (< i j) (<= j 17)))
+(echo "login.fixed")
+(check-sat)
+(push 1)
+(assert (not (<= 0 (slot i) (+ (slot i) (span i))
+                 (slot j) (+ (slot j) (span j)) fixed)))
+(check-sat)
+(pop 1)
+(push 1)
+; Move the SSPI length one byte into its offset.
+(assert (and (= j 16) (> (+ (slot i) (span i)) (- (slot j) 1))))
+(check-sat)
+(pop 1)
+(pop 1)
+
+; Units for the six bounded strings and the fixed client interface.
+; Credential slots stay empty for access-token and integrated logins.
+(declare-const method Int)
+(declare-const utf8 Bool)
+(declare-const json Bool)
+(declare-const vector Bool)
+(declare-const client Int)
+(declare-const user Int)
+(declare-const password Int)
+(declare-const app Int)
+(declare-const host Int)
+(declare-const db Int)
+(define-fun sql () Bool (= method 0))
+(define-fun bearer () Bool (= method 1))
+(define-fun integrated () Bool (= method 2))
+(define-fun features () Bool (or utf8 json vector bearer))
+(define-fun records () Int (+ (ite utf8 1 0) (ite json 1 0) (ite vector 1 0)))
+(define-fun names () Int (+ client app host db))
+(define-fun short-fields () Bool
+    (and (<= 0 method 2) (<= 0 client 128) (<= 0 app 128)
+         (<= 0 host 128) (<= 0 db 128)
+         (ite sql (and (<= 1 user 128) (<= 0 password 128))
+                  (and (= user 0) (= password 0)))))
+(define-fun o1 () Int fixed)
+(define-fun o2 () Int (+ o1 (* 2 client)))
+(define-fun o3 () Int (+ o2 (* 2 user)))
+(define-fun o4 () Int (+ o3 (* 2 password)))
+(define-fun o5 () Int (+ o4 (* 2 app)))
+(define-fun pointer () Int (+ o5 (* 2 host)))
+(define-fun interface () Int (+ pointer (ite features 4 0)))
+(define-fun database () Int (+ interface 22))
+(define-fun security () Int (+ database (* 2 db)))
+(define-fun field ((start Int) (stop Int) (units Int)) Bool
+    (and (<= fixed start stop 65535) (= (mod start 2) 0)
+         (= (- stop start) (* 2 units)) (<= 0 units 128)))
+(push 1)
+(assert short-fields)
+(echo "login.payload")
+(check-sat)
+(push 1)
+(assert (not (and (field o1 o2 client) (field o2 o3 user)
+                  (field o3 o4 password) (field o4 o5 app) (field o5 pointer host)
+                  (field interface database 11) (field database security db)
+                  (<= fixed pointer interface security 1656)
+                  (= security (+ 116 (* 2 (+ names user password)) (ite features 4 0))))))
+(check-sat)
+(pop 1)
+(push 1)
+; Reserve space for all strings but omit the feature pointer.
+(assert (> security (+ 116 (* 6 2 128))))
+(check-sat)
+(pop 1)
+(pop 1)
+
+; Independent accounting of opaque SSPI bytes and access-token units.
+; The token unit bound follows from the UTF-8 work limit together with
+; one or fewer UTF-16 units per input byte. It need not be tight.
+(declare-const initial Int)
+(declare-const units Int)
+(define-fun credentials () Bool
+    (and (ite integrated (<= 1 initial 131071) (= initial 0))
+         (ite bearer (<= 1 units 196605) (= units 0))))
+(define-fun predicted () Int
+    (+ 116 (* 2 (+ names user password)) initial
+       (ite bearer (+ 10 (* 2 units)) 0) (ite features 5 0) (* 6 records)))
+(define-fun admitted () Bool (<= predicted 131071))
+(define-fun marker () Int (ite (>= initial 65535) 65535 initial))
+(define-fun extended () Int (ite (>= initial 65535) initial 0))
+(define-fun feature-start () Int (+ security initial))
+(define-fun token-start () Int (+ feature-start 10))
+(define-fun token-end () Int (+ token-start (* 2 units)))
+(define-fun after-token () Int (ite bearer token-end feature-start))
+(define-fun after-utf () Int (+ after-token (ite utf8 6 0)))
+(define-fun after-json () Int (+ after-utf (ite json 6 0)))
+(define-fun after-vector () Int (+ after-json (ite vector 6 0)))
+(define-fun written () Int (+ after-vector (ite features 1 0)))
+(push 1)
+(assert (and short-fields credentials))
+(echo "login.security")
+(check-sat)
+(push 1)
+(assert (not (and
+    (= written predicted) (<= 0 written 4294967295)
+    (=> admitted
+        (and (<= 0 security 65535)
+             (<= security feature-start after-token after-utf after-json after-vector written 131071)
+             (<= 0 marker 65535) (<= 0 extended 4294967295)
+             (= initial (ite (= marker 65535) extended marker))
+             (=> features (and (<= (+ pointer 4) security) (< feature-start written)))
+             (=> bearer (and (= (- token-end (+ feature-start 5)) (+ 5 (* 2 units)))
+                             (<= (+ feature-start 5) (- token-start 4) token-start token-end written)))))
+    (=> (and integrated (= names 0))
+        (= admitted (<= initial (ite (= records 0) 130955 (- 130950 (* 6 records))))))
+    (=> (and bearer (= names 0))
+        (= admitted (<= units (- 65470 (* 3 records))))))))
+(check-sat)
+(pop 1)
+(push 1)
+; A strict comparison skips the extended count at the marker itself.
+(assert (and admitted (= marker 65535) (distinct initial (ite (> initial 65535) initial 0))))
+(check-sat)
+(pop 1)
+(pop 1)
+
+; PRELOGIN emits five or six table entries in option order, then a
+; terminator, then contiguous data. The instance includes its NUL byte.
+(declare-const offered Bool)
+(declare-const instance Int)
+(define-fun count () Int (ite offered 6 5))
+(define-fun table () Int (ite offered 31 26))
+(define-fun offset ((k Int)) Int
+    (+ table (ite (= k 0) 0 (ite (= k 1) 6 (ite (= k 2) 7
+             (+ instance (ite (= k 3) 8 (ite (= k 4) 12 (ite (= k 5) 13 14)))))))))
+(define-fun length ((k Int)) Int
+    (ite (= k 0) 6 (ite (= k 2) (+ 1 instance) (ite (= k 3) 4 1))))
+(push 1)
+(assert (and (<= 0 i) (< i count) (<= 0 instance 65490)))
+(echo "login.prelogin")
+(check-sat)
+(push 1)
+(assert (not (and (= table (+ (* 5 count) 1))
+                  (<= (+ (* 5 i) 5) (- table 1))
+                  (<= table (offset i) (+ (offset i) (length i)) 65535)
+                  (= (+ (offset i) (length i)) (offset (+ i 1)))
+                  (= (offset count) (+ instance (ite offered 45 39))))))
+(check-sat)
+(pop 1)
+(push 1)
+; A fixed five-option table would place payload inside the sixth entry.
+(assert (> (+ (* 5 i) 5) (- 26 1)))
+(check-sat)
+(pop 1)
+(pop 1)
+
+; PreloginField.check. Two ranges share a byte precisely when the later
+; start is strictly before the earlier end, including zero-length fields.
+(declare-const a Int)
+(declare-const b Int)
+(declare-const na Int)
+(declare-const nb Int)
+(define-fun overlap () Bool
+    (and (> na 0) (> nb 0) (< a (+ b nb)) (< b (+ a na))))
+(define-fun later () Int (ite (> a b) a b))
+(define-fun earlier-end () Int (ite (< (+ a na) (+ b nb)) (+ a na) (+ b nb)))
+(push 1)
+(assert (and (<= 0 a 65535) (<= 0 b 65535) (<= 0 na 65535) (<= 0 nb 65535)))
+(echo "login.overlap")
+(check-sat)
+(push 1)
+(assert (not (and (<= (+ a na) 131070) (<= (+ b nb) 131070)
+                  (= overlap (< later earlier-end)))))
+(check-sat)
+(pop 1)
+(push 1)
+; Mutant treats the right endpoint as inclusive and rejects adjacency.
+(assert (and (> na 0) (> nb 0) (<= a (+ b nb)) (<= b (+ a na)) (not overlap)))
+(check-sat)
+(pop 1)
+(pop 1)
+
+; prelogin_options. The reader points past the just-read entry. The
+; earliest previous data offset includes the original input length as
+; its initial bound. One terminator byte must still fit before any data.
+(declare-const pos Int)
+(declare-const previous Int)
+(define-fun first-data () Int (ite (< previous a) previous a))
+(push 1)
+(assert (and (<= 0 a 65535) (<= 5 pos 18446744073709551615) (= (mod pos 5) 0)
+             (<= 0 previous 18446744073709551615)))
+(echo "login.table")
+(check-sat)
+(push 1)
+(assert (not (= (< pos first-data) (and (<= (+ pos 1) previous) (<= (+ pos 1) a)))))
+(check-sat)
+(pop 1)
+(push 1)
+; Mutant permits the option table to reach the first data byte.
+(assert (and (<= pos first-data) (> (+ pos 1) a)))
+(check-sat)
+(pop 1)
+(pop 1)
+
+; Token-set induction. Bits 0 through 4 are the baseline options.
+; TraceID (5) is unsupported. FEDAUTHREQUIRED (6) needs an offer.
+(declare-const t Int)
+(declare-const seen0 Bool)
+(declare-const seen1 Bool)
+(declare-const seen2 Bool)
+(declare-const seen3 Bool)
+(declare-const seen4 Bool)
+(declare-const seen6 Bool)
+(define-fun present ((k Int)) Bool
+    (or (and (= k 0) seen0) (and (= k 1) seen1) (and (= k 2) seen2)
+        (and (= k 3) seen3) (and (= k 4) seen4) (and (= k 6) seen6)))
+(define-fun recognized ((k Int)) Bool (or (<= 0 k 4) (and offered (= k 6))))
+(define-fun accepted ((k Int)) Bool (and (recognized k) (not (present k))))
+(define-fun occupied ((k Int)) Int (ite (present k) 1 0))
+(define-fun inserted ((k Int)) Int (ite (or (present k) (= t k)) 1 0))
+(define-fun used () Int
+    (+ (occupied 0) (occupied 1) (occupied 2) (occupied 3) (occupied 4) (occupied 6)))
+(define-fun next () Int
+    (+ (inserted 0) (inserted 1) (inserted 2) (inserted 3) (inserted 4) (inserted 6)))
+(push 1)
+(assert (and (=> seen6 offered) (<= 0 t 255)))
+(echo "login.tokens")
+(check-sat)
+(push 1)
+(assert (not (and (<= 0 used count)
+                  (=> (= used 0) (accepted 0))
+                  (=> (accepted t) (and (< used count) (= next (+ used 1)) (<= next count)
+                                        (distinct t 5) (=> (= t 6) offered)))
+                  (=> (= used count) (not (accepted t))))))
+(check-sat)
+(pop 1)
+(push 1)
+; Permitting a duplicate spends a table entry without adding a tag.
+(assert (and (= used count) (recognized t) (present t) (= next used)))
+(check-sat)
+(pop 1)
+(pop 1)
+
+; PRELOGIN admits up to six disjoint half-open payload intervals. Keep
+; their arbitrary wire order. Omitted entries may be represented by
+; [body,body). A zero-width entry may even sit inside another interval.
+(declare-const first Int)
+(declare-const body Int)
+(declare-const a1 Int)
+(declare-const a2 Int)
+(declare-const a3 Int)
+(declare-const a4 Int)
+(declare-const a5 Int)
+(declare-const a6 Int)
+(declare-const b1 Int)
+(declare-const b2 Int)
+(declare-const b3 Int)
+(declare-const b4 Int)
+(declare-const b5 Int)
+(declare-const b6 Int)
+(define-fun total () Int
+    (+ first (- b1 a1) (- b2 a2) (- b3 a3) (- b4 a4) (- b5 a5) (- b6 a6)))
+(define-fun disjoint ((l Int) (r Int) (s Int) (e Int)) Bool
+    (or (= l r) (= s e) (<= r s) (<= e l)))
+(define-fun hit ((p Int) (l Int) (r Int)) Int (ite (and (<= l p) (< p r)) 1 0))
+(define-fun multiplicity ((p Int)) Int
+    (+ (hit p a1 b1) (hit p a2 b2) (hit p a3 b3)
+       (hit p a4 b4) (hit p a5 b5) (hit p a6 b6)))
+(define-fun accounted ((p Int)) Bool (or (= p body) (= (multiplicity p) 1)))
+(declare-const probe Int)
+(push 1)
+(assert (<= 0 first probe body 18446744073709551615))
+(assert (and (<= first a1 b1 body) (<= first a2 b2 body) (<= first a3 b3 body)
+             (<= first a4 b4 body) (<= first a5 b5 body) (<= first a6 b6 body)))
+(assert (and (disjoint a1 b1 a2 b2) (disjoint a1 b1 a3 b3) (disjoint a1 b1 a4 b4)
+             (disjoint a1 b1 a5 b5) (disjoint a1 b1 a6 b6) (disjoint a2 b2 a3 b3)
+             (disjoint a2 b2 a4 b4) (disjoint a2 b2 a5 b5) (disjoint a2 b2 a6 b6)
+             (disjoint a3 b3 a4 b4) (disjoint a3 b3 a5 b5) (disjoint a3 b3 a6 b6)
+             (disjoint a4 b4 a5 b5) (disjoint a4 b4 a6 b6) (disjoint a5 b5 a6 b6)))
+(echo "login.coverage")
+(push 1)
+; Witness an out-of-order, fully covered payload and an empty interval
+; strictly inside a positive-width one.
+(assert (and (= total body) (< a2 a1 probe b1) (= probe a3 b3)))
+(check-sat)
+(pop 1)
+(push 1)
+; Every accepted payload byte belongs to exactly one interval. Retain
+; the gap-free equivalence in the special case of ascending positions.
+(assert (not (and (<= first total body)
+                  (<= 0 (multiplicity probe) 1)
+                  (=> (= total body) (accounted probe))
+                  (=> (<= b1 a2 b2 a3 b3 a4 b4 a5 b5 a6)
+                      (= (= total body) (and (= first a1) (= b1 a2) (= b2 a3)
+                             (= b3 a4) (= b4 a5) (= b5 a6) (= b6 body)))))))
+(check-sat)
+(pop 1)
+(push 1)
+; Accepting a short sum leaves this interior payload byte unaccounted.
+(assert (and (<= total body) (< a2 b2) (<= b2 probe) (< probe a1 b1)
+             (= (multiplicity probe) 0)))
+(check-sat)
+(pop 1)
+(pop 1)
+
+; The compiled login contracts range over canonical single Unicode scalars.
+; Their independent reference can calculate UTF-16 bytes by UTF-8 width,
+; including U+0000. Prove equivalence with the scalar threshold and show
+; that each width has witnesses on both ends of its allowed interval.
+(define-fun canonical ((n Int) (cp Int)) Bool
+    (or (and (= n 1) (<= 0 cp 127))
+        (and (= n 2) (<= 128 cp 2047))
+        (and (= n 3) (<= 2048 cp 65535) (or (< cp 55296) (> cp 57343)))
+        (and (= n 4) (<= 65536 cp 1114111))))
+(declare-const utf8-size Int)
+(declare-const codepoint Int)
+(echo "login.scalar_width")
+(push 1)
+(assert (canonical utf8-size codepoint))
+(push 1)
+(assert (and (canonical 1 0) (canonical 1 127)
+             (canonical 2 128) (canonical 2 2047)
+             (canonical 3 2048) (canonical 3 65535)
+             (canonical 4 65536) (canonical 4 1114111)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (= (ite (= utf8-size 4) 4 2) (ite (>= codepoint 65536) 4 2))))
+(check-sat)
+(pop 1)
+; An extra UTF-16 unit for three-byte UTF-8 sequences corrupts the offset.
+(assert (not (= (ite (>= utf8-size 3) 4 2) (ite (>= codepoint 65536) 4 2))))
+(check-sat)
+(pop 1)
+
+; A compact Blood string stores its length in the last byte with the
+; high bit set. Reducing the symbolic input to five bits preserves every
+; accepted byte and the decoded length in both directions.
+(declare-const original-length Int)
+(declare-const short-length Int)
+(echo "login.inline_width")
+(push 1)
+(assert (<= 0 original-length 23))
+(assert (<= 0 short-length 23))
+(push 1)
+(assert (= 23 original-length short-length))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (and (= (mod original-length 32) original-length)
+                  (= (mod (+ 128 original-length) 256) (+ 128 (mod original-length 32)))
+                  (= (mod short-length 256) short-length)
+                  (= (mod (+ 128 short-length) 128) short-length)
+                  (= (div (+ 128 short-length) 128) 1))))
+(check-sat)
+(pop 1)
+; A four-bit symbolic length would exclude valid strings.
+(assert (not (= (mod original-length 16) original-length)))
+(check-sat)
+(pop 1)
+
+; The writer oracle encodes UTF-8, JSON and VECTOR as the high, middle
+; and low bits. Check the bijection with the original eight masks and
+; the independent classification by number of six-byte records.
+(define-fun encode ((u Bool) (j Bool) (v Bool)) Int
+    (+ (ite u 4 0) (ite j 2 0) (ite v 1 0)))
+(declare-const mask Int)
+(define-fun has-utf () Bool (>= mask 4))
+(define-fun has-json () Bool (>= (mod mask 4) 2))
+(define-fun has-vector () Bool (= (mod mask 2) 1))
+(define-fun bucket () Int
+    (ite (= mask 0) 0 (ite (= mask 7) 3 (ite (or (= mask 1) (= mask 2) (= mask 4)) 1 2))))
+(echo "login.feature_partition")
+(push 1)
+(assert (<= 0 mask 7))
+(push 1)
+(assert (and (= mask 7) utf8 json vector))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (and
+    (= mask (encode has-utf has-json has-vector))
+    (<= 0 (encode utf8 json vector) 7)
+    (= (= mask (encode utf8 json vector))
+       (and (= utf8 has-utf) (= json has-json) (= vector has-vector)))
+    (<= 0 records 3)
+    (= records (mod records 256))
+    (= features (or bearer (> records 0)))
+    (=> (= mask (encode utf8 json vector)) (= records bucket)))))
+(check-sat)
+(pop 1)
+; Omitting the VECTOR contribution misclassifies its singleton mask.
+(assert (and (= mask 1 (encode utf8 json vector))
+             (distinct bucket (+ (ite utf8 1 0) (ite json 1 0)))))
+(check-sat)
+(pop 1)

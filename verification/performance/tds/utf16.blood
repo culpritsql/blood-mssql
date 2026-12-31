@@ -1,0 +1,87 @@
+namespace tds
+
+@derive(Copy, Eq, Show)
+pub enum Utf16Load { Inline, Identifier, AsciiMax, MixedMax }
+
+pub struct Utf16Fixture {
+    body: std.bytes.Bytes,
+    digest: u64,
+}
+
+// Each block has eight UTF-16 code units. The mixed block crosses both
+// non-ASCII BMP widths and the surrogate-pair path in a single cell.
+priv fn utf16_block(shape: Utf16Load) -> ([u8; 16], str, u64) {
+    let repeats = match shape {
+        .Inline => 1u64,
+        .Identifier => 16u64,
+        .AsciiMax | .MixedMax => 65_536u64,
+    }
+    if shape == .MixedMax {
+        return ([65, 0, 0, 0, 0xc5, 0, 0x71, 0x67, 0x3d, 0xd8, 0x80, 0xde, 10, 0, 90, 0], "A\0Å東🚀\nZ", repeats)
+    }
+    ([65, 0, 0, 0, 66, 0, 67, 0, 68, 0, 69, 0, 10, 0, 90, 0], "A\0BCDE\nZ", repeats)
+}
+
+// Sample the payload at fixed cost so the measurement does not become a
+// second linear scan. The checksum depends on every decoded row.
+priv fn utf16_sample(text: str) -> u64 {
+    let n = text.len()
+    if n < 8 { return 0 }
+    let digest = n
+    let probes: [u64; 4] = [2, 7, n / 2, n - 1]
+    for i in probes {
+        digest = digest * 257 + text.byte(i).to_u64()
+    }
+    digest
+}
+
+// One projected NVARCHAR column with a SELECT count. Each MAX cell
+// carries one known-size PLP chunk and the required zero terminator.
+pub fn utf16_fixture(shape: Utf16Load, count: u64) -> Utf16Fixture {
+    let (block, sample, repeats) = utf16_block(shape)
+    let size = block.len() * repeats
+    let plp = size > 8000
+    let row = size + if plp { 17u64 } else { 3u64 }
+    let fixed = 20u64 + 13
+    if count == 0 || count > MAX_ROWS || count > (MAX_MESSAGE_BYTES - fixed) / row {
+        return .{ body: std.bytes.Bytes.new(), digest: 0 }
+    }
+    let body = std.bytes.Bytes.with_capacity(fixed + row * count)
+    body.push_bytes([0x81, 1, 0, 0, 0, 0, 0, 1, 0, 0xe7])
+    body.push_u16_le(if plp { 0xffff } else { size.to_u16() })
+    body.push_bytes([9, 4, 0xd0, 0, 52, 1, 'v', 0])
+    for _ in 0..count {
+        body.push_byte(0xd1)
+        if plp {
+            body.push_u64_le(size)
+            body.push_u32_le(size.to_u32())
+        } else {
+            body.push_u16_le(size.to_u16())
+        }
+        for _ in 0..repeats { body.push_bytes(block) }
+        if plp { body.push_u32_le(0) }
+    }
+    body.push_bytes([0xfd, 0x10, 0, 0xc1, 0])
+    body.push_u64_le(count)
+    .{ body: move body, digest: count * utf16_sample(std.text.repeat(sample, repeats)) }
+}
+
+pub fn utf16_checksum(data: [u8]) -> u64 {
+    let .Ok(reply) = try decode_reply(data, .Query) else { return 0 }
+    if reply.failed || reply.result.sets.len() != 1 || reply.result.counts.len() != 1 { return 0 }
+    utf16_rows(reply.result.sets[0], reply.result.counts[0])
+}
+
+priv fn utf16_rows(set: RowSet, count: u64) -> u64 {
+    if count == 0 || set.row_count != .Some(count) || set.rows.len() != count { return 0 }
+    if set.columns.len() != 1 || set.columns[0].name != "v" || set.columns[0].sql_type != .Text { return 0 }
+    let digest = 0u64
+    for row in set.rows {
+        if row.len() != 1 { return 0 }
+        let .Text(value) = row[0] else { return 0 }
+        let sample = utf16_sample(value)
+        if sample == 0 { return 0 }
+        digest += sample
+    }
+    digest
+}

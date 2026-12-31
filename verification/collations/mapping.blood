@@ -1,0 +1,101 @@
+namespace collations
+
+priv const UNASSIGNED: u32 = 0x1_0000
+
+priv struct CodePage {
+    priv decode: Vec<u32> = Vec.filled<u32>(65536, UNASSIGNED),
+    priv encode: Vec<u32> = Vec.filled<u32>(65536, UNASSIGNED),
+}
+
+priv fn define(mut table: Vec<u32>, index: u64, value: u64) fails { Problem } {
+    if index >= table.len() || value > 0xffff { fail .Input("unrepresentable mapping") }
+    if table[index] != UNASSIGNED { fail .Input("repeated key $index") }
+    if (index == 0) != (value == 0) { fail .Input("invalid NUL mapping") }
+    table[index] = value.to_u32()
+}
+
+// Standard CP*.TXT records omit the Unicode field for undefined bytes and
+// lead bytes. Every defined position is binding, including controls.
+priv fn read_standard(mut records: Records, size: u64) -> Vec<u32> from {} fails { Problem } {
+    let table = Vec.filled<u32>(size, UNASSIGNED)
+    loop {
+        let fields = next_fields(mut records)?
+        if fields.is_empty() { break }
+        let code = word(fields[0])?
+        if fields.len() == 1 && code < 256 { continue }
+        if fields.len() != 2 { fail .Input("invalid Microsoft mapping") }
+        define(mut table, code, word(fields[1])?)?
+    }
+    check_ascii(table)?
+    move table
+}
+
+priv fn check_ascii(table: [u32]) fails { Problem } {
+    if table.len() < 128 { fail .Input("missing ASCII") }
+    for code in 0u64..128 {
+        if table[code] != code { fail .Input("non-identity ASCII mapping") }
+    }
+}
+
+priv fn read_lead(mut records: Records, mut table: Vec<u32>, lead: u64) fails { Problem } {
+    let label = if lead == 0 { "MBTABLE" } else { "DBCSTABLE" }
+    let count = section(mut records, label)?
+    if count > 256 || lead > 255 { fail .Input("invalid $label size or lead") }
+    if lead != 0 && table[lead] != UNASSIGNED { fail .Input("single byte also used as lead") }
+    for _ in 0..count {
+        let (byte, scalar) = pair(mut records)?
+        if byte > 255 { fail .Input("invalid trail byte") }
+        if scalar >= 0xd800 && scalar <= 0xdfff { fail .Input("surrogate code point") }
+        define(mut table, lead * 256 + byte, scalar)?
+    }
+}
+
+priv fn read_decoder(mut records: Records, mut table: Vec<u32>) fails { Problem } {
+    read_lead(mut records, mut table, 0)?
+    let ranges = section(mut records, "DBCSRANGE")?
+    let last = 0u64
+    for _ in 0..ranges {
+        let (start, end) = pair(mut records)?
+        if start <= last || end < start || end > 255 { fail .Input("invalid lead-byte range") }
+        for lead in start..(end + 1) { read_lead(mut records, mut table, lead)? }
+        last = end
+    }
+    check_ascii(table)?
+}
+
+// WCTABLE chooses the canonical spelling of aliases and lists best-fit
+// alternatives. Keep a spelling only when it preserves the Unicode scalar.
+priv fn read_encoder(mut records: Records, mut page: CodePage) fails { Problem } {
+    let count = section(mut records, "WCTABLE")?
+    for _ in 0..count {
+        let (scalar, code) = pair(mut records)?
+        if page.decode[code] == scalar { define(mut page.encode, scalar, code)? }
+    }
+    check_ascii(page.encode)?
+}
+
+priv fn check_page(page: CodePage, standard: [u32]) fails { Problem } {
+    if standard.len() != 65536 { fail .Input("wrong reference table width") }
+    for code in 0u64..65536 {
+        let scalar = page.decode[code]
+        if standard[code] != UNASSIGNED && scalar != standard[code] {
+            fail .Input("Microsoft tables disagree at code $code")
+        }
+        if scalar != UNASSIGNED && page.encode[scalar.to_u64()] == UNASSIGNED {
+            fail .Input("no lossless spelling for scalar $scalar")
+        }
+    }
+}
+
+priv fn read_windows(mut records: Records, id: u16, standard: [u32]) -> CodePage from {} fails { Problem } {
+    if section(mut records, "CODEPAGE")? != id { fail .Input("wrong code page") }
+    let info = header(mut records, "CPINFO", 4)?
+    if info[1] != "2" { fail .Input("expected double-byte page") }
+    let page = CodePage {}
+    read_decoder(mut records, mut page.decode)?
+    read_encoder(mut records, mut page)?
+    let _ = header(mut records, "ENDCODEPAGE", 1)?
+    if !next_fields(mut records)?.is_empty() { fail .Input("trailing data") }
+    check_page(page, standard)?
+    move page
+}

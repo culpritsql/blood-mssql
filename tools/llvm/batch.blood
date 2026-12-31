@@ -1,0 +1,130 @@
+/// A proof owns its output files. Siblings read the same linked module,
+/// and only the coordinator may publish a table of completed obligations.
+namespace checks
+
+priv struct ProofRun {
+    priv root: str,
+    priv directory: str,
+    priv env: Vec<str>,
+    priv workers: u64 = PROOF_WORKERS,
+}
+
+// Each SAW process can keep an independent solver and LLVM module resident.
+priv const PROOF_WORKERS: u64 = 10
+
+priv fn verify_registered(
+    batch: Batch, workspace: ProofWorkspace, spec: Contract, group: u64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, ProofStopped } {
+    let .Ok(body) = try workspace.modules.primary.get(spec.name) else { fail Failure.Evidence("missing LLVM function") }
+    // Extraction determines LLVM normalization. A contract in any mode
+    // can use the array library and its top-level SAW directives.
+    verify_definition(batch, workspace.run, workspace.modules, workspace.shared, spec, body, group)?
+}
+
+priv struct ProofWorkspace {
+    priv run: ProofRun,
+    priv modules: Modules,
+    priv shared: SawLibrary,
+}
+
+// A stopped worker has no proof result to publish. Keep this control
+// signal separate from genuine evidence failures and launch errors.
+@derive(Copy)
+priv struct ProofStopped {}
+
+priv fn check_proof_launch(batch: Batch) fails { ProofStopped } {
+    if batch.stopping.load(.Acquire) || std.tasks.scope_cancelled() { fail ProofStopped {} }
+}
+
+priv struct ProofResult {
+    priv id: Option<u64> = .None,
+    priv failure: Option<Failure> = .None,
+    priv proof: RegionEvidence = .{},
+    priv start: u64 = 0,
+    priv end: u64 = 0,
+}
+
+priv fn execute_proof(
+    batch: Batch, workspace: ProofWorkspace, selected: ProofSelection, plan: [ProofNode], id: u64, mut proof: RegionEvidence,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure, ProofStopped } {
+    match plan[id].job {
+        .Prepare(index) => {
+            let spec = selected.contracts[index]
+            let .Ok(body) = try workspace.modules.primary.get(spec.name) else { fail Failure.Evidence("missing LLVM function") }
+            prepare_definition(workspace.run, workspace.modules, spec, body)?
+        },
+        .PrepareLoop(index) => {
+            let .Loop(spec) = selected.regions[index] else { fail Failure.Evidence("expected loop preparation") }
+            prepare_iteration(workspace.modules, workspace.run, spec)?
+        },
+        .Verify(part) => verify_registered(
+            batch, workspace, selected.contracts[part.contract_index], part.group,
+        )?,
+        .Outline(index) => {
+            let prior = completed_parents(selected, plan, id)?
+            prove_outlined(batch, workspace, prior, selected.regions[index], mut proof)?
+        },
+    }
+}
+
+priv fn dispatch_proof(
+    pool: ProofPool, workspace: ProofWorkspace, selected: ProofSelection, plan: [ProofNode], mut result: ProofResult,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Failure } {
+    let .Some(id) = claim_ready_proof(pool, plan)? else { return }
+    result.id = .Some(id)
+    result.start = std.sys.Clock.now()
+    try {
+        check_proof_launch(pool.batch)?
+        execute_proof(pool.batch, workspace, selected, plan, id, mut result.proof)?
+    } catch {
+        ProofStopped {} => {
+            result.id = .None
+            if pool.batch.stopping.load(.Acquire) { return }
+            fail .Action("proof batch cancelled")
+        },
+        reason => fail reason,
+    }
+    result.end = std.sys.Clock.now()
+    complete_proof_job(pool, plan, id)?
+}
+
+priv fn verify_contracts(workspace: ProofWorkspace, selected: ProofSelection, plan: [ProofNode])
+    -> Vec<ProofResult> from {}
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { Failure }
+{
+    if workspace.run.workers == 0 { fail .Evidence("missing proof workers") }
+    let pool = proof_pool(plan)?
+    let results = std.tasks.for_n_bounded<ProofResult>(plan.len(), workspace.run.workers) { _ =>
+        let outcome = ProofResult {}
+        let issue = attempt(pool.batch) { try dispatch_proof(pool, workspace, selected, plan, mut outcome) }
+        outcome.failure = move issue
+        move outcome
+    }
+    let finished = std.sync.Mutex.into_inner(move pool.queue)
+    check_proof_results(pool.batch, results)?
+    for state in finished.states {
+        if state != .Finished { fail .Evidence("unjoined proof job") }
+    }
+    move results
+}
+
+// A dispatch ticket is not a registry index. Preserve the earliest actual
+// failing node and reject duplicates, missing completions and cancellation.
+priv fn check_proof_results(batch: Batch, results: [ProofResult]) fails { Failure } {
+    let failures = Vec.filled<Option<Failure>>(batch.count, .None)
+    let seen = Vec.filled<bool>(batch.count, false)
+    let completed = 0u64
+    let dispatch_error: Option<Failure> = .None
+    for result in results {
+        let .Some(id) = result.id else {
+            if dispatch_error.is_none() { dispatch_error = result.failure.clone() }
+            continue
+        }
+        if id >= batch.count || seen[id] { fail .Evidence("unexpected proof job result") }
+        seen[id] = true
+        failures[id] = result.failure.clone()
+        completed += 1
+    }
+    finish_batch(batch, failures, dispatch_error)?
+    if completed != batch.count || results.len() != batch.count { fail .Evidence("incomplete proof jobs") }
+}

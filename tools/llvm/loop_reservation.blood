@@ -1,0 +1,70 @@
+// SAW 1.6 rejects the owner's allocator operand bundle at load time.
+// Keep the full verified module for review. Remove exactly the owner
+// and original factory only after proving the reviewed regions have
+// the same LLVM dependency closure without either of them.
+namespace checks
+
+priv const BYTES_CAPACITY_SYMBOL: str = "blood$$std.bytes.Bytes.with_capacity$$f4a1ac4bbb2627aa9b6124368d6a8989"
+
+priv fn require_reservation_owner(ir: str, reviewed: str) fails { Failure } {
+    require_runtime_declaration(ir, .FreshBytes)?
+    let factory = "define hidden fastcc void @\"$BYTES_CAPACITY_SYMBOL\"("
+    if !ir.contains(factory) { fail .Evidence("missing original Bytes reservation helper") }
+    // A single call, on the allocation edge fixed by require_loop_control.
+    let pinned = replace_once(reviewed, "@\"$FRESH_BYTES_SYMBOL\"", "@\"<runtime.call>\"")?
+    for line in pinned.split("\n") {
+        if !line.contains("@\"<runtime.call>\"") { continue }
+        let .Ok(call) = try std.text.split_once(line, " = ") else { break }
+        if is_runtime_call(call.after, .FreshBytes) { return }
+        break
+    }
+    fail .Evidence("unrecognized loop buffer reservation")
+}
+
+priv fn require_independent_regions(ir: str, owner: str) fails { Failure } {
+    // Match the exact symbol, not the longer names of outlined regions.
+    for name in [owner.clone(), BYTES_CAPACITY_SYMBOL.clone()] {
+        if ir.contains("@\"$name\"") || ir.contains("@$name") {
+            fail .Evidence("removed allocation owner remains reachable")
+        }
+    }
+}
+
+priv fn region_closure(
+    dir: str, source: str, names: [str],
+) -> str from {} needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let output = "$source.closure.bc"
+    let args: Vec<str> = ["llvm-extract", "--recursive", "--rglob=^.*"]
+    for name in names { args.push("--func=$name") }
+    args.append_move([source.clone(), "-o", output.clone()])
+    let _ = run(dir, args)?
+    let _ = run(dir, ["opt", "-S", "-passes=verify", output.clone(), "-o", "$output.ll"])?
+    let text = read_text("$output.ll")?
+    let .Ok(parts) = try std.text.split_once(text, "\n") else { fail .Evidence("missing LLVM module label") }
+    // LLVM emits the input path on line one. Compare every other byte,
+    // including the source filename, attributes, globals and metadata.
+    if parts.before != "; ModuleID = '$output'" { fail .Evidence("unexpected LLVM module label") }
+    move parts.after
+}
+
+priv fn require_same_closure(original: str, fragments: str, names: [str]) fails { Failure } {
+    if names.is_empty() || original.is_empty() || original != fragments {
+        fail .Evidence("loop dependency closure changed during extraction")
+    }
+    for name in names {
+        if !original.contains("@\"$name\"(") { fail .Evidence("missing loop region in closure") }
+    }
+}
+
+priv fn extract_reserved_loop(
+    dir: str, path: str, owner: str, names: [str],
+) needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let complete = "$path.complete.bc"
+    let proof = "$path.bc"
+    extract_fragments(dir, complete, proof, ["--func=$owner", "--func=$BYTES_CAPACITY_SYMBOL"])?
+    let _ = run(dir, ["opt", "-S", "-passes=verify", proof.clone(), "-o", "$path.fragments.ll"])?
+    require_independent_regions(read_text("$path.fragments.ll")?, owner)?
+    let before = region_closure(dir, complete, names)?
+    let after = region_closure(dir, proof, names)?
+    require_same_closure(before, after, names)?
+}

@@ -1,0 +1,85 @@
+namespace checks
+
+test "expanding a reader contract changes only its two optimizer thresholds" {
+    let modes: Vec<Extraction> = [.SimplifiedReader, .ScalarResultReader, .ComparedLoopReader]
+    for mode in modes {
+        let standard = contract("tds.example", mode, 1, "expected", "wrong")
+        let expanded = observation("tds.example", contract("tds.observe_example", mode, 1, "expected", "wrong", [], .Expanded))
+        assert standard.inlining == .Standard
+        assert expanded.inlining == .Expanded
+        let expected = optimizer(mode, "sym", "input", "out")?
+        let actual = optimizer(mode, "sym", "input", "out", expanded.inlining)?
+        if mode == .ScalarResultReader {
+            assert expected.contains("${AGGREGATE_PASSES},function(jump-threading,gvn,simplifycfg,dce)")
+        }
+        let cold = expected.index_of("-inline-cold-callsite-threshold=5000")?
+        let regular = expected.index_of("-inline-threshold=5000")?
+        expected[cold] = "-inline-cold-callsite-threshold=10000"
+        expected[regular] = "-inline-threshold=10000"
+        assert expected == actual
+    }
+}
+
+test "inlining budgets retain the smaller default and reject ineffective settings" {
+    assert inlining_threshold(.InlinedReader, .Standard)? == 1000
+    assert (try inlining_threshold(.InlinedReader, .Reduced)).is_err()
+    assert optimizer(.AggregateReader, "sym", "input", "out", .Reduced)? == [
+        "opt", AGGREGATE_PASSES, "-inline-cold-callsite-threshold=3000", "-inline-threshold=3000",
+        "input", "-o", "out",
+    ]
+    let unrelated: Vec<Extraction> = [.Direct, .ConstantTables, .LiteralResult, .Fallible, .Reader, .OptimizedReader, .Memory, .Packet, .Buffer, .Compare]
+    for mode in unrelated {
+        assert inlining_threshold(mode, .Standard)? == 0
+        assert (try optimizer(mode, "sym", "input", "out", .Reduced)).is_err()
+        assert (try inlining_threshold(mode, .Expanded)).is_err()
+        assert (try optimizer(mode, "sym", "input", "out", .Expanded)).is_err()
+    }
+}
+
+test "stock reader optimization retains the one public root and checks its closure" {
+    let args = optimizer(.OptimizedReader, "target", "linked.bc", "checked.bc")?
+    assert args == [
+        "opt", "-passes=internalize,globaldce,default<O1>,globaldce",
+        "-internalize-public-api-list=target", "linked.bc", "-o", "checked.bc",
+    ]
+}
+
+test "literal optimization folds constants before reading the completed return" {
+    let literal = optimizer(.LiteralResult, "sym", "input", "out")?
+    assert literal == ["opt", "-passes=function(instsimplify,dce)", "input", "-o", "out"]
+}
+
+test "a complete definition drops dead globals after its last normalization" {
+    let modes: Vec<Extraction> = [
+        .LiteralResult, .Fallible, .Reader, .InlinedReader, .AggregateReader, .ScalarResultReader,
+        .SimplifiedReader, .BufferedReader, .ComparedReader, .ComparedMemory, .Memory, .Packet, .Compare,
+    ]
+    for mode in modes {
+        let component = optimizer(mode, "entry", "linked", "checked")?
+        let proof = optimizer(mode, "entry", "linked", "checked", .Standard, .Standalone)?
+        assert !component[1].contains("internalize")
+        assert proof[0] == "opt" && proof[1] == "${component[1]},internalize,globaldce"
+        assert proof[2] == "-internalize-public-api-list=entry,__blood_buf_empty,__blood_rt_root"
+        assert proof[3..] == component[2..]
+    }
+}
+
+test "rooted profiles retain their exact pipeline and one public API list" {
+    let rooted: Vec<Extraction> = [.Buffer, .LoopReader, .ComparedLoopReader, .SpecializedReader, .OptimizedReader]
+    for mode in rooted {
+        let proof = optimizer(mode, "entry", "linked", "checked", .Standard, .Standalone)?
+        assert proof == optimizer(mode, "entry", "linked", "checked")?
+        assert proof[1].contains("internalize,globaldce")
+        assert proof[2] == "-internalize-public-api-list=entry"
+    }
+    let unlinked: Vec<Extraction> = [.Direct, .ConstantTables]
+    for raw in unlinked {
+        assert (try optimizer(raw, "entry", "linked", "checked", .Standard, .Standalone)).is_err()
+    }
+}
+
+test "word readers simplify repeated bitcasts before the same aggregate passes" {
+    let args = optimizer(.AggregateReader, "symbol", "input", "out")?
+    args[1] = replace_once(args[1], "sroa,instcombine", "sroa,early-cse,instcombine")?
+    assert optimizer(.WordReader, "symbol", "input", "out")? == args
+}

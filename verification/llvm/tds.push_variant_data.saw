@@ -1,0 +1,79 @@
+set_path_sat_solver "z3";
+enable_what4_eval;
+
+let write_owned text empty = verify_reader (do {
+    (tag, collation) <- variant_output_input text;
+    n <- llvm_fresh_var "bytes" (llvm_int 64);
+    llvm_precond {{ n <= 8000 }};
+    if empty then llvm_precond {{ n == 0 }} else llvm_precond {{ n > 0 }};
+    (buf, data, memory, room, used) <- scalar_destination n;
+    payload <- llvm_fresh_cryptol_var "payload" {| Array [64] [8] |};
+    (sentinel, initial) <- runtime_empty_bytes;
+    src <- if empty then return llvm_null else do {
+        bytes <- llvm_symbolic_alloc true 1 n;
+        llvm_points_to_array_prefix bytes payload n;
+        return bytes;
+    };
+    value <- llvm_alloc_readonly (llvm_struct_type [
+        llvm_int 8, llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64
+    ]);
+    let kind = if text then {{ 8 : [8] }} else {{ 9 : [8] }};
+    let cap = {{ (zero : [48]) # (drop `{48} n) }};
+    llvm_points_to value (llvm_struct_value [llvm_term kind, src, llvm_term n, llvm_term cap]);
+    let frame = if empty then memory else {{ arrayCopy memory used payload 0 n }};
+    out <- result_buffer 4;
+    llvm_execute_func [out, buf, value, tag, collation];
+    result_tag out {{ 0 : [8] }};
+    scalar_appended buf data room {{used + n}} frame;
+    llvm_points_to sentinel initial;
+});
+binary <- write_owned false false;
+text <- write_owned true false;
+empty_binary <- write_owned false true;
+empty_variant_text <- write_owned true true;
+
+// Full 32-byte readback at every fitting cursor. The descriptor and
+// status also hold for dynamic allocations through the message cap.
+let write_inline fixed = verify_reader (do {
+    (tag, collation, value, raw, n) <- variant_inline_input;
+    let destination = if fixed then variant_fixed_output 32 else scalar_destination;
+    (buf, data, memory, room, used) <- destination n;
+    let frame = {{ arrayCopy memory used raw 0 n }};
+    out <- result_buffer 4;
+    llvm_execute_func [out, buf, value, tag, collation];
+    result_tag out {{ 0 : [8] }};
+    llvm_points_to buf (scalar_allocation data room {{used + n}});
+    if fixed then llvm_points_to_at_type data (llvm_array 32 (llvm_int 8))
+        (llvm_term {{ arrayRangeLookup frame 0 : [32][8] }}) else return ();
+});
+short_text <- write_inline true;
+inline_output <- write_inline false;
+
+// A missing collation and an unsupported narrow collation fail before
+// any value byte is read. The destination remains untouched, even if full.
+let reject_metadata absent = verify_reader (do {
+    (tag, _, some, bytes, collation) <- variant_storage_input;
+    if absent then llvm_precond {{ some == 0 }} else do {
+        let info = {{ join (reverse (take `{4} bytes)) }};
+        encoding <- collation_encoding info {{ bytes @ 4 }};
+        llvm_precond {{ (some == 1) && ((tag == 0xa7) || (tag == 0xaf)) && (encoding == 1) }};
+    };
+    (buf, data, memory, room, used) <- scalar_destination {{0 : [64]}};
+    value <- llvm_alloc_readonly (llvm_array 4 (llvm_int 64));
+    llvm_points_to (llvm_cast_pointer value (llvm_int 8)) (llvm_term {{ 8 : [8] }});
+    out <- result_buffer 4;
+    llvm_execute_func [out, buf, value, llvm_term tag, collation];
+    let fault = if absent then {{ 3 : [8] }} else {{ 1 : [8] }};
+    result_tag out {{ 1 : [8] }};
+    llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8) (llvm_term fault);
+    scalar_appended buf data room used memory;
+});
+missing <- reject_metadata true;
+unsupported <- reject_metadata false;
+
+let money_order hi lo = {{ hi # lo }};
+let write_payload out buf value = do {
+    (tag, collation) <- variant_output_input false;
+    llvm_execute_func [out, buf, value, tag, collation];
+};
+scalars <- scalar_outputs write_payload money_order true;

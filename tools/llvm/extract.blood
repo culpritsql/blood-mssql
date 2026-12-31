@@ -1,0 +1,195 @@
+/// Link every shard before extraction. Incremental compilation can move a
+/// transitive callee across shards while its declaration remains local.
+/// Pure scalar functions need no normalization. Fallible functions also
+/// need the runtime helpers and constants used by their active paths.
+namespace checks
+
+priv const LINKED_IR: str = "linked.bc"
+priv const SCALAR_PASSES: str = "-passes=always-inline,function(sroa,instcombine,dce)"
+
+priv const COMPARE_PASSES: str = "-passes=function(sroa,instcombine,early-cse,gvn,simplifycfg,instcombine,expand-memcmp,instcombine,dce)"
+priv const READER_PASSES: str = "-passes=always-inline,cgscc(inline),function(reg2mem,sroa,instcombine,dce)"
+// Scalarize once before and once after moving aggregate PHIs into memory.
+// A fallible scalar may occupy only its tag in the error arm.
+// Thread the result branches before value numbering so that the
+// verifier does not read unused payload bytes from a temporary.
+priv const SCALAR_RESULT_PASSES: str = "function(jump-threading,gvn,simplifycfg,dce)"
+priv const AGGREGATE_PASSES: str = "-passes=always-inline,cgscc(inline),function(sroa,instcombine<max-iterations=16>,reg2mem,sroa,instsimplify,dce)"
+
+// Expand short string comparisons to the equivalent scalar byte reads.
+// Keep inactive aggregate fields untouched on the memory-preserving path.
+priv const COMPARED_READER_PASSES: str = "-passes=always-inline,cgscc(inline),function(sroa,instcombine<max-iterations=16>,reg2mem,sroa,instsimplify,dce,early-cse,gvn,simplifycfg,instcombine<max-iterations=16>,expand-memcmp,instcombine<max-iterations=16>,dce)"
+priv const COMPARED_MEMORY_PASSES: str = "-passes=always-inline,cgscc(inline),function(instcombine<max-iterations=16>,dce,early-cse,gvn,simplifycfg,instcombine<max-iterations=16>,expand-memcmp,instcombine<max-iterations=16>,dce)"
+
+// Row decoding has a hot loop and cold allocation branches. Preserve the
+// primary symbol and outline both with stock LLVM passes. The outlined
+// bodies remain in the module, subject to the same simulated preconditions.
+priv const LOOP_PASSES: str = "-passes=always-inline,cgscc(inline),function(instcombine<max-iterations=16>,reg2mem,instcombine<max-iterations=16>,dce),internalize,globaldce,loop-extract,hotcoldsplit"
+
+// Preserve byte copies across inactive payload fields of tagged unions.
+priv const MEMORY_PASSES: str = "-passes=always-inline,cgscc(inline),function(instcombine<max-iterations=16>,dce)"
+priv const PACKET_PASSES: str = "-passes=always-inline,cgscc(inline),function(sroa,instcombine<max-iterations=16>,dce)"
+
+// Buffer append contains a cold allocation path. LLVM can outline it,
+// keeping the call reachable only when the supplied capacity is exhausted.
+priv const BUFFER_PASSES: str = "-passes=always-inline,cgscc(inline),function(reg2mem,sroa,instcombine<max-iterations=16>,dce),hotcoldsplit"
+
+priv const READER_INLINE_THRESHOLD: u64 = 5000
+priv const REDUCED_READER_INLINE_THRESHOLD: u64 = 3000
+
+priv fn add_inline_threshold(mut options: Vec<str>, threshold: u64) {
+    if threshold == 0 { return }
+    options.push("-inline-cold-callsite-threshold=$threshold")
+    options.push("-inline-threshold=$threshold")
+}
+
+// Large callees can remove temporary aggregates when inlined. Keep the
+// type resolver separate where scalarization would split an error string
+// pointer across payload bytes. Both bodies remain in the checked module.
+priv fn inlining_threshold(mode: Extraction, budget: InliningBudget) -> u64 fails { Failure } {
+    let ordinary: u64 = match mode {
+        .InlinedReader => 1000,
+        .AggregateReader | .WordReader | .ScalarResultReader | .SimplifiedReader | .BufferedReader | .SpecializedReader |
+        .ComparedReader | .IsolatedLookup | .ComparedMemory | .LoopReader | .ComparedLoopReader => READER_INLINE_THRESHOLD,
+        .Direct | .ConstantTables | .LiteralResult | .Fallible | .Reader | .OptimizedReader | .Memory | .Packet | .Buffer | .Compare => 0,
+    }
+    if budget == .Standard { return ordinary }
+    if budget == .Reduced {
+        if ordinary <= REDUCED_READER_INLINE_THRESHOLD {
+            fail .Evidence("reader inlining threshold cannot be reduced")
+        }
+        return REDUCED_READER_INLINE_THRESHOLD
+    }
+    if ordinary == 0 { fail .Evidence("expanded inlining requires a reader profile with an explicit threshold") }
+    10000
+}
+
+// A component may still be linked into an outlined caller. Only a
+// complete definition has one known entry point for the final proof.
+@derive(Copy, Eq)
+priv enum ModuleUse { Component, Standalone }
+
+priv fn optimizer(
+    mode: Extraction, symbol: str, input: str, out: str, inlining: InliningBudget = .Standard,
+    purpose: ModuleUse = .Component,
+) -> Vec<str> from {} fails { Failure } {
+    let pipeline = match mode {
+        // Fold literal constructors and retain the complete aggregate load.
+        // Scalar replacement on these three-word returns reintroduces poison.
+        .LiteralResult => "-passes=function(instsimplify,dce)",
+        .Fallible => SCALAR_PASSES,
+        .Reader | .InlinedReader => READER_PASSES,
+        .AggregateReader => AGGREGATE_PASSES,
+        // Remove a redundant inverse bitcast before InstCombine could
+        // change a raw finite-exponent test into floating-point fabs.
+        .WordReader => replace_once(AGGREGATE_PASSES, "sroa,instcombine", "sroa,early-cse,instcombine")?,
+        .ScalarResultReader => "${AGGREGATE_PASSES},$SCALAR_RESULT_PASSES",
+        // Outline cold vector growth and simplify control flow around
+        // disjoint storage. Do not combine the resulting saturating
+        // reader subtraction into an intrinsic unsupported by SAW 1.6.
+        .SimplifiedReader => "${AGGREGATE_PASSES},hotcoldsplit,function(simplifycfg)",
+        // The default collation copies five constant zero bytes. Lower
+        // that copy to a fill for full-array comparison after the write.
+        .BufferedReader => "${AGGREGATE_PASSES},function(memcpyopt,instcombine<max-iterations=16>,dce)",
+        // Preserve the guarded trailing-zero count. With just the selected
+        // entry point public, propagate its search byte into the SIMD loads.
+        .SpecializedReader => "${AGGREGATE_PASSES},function(gvn),internalize,globaldce,ipsccp,function(instcombine<max-iterations=16>,dce),globaldce",
+        // Keep only the selected entry exported. Stock O1 propagates the
+        // fixed arguments through its private writers and drops unused code.
+        // Leave the inlining thresholds at their LLVM defaults.
+        .OptimizedReader => "-passes=internalize,globaldce,default<O1>,globaldce",
+        .ComparedReader | .IsolatedLookup => COMPARED_READER_PASSES,
+        .ComparedMemory => COMPARED_MEMORY_PASSES,
+        .LoopReader => LOOP_PASSES,
+        // A planner can both grow vectors and scan names. Expand the
+        // short comparisons after outlining the loops and their cold paths.
+        // Keep the trim loop's exit load behind its initialization check.
+        .ComparedLoopReader => "${LOOP_PASSES},function(early-cse,gvn,simplifycfg<no-speculate-blocks>,instcombine<max-iterations=16>,expand-memcmp,instcombine<max-iterations=16>,dce),globaldce",
+        .Memory => MEMORY_PASSES,
+        .Packet => PACKET_PASSES,
+        .Buffer => "${BUFFER_PASSES},internalize,globaldce",
+        .Compare => COMPARE_PASSES,
+        .Direct | .ConstantTables => fail .Evidence("unlinked function passed to optimizer"),
+    }
+    // SAW initializes constant globals for every verification. After the
+    // last normalization, discard unused helpers and unrelated literals.
+    let rooted = mode is .Buffer | .LoopReader | .ComparedLoopReader | .SpecializedReader | .OptimizedReader
+    if purpose == .Standalone && !rooted { pipeline.push(",internalize,globaldce") }
+    let args: Vec<str> = ["opt", move pipeline]
+    if purpose == .Standalone || rooted {
+        // The standalone setup can allocate these globals by name even
+        // when the optimized entry no longer refers to them directly.
+        let exports = if rooted { symbol.clone() } else { "$symbol,__blood_buf_empty,__blood_rt_root" }
+        args.push("-internalize-public-api-list=$exports")
+    }
+    if mode is .Buffer | .LoopReader | .ComparedLoopReader | .SimplifiedReader {
+        args.push("-hotcoldsplit-threshold=0")
+    }
+    // Inline nested prefix readers whose aggregate returns include an
+    // initially undefined field. SAW needs the completed scalar form.
+    add_inline_threshold(mut args, inlining_threshold(mode, inlining)?)
+    args.append_move([input.clone(), "-o", out.clone()])
+    move args
+}
+
+priv fn link_modules(modules: Modules) needs { std.sys.Process } fails { Failure } {
+    let args: Vec<str> = ["llvm-link", "-o", LINKED_IR]
+    args.append_move(modules.shards.clone())
+    let _ = run(modules.directory, args)?
+}
+
+priv fn retained_helpers(helpers: [str]) -> Vec<str> from {} {
+    let args: Vec<str> = ["--rfunc=^__blood_retain_t_Str_", "--rglob=^[.]qstr_.*"]
+    for selector in helpers { args.push(selector.clone()) }
+    move args
+}
+
+priv fn extract_contract(spec: Contract, body: Definition, modules: Modules, results: str)
+    needs { std.sys.Process } fails { Failure }
+{
+    let out = "$results/${spec.name}.bc"
+    let args: Vec<str> = ["llvm-extract", "--func=${body.symbol}"]
+    if !(spec.extraction is .Direct | .ConstantTables) {
+        let linked = "$results/${spec.name}.linked.bc"
+        args.append_move(retained_helpers(spec.helpers))
+        args.append_move(["-o", linked.clone(), LINKED_IR])
+        let _ = run(modules.directory, args)?
+        let _ = run(modules.directory, optimizer(spec.extraction, body.symbol, linked, out, spec.inlining, .Standalone)?)?
+    } else {
+        args.push("--recursive")
+        if spec.extraction == .ConstantTables { args.push("--rglob=^qconst_val_.*") }
+        args.append_move(["-o", out.clone(), LINKED_IR])
+        let _ = run(modules.directory, args)?
+    }
+}
+
+priv fn require_symbolic_tools(ctx: Context) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    // SAW writes its version line on stderr even on success.
+    let version = execute(command(ctx.root, ["saw", "--version"])?)?
+    if version.status != .Code(0) || !version.stderr.starts_with("1.6 ") {
+        fail .Action("symbolic execution requires SAW 1.6")
+    }
+    write_text("${ctx.reports}/saw", version.stderr)?
+    for program in ["llvm-extract", "llvm-link", "opt"] {
+        let version = run(ctx.root, [program.clone(), "--version"])?
+        if !version.contains("LLVM version 21.") { fail .Action("expected LLVM 21 for $program") }
+        write_text("${ctx.reports}/$program", version)?
+    }
+    write_text("${ctx.reports}/solver", run(ctx.root, ["z3", "-version"])?)?
+    write_text("${ctx.reports}/yices", run(ctx.root, ["yices", "--version"])?)?
+}
+
+// Select dependencies only. A second root, input path or output flag would
+// silently change the subject or the artifact measured by a contract.
+priv fn check_selectors(helpers: [str]) fails { Failure } {
+    for index in 0..helpers.len() {
+        let value = helpers[index]
+        let pattern = value.starts_with("--rfunc=^") || value.starts_with("--rglob=^")
+        let exact = value.starts_with("--glob=__")
+        let missing = value is "--rfunc=^" | "--rglob=^" | "--glob=__"
+        if missing || (!pattern && !exact) { fail .Evidence("invalid LLVM dependency selector") }
+        for previous in helpers[0..index] {
+            if previous == value { fail .Evidence("duplicate LLVM dependency selector") }
+        }
+    }
+}

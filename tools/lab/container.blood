@@ -1,0 +1,93 @@
+/// A unique label lets cleanup find the lab even if the Docker client times
+/// out before returning its ID. Never address a resource by an untrusted name.
+namespace checks
+
+// SQL Server 2025 CU11 GDR1, Ubuntu 22.04, Linux x86-64, build 17.0.5075.4.
+priv const SERVER_IMAGE: str = "mcr.microsoft.com/mssql/server@sha256:f37f7e7a69b4a2b009a838d72cc4327a8a54352e241e9cc245db95c85d166e3f"
+priv const SERVER_LIFETIME_SECONDS: str = "1200"
+// Allow headroom above the 2 GiB engine minimum for CLR and the
+// independent observer without reserving most of the Docker host.
+priv const SERVER_MEMORY_MB: str = "3072"
+priv const BOOTSTRAP_TIMEOUT_NS: u64 = 360_000_000_000
+
+priv linear struct Lab {
+    priv label: str,
+    priv dir: str,
+    priv admin: std.Redacted<str>,
+    priv app: std.Redacted<str>,
+}
+
+priv fn random_hex(n: u64) -> str needs { std.sys.Random } fails { Failure } {
+    let bytes = try { std.sys.Random.bytes(n)? } catch { _ => fail .Action("system randomness unavailable") }
+    std.enc.hex_str(bytes.view_of())
+}
+
+priv fn new_lab(dir: str) -> Lab from {} needs { std.sys.Random } fails { Failure } {
+    let label = "blood-mssql.owner=${random_hex(16)?}"
+    let admin = std.Redacted.new<str>("Aa9!${random_hex(21)?}")
+    let app = std.Redacted.new<str>("Ba7!${random_hex(20)?}")
+    Lab { label, dir: dir.clone(), admin, app }
+}
+
+priv fn docker_command(lab: Lab, args: [str], overrides: [str]) -> std.sys.Command from {}
+    needs { std.sys.Env } fails { Failure }
+{
+    let cmd = command(lab.dir, ["docker"])?
+    cmd.args = args.to_vec()
+    cmd.env = .Some(environment(overrides)?)
+    cmd
+}
+
+priv fn docker(lab: Lab, args: [str]) -> str from {}
+    needs { std.sys.Env, std.sys.Process } fails { Failure }
+{
+    require_success(docker_command(lab, args, [])?)?
+}
+
+priv fn owned_container(lab: Lab) -> Option<str> from {}
+    needs { std.sys.Env, std.sys.Process } fails { Failure }
+{
+    let ids = docker(lab, ["ps", "--all", "--quiet", "--no-trunc", "--filter", "label=${lab.label}"])?.trim()
+    if ids.is_empty() { return .None }
+    if !lower_hex(ids, 64) { fail .Evidence("ambiguous lab container identity") }
+    .Some(ids)
+}
+
+priv fn close_lab(move lab: Lab) needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { Failure } {
+    defer { let Lab { .. } = move lab }
+    let .Some(id) = owned_container(lab)? else { return }
+    let _ = execute(docker_command(lab, ["rm", "--force", "--volumes", id.clone()], [])?)?
+    // Docker can report an object as removing until auto-removal settles.
+    for _ in 0..20 {
+        if owned_container(lab)? == .None { return }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    fail .Action("could not remove lab container $id")
+}
+
+priv fn create_container(lab: Lab) -> str from {}
+    needs { std.sys.Env, std.sys.Process } fails { Failure }
+{
+    // Install the TLS policy while stopped. Preserve the pinned image's
+    // official startup command, with a bound even after abrupt host exit.
+    let cmd = docker_command(lab, [
+        "create", "--rm", "--label", lab.label.clone(), "--platform", "linux/amd64",
+        "--publish", "127.0.0.1::1433", "--env", "ACCEPT_EULA", "--env", "MSSQL_PID=Developer",
+        "--env", "MSSQL_SA_PASSWORD", "--env", "MSSQL_MEMORY_LIMIT_MB=$SERVER_MEMORY_MB",
+        "--entrypoint", "/usr/bin/timeout", SERVER_IMAGE,
+        "--kill-after=15", SERVER_LIFETIME_SECONDS, "/opt/mssql/bin/launch_sqlservr.sh", "/opt/mssql/bin/sqlservr",
+    ], ["ACCEPT_EULA=Y", "MSSQL_SA_PASSWORD=${lab.admin.expose()}"])?
+    cmd.timeout_ns = BOOTSTRAP_TIMEOUT_NS
+    let id = require_success(cmd)?.trim()
+    if !lower_hex(id, 64) || owned_container(lab)? != .Some(id.clone()) { fail .Evidence("unconfirmed lab container identity") }
+    id
+}
+
+priv fn local_port(address: str) -> u16 fails { Failure } {
+    let parts = try { std.text.split_once(address.trim(), ":")? } catch { _ => fail .Evidence("missing lab port") }
+    let port = try { std.num.parse_u16(parts.after)? } catch { _ => fail .Evidence("invalid lab port") }
+    if parts.before != "127.0.0.1" || port == 0 || parts.after != "$port" {
+        fail .Evidence("expected a single loopback port")
+    }
+    port
+}
