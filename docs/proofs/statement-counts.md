@@ -75,10 +75,16 @@ The ordinary RPC accepts a live argument address at any length through 2⁶³ �
 
 Controls change each operation tag. Separate tests replace argument addresses, the signed-length condition, the host or result slot and the final handoff. The proof checks descriptor construction and identity. Well-formed strings, live backing ranges through the synchronous call and ownership of the returned value are caller and callee obligations. These regions do not interpret SQL or exercise a server.
 
+## Named procedures
+
+The [procedure wrapper](../../verification/continuation/mssql.Conn.call.cfg) borrows the name and argument list to build tag 2. Six [operation checks](../../verification/continuation/mssql.Conn.call.operation.saw) cross the three text layouts above with either a live slice of any nonnegative signed length or a null empty slice. The values have type `tds.ProcedureParam`. Their elements remain uninitialized. A control expects the ordinary RPC tag.
+
+Four [preparation checks](../../verification/continuation/mssql.Conn.call.prepare.saw) apply the same 96-byte request and 208-byte diagnostic obligations as the statement wrapper. A control forbids execution after successful preparation. The checked caller forwards its own result address directly to `execute_request` on that branch. Output parameters therefore stay in the returned procedure result. Execution, server replies and final disposal by the caller remain external.
+
 ## Reproduce the checks
 
 Run from the tools directory.
 
 ~~~text
-blood run --frozen -- symbolic --jobs 1 --subject mssql.Conn.exec --subject mssql.Conn.simple_query --subject mssql.Conn.query_with_notification
+blood run --frozen -- symbolic --jobs 1 --subject mssql.Conn.exec --subject mssql.Conn.simple_query --subject mssql.Conn.query_with_notification --subject mssql.Conn.call
 ~~~
