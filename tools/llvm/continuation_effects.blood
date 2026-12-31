@@ -77,27 +77,54 @@ priv fn require_opaque_call(ir: str, owner: str, symbol: str) fails { Failure } 
 @derive(Copy)
 priv enum EffectForm { Function, Destructor }
 
+// llvm-extract keeps the original definitions of selected inline helpers
+// beside the owner. Every declared copy must be a unique, unreferenced
+// definition with exactly one site. Neither the owner nor its regions
+// can reach a retained definition, even through an address or alias.
+priv fn effect_inventory(ir: str, owner: str, count: u64, copies: [str]) -> Map<str, u64> from {} fails { Failure } {
+    if count == 0 || owner.is_empty() { fail .Evidence("empty effect inventory") }
+    let pending = Map.new<str, u64>()
+    pending.insert(owner.clone(), count)
+    for copy in copies {
+        if copy.is_empty() || pending.contains(copy) || ir.contains("@$copy") {
+            fail .Evidence("invalid retained definition")
+        }
+        let marker = "@\"$copy\""
+        let .Ok(site) = try std.text.split_once(ir, marker) else { fail .Evidence("missing retained definition") }
+        if !site.after.starts_with("(") || site.after.contains(marker) {
+            fail .Evidence("reachable retained definition")
+        }
+        pending.insert(copy.clone(), 1)
+    }
+    move pending
+}
+
+priv fn effect_function(line: str) -> str from {} {
+    let .Ok(name) = try std.text.split_once(line, "@\"") else { return "" }
+    if name.before.contains("@") { return "" }
+    let .Ok(signature) = try std.text.split_once(name.after, "\"(") else { return "" }
+    move signature.before
+}
+
 priv fn require_effect_count(
-    ir: str, owner: str, symbol: str, count: u64, form: EffectForm = .Function,
+    ir: str, owner: str, symbol: str, count: u64, form: EffectForm = .Function, copies: [str] = [],
 ) fails { Failure } {
     let (effect, operation) = match form {
         .Function => ("@\"$symbol\"", " call fastcc "),
         .Destructor => ("@$symbol(", " call void "),
     }
-    let caller = "@\"$owner\"("
-    let inside = false
-    let found = 0u64
+    let pending = effect_inventory(ir, owner, count, copies)?
+    let current = ""
     for line in ir.split("\n") {
-        if line.starts_with("define ") { inside = line.contains(caller) }
-        if line == "}" { inside = false }
+        if line.starts_with("define ") { current = effect_function(line) }
+        if line == "}" { current = "" }
         if !line.contains(effect) || line.starts_with("declare ") { continue }
-        if found == count || !inside || !line.contains(operation) {
-            fail .Evidence("effect outside its declared caller")
-        }
+        let .Some(left) = pending.remove(current) else { fail .Evidence("unexpected opaque call") }
+        if !line.contains(operation) { fail .Evidence("unexpected effect reference") }
         let _ = replace_once(line, effect, "")?
-        found += 1
+        if left > 1 { pending.insert(current.clone(), left - 1) }
     }
-    if count == 0 || found != count { fail .Evidence("missing opaque call") }
+    if !pending.is_empty() { fail .Evidence("missing opaque call") }
 }
 
 priv fn continuation_sites(boundary: ReturnBoundary, name: str) -> Vec<str> from {} fails { Failure } {

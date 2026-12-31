@@ -16,20 +16,21 @@ The runner requires an exact ordered transcript, including labels. It rejects mi
 
 ## Coverage
 
-The [manifest](../../tools/proofs/solver.blood) names **42 suites**. It requires 305 universal obligations, 305 satisfiable domains and 285 incorrect variants with counterexamples, for 895 solver queries. Read the per-suite `z3-*.txt` transcripts alongside the executable evidence and assumptions.
+The [manifest](../../tools/proofs/solver.blood) lists every property and negative control. The proof runner checks this table against that manifest before starting Z3. Read the per-suite `z3-*.txt` transcripts alongside the executable evidence and assumptions.
 
 | Suite | Proofs | Guards | Mutants | Subject | Supporting checks |
 | --- | ---: | ---: | ---: | --- | --- |
 | [Cursor](cursor.smt2) | 5 | 5 | 4 | [Span and UTF-16 reads](../../tds/bytes.blood), [text prescan](../../tds/codec/parameter.blood), [bounded token cursor](../../tds/response/decoder.blood), [metadata minimum](../../tds/response/rows.blood) | [Bytes](../../tds/bytes_tests.blood), [invalid tokens](../../tds/response/invalid_tests.blood) |
-| [Return aggregates](aggregate.smt2) | 2 | 2 | 2 | [Complete private chains](../../docs/proofs/compiled-returns.md) overwrite every member before observation. |
-| [Notification request](notifications.smt2) | 8 | 8 | 8 | UTF-16 byte lengths, timeout admission, first packet, message capacity and continuation boundaries |
-| [Notification read](receipt.smt2) | 6 | 6 | 6 | Result shape, conversation settlement, commit outcome, provisional message transfer, cleanup and shared deadline |
+| [Return aggregates](aggregate.smt2) | 2 | 2 | 2 | Complete private chains overwrite every member before observation | [Compiled returns](../../docs/proofs/compiled-returns.md) |
+| [Pool](pool.smt2) | 10 | 10 | 10 | Admission, capacity, publication, disposal and progress while draining the pool | [Pool ownership](../../docs/proofs/pool.md) |
+| [Notification request](notifications.smt2) | 8 | 8 | 8 | UTF-16 byte lengths, timeout admission, first packet, message capacity and continuation boundaries | [Notification requests](../../docs/proofs/notifications.md) |
+| [Notification read](receipt.smt2) | 6 | 6 | 6 | Result shape, conversation settlement, commit outcome, provisional message transfer, cleanup and shared deadline | [Notification reads](../../docs/proofs/notifications.md) |
 | [Deferred release](shield.smt2) | 3 | 3 | 3 | Saturating shield entry, saved depth restoration and nested exits for all 64-bit control words | [Owned queries](../../docs/proofs/owned-stream.md) |
 | [Pull streams](pull.smt2) | 11 | 11 | 11 | Inductive owner counts, sticky read failures, request deadlines, result delivery, interruption, release and preservation of independent failure details | [Owned queries](../../docs/proofs/owned-stream.md) |
 | [Session traces](session.smt2) | 23 | 23 | 22 | Opening, command admission, descriptors, recovery, cleanup and completion | [Evidence and limitations](../../docs/proofs/session-decisions.md) |
 | [Idle inspection](health.smt2) | 4 | 4 | 4 | TLS and packet boundaries, write admission, release and ping shape | [Evidence and limitations](../../docs/proofs/liveness.md) |
 | [Reset](reset.smt2) | 7 | 7 | 7 | Admission, first packet, acknowledgement budget, completion, environment and owner release | [Reset barrier](../../docs/proofs/reset.md) |
-| [Receive induction](receive.smt2) | 9 | 9 | 8 | Partitioning, ownership, consumed prefixes and preserved suffixes for complete or fragmented packets | [Evidence and limitations](../../docs/proofs/symbolic-framing.md) |
+| [Receive induction](receive.smt2) | 10 | 10 | 9 | Partitioning, ownership, consumed prefixes and preserved suffixes for complete or fragmented packets | [Evidence and limitations](../../docs/proofs/symbolic-framing.md) |
 | [Partially length-prefixed values](plp.smt2) | 8 | 8 | 8 | Cursors, committed chunks, split headers, output length and terminator | [Evidence and limitations](../../docs/proofs/plp.md) |
 | [Reply transitions](reply.smt2) | 17 | 17 | 15 | Token placement, DONE flags, diagnostics and projection onto stream events | [Evidence and limitations](../../docs/proofs/reply-induction.md) |
 | [Reply allocation](reply_data.smt2) | 8 | 8 | 7 | Result and row counters, quota checks, order and cell budgets | [Evidence and limitations](../../docs/proofs/reply-induction.md) |
@@ -57,8 +58,11 @@ The [manifest](../../tools/proofs/solver.blood) names **42 suites**. It requires
 | [Retries](retry.smt2) | 4 | 4 | 4 | Deadline consumption and bounded transfer opportunities under stated assumptions | [Evidence and limitations](../../docs/proofs/transport-schedule.md) |
 | [Ownership](ownership.smt2) | 14 | 14 | 13 | Descriptor, poller, registration, shutdown and failure transitions | [Evidence and limitations](../../docs/proofs/opening-ownership.md) |
 | [Concurrent dials](parallel.smt2) | 5 | 5 | 5 | Attempt registration, selection, release and transfer to the winner | [Evidence and limitations](../../docs/proofs/parallel-dial.md) |
-| [Bulk framing](bulk.smt2) | 9 | 9 | 8 | Charge conservation, packet numbering, finalization and total payload | [Evidence and limitations](../../docs/proofs/bulk-client.md) |
+| [Bulk framing](bulk.smt2) | 10 | 10 | 9 | Charge conservation, packet numbering, finalization and total payload | [Evidence and limitations](../../docs/proofs/bulk-client.md) |
+| [Adapter iteration](adapter-iteration.smt2) | 5 | 5 | 5 | Cursor, capacity and byte preservation across row decoding | [Iteration proof](../../docs/proofs/symbolic-adapter.md) |
+| [REAL conversion](adapter-widen.smt2) | 3 | 3 | 3 | Exact widening of finite binary32 values to binary64 | [Value conversion](../../docs/proofs/symbolic-adapter.md) |
 | [Adapter](adapter.smt2) | 4 | 4 | 3 | [Affected count](../../mssql.sql/rows.blood), [statement and slots](../../mssql.sql/binding.blood), [parameter budget](../../mssql.sql/parameters.blood), [comment depth](../../mssql.sql/lexer.blood) | [Rows](../../mssql.sql/rows_tests.blood), [binding](../../mssql.sql/binding_tests.blood), [slot model](../../mssql.sql/slot_model_tests.blood) |
+| **Total** | 307 | 307 | 287 | 42 suites | 901 solver queries |
 
 ## Assumptions and composition
 

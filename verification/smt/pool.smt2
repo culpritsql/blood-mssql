@@ -193,3 +193,76 @@
 (assert (distinct timed-out (and (> limit 0) (> age limit))))
 (check-sat)
 (pop)
+
+; Pool.close consumes the ledger with no live loans. At this boundary
+; retiring denotes the policy's own list. Reserve is assumed to return
+; storage for both lists. The compiled vector lengths have 48 value bits.
+(declare-const idle-room Int)
+(declare-const owner-room Int)
+(declare-const cursor Int)
+(declare-const owners Int)
+(define-fun closing () Bool
+    (and valid (= in-use 0)
+         (< (+ idle retiring) 281474976710656)
+         (<= idle idle-room) (<= (+ idle retiring) owner-room)
+         (<= (* idle-room 1032) 9223372036854775807)
+         (<= (* owner-room 1016) 9223372036854775807)))
+(define-fun collected ((i Int) (n Int)) Bool
+    (and (<= 0 i idle) (= n (+ retiring i))
+         (<= 0 n owner-room) (< n 281474976710656)
+         (= (+ n (- idle i) permits) capacity)))
+
+; Read every byte of this idle entry. Forward exactly the connection
+; prefix, keeping both trailing timestamps outside the destination.
+(declare-const byte Int)
+(define-fun entry-source ((offset Int)) Bool
+    (and (<= 0 offset)
+         (= (+ offset 1016 16) (* (+ cursor 1) 1032))
+         (<= (+ offset 1032) (* idle-room 1032))
+         (< (+ offset byte) (- (* (+ cursor 1) 1032) 16))))
+(echo "pool.close.bounds")
+(push)
+(assert (and closing (collected cursor owners) (< cursor idle) (<= 0 byte 1015)))
+(push)
+(assert (and (> retiring 0) (> cursor 0) (= byte 1015)
+             (= idle-room idle) (= (+ owners 1) owner-room)))
+(check-sat)
+(pop)
+(push)
+(assert (not (and
+    (entry-source (* cursor 1032))
+    (< cursor 281474976710656) (< owners 281474976710655)
+    (< owners owner-room)
+    (<= 0 (* owners 1016) (+ (* owners 1016) byte))
+    (< (+ (* owners 1016) byte) (* (+ owners 1) 1016))
+    (<= (* (+ owners 1) 1016) (* owner-room 1016)))))
+(check-sat)
+(pop)
+(assert (not (entry-source (* cursor 1016))))
+(check-sat)
+(pop)
+
+; Every step transfers exactly one owner while the permit count stays
+; fixed. On exit no idle entry remains for a second disposal.
+(define-fun closing-step ((next Int) (appended Int)) Bool
+    (and (collected 0 retiring)
+         (=> (< cursor idle)
+             (and (collected next appended) (<= 0 (- idle next))
+                  (= (- idle next) (- (- idle cursor) 1))))
+         (=> (>= cursor idle)
+             (and (= cursor idle) (= owners (+ retiring idle))
+                  (= (+ owners permits) capacity)))))
+(echo "pool.close.rank")
+(push)
+(assert (and closing (collected cursor owners)))
+(push)
+(assert (and (> retiring 0) (> cursor 0) (< cursor idle)))
+(check-sat)
+(pop)
+(push)
+(assert (not (closing-step (+ cursor 1) (+ owners 1))))
+(check-sat)
+(pop)
+(assert (not (closing-step (+ cursor 1) owners)))
+(check-sat)
+(pop)
