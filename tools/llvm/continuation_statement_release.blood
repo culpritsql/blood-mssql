@@ -1,0 +1,53 @@
+// The callback's own error always wins. Failure on the ordinary
+// release instead owns the diagnostic and discards a pending query.
+namespace checks
+
+priv fn require_statement_transfer(lines: [str], slots: StatementFrame, unwind: bool) fails { Failure } {
+    let role = if unwind { "body" } else { "value" }
+    let temporary = if unwind { slots.suppressed.clone() } else { slots.clean.clone() }
+    let reply = if unwind { slots.unwind.clone() } else { slots.release.clone() }
+    let owner = if unwind { slots.moved.clone() } else { "%i" }
+    let transfer = "  call void @\"<return$role.call>\""
+    let call = statement_release(slots, "<$RELEASE_STATEMENT.$role.effect>", "%0", unwind)
+    if lines.len() != 3 || lines[0] != "  call void @llvm.lifetime.start.p0(i64 -1, ptr $reply)" ||
+        lines[1] != "$transfer(ptr $temporary, ptr ${slots.borrowed}, ptr $reply, ptr $owner)" ||
+        lines[2] != call {
+        fail .Evidence("wrong statement return owner")
+    }
+}
+
+priv fn require_value_release(block: str, label: str, slots: StatementFrame, done: str) fails { Failure } {
+    let lines = continuation_arm(block, label)?.split("\n")
+    if lines.len() != 5 { fail .Evidence("incomplete statement release") }
+    require_statement_transfer(lines[..3], slots, false)?
+    let arguments = "ptr ${slots.release}, ptr %arg"
+    if slots.kind == .Unit {
+        if lines[3] != "  call void @\"<release.call>\"($arguments)" || lines[4] != "  br label %$done" {
+            fail .Evidence("wrong statement unit publication")
+        }
+        return
+    }
+    let route = release_value(lines[3], "call i1 @\"<release.call>\"($arguments, ptr %i18)")?
+    let (published, refused) = status_edges(lines[4], route, false)?
+    if published != done { fail .Evidence("successful release lost the query") }
+    require_stream_arm(block, refused, [
+        "call void @llvm.lifetime.end.p0(i64 216, ptr nonnull ${slots.release})",
+        query_drop(), "call void @\"<drivererror.call>\"(ptr %arg)", "br label %$done",
+    ])?
+}
+
+priv fn require_failed_release(block: str, label: str, slots: StatementFrame, done: str) fails { Failure } {
+    let lines = continuation_arm(block, label)?.split("\n")
+    if lines.len() != 15 { fail .Evidence("incomplete deferred release") }
+    let saved = enter_shield(lines[..10])?
+    require_statement_transfer(lines[10..13], slots, true)?
+    let args = "ptr ${slots.unwind}, ptr ${slots.ignored}, ptr ${slots.scratch}"
+    let route = release_value(lines[13], "call i1 @\"<suppressed.call>\"($args)")?
+    let (dispose, finish) = status_edges(lines[14], route, false)?
+    require_stream_arm(block, dispose, [suppressed_drop(slots.kind), "br label %$finish"])?
+    let end = continuation_arm(block, finish)?.split("\n")
+    if end.len() != 9 || end[7] != "  call void @\"<bodyerror.call>\"(ptr %arg)" || end[8] != "  br label %$done" {
+        fail .Evidence("wrong statement callback publication")
+    }
+    leave_shield(end[..7], saved)?
+}

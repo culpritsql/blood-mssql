@@ -1,0 +1,131 @@
+namespace checks
+
+test "both prepared callbacks are distinct required instances of one continuation source" {
+    let owner = statement_scope(.Query)
+    let unit = statement_scope(.Unit)
+    let pair = [owner.clone(), unit.clone()]
+    check_instance_catalog(pair, pair)?
+    assert (try check_instance_catalog([owner.clone()], pair)).is_err()
+    assert (try check_instance_catalog([unit.clone(), unit.clone()], pair)).is_err()
+    let switched = owner.clone()
+    switched.specialization = unit.specialization.clone()
+    assert (try check_continuation_roles(switched)).is_err()
+    let wrong = unit.clone()
+    wrong.boundary = .StatementScope(.Query)
+    assert (try check_continuation_roles(wrong)).is_err()
+    let requests = RequestedModules {}
+    request_continuation(mut requests, owner)?
+    request_continuation(mut requests, unit)?
+    assert (try request_continuation(mut requests, owner)).is_err()
+    let query_symbol = statement_instance(.Query)
+    let unit_symbol = statement_instance(.Unit)
+    assert requested_body(requests, STATEMENT_SCOPE, query_symbol)? == .Some(owner.subject.clone())
+    assert requested_body(requests, STATEMENT_SCOPE, unit_symbol)? == .Some(unit.subject.clone())
+    let stale = replace_once(unit_symbol, "2420fdcd", "2420fdce")?
+    assert (try requested_body(requests, STATEMENT_SCOPE, stale)).is_err()
+    let selected = select_proofs(llvm_contracts(), outlined_proofs(), [unit.subject.clone()])?
+    let plan = proof_plan(selected)?
+    for item in pair {
+        let index = single_owner_job(selected, plan, item.subject)?
+        let prior = completed_parents(selected, plan, index)?
+        require_continuation_sources(item, prior.checked)?
+        assert prior.checked.contains(TX_PIN) && prior.checked.contains(RELEASE_STATEMENT)
+        assert !prior.checked.contains(STATEMENT_SCOPE)
+    }
+}
+
+test "release requires a complete prepared owner and separate destination and runtime" {
+    let result = "ptr noalias nonnull sret(%0) align 8 dereferenceable(216)"
+    let connection = "ptr noalias nonnull align 8 dereferenceable(1016)"
+    let prepared = "ptr nonnull align 8 dereferenceable(1072)"
+    let service = "ptr noalias nonnull readonly align 8 dereferenceable(8)"
+    let ir = "declare hidden fastcc void @\"release\"($result, $connection, $prepared, $service) #1 align 64"
+    for profile in [ReturnBoundary.StatementScope(.Unit), .StatementScope(.Query)] {
+        require_effect_abi(ir, RELEASE_STATEMENT, "release", profile)?
+        for (marker, wrong) in [
+            ("1072", "1040"), ("1016", "1008"), ("216", "208"), ("readonly ", ""), ("align 64", "align 8"),
+        ] {
+            let changed = replace_once(ir, marker, wrong)?
+            assert (try require_effect_abi(changed, RELEASE_STATEMENT, "release", profile)).is_err()
+        }
+        assert (try require_effect_abi(ir, PREPARE_ON_SERVER, "release", profile)).is_err()
+    }
+}
+
+@tag("host")
+test "statement callbacks receive only the issued loan and the matching environment" {
+    provide { std.sys.Host } {
+        for kind in [PreparedReturn.Unit, .Query] {
+            let frame = statement_frame(kind)
+            reject_channel_edits(statement_scope(kind), [
+                ("label %verified.issue, label %UnifiedReturnBlock", "label %UnifiedReturnBlock, label %verified.issue"),
+                ("<pin.call>\"(ptr ${frame.pin}", "<pin.call>\"(ptr ${frame.statement}"),
+                ("ptr nonnull align 8 ${frame.borrowed}, i1 true", "ptr nonnull align 8 ${frame.borrowed}, i1 false"),
+                ("ptr ${frame.connection}, ${frame.request}", "ptr %arg, ${frame.request}"),
+                ("<mssql.prepare_on_server.effect>", "<mssql.pin_connection.effect>"),
+            ])?
+        }
+        reject_channel_edits(statement_scope(.Query), [
+            ("icmp sgt i64 %arg10, -1", "icmp sgt i64 %arg10, 0"),
+            ("ptr %arg11, i64 8", "ptr %arg11, i64 16"),
+            ("dereferenceable(88) %i23", "dereferenceable(80) %i23"),
+            ("call fastcc void %i33(", "call fastcc void %i35("),
+            ("<callback.call>\"(ptr %i23, ptr %i18)", "<callback.call>\"(ptr %i23, ptr %i19)"),
+        ])?
+        reject_channel_edits(statement_scope(.Unit), [
+            ("icmp sgt i64 %arg9, -1", "icmp sgt i64 %arg9, 0"),
+            ("load ptr, ptr %i31", "load ptr, ptr %arg10"),
+            ("call fastcc i8 %i30(", "call fastcc i8 %i32("),
+            ("<callback.call>\"(i8 %i33)", "<callback.call>\"(i8 0)"),
+        ])?
+    }
+}
+
+@tag("host")
+test "release precedes publication and only a failed normal release drops a pending query" {
+    provide { std.sys.Host } {
+        reject_channel_edits(statement_scope(.Query), [
+            ("label %bb46, label %codeRepl4", "label %codeRepl4, label %bb46"),
+            ("ptr %i20, ptr %i15, ptr %i24, ptr %i", "ptr %i20, ptr %i19, ptr %i24, ptr %i"),
+            ("ptr %arg7, ptr %i, ptr %arg12", "ptr %arg7, ptr %i13, ptr %arg12"),
+            ("ptr %i24, ptr %arg, ptr %i18", "ptr %i24, ptr %arg, ptr %i17"),
+            ("label %UnifiedReturnBlock, label %verified.discard", "label %verified.discard, label %UnifiedReturnBlock"),
+            ("${query_drop()}", "${query_drop()}\n  ${query_drop()}"),
+            ("@$DROP_TX_VALUE(ptr nonnull %i18)", "@$DROP_TX_VALUE(ptr nonnull %i17)"),
+            ("<drivererror.call>\"(ptr %arg)", "<drivererror.call>\"(ptr %i24)"),
+        ])?
+        reject_channel_edits(statement_scope(.Unit), [
+            ("label %bb41, label %codeRepl4", "label %codeRepl4, label %bb41"),
+            ("ptr %i18, ptr %i14, ptr %i21, ptr %i", "ptr %i18, ptr %i17, ptr %i21, ptr %i"),
+            ("ptr %arg6, ptr %i, ptr %arg11", "ptr %arg6, ptr %i12, ptr %arg11"),
+            ("<release.call>\"(ptr %i21, ptr %arg)", "<release.call>\"(ptr %i21, ptr %i22)"),
+        ])?
+    }
+}
+
+@tag("host")
+test "statement unwinding suppresses only the cleanup diagnostic under the original shield" {
+    provide { std.sys.Host } {
+        for kind in [PreparedReturn.Unit, .Query] {
+            let frame = statement_frame(kind)
+            let inputs = "ptr ${frame.unwind}, ptr ${frame.ignored}, ptr ${frame.scratch}"
+            let restore = "ptr ${frame.connection}, ptr ${frame.moved}, ptr ${frame.services}"
+            let drop = suppressed_drop(kind)
+            reject_channel_edits(statement_scope(kind), [
+                ("<returnbody.call>\"(ptr ${frame.suppressed}", "<returnbody.call>\"(ptr ${frame.clean}"),
+                (restore.clone(), "ptr ${frame.connection}, ptr %i, ptr ${frame.services}"),
+                (inputs.clone(), "ptr ${frame.release}, ptr ${frame.ignored}, ptr ${frame.scratch}"),
+                (drop.clone(), "$drop\n  $drop"),
+                ("<bodyerror.call>\"(ptr %arg)", "<bodyerror.call>\"(ptr ${frame.ignored})"),
+            ])?
+        }
+        reject_channel_edits(statement_scope(.Query), [
+            ("label %bb72, label %bb77", "label %bb77, label %bb72"),
+            ("or disjoint i64 %i81, %i82", "or disjoint i64 %i81, 0"),
+        ])?
+        reject_channel_edits(statement_scope(.Unit), [
+            ("label %bb66, label %bb71", "label %bb71, label %bb66"),
+            ("or disjoint i64 %i75, %i76", "or disjoint i64 %i75, 0"),
+        ])?
+    }
+}

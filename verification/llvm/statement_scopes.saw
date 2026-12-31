@@ -1,0 +1,152 @@
+// The signature vector occupies the first three words. The handle
+// follows it. Typed transfers skip the handle's trailing padding and
+// leave every WireType uninitialized to forbid reading its contents.
+let scoped_statement typed = do {
+    if typed then do {
+        parameters <- transferred_vector {{ 16 : [64] }} 0 1 2;
+        handle <- llvm_fresh_var "handle" (llvm_int 32);
+        return (\slot -> do {
+            parameters slot;
+            llvm_points_to_at_type (llvm_elem slot 3) (llvm_int 32) (llvm_term handle);
+        });
+    } else do {
+        image <- llvm_fresh_var "prepared statement" signature_layout;
+        return (\slot -> llvm_points_to slot (llvm_term image));
+    };
+};
+
+let statement_field owner = llvm_cast_pointer (llvm_elem owner 130) signature_layout;
+let leased_statement owner = llvm_cast_pointer owner pin_layout;
+
+// On refusal no statement slot is available. Success only assigns the
+// statement, leaving the caller's final result for a later publication.
+let acquired_statement route = do {
+    let claim ok typed = verify_reader (do {
+        result <- result_buffer 26;
+        if ok then do {
+            result_tag result {{ 0 : [8] }};
+            statement <- scoped_statement typed;
+            statement (llvm_cast_pointer (llvm_elem result 1) signature_layout);
+            saved <- llvm_alloc signature_layout;
+            out <- llvm_alloc_readonly (llvm_array 27 (llvm_int 64));
+            llvm_execute_func [result,saved,out];
+            statement saved;
+            llvm_return (llvm_term route);
+        } else do {
+            result_tag result {{ 1 : [8] }};
+            diagnostic <- command_diagnostic typed;
+            diagnostic (llvm_elem result 1);
+            untouched <- llvm_alloc_readonly signature_layout;
+            out <- result_buffer 26;
+            llvm_execute_func [result,untouched,out];
+            result_tag out {{ 1 : [8] }};
+            diagnostic (llvm_elem out 1);
+            llvm_return (llvm_term {{ ~route }});
+        };
+    });
+    issued <- claim true false;
+    owners <- claim true true;
+    rejected <- claim false false;
+    message <- claim false true;
+    return ();
+};
+
+// Pin and statement are consecutive fields, 1,040 and 32 bytes. Check
+// the staging slot as well as the complete owner lent to the callback.
+let issue_statement observe = do {
+    let issue typed = verify_reader (do {
+        staging <- llvm_alloc prepared_layout;
+        pin <- scope_pin typed;
+        pin (leased_statement staging);
+        prepared <- llvm_alloc_readonly signature_layout;
+        statement <- scoped_statement typed;
+        statement prepared;
+        loan <- llvm_alloc prepared_layout;
+        llvm_execute_func [staging,prepared,loan];
+        pin (leased_statement staging);
+        statement (statement_field staging);
+        pin (leased_statement loan);
+        observe statement (statement_field loan);
+    });
+    issued <- issue false;
+    typed <- issue true;
+    return ();
+};
+
+// The callback can change the connection in the pin and even empty
+// the pin. The argument to release_statement is this current state.
+let transfer_statement cleared = do {
+    let transfer empty typed = verify_reader (do {
+        temporary <- llvm_alloc prepared_layout;
+        source <- llvm_alloc_readonly prepared_layout;
+        released <- llvm_alloc_readonly (llvm_array 27 (llvm_int 64));
+        outgoing <- llvm_alloc prepared_layout;
+        pin <- if empty then return (\slot -> pin_option slot {{ 0 : [8] }}) else scope_pin typed;
+        statement <- scoped_statement typed;
+        pin (leased_statement source);
+        statement (statement_field source);
+        llvm_execute_func [temporary,source,released,outgoing];
+        pin (leased_statement outgoing);
+        statement (statement_field outgoing);
+        llvm_points_to temporary (llvm_term cleared);
+    });
+    issued <- transfer false false;
+    strings <- transfer false true;
+    absent <- transfer true true;
+    return ();
+};
+
+// Preserve a primary callback failure even when cleanup fails. Only
+// a rejected release produces a diagnostic owner to destroy.
+let suppressed_release dispose = do {
+    let clear failed typed = verify_reader (do {
+        result <- result_buffer 26;
+        ignored <- result_buffer 26;
+        if failed then do {
+            result_tag result {{ 1 : [8] }};
+            error <- command_diagnostic typed;
+            error (llvm_elem result 1);
+            scratch <- llvm_alloc (llvm_array 26 (llvm_int 64));
+            llvm_execute_func [result,ignored,scratch];
+            result_tag ignored {{ 1 : [8] }};
+            error scratch;
+            error (llvm_elem ignored 1);
+            llvm_return (llvm_term dispose);
+        } else do {
+            result_tag result {{ 0 : [8] }};
+            untouched <- llvm_alloc_readonly (llvm_array 26 (llvm_int 64));
+            llvm_execute_func [result,ignored,untouched];
+            result_tag ignored {{ 0 : [8] }};
+            llvm_return (llvm_term {{ ~dispose }});
+        };
+    });
+    rejected <- clear true false;
+    message <- clear true true;
+    success <- clear false false;
+    return ();
+};
+
+// The returning query carries a separate payload only on success.
+let scope_callback accepted = do {
+    let visited ok typed = verify_reader (do {
+        reply <- result_buffer 10;
+        result_tag reply (if ok then {{ 0 : [8] }} else {{ 1 : [8] }});
+        let layout = llvm_array 10 (llvm_int 64);
+        if ok then do {
+            value <- llvm_alloc layout;
+            payload <- query_descriptor typed;
+            payload (llvm_elem reply 1);
+            llvm_execute_func [reply,value];
+            payload value;
+            llvm_return (llvm_term accepted);
+        } else do {
+            untouched <- llvm_alloc_readonly layout;
+            llvm_execute_func [reply,untouched];
+            llvm_return (llvm_term {{ ~accepted }});
+        };
+    });
+    raw <- visited true false;
+    borrowed <- visited true true;
+    rejected <- visited false false;
+    return ();
+};

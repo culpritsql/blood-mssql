@@ -64,3 +64,20 @@ For two through 2,098 arguments, assume a successful reservation of at least 25 
 The [reviewed owner](../../verification/loops/tds.prepared_declarations.cfg) binds the calls and control edges. Additional checks cover [entry](../../verification/loops/tds.prepared_declarations.begin.saw), [signature indexing](../../verification/loops/tds.prepared_declarations.bounds.saw), the [continuation decision](../../verification/loops/tds.prepared_declarations.next.saw), the [diagnostic copy and release decision](../../verification/loops/tds.prepared_declarations.fault.saw) and [publication](../../verification/loops/tds.prepared_declarations.publish.saw). They distinguish inline storage from owned buffers, and preserve external addresses. Each region has a rejected alternative. The step also rejects a rank that does not decrease.
 
 These checks do not establish complete byte-for-byte construction at every multi-argument offset or runtime allocation and destruction. The [one-argument fixture](../../tds/requests/prepared_tests.blood) compares an INT declaration in a complete prepare request with the expected bytes.
+
+### Preparation and callback cleanup
+
+The two emitted `Conn.prepare` instances use different result conventions. The [unit owner](../../verification/continuation/mssql.Conn.prepare.unit.cfg) exposes a single status byte. Its eight returning regions have 20 checks. The [query owner](../../verification/continuation/mssql.Conn.prepare.query.cfg) receives a tag and a provisional 80-byte `QueryResult`. Its nine regions have 25 checks. Each region has an independent altered postcondition. The report lists each emitted instance and keeps all 17 regions separate from direct contracts.
+
+* Refused preparation publishes the driver's diagnostic and bypasses the callback. Success pairs the returned statement with the pin made from the same connection. The [shared checks](../../verification/llvm/statement_scopes.saw) follow the issued 1,072 bytes into the callback and the current owner into the normal or deferred release. The moved temporary must be clear after each transfer.
+* A callback failure keeps its own tag even when release fails. The deferred path enters the cancellation shield. Only a failed release sends the suppressed diagnostic to its destructor. The previous shield depth is restored before publication.
+* On a successful callback the ordinary release can still reject the result. For a pending query the wrapper then disposes of that owner before marking the diagnostic live. Successful release publishes the query. The unit form writes only its success tag.
+
+The inputs include arbitrary initialized owner images and separate cases with live descriptor pointers. The typed signature uses a symbolic count up to its positive capacity below 2^48 and a distinct allocation of 16 bytes per slot. The fields remain uninitialized to detect reads of the backing elements. The typed connection cases use a quiescent pin with two live string pointers or an empty pin on return. A unit callback may return any byte. Tagged preparation, release and query callback results use the defined success and failure tags.
+
+The checks depend on the direct `pin_connection` and `release_statement` proofs. The latter covers a retired connection with no allocated signature. The wrapper checks bind both real calls and their associated destructors but assume the return ABI, valid incoming owners, functioning cleanup and the thread-control layout. They do not prove an arbitrary callback, server execution or the allocator.
+
+```sh
+cd tools
+blood run --frozen -- symbolic --jobs 1 --subject mssql.Conn.prepare
+```
