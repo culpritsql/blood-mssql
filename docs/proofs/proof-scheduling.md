@@ -40,9 +40,12 @@ marker cannot qualify the entire checkout.
 ## Execution
 
 1. Validate the registries. Before LLVM emission, have SAW typecheck the
-   shared declarations and [each selected proof](../../tools/llvm/script_scopes.blood)
+   shared declarations and [every registered proof](../../tools/llvm/script_scopes.blood)
    in its own scope. Include every group, region and altered expectation.
-   A name collision or diagnostic stops the run before solver work begins.
+   This also runs for a focused command, since a shared definition can
+   collide with a name in an unselected script. A diagnostic stops the
+   run before solver work begins. The CLI identifies the script when SAW
+   gives a location and keeps the full diagnostic in `llvm/declarations.log`.
    No action in that check executes a proof. Emit and link the workspace
    once. Each actual proof receives only the transitive dependencies of its
    script, in declaration order.
