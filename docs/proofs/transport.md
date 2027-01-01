@@ -164,6 +164,8 @@ For packet, message, login, reset and command reads the [clock binding](../../to
 
 [integrated_login](../../verification/llvm/mssql.integrated_login.saw) and [process_challenge](../../verification/llvm/mssql.process_challenge.saw) reject at the exact deadline and later, checked separately. Neither path can read the channel, configuration or challenge contents. Both return a login-stage timeout marked `NotSent` with no server or cleanup diagnostic. The identity provider remains unresolved. The second deadline check after a provider response has a checked call site but is outside these executions.
 
+[send_initial](../../verification/llvm/mssql.send_initial.saw) checks the next budget decision after the provider has produced its first step. At the deadline and strictly later, the wrapper returns the same login timeout without reading the completion flag or token contents. These four cases cover an empty null token and a read-only borrowed token of any positive length below 2⁴⁸, the emitted length bound. The compiled deferred cleanup leaves a null pointer, zero length and zero capacity, and restores the calling thread’s cancellation state. Neither encoding nor network I/O runs on this path. These zero-capacity inputs own no allocation to wipe.
+
 Negative controls shift the expected body start back into the header, shorten the expected head advance, reverse the write result, change the timeout cause, accept equality or alter the login outcome. The buffered cases cover a single packet at the current cursor. Allocation on growth, waiting for more input and combinations of several queued continuation packets remain outside these direct checks.
 
 ## Rejection before sending login bytes
