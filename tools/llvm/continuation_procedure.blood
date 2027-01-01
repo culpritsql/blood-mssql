@@ -1,48 +1,94 @@
-// A successful procedure returns the complete response, including
-// outputs. The ordinary statement projection is intentionally absent.
+// Both procedure callers return all outputs. Only the streaming form
+// forwards a visitor. Its typed mode and host position are fixed here.
 namespace checks
 
 priv const CALL_PROCEDURE: str = "mssql.Conn.call"
 
-priv fn procedure_handoff() -> ContinuationProof {
-    let text = "bb19;bb39;bb40;bb43;bb44;bb45;bb47;bb48;bb52;bb53;bb54"
+priv struct ProcedureFrame {
+    priv operation: str,
+    priv result: str,
+    priv length_ok: str,
+    priv count_slot: str,
+    priv payload: str,
+    priv forwarded: str,
+}
+
+priv fn procedure_frame(streaming: bool) -> ProcedureFrame {
+    let transfer = "ptr sret(%0) align 8 %arg, ptr %arg11, ptr %i"
+    if streaming {
+        return .{
+            operation: "%i17", result: "%i18", length_ok: "%i19", count_slot: "%i59", payload: "%i63",
+            forwarded: "$transfer, i8 0, ptr %arg15, ptr %arg16",
+        }
+    }
     .{
-        subject: CALL_PROCEDURE.clone(), boundary: .CommandReply(.Procedure), helpers: [],
+        operation: "%i16", result: "%i17", length_ok: "%i18", count_slot: "%i58", payload: "%i62",
+        forwarded: "$transfer, ptr %arg15",
+    }
+}
+
+priv fn procedure_inputs(frame: ProcedureFrame) -> str from {} {
+    "ptr sret(%0) align 8 ${frame.result}, ptr %arg11, ptr ${frame.operation}"
+}
+
+priv fn procedure_handoff(streaming: bool = false) -> ContinuationProof {
+    let text = if streaming {
+        "bb20;bb40;bb41;bb44;bb45;bb46;bb48;bb49;bb53;bb54;bb55"
+    } else {
+        "bb19;bb39;bb40;bb43;bb44;bb45;bb47;bb48;bb52;bb53;bb54"
+    }
+    .{
+        subject: if streaming { STREAM_PROCEDURE.clone() } else { CALL_PROCEDURE.clone() },
+        boundary: if streaming { .CommandReply(.StreamCall) } else { .CommandReply(.Procedure) },
+        helpers: [],
         regions: [
             LoopRegion {
                 name: "operation", blocks: "$text;UnifiedUnreachableBlock", goals: 6,
                 transition: .{ expected: "2 : [8]", incorrect: "1 : [8]" },
             },
             LoopRegion {
-                name: "prepare", blocks: "verified.prepare;bb61;bb63", goals: 4,
+                name: "prepare", goals: 4,
+                blocks: if streaming { "verified.prepare;bb62;bb64" } else { "verified.prepare;bb61;bb63" },
                 transition: .{ expected: "1 : [1]", incorrect: "0 : [1]" },
             },
         ],
     }
 }
 
-priv fn require_procedure_submission(block: str) fails { Failure } {
+priv fn require_procedure_caller(reviewed: str, streaming: bool) fails { Failure } {
+    let result = "ptr noalias nonnull sret(%0) align 8 dereferenceable(216) %arg"
+    let owner = "ptr noalias nonnull align 8 dereferenceable(1016) %arg11"
+    let view = "ptr noalias nonnull readonly align 8 dereferenceable"
+    let inputs = "$view(24) %arg12, ptr noalias readonly align 8 %arg13, i64 noundef %arg14"
+    let host = if streaming { "$view(16) %arg15, $view(8) %arg16" } else { "$view(8) %arg15" }
+    let entry = "define hidden fastcc void @\"<SUBJECT>\"($result, $owner, $inputs, $host)"
+    require_declaration(reviewed, "$entry #", " {")?
+}
+
+priv fn require_procedure_submission(block: str, reviewed: str, streaming: bool) fails { Failure } {
+    require_procedure_caller(reviewed, streaming)?
     let parts = block.split("\n\n")
     if parts.len() != 3 { fail .Evidence("unexpected procedure arms") }
     let entry = parts[0].split("\n")
+    let frame = procedure_frame(streaming)
     let prepare = "call fastcc void @\"<${PREPARE_STATEMENT}.effect>\""
     if entry.len() != 10 ||
         entry[0] != "  %i = alloca %1, align 8" ||
-        entry[1] != "  %i16 = alloca %7, align 8" ||
-        entry[2] != "  %i17 = alloca %0, align 8" ||
-        entry[3] != "  %i18 = icmp sgt i64 %arg14, -1" ||
-        entry[4] != "  call void @llvm.assume(i1 %i18)" ||
-        entry[5] != "  call void @\"<operation.call>\"(ptr %arg12, ptr %i16, ptr %arg13, i64 %arg14)" ||
-        entry[6] != "  call void @llvm.lifetime.start.p0(i64 216, ptr nonnull %i17)" ||
-        entry[7] != "  $prepare(ptr sret(%0) align 8 %i17, ptr %arg11, ptr %i16)" {
+        entry[1] != "  ${frame.operation} = alloca %7, align 8" ||
+        entry[2] != "  ${frame.result} = alloca %0, align 8" ||
+        entry[3] != "  ${frame.length_ok} = icmp sgt i64 %arg14, -1" ||
+        entry[4] != "  call void @llvm.assume(i1 ${frame.length_ok})" ||
+        entry[5] != "  call void @\"<operation.call>\"(ptr %arg12, ptr ${frame.operation}, ptr %arg13, i64 %arg14)" ||
+        entry[6] != "  call void @llvm.lifetime.start.p0(i64 216, ptr nonnull ${frame.result})" ||
+        entry[7] != "  $prepare(${procedure_inputs(frame)})" {
         fail .Evidence("wrong procedure argument or reply slot")
     }
-    let ready = release_value(entry[8], "call i1 @\"<prepare.call>\"(ptr %i17, ptr %i, ptr %arg)")?
+    let ready = release_value(entry[8], "call i1 @\"<prepare.call>\"(ptr ${frame.result}, ptr %i, ptr %arg)")?
     let (execute, done) = status_edges(entry[9], ready, false)?
-    let run = "call fastcc void @\"<${EXECUTE_REQUEST}.effect>\""
+    let operation = if streaming { STREAM_REQUEST.clone() } else { EXECUTE_REQUEST.clone() }
     require_stream_arm(block, execute, [
-        "call void @llvm.lifetime.end.p0(i64 216, ptr nonnull %i17)",
-        "$run(ptr sret(%0) align 8 %arg, ptr %arg11, ptr %i, ptr %arg15)",
+        "call void @llvm.lifetime.end.p0(i64 216, ptr nonnull ${frame.result})",
+        "call fastcc void @\"<${operation}.effect>\"(${frame.forwarded})",
         "br label %$done",
     ])?
     require_stream_arm(block, done, ["ret void"])?

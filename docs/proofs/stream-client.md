@@ -101,6 +101,19 @@ cd tools
 blood run --frozen -- symbolic --jobs 1 --subject mssql.Conn.stream
 ```
 
+## Streaming a named procedure
+
+The [procedure stream caller](../../verification/continuation/mssql.Conn.stream_call.cfg) uses the [same two contracts](statement-counts.md#named-procedures) as `Conn.call` on its own compiled regions. The six operation checks cross inline, external and null-empty names with a live argument slice of any nonnegative signed length or a null empty slice. The wrapper must preserve both addresses and both lengths. The checked LLVM length assumption excludes counts with the top bit set. No argument element needs to be readable here.
+
+The four preparation checks cover an initialized request or diagnostic image and separate fixtures with real pointers. On error the caller transfers the diagnostic and skips delivery. On success it passes the moved request, mode zero, visitor, services and its own result address to the [typed receiver](#the-typed-stream-receiver). This preserves output parameters as well as counts and return status. There is no projection or output-vector drop in this caller.
+
+The two altered claims select an ordinary RPC tag or forbid submission after successful preparation. Each requires a solver counterexample. These checks complement the [clock-dependent refusal](../../verification/llvm/mssql.Conn.stream_call.saw). They assume valid descriptors and ownership on return from preparation and the receiver. They do not prove name validation, procedure semantics or actual execution of an arbitrary visitor.
+
+```sh
+cd tools
+blood run --frozen -- symbolic --jobs 1 --subject mssql.Conn.stream_call
+```
+
 ## Streaming on a borrowed session
 
 The [pooled caller](../../verification/continuation/mssql.PooledSession.stream.cfg) has ten returning regions, 26 checks and ten altered postconditions. These obligations depend on both direct instances of `PooledSession.stream` and the typed stream caller. The two direct instances still count as one source subject. The entry covers a busy pin. The visitor is the concrete `exercise_borrow` closure from the [verification entry point](../../verification/llvm/reachable.blood), which receives a `ReplyEvent` and returns `Drain`.
