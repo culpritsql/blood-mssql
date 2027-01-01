@@ -1,0 +1,63 @@
+/// The settings map compares a repeated fingerprint with 16 control bytes.
+/// SAW evaluates both shuffle inputs, including the unused poison lanes.
+namespace checks
+
+priv const ADD_SETTING: str = "mssql.add_setting"
+priv const TAKE_SETTING: str = "mssql.take_setting"
+
+priv fn setting_map(name: str) -> bool {
+    name == ADD_SETTING || name == TAKE_SETTING
+}
+
+priv fn require_setting_profile(spec: Contract) fails { Failure } {
+    let taking = spec.name == TAKE_SETTING
+    let shape: Option<ReturnShape> = if taking { .Some(.Triple) } else { .None }
+    let count = if taking { 9u64 } else { 18u64 }
+    if !setting_map(spec.name) || spec.host_clock || spec.inlining != .Standard ||
+        spec.secondary_control.is_none() ||
+        spec.return_shape != shape || spec.instructions.len() != 1 ||
+        spec.instructions[0].operation != .PairwiseAdd || spec.instructions[0].calls != count
+    {
+        fail .Evidence("unexpected settings map profile")
+    }
+}
+
+priv fn splat_assignment(line: str, instruction: str) -> (str, str) from {} fails { Failure } {
+    let .Ok(pair) = try std.text.split_once(line, " = $instruction ") else { fail .Evidence("missing settings splat") }
+    if !pair.before.starts_with("  %") || !local_value(pair.before[2..]) {
+        fail .Evidence("unexpected splat register")
+    }
+    (pair.before[2..].clone(), move pair.after)
+}
+
+// The first input is read only at lane zero, immediately after writing that
+// exact lane. The all-zero selector never reads the second input. Neither
+// new initializer can contribute a byte, even when the inserted byte is poison.
+priv fn require_private_splat(body: str, insert: str, shuffle: str) fails { Failure } {
+    let (temporary, operands) = splat_assignment(insert, "insertelement $BYTE_VECTOR poison, i8")?
+    if !local_value(strip_terminator(operands, ", i64 0")?) {
+        fail .Evidence("unexpected settings splat input")
+    }
+    let (_, lanes) = splat_assignment(shuffle, "shufflevector $BYTE_VECTOR")?
+    if lanes != "$temporary, $BYTE_VECTOR poison, <16 x i32> zeroinitializer" {
+        fail .Evidence("settings splat can select an undefined lane")
+    }
+    require_private_value(body, temporary)?
+}
+
+priv fn complete_splats(body: str, expected: u64) -> str from {} fails { Failure } {
+    let lines = body.split("\n")
+    let marker = "$BYTE_VECTOR poison"
+    let sites = 0u64
+    for i in 0..lines.len() {
+        if !lines[i].contains(marker) { continue }
+        if i + 1 == lines.len() { fail .Evidence("incomplete settings splat") }
+        require_private_splat(body, lines[i], lines[i + 1])?
+        for j in i..i + 2 {
+            lines[j] = replace_once(lines[j], marker, "$BYTE_VECTOR zeroinitializer")?
+        }
+        sites += 1
+    }
+    if sites != expected { fail .Evidence("unexpected settings splat count") }
+    std.text.join(lines, "\n")
+}

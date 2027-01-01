@@ -1,0 +1,123 @@
+namespace checks
+
+test "only settings removal pairs a triple return with the reviewed mask instructions" {
+    let insertion = insert_property_contract()
+    let removal = remove_property_contract()
+    require_vector_profile(insertion)?
+    require_vector_profile(removal)?
+    for spec in [insertion.clone(), removal.clone()] {
+        let wrong = spec.clone()
+        wrong.instructions[0].calls += 1
+        assert (try require_vector_profile(wrong)).is_err()
+        wrong = spec.clone()
+        wrong.instructions[0].operation = .TableLookup
+        assert (try require_vector_profile(wrong)).is_err()
+        wrong = spec.clone()
+        wrong.secondary_control = .None
+        assert (try require_vector_profile(wrong)).is_err()
+        wrong = spec.clone()
+        wrong.return_shape = .Some(.Pair)
+        assert (try require_vector_profile(wrong)).is_err()
+    }
+    insertion.return_shape = .Some(.Triple)
+    removal.return_shape = .None
+    assert (try require_vector_profile(insertion)).is_err()
+    assert (try require_vector_profile(removal)).is_err()
+    insertion.name = "mssql.other"
+    assert (try require_vector_profile(insertion)).is_err()
+}
+
+priv fn fingerprint_splat(name: str) -> str from {} {
+    "  %$name = insertelement <16 x i8> poison, i8 %byte, i64 0\n  %${name}_repeat = shufflevector <16 x i8> %$name, <16 x i8> poison, <16 x i32> zeroinitializer\n"
+}
+
+test "fingerprint broadcasts require one written lane and a private immediate consumer" {
+    let ir = fingerprint_splat("tmp")
+    let checked = complete_splats(ir, 1)?
+    assert !checked.contains("poison")
+    assert checked.contains("insertelement <16 x i8> zeroinitializer, i8 %byte, i64 0")
+    assert checked.contains("shufflevector <16 x i8> %tmp, <16 x i8> zeroinitializer, <16 x i32> zeroinitializer")
+    for (before, after) in [
+        ("i64 0", "i64 1"),
+        ("i8 %byte", "i8 poison"),
+        ("<16 x i8> %tmp", "<16 x i8> %other"),
+        ("<16 x i32> zeroinitializer", "<16 x i32> splat (i32 16)"),
+        ("<16 x i32> zeroinitializer", "<16 x i32> splat (i32 1)"),
+        ("  %tmp_repeat", "  br label %other\nother:\n  %tmp_repeat"),
+    ] {
+        let changed = replace_once(ir, before, after)?
+        assert (try complete_splats(changed, 1)).is_err()
+    }
+    for value in ["%tmp", "%\"tmp\""] {
+        assert (try complete_splats("${ir}  store <16 x i8> $value, ptr %p\n", 1)).is_err()
+    }
+    assert (try complete_splats(ir, 0)).is_err()
+    assert (try complete_splats(ir, 2)).is_err()
+}
+
+priv fn removal_result(stem: str) -> str from {} {
+    let kind = "{ i64, i64, i64 }"
+    let text = "  %${stem}0 = insertvalue $kind poison, i64 %value0, 0\n"
+    text.push("  %${stem}1 = insertvalue $kind %${stem}0, i64 %value1, 1\n")
+    text.push("  %${stem}2 = insertvalue $kind %${stem}1, i64 %value2, 2\n")
+    text.push("  ret $kind %${stem}2")
+    move text
+}
+
+priv fn setting_fixture(owner: str, taking: bool) -> str from {} {
+    let (_, signature, call) = setting_helper(taking)
+    let ir = "\n${setting_owner(owner, taking)} #5 align 64 {\nentry:\n"
+    ir.push(fingerprint_splat("first"))
+    ir.push("  %result = $call\n")
+    if taking {
+        ir.push(removal_result("out"))
+        ir.push("\n}\n$signature #0 align 64 {\nempty:\n  ret { i64, i64, i64 } { i64 0, i64 0, i64 -1 }\nhit:\n")
+        ir.push(removal_result("inner"))
+    } else {
+        ir.push(fingerprint_splat("next"))
+        ir.push("  ret void\n}\n$signature #4 {\nentry:\n")
+        ir.push(fingerprint_splat("probe"))
+        ir.push("  ret i64 %candidate")
+    }
+    ir.push("\n}\n")
+    move ir
+}
+
+test "settings require the specialized helper ABI and one exact incoming edge" {
+    for (taking, name) in [(true, TAKE_SETTING.clone()), (false, ADD_SETTING.clone())] {
+        let owner = "blood$$mssql_${name}$$00112233445566778899aabbccddeeff"
+        let ir = setting_fixture(owner, taking)
+        let checked = checked_setting_map(ir, owner, taking)?
+        assert !checked.contains("poison")
+        let (symbol, _, call) = setting_helper(taking)
+        for (before, after) in [
+            ("dereferenceable(136)", "dereferenceable(128)"),
+            ("define internal fastcc", "define internal coldcc"),
+            ("  %result = ", "  %other = $call\n  %result = "),
+            (call.clone(), "call i64 @other()"),
+            ("  %result = $call", "  %result = $call, !range !0"),
+        ] {
+            let changed = replace_once(ir, before, after)?
+            assert (try checked_setting_map(changed, owner, taking)).is_err()
+        }
+        let escaped = "${ir}@saved = global ptr @\"$symbol\"\n"
+        assert (try checked_setting_map(escaped, owner, taking)).is_err()
+        assert (try checked_setting_map(ir, owner, !taking)).is_err()
+    }
+}
+
+test "an observed partial map result or a different None sentinel is rejected" {
+    let owner = "blood$$mssql_mssql.take_setting$$00112233445566778899aabbccddeeff"
+    let ir = setting_fixture(owner, true)
+    for (before, after) in [
+        ("i64 -1 }", "i64 -2 }"),
+        ("%inner0, i64 %value1, 1", "%inner0, i64 %value1, 2"),
+        ("  %inner1 =", "  call void @observe({ i64, i64, i64 } %inner0)\n  %inner1 ="),
+        ("  %out1 =", "  call void @observe({ i64, i64, i64 } %out0)\n  %out1 ="),
+        ("  %inner2 =", "  br label %next\nnext:\n  %inner2 ="),
+        ("  %inner2 =", "  ret { i64, i64, i64 } %inner1\n  %inner2 ="),
+    ] {
+        let changed = replace_once(ir, before, after)?
+        assert (try checked_setting_map(changed, owner, true)).is_err()
+    }
+}

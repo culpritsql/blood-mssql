@@ -1,0 +1,88 @@
+// A single 16-lane control group has twelve usable entries. Hash the
+// ordinal using one FNV-1a byte and mix, then take the upper word.
+let setting_hash key =
+    let bits = {{ ((zero # key) ^ 0xcbf29ce484222325 : [64]) * 1099511628211 * 0xd1342543de82ef95 }} in
+    {{ take `{32} bits }};
+let setting_ordinal = do {
+    key <- llvm_fresh_var "connection property" (llvm_int 8);
+    llvm_precond {{ key < 22 }};
+    return key;
+};
+
+let inline_setting = do {
+    cell <- llvm_fresh_var "inline" (llvm_int 192);
+    llvm_precond {{ (take `{8} cell >= 0x80) && (take `{8} cell <= 0x97) }};
+    let text = sql_descriptor (llvm_term {{ drop `{128} cell }}) {{ take `{64} (drop `{64} cell) }} {{ take `{64} cell }};
+    return (text,return ());
+};
+
+let allocated_setting = do {
+    (held,n,room,unchanged) <- guarded_payload "property" {{ 0 : [64] }};
+    return (sql_descriptor held n room,unchanged);
+};
+
+let static_setting = do {
+    n <- llvm_fresh_var "static length" (llvm_int 64);
+    llvm_precond {{ n < 2^^63 }};
+    held <- llvm_symbolic_alloc true 1 n;
+    return (sql_descriptor held n {{ 0 : [64] }},return ());
+};
+
+let property_entry index key text =
+    let hash = setting_hash key in
+    ({{ 0b0 # take `{7} hash }},index,hash,key,text);
+
+let spare_entry = do {
+    index <- llvm_fresh_var "spare bucket" (llvm_int 32);
+    hash <- llvm_fresh_var "spare hash" (llvm_int 32);
+    key <- llvm_fresh_var "spare property" (llvm_int 8);
+    text <- llvm_fresh_var "spare descriptor" (llvm_array 3 (llvm_int 64));
+    let entry = sql_descriptor (llvm_term {{ text@0 }}) {{ text@1 }} {{ text@2 }};
+    return ({{ 0x80 }},index,hash,key,entry);
+};
+
+let preserved_tail address count bits = do {
+    let shape = llvm_array count (llvm_int bits);
+    canary <- llvm_fresh_var "spare storage" shape;
+    return (llvm_points_to_at_type address shape (llvm_term canary));
+};
+
+let setting_table = do {
+    settings <- llvm_alloc (llvm_array 17 (llvm_int 64));
+    tags <- llvm_alloc (llvm_array 2 (llvm_int 64));
+    indices <- llvm_alloc (llvm_array 16 (llvm_int 32));
+    hashes <- llvm_alloc (llvm_array 12 (llvm_int 32));
+    keys <- llvm_alloc (llvm_array 12 (llvm_int 8));
+    entries <- llvm_alloc (llvm_array 36 (llvm_int 64));
+    syntax <- llvm_fresh_var "syntax" (llvm_int 64);
+    llvm_precond {{ (syntax && 255) < 2 }};
+    buckets <- preserved_tail (llvm_elem indices 2) 14 32;
+    cache <- preserved_tail (llvm_elem hashes 2) 10 32;
+    names <- preserved_tail (llvm_elem keys 2) 10 8;
+    values <- preserved_tail (llvm_elem entries 6) 30 64;
+    let record position offset (_,index,hash,key,text) = do {
+        llvm_points_to (llvm_elem indices position) (llvm_term index);
+        llvm_points_to (llvm_elem hashes position) (llvm_term hash);
+        llvm_points_to (llvm_elem keys position) (llvm_term key);
+        llvm_points_to_at_type (llvm_elem entries offset) sql_descriptor_type text;
+    };
+    let state n first second = do {
+        retain_vector settings 0 1 2 tags {{ 2 : [64] }} {{ 2 : [64] }};
+        retain_vector settings 3 4 5 indices {{ 16 : [64] }} {{ 16 : [64] }};
+        retain_vector settings 6 7 8 hashes n {{ 12 : [64] }};
+        llvm_points_to (llvm_elem settings 9) (llvm_term {{ 12 - n : [64] }});
+        retain_vector settings 10 11 12 keys n {{ 12 : [64] }};
+        retain_vector settings 13 14 15 entries n {{ 12 : [64] }};
+        llvm_points_to (llvm_elem settings 16) (llvm_term syntax);
+        let (low,_,_,_,_) = first;
+        let (high,_,_,_,_) = second;
+        llvm_points_to tags (llvm_term {{ [0x808080808080 # high # low, 0x8080808080808080] }});
+        record 0 0 first;
+        record 1 3 second;
+        buckets;
+        cache;
+        names;
+        values;
+    };
+    return (settings,state);
+};

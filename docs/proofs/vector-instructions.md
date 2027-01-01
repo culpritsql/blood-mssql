@@ -58,6 +58,12 @@ vectors, including tables other than the two constants used by the parser.
    `vector-instructions.tsv` records instruction checks separately from
    direct coverage of source functions.
 
+## Property fingerprints
+
+The [settings profile](../../tools/llvm/setting_masks.blood) checks 18 pairwise additions for insertion and nine for removal. A compiler-generated broadcast writes one byte to lane zero of a poison vector and immediately shuffles that lane into all 16 positions. The checker requires exactly this producer, a sole use by the adjacent shuffle and an all-zero selection mask. It initializes only the unused seed and second input to zero so SAW can evaluate the broadcast. The inserted byte and all selected lanes stay unchanged.
+
+The [map ABI checks](../../tools/llvm/setting_abi.blood) pin the owner, the one retained helper, its only call, the argument order and the result layout. On removal the helper has a literal absent return and a three-word return. The [aggregate check](../../tools/llvm/return_shape.blood) requires all three fields to be written in order with each partial result private through the next insertion before it can initialize the return seed in either function. This check leaves the literal absent return intact.
+
 ## Limits
 
 These checks rely on the Arm semantics above, LLVM's verified module and
