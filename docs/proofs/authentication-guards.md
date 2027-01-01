@@ -40,7 +40,7 @@ Reducing the integrated limit by one and omitting one feature byte must each cau
 Two [SAW contracts](../../verification/llvm/README.md) check the corresponding decisions in emitted LLVM. They refine the eligibility and output conditions of the [opening induction](opening-ownership.md).
 
 * [next_challenge](../../verification/llvm/mssql.next_challenge.saw) ranges over both completion states and every 64-bit round count. It increments exactly when incomplete and below sixteen. All other inputs fail before incrementing, including the maximum unsigned count.
-* [continuation_required](../../verification/llvm/mssql.continuation_required.saw) ranges over both completion states, every output count from zero through `2^64 − 1` and every remaining slice length from zero through `2^63 − 1`. Only these fields are initialized. No challenge or proof bytes are readable.
+* [continuation_required](../../verification/llvm/mssql.continuation_required.saw) ranges over both completion states, every output count in the emitted `Bytes.len` range from zero through `2^48 − 1` and every remaining slice length from zero through `2^63 − 1`. Only these fields are initialized. No challenge or proof bytes are readable.
 
 | Remaining login bytes | Provider result | Decision |
 | --- | --- | --- |

@@ -11,7 +11,7 @@ The [conformance inventory](../conformance.md) specifies the public promises. Th
 
 ## Compiled ownership and projection checks
 
-The [procedure handoff](../../verification/llvm/mssql.procedure_operation.saw) takes two independent four-word descriptors. It clears all eight source words, reverses their placement for the output and checks the presence tag and RPC kind. The callee has no permission to read underlying vector elements. This check covers the descriptor bits. The caller must supply valid storage and fulfill its release obligation.
+The [procedure handoff](../../verification/llvm/mssql.procedure_operation.saw) takes four words of output metadata followed by three words for the encoded bytes. It clears all seven source words, transfers both descriptors in order and checks the presence tag and RPC kind. One case preserves every descriptor bit. Another follows two distinct backing addresses with no initialized elements. The caller must supply valid storage and fulfill its release obligation.
 
 The [session projection](../../verification/llvm/mssql.request_options.saw) reads only the collation, JSON and VECTOR capabilities and Unicode setting. The [database getter](../../verification/llvm/mssql.Conn.database.saw) likewise has access to a single field for static and inline values. See the [complete aggregate checks](compiled-returns.md) for their input domains and the open allocation case. The [poll token](../../verification/llvm/mssql.socket_token.saw) must return the exact 64-bit registration identifier. Its lifetime still depends on the [watch owner](../../mssql/transport/watch.blood).
 
