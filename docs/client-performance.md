@@ -60,6 +60,34 @@ Numeric and nullable queries return 65,536 rows. The text queries return
 | Go go-mssqldb | 42.58 | 41.44 | 46.80 | 14.96 |
 | Node.js Tedious | 11.48 | 11.97 | 6.09 | 3.59 |
 
+## Cross-check on Linux x86-64
+
+On GitHub-hosted Ubuntu runners the lead changed hands. The
+[first replay](https://github.com/culpritsql/blood-mssql/actions/runs/53126608282/job/164513519239)
+and [second replay](https://github.com/culpritsql/blood-mssql/actions/runs/53127871568/job/164517495800)
+ran the same driver before and after the ARM64 documentation change.
+They used the native runner toolchains and the same locked driver
+dependencies. Keep these results separate from the container measurements.
+
+| Client | Numeric | Nullable | Unicode | Mixed text |
+| --- | ---: | ---: | ---: | ---: |
+| Blood mssql | 6.43 | 6.30 | **1.92** | 3.00 |
+| Rust mssql-rs | **7.22** | **6.89** | 1.38 | 2.87 |
+| Rust Tiberius | 4.50 | 3.77 | 0.49 | 1.05 |
+| .NET SqlClient | 4.79 | 4.74 | 0.63 | 1.10 |
+| Go go-mssqldb | 2.66 | 2.51 | 0.39 | 1.12 |
+| Node.js Tedious | 3.72 | 3.45 | 1.09 | 1.73 |
+
+The table shows median millions of rows per second from the
+[first job](../benchmarks/clients/results/x86-64/job-164513519239.txt) and
+[second job](../benchmarks/clients/results/x86-64/job-164517495800.txt).
+Each file contains the workload lines, integer measurements and source
+tree from the job log. The native run logs TLS 1.3 without the negotiated
+cipher suite. The hosted machines can differ in CPU model and background
+load. Compare clients within each pass. In all four passes mssql-rs was
+fastest on both numeric workloads and Blood was fastest on Unicode.
+The drivers split mixed text two passes apiece.
+
 ## Reproduce and inspect
 
 1. Check out [`9e6bd9b`](https://github.com/culpritsql/blood-mssql/commit/9e6bd9b4b0e785a8d9b0fab20bf2834cb246794f).
