@@ -1,0 +1,111 @@
+namespace checks
+
+priv fn require_terminal_links(selected: ProofSelection) needs { std.test.Asserts } fails { Failure } {
+    let plan = proof_plan(selected)?
+    let stop = single_owner_job(selected, plan, STOP_DELIVERY)?
+    let finish = single_owner_job(selected, plan, FINISH_DELIVERY)?
+    for name in [
+        "mssql.after_ms", "mssql.checkpoint", "mssql.require_boundary", "mssql.interrupt_request", RECOVER_INTERRUPTION,
+    ] {
+        let prerequisite = single_owner_job(selected, plan, name)?
+        assert prerequisite < stop && plan[stop].requires_jobs.contains(prerequisite)
+    }
+    for name in ["mssql.checkpoint", FINISH_RESPONSE] {
+        let prerequisite = single_owner_job(selected, plan, name)?
+        assert prerequisite < finish && plan[finish].requires_jobs.contains(prerequisite)
+    }
+    let interrupt = single_owner_job(selected, plan, "mssql.interrupt_query")?
+    assert stop < interrupt && plan[interrupt].requires_jobs.contains(stop)
+    for mode in [ItemMode.Typed, .Batch, .Raw] {
+        let caller = single_owner_job(selected, plan, stream_delivery(mode).subject)?
+        assert plan[caller].requires_jobs.contains(stop) && plan[caller].requires_jobs.contains(finish)
+    }
+}
+
+test "all visitor completions require prior terminal and recovery proofs even without sampled clocks" {
+    let callers = [STREAM_DELIVERY.clone(), "mssql.interrupt_query", STOP_DELIVERY.clone()]
+    let selected = select_proofs(llvm_contracts(), outlined_proofs(), callers)?
+    require_terminal_links(selected)?
+    assert restrict_clocks(mut selected, "x86_64-unknown-linux-gnu", [])? > 0
+    require_terminal_links(selected)?
+    require_delivery_parents(stop_delivery(), [
+        "mssql.after_ms", "mssql.checkpoint", "mssql.require_boundary", "mssql.interrupt_request", RECOVER_INTERRUPTION.clone(),
+    ])?
+    require_delivery_parents(finish_delivery(), ["mssql.checkpoint", FINISH_RESPONSE.clone()])?
+}
+
+test "recovery splits bind the original cursor move before the only interruption call" {
+    let modules = Modules { directory: "" }
+    modules.primary.insert(RECOVER_INTERRUPTION.clone(), .{ shard: "", symbol: "recover" })
+    let copy = pool_copy("memmove", "%i17", "%arg4", 488)
+    let invoke = recover_effect("recover", "%i16")
+    let ir = "%12 = type { i8, [61 x i64] }\ndefine void @\"stop\"() {\nbb:\n  %i = alloca %12, align 8\n"
+    ir.push("$copy\n$invoke\n  ret void\n}\n")
+    assert mark_stop_entry(ir, "stop", modules)?.contains("verified.recover:")
+    for (from_text, replacement) in [
+        ("[61 x i64]", "[60 x i64]"), ("i64 488", "i64 480"), ("@\"recover\"", "@\"retry\""),
+        (copy.clone(), "$copy\n$copy"), ("$copy\n$invoke", "$invoke\n$copy"),
+    ] {
+        assert (try mark_stop_entry(replace_once(ir, from_text, replacement)?, "stop", modules)).is_err()
+    }
+}
+
+test "response splits bind both result widths and save the error before output disposal" {
+    let modules = Modules { directory: "" }
+    modules.primary.insert(FINISH_CURSOR.clone(), .{ shard: "", symbol: "decode" })
+    modules.primary.insert(FINISH_RESPONSE.clone(), .{ shard: "", symbol: "finish" })
+    let read = finish_cursor_effect("decode", "%35")
+    let clear = row_clear("%i", 208)
+    let submit = finish_response_effect("finish", "%2")
+    let save = pool_copy("memcpy", "%i28", "%i29", 208)
+    let drop = "  call void @$DROP_OUTPUTS(ptr nonnull %i30)"
+    let ir = "%2 = type { i8, [26 x i64] }\n%35 = type { i8, [29 x i64] }\ndefine void @\"finish_owner\"() {\nbb:\n"
+    ir.push("  %i9 = alloca %35, align 8\n  %i10 = alloca %2, align 8\n$read\n$clear\n$submit\n$save\n$drop\n  ret void\n}\n")
+    let marked = mark_finish_entries(ir, "finish_owner", modules)?
+    assert marked.contains("verified.complete:") && marked.contains("verified.disposeoutputs:") && marked.contains("verified.returned:")
+    for (from_text, replacement) in [
+        ("[29 x i64]", "[28 x i64]"), ("[26 x i64]", "[29 x i64]"), ("sret(%35)", "sret(%2)"),
+        ("@\"finish\"", "@\"admit\""), ("$clear\n$submit", "$submit\n$clear"),
+        (drop.clone(), "$drop\n$drop"), ("$save\n$drop", "$drop\n$save"),
+    ] {
+        assert (try mark_finish_entries(replace_once(ir, from_text, replacement)?, "finish_owner", modules)).is_err()
+    }
+}
+
+@tag("host")
+test "a stopped visitor transfers its cursor to either the interrupt worker or its destructor" {
+    provide { std.sys.Host } {
+        reject_channel_edits(stop_delivery(), [
+            ("%i = alloca %4, align 8", "%i = alloca %0, align 8"),
+            ("ptr %arg3, ptr %arg1, ptr %arg5", "ptr %arg3, ptr %arg2, ptr %arg5"),
+            ("label %codeRepl1, label %bb20", "label %bb20, label %codeRepl1"),
+            ("ptr %arg4, ptr %i16.loc", "ptr %arg5, ptr %i16.loc"),
+            ("ptr %arg1, i64 800", "ptr %arg1, i64 808"),
+            ("ptr %arg3, i64 %i16.reload", "ptr %arg3, i64 0"),
+            ("ptr %i, ptr %arg5, ptr %arg6", "ptr %i, ptr %arg3, ptr %arg6"),
+            ("@$DROP_STREAM_CURSOR(ptr nonnull %arg4)", "@$DROP_OUTPUTS(ptr nonnull %arg4)"),
+            ("<failure.call>\"(ptr %arg, ptr %arg5)", "<failure.call>\"(ptr %arg, ptr %arg3)"),
+        ])?
+    }
+}
+
+@tag("host")
+test "delivery admission publishes outputs only on success and disposes them after a late failure" {
+    provide { std.sys.Host } {
+        reject_channel_edits(finish_delivery(), [
+            ("%i9 = alloca %7, align 8", "%i9 = alloca %0, align 8"),
+            ("sret(%7) align 8 %i9, ptr %arg5", "sret(%7) align 8 %i9, ptr %arg4"),
+            ("label %codeRepl, label %codeRepl1", "label %codeRepl1, label %codeRepl"),
+            ("ptr %i9, ptr %i, ptr %i8", "ptr %i9, ptr %i8, ptr %i"),
+            ("ptr %arg2, i64 800", "ptr %arg2, i64 792"),
+            ("ptr %arg4, ptr %i8, ptr %arg6", "ptr %arg4, ptr %i, ptr %arg6"),
+            ("label %codeRepl2, label %codeRepl3", "label %codeRepl3, label %codeRepl2"),
+            ("<rejected.call>\"(ptr %arg, ptr %i9)", "<rejected.call>\"(ptr %arg, ptr %i10)"),
+            ("ptr %i10, ptr %i7, ptr %i)", "ptr %i10, ptr %i7, ptr %i8)"),
+            ("<withhold.call>\"(ptr %arg, ptr %i10)", "<withhold.call>\"(ptr %arg, ptr %i9)"),
+            ("ptr %i, i64 208", "ptr %i, i64 200"),
+            ("@$DROP_OUTPUTS(ptr nonnull %i30)", "@$DROP_OUTPUTS(ptr nonnull %i)"),
+            ("<cleared.call>\"(ptr %i30, ptr %arg)", "<cleared.call>\"(ptr %i30, ptr %i9)"),
+        ])?
+    }
+}
