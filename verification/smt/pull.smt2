@@ -804,3 +804,173 @@
 (assert (and visit-cancel (not (visit-gate visit-started))))
 (check-sat)
 (pop 1)
+
+; Connect the earlier visitor prefix to the returning effects on both
+; sides. Inputs describe call results, never a successful network trace.
+; Each control consuming an owner accepts a valid, disjoint payload.
+; No callback or host may mutate an owner outside its borrow.
+(declare-const visit-bound Bool)
+(declare-const visit-available Bool)
+(declare-const visit-sent Bool)
+
+; Local arm numbers: entered, rejected cursor, absent channel, send error.
+(define-fun visit-arm () Int
+    (ite visit-bound (ite visit-available (ite visit-sent 0 3) 2) 1))
+(assert (= visit-started (= visit-arm 0)))
+(define-fun visit-taken () Bool (and visit-bound visit-available))
+(define-fun visit-early-release () Bool (= visit-arm 3))
+(define-fun visit-unissued-cursor () Bool (or (= visit-arm 2) (= visit-arm 3)))
+(define-fun visit-activation ((release Bool) (destroy Bool)) Bool
+    (and (= (tick visit-taken) (+ (tick release) (tick visit-started)))
+         (= visit-started (and visit-taken visit-sent))
+         (= (tick visit-bound) (+ (tick destroy) (tick visit-started)))
+         (=> (not visit-started) (and (= visit-answer 1) (= visit-request-drops 1)))))
+(echo "pull.visit_activation")
+(push 1)
+(assert (and visit-bound (not visit-available) visit-unissued-cursor (not visit-early-release)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (visit-activation visit-early-release visit-unissued-cursor)))
+(check-sat)
+(pop 1)
+(push 1)
+; Refuse the send and forget to return its taken channel.
+(assert (and visit-taken (not visit-sent) (not (visit-activation false visit-unissued-cursor))))
+(check-sat)
+(pop 1)
+
+; stop_delivery receives the original error or constructs Cancelled.
+; A returning recovery may add server details or update the outcome.
+; Its primary kind is unchanged. The cleanup slot is initially absent.
+(declare-const visit-stop-phase Int)
+(declare-const visit-command Int)
+(declare-const visit-read-cause Int)
+(declare-const visit-cleanup-cause Int)
+(declare-const visit-worker-failed Bool)
+(assert (and (<= 0 visit-stop-phase 6) (<= 0 visit-command 4)
+             (<= 0 visit-read-cause 19) (<= 0 visit-cleanup-cause 19)))
+(define-fun visit-primary () Int (ite visit-cancel 14 visit-read-cause))
+(define-fun visit-interruptible () Bool
+    (and (= visit-stop-phase 3) (= visit-command 0)
+         (or (= visit-primary 13) (= visit-primary 14))))
+(define-fun visit-recover () Bool (and visit-stop visit-interruptible))
+(define-fun visit-cleanup-failed () Bool (and visit-recover visit-worker-failed))
+(define-fun visit-diagnostics ((entered Bool) (primary Int) (secondary Int)) Bool
+    (and (= entered (and (= visit-command 0) (= visit-stop-phase 3)
+                         (or visit-cancel (and visit-fetch (not visit-read-ok) (<= 13 visit-read-cause 14)))))
+         (=> visit-stop (and (= primary (ite visit-cancel 14 visit-read-cause))
+                             (= secondary (ite (and entered visit-worker-failed) visit-cleanup-cause (- 1)))))))
+(define-fun visit-secondary () Int (ite visit-cleanup-failed visit-cleanup-cause (- 1)))
+(echo "pull.visit_diagnostics")
+(push 1)
+(assert (and visit-cancel visit-cleanup-failed (= visit-secondary 3) (= visit-primary 14)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (visit-diagnostics visit-recover visit-primary visit-secondary)))
+(check-sat)
+(pop 1)
+(push 1)
+; Replace a timed-out pull with its cleanup error.
+(assert (and visit-fetch (= visit-primary 13) visit-cleanup-failed
+             (not (visit-diagnostics visit-recover visit-secondary visit-primary))))
+(check-sat)
+(pop 1)
+
+; A cursor that survives the constructor either stays live at the loop
+; head, is dropped locally or reaches exactly one terminal consumer.
+(define-fun visit-local-drops () Int
+    (+ (tick visit-unissued-cursor) (tick visit-body-failed)
+       (tick (and visit-stop (not visit-interruptible)))))
+(define-fun visit-cursor-balance ((drops Int)) Bool
+    (and (= (tick visit-bound) (+ drops (tick visit-recover) (tick visit-finish) (tick visit-loop)))
+         (<= 0 drops 1)
+         (=> visit-bound (= visit-request-drops (+ drops (tick visit-recover) (tick visit-finish))))))
+(echo "pull.visit_cursor")
+(push 1)
+(assert (and visit-loop (> visit-calls 2) (= visit-local-drops 0)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (visit-cursor-balance visit-local-drops)))
+(check-sat)
+(pop 1)
+(push 1)
+; Drop a cursor again after moving it to the interruption worker.
+(assert (and visit-recover (not (visit-cursor-balance (+ 1 visit-local-drops)))))
+(check-sat)
+(pop 1)
+
+; The terminal decoder produces a reply and one output descriptor,
+; including for a query with an empty vector. The response handler
+; receives only the reply. Its own failure can still veto publication.
+(declare-const visit-decoded Bool)
+(declare-const visit-accepted Bool)
+(assert (= visit-finish-ok (and visit-decoded visit-accepted)))
+(define-fun visit-response () Bool (and visit-finish visit-decoded))
+(define-fun visit-output-drop () Bool (and visit-response (not visit-accepted)))
+(define-fun visit-output-move () Bool (and visit-response visit-accepted))
+(define-fun visit-output-balance ((dropped Bool) (published Bool)) Bool
+    (and (= (tick visit-response) (+ (tick dropped) (tick published)))
+         (= published (= visit-answer 0))
+         (=> visit-finish (= (= visit-answer 1) (or (not visit-decoded) dropped)))
+         (=> visit-drained (and published (= visit-discards 1)))))
+(echo "pull.visit_outputs")
+(push 1)
+(assert (and visit-drained visit-output-move (> visit-calls 0)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (visit-output-balance visit-output-drop visit-output-move)))
+(check-sat)
+(pop 1)
+(push 1)
+; A successful decoder is insufficient if the terminal handler failed.
+(assert (and visit-output-drop (= visit-discards 1)
+             (not (visit-output-balance false visit-response))))
+(check-sat)
+(pop 1)
+
+; The channel has one location after every finite prefix. In a release,
+; the current phase selects replacement or retirement. A failed cleanup
+; forces Retired. A send that succeeded left the session Reading. Neither
+; a callback nor finish_cursor owns the session. A stop without recovery
+; leaves the observed phase untouched. For all session-mutating effects,
+; leave the phase to the returning operation, even after a valid terminal
+; reply, as a peer close can retire a successful query.
+; Disposal counts transfer into discard_channel, regardless of close result.
+(declare-const visit-effect-phase Int)
+(assert (<= 0 visit-effect-phase 6))
+(define-fun visit-abandoned () Bool (or visit-body-failed (and visit-finish (not visit-decoded))))
+(define-fun visit-final-phase () Int
+    (ite visit-cleanup-failed 6
+        (ite visit-abandoned 3
+            (ite (and visit-stop (not visit-recover)) visit-stop-phase visit-effect-phase))))
+(define-fun visit-ready () Bool (= visit-final-phase 1))
+(define-fun visit-releases () Int (+ (tick visit-early-release) visit-channel-transfers))
+(define-fun visit-slot () Int
+    (+ (tick (and visit-available (not visit-bound))) (ite visit-ready visit-releases 0)))
+(define-fun visit-disposed () Int (ite visit-ready 0 visit-releases))
+(define-fun visit-locations ((slot Int) (disposed Int)) Bool
+    (and (= (tick visit-available) (+ slot disposed (tick visit-loop)))
+         (= (tick visit-taken) (+ visit-releases (tick visit-loop)))
+         (= visit-releases (tick (and visit-taken visit-returns)))
+         (=> (or visit-abandoned visit-cleanup-failed
+                 (and visit-stop (not visit-recover) (= visit-stop-phase 3)))
+             (and (= slot 0) (= disposed 1)))
+         (=> (and visit-taken visit-returns) (= (= slot 1) visit-ready))))
+(echo "pull.visit_release")
+(push 1)
+(assert (and visit-output-move (= visit-final-phase 6) (= visit-slot 0) (= visit-disposed 1)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (visit-locations visit-slot visit-disposed)))
+(check-sat)
+(pop 1)
+(push 1)
+; Preserve the total but return the retired channel after cleanup failed.
+(assert (and visit-cleanup-failed (not (visit-locations 1 0))))
+(check-sat)
+(pop 1)
