@@ -229,6 +229,24 @@ a client-side XML parser with network or file access.
   length. These are checks of ownership transfer, including destructor
   identities and operands. They assume the two commands return valid
   outcomes and the destructors honor their ownership contracts.
+* The [RECEIVE and END continuation](../../verification/continuation/mssql.receive_and_end.cfg)
+  verifies the caller between the Broker and decoder returns. The first
+  RPC has one integer argument with the original 32 wait bits. Only a
+  decoded message reaches the second RPC, which uses the same deadline,
+  the literal `END CONVERSATION @P1` and one GUID containing exactly the
+  provisional conversation ID. A failed END or a nonempty result-set
+  vector drops the provisional owner. The vector emptiness check executes
+  on all counts below 2^48. The success arm transfers all 64 message bytes.
+  Both message moves independently preserve the typed fields for every
+  pairing of an inline or external name with a guarded, empty or NULL
+  body. External storage is disjoint with positive eight-byte aligned
+  capacity below 2^48, length at most capacity and a zero guard.
+  The CFG check binds both statements, the decoder, each argument drop,
+  the query drop and both message release sites. Those checks assume
+  valid returned values, preservation of read-only arguments and correct
+  destructor effects. The inactive optional-message destructor and the
+  static SQL release must be unreachable. The continuation stops before
+  transaction settlement.
 * The [receipt model](../../verification/smt/receipt.smt2) checks shape,
   settlement, deadlines, ownership and cleanup decisions. The compiled
   [column check](../../verification/llvm/mssql.notification_columns.saw)

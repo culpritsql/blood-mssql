@@ -1,0 +1,100 @@
+namespace checks
+
+test "receive and end requires the broker continuation as well as both driver contracts" {
+    let checked = Map.new<str, bool>()
+    let spec = conversation_handoff()
+    for name in [BROKER_STATEMENT.clone(), READ_NOTICE.clone()] {
+        let partial = Map.new<str, bool>()
+        partial.insert(name.clone(), true)
+        assert (try require_continuation_sources(spec, partial)).is_err()
+        checked.insert(name.clone(), true)
+    }
+    require_continuation_sources(spec, checked)?
+    require_prior_continuations(spec, [BROKER_STATEMENT.clone()])?
+    assert (try require_prior_continuations(spec, [READ_NOTICE.clone()])).is_err()
+    let positions = continuation_sites(spec.boundary, BROKER_STATEMENT)?
+    assert positions == ["<mssql.broker_statement.receive.effect>", "<mssql.broker_statement.end.effect>"]
+    assert continuation_sites(spec.boundary, READ_NOTICE)? == ["<mssql.read_notification.effect>"]
+}
+
+test "broker RPCs and message decoding have different argument and result authorities" {
+    let target = "@\"effect\""
+    let output = "ptr noalias nonnull sret(%0) align 8 dereferenceable(216)"
+    let connection = "ptr noalias nonnull align 8 dereferenceable(1016)"
+    let input = "ptr noalias nonnull readonly align 8 dereferenceable"
+    let fields = "$input(24), ptr noalias readonly align 8, i64 noundef, i64 noundef"
+    let prefix = "declare hidden fastcc void $target($output"
+    let rpc = "$prefix, $connection, $fields, $input(8)) #7 align 64"
+    let read = "$prefix, ptr noalias nonnull align 8 dereferenceable(80)) #7 align 64"
+    require_conversation_abi(rpc, BROKER_STATEMENT, target)?
+    require_conversation_abi(read, READ_NOTICE, target)?
+    assert (try require_conversation_abi(rpc, READ_NOTICE, target)).is_err()
+    assert (try require_conversation_abi(read, BROKER_STATEMENT, target)).is_err()
+    for (before, after) in [
+        ("216", "208"), ("1016", "1008"), ("$input(24)", "$connection"),
+        ("i64 noundef, i64 noundef", "i64 noundef"), (" align 64", ""),
+    ] {
+        let changed = replace_once(rpc, before, after)?
+        assert (try require_conversation_abi(changed, BROKER_STATEMENT, target)).is_err()
+    }
+    let partial = replace_once(read, "(80)", "(72)")?
+    assert (try require_conversation_abi(partial, READ_NOTICE, target)).is_err()
+}
+
+@tag("host")
+test "wait and END use distinct typed arguments but the same address and deadline" {
+    provide { std.sys.Host } {
+        let spec = conversation_handoff()
+        let cfg = read_text("../verification/continuation/${spec.subject}.cfg")?
+        require_conversation_entry(cfg)?
+        for (before, after) in [
+            ("i64 noundef %arg9", "i32 noundef %arg9"),
+            ("[3 x i64]", "[2 x i64]"),
+            ("%5 = type { i8, [8 x i64] }", "%5 = type { i8, [7 x i64] }"),
+            ("}, %3, %7", "}, %7, %3"),
+        ] {
+            let changed = replace_once(cfg, before, after)?
+            assert (try require_conversation_entry(changed)).is_err()
+        }
+        reject_channel_edits(spec, [
+            ("<wait.call>\"(ptr %i, i32 %arg8)", "<wait.call>\"(ptr %i14, i32 %arg8)"),
+            ("broker_statement.receive.effect", "broker_statement.end.effect"),
+            ("ptr nonnull %i, i64 1, i64 %arg9", "ptr nonnull %i, i64 0, i64 %arg9"),
+            ("ptr %i20, ptr %i11, ptr %arg", "ptr %i20, ptr %i15, ptr %arg"),
+            ("label %verified.read, label %verified.noreply", "label %verified.noreply, label %verified.read"),
+            ("align 8 %i21, ptr %i11", "align 8 %i21, ptr %i15"),
+            ("ptr %i19, ptr %arg, ptr %i13", "ptr %i19, ptr %arg, ptr %i12"),
+            ("label %UnifiedReturnBlock, label %codeRepl4", "label %codeRepl4, label %UnifiedReturnBlock"),
+            ("ptr %i16, ptr %i13, ptr %i17", "ptr %i16, ptr %i12, ptr %i17"),
+            ("ptr nonnull %i14, i64 1, i64 %arg9", "ptr nonnull %i, i64 1, i64 %arg9"),
+            ("ptr nonnull %i14, i64 1, i64 %arg9", "ptr nonnull %i14, i64 1, i64 0"),
+            ("ptr %i16, ptr %i22, ptr %i15", "ptr %i16, ptr %i20, ptr %i15"),
+        ])?
+    }
+}
+
+@tag("host")
+test "only a successful END without result sets transfers the provisional owner" {
+    provide { std.sys.Host } {
+        let wait = argument_drop("%i")
+        let guid = argument_drop("%i14")
+        let result = query_drop("%i15")
+        let message = delivery_drop()
+        reject_channel_edits(conversation_handoff(), [
+            ("$wait\n  store i8 1", "store i8 1"),
+            ("$wait\n  call void @llvm.lifetime", "$guid\n  call void @llvm.lifetime"),
+            ("label %verified.check, label %verified.uncertain", "label %verified.uncertain, label %verified.check"),
+            ("$guid\n  $message", message.clone()),
+            ("$guid\n  $message", guid.clone()),
+            ("$guid\n  $message", "$message\n  $guid"),
+            ("<inspect.call>\"(ptr %i15", "<inspect.call>\"(ptr %i11"),
+            ("load i1, ptr %i59.loc", "load i1, ptr %arg"),
+            (result.clone(), ""), (result.clone(), "$result\n  $result"),
+            ("label %codeRepl9, label %bb64", "label %bb64, label %codeRepl9"),
+            ("$message\n  call void @\"<reject.call>", "call void @\"<reject.call>"),
+            ("ptr %i65, ptr %arg", "ptr %arg, ptr %arg"),
+            ("<publish.call>\"(ptr %arg, ptr %i13)", "<publish.call>\"(ptr %arg, ptr %i12)"),
+            ("call void @\"<publish.call>", "$message\n  call void @\"<publish.call>"),
+        ])?
+    }
+}
