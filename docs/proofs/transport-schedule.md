@@ -135,7 +135,14 @@ covers all six valid error tags with arbitrary payloads. The five non-I/O
 tags preserve all 40 bytes. Tag 4 alone passes the embedded 32-byte fault
 to [I/O error handling](../../mssql/transport/dial.blood) with the result
 slot untouched. A separate [direct contract](../../verification/llvm/mssql.tls_failure.saw)
-covers the entire non-I/O return. Read, write and flush failures each have
+covers the entire non-I/O return. It also executes the I/O route under the
+empty or masked scope below. For the twelve non-timeout kinds, three
+cases preserve the complete error or a [static or owned message](transport.md#recording-a-handshake-close)
+with its actual pointer. A separate timeout case consumes an inline or
+non-owning message with only capacity and kind words initialized. The
+controls change the outer tag or reverse the non-I/O payload.
+
+Read, write and flush failures each have
 an additional LLVM obligation for an I/O fault whose detail refers to a
 distinct unreadable allocation. The route checks this pointer independently
 through the two 39-byte temporaries in the emitted code.
