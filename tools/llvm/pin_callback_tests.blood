@@ -1,0 +1,97 @@
+namespace checks
+
+test "pinned operation accepts one exact callback and calling thread profile" {
+    let source = pinned_operation_contract()
+    let requested = RequestedModules {}
+    request_contract(mut requested, source)?
+    assert requested.support.len() == 2 && requested.support.contains(PIN_CALLBACK)
+    assert requested.support.contains(visitor_symbol(PIN_CALLBACK)?)
+    assert (try request_contract(mut requested, source)).is_err()
+    let changed = source.clone()
+    changed.callback = .None
+    assert (try require_pin_profile(changed)).is_err()
+    changed.callback = .Some(.Session(PIN_CALLBACK.clone()))
+    assert (try require_pin_profile(changed)).is_err()
+    changed = source.clone()
+    changed.thread = .Some(loan_thread())
+    assert (try require_pin_profile(changed)).is_err()
+    changed = source.clone()
+    changed.helpers = command_owner_helpers()
+    assert (try require_pin_profile(changed)).is_err()
+    changed = source.clone()
+    changed.host_clock = true
+    assert (try require_pin_profile(changed)).is_err()
+    changed = source.clone()
+    changed.name = "mssql.claim_command"
+    let other = RequestedModules {}
+    assert (try request_contract(mut other, changed)).is_err()
+}
+
+test "pinned operation forwards its exact owner and separate failure slot" {
+    let thunk = visitor_symbol(PIN_CALLBACK)?
+    let result = "ptr noalias nonnull sret($PIN_OPERATION_RESULT) align 8"
+    let ir = "\n$PIN_RESULT = type { i8, [26 x i64] }\n$PIN_CAPTURED_ERROR = type { i8, [26 x i64] }\n"
+    ir.push("$PIN_OPERATION_RESULT = type { i8, [10 x i64] }\n")
+    ir.push("define hidden fastcc void @$PIN_CALLBACK($result dereferenceable(88) %__sret, ")
+    ir.push("ptr noalias nonnull align 8 dereferenceable(1016) %arg_0, i1 noundef %arg_1, ")
+    ir.push("ptr noalias nonnull align 8 dereferenceable(216) %arg_2) inlinehint #1 {\n  ret void\n}\n")
+    let inputs = "$result %t_0, ptr %t_1, i1 %t_2"
+    ir.push("define linkonce_odr hidden fastcc void @$thunk($inputs, ptr %env) alwaysinline #0 {\n")
+    ir.push("entry:\n  %cp_0 = getelementptr inbounds [1 x ptr], ptr %env, i64 0, i64 0\n")
+    ir.push("  %c_0 = load ptr, ptr %cp_0, align 8\n")
+    ir.push("  tail call fastcc void @$PIN_CALLBACK($inputs, ptr nonnull align 8 %c_0)\n  ret void\n}\n")
+    require_pin_thunk(ir, thunk)?
+    for (before, after) in [
+        ("10 x i64", "9 x i64"), ("dereferenceable(88)", "dereferenceable(216)"),
+        ("dereferenceable(1016)", "dereferenceable(1040)"), ("dereferenceable(216)", "dereferenceable(208)"),
+        ("ptr %env, i64 0", "ptr %t_1, i64 0"), ("ptr %cp_0, align 8", "ptr %env, align 8"),
+        ("i1 %t_2, ptr nonnull", "i1 false, ptr nonnull"), ("align 8 %c_0)", "align 8 %t_1)"),
+        ("tail call fastcc void @$PIN_CALLBACK", "tail call fastcc void @other"),
+    ] {
+        assert (try require_pin_thunk(replace_once(ir, before, after)?, thunk)).is_err()
+    }
+}
+
+test "pinned operation dispatch uses both words from the supplied closure" {
+    let ir = "\ndefine internal fastcc void @$PIN_FORWARDER() {\n"
+    ir.push("  call fastcc void @$PINNED_INSTANCE(ptr sret($PIN_RESULT) align 8 %__sret, ptr %slot_3, ptr %arg_1, ptr %arg_2)\n  ret void\n}\n")
+    ir.push("define internal fastcc void @$PINNED_INSTANCE(ptr %arg_1) {\n")
+    ir.push("  %fcv_5 = load { ptr, ptr }, ptr %arg_1, align 8\n")
+    ir.push("  %fct_5 = extractvalue { ptr, ptr } %fcv_5, 0\n")
+    ir.push("  %fce_5 = extractvalue { ptr, ptr } %fcv_5, 1\n")
+    let out = "ptr noalias nonnull sret($PIN_OPERATION_RESULT) align 8 dereferenceable(88) %areg_30"
+    ir.push("  call fastcc void %fct_5($out, ptr nonnull align 8 %slot_5, i1 true, ptr %fce_5)\n  ret void\n}\n")
+    require_pin_dispatch(ir)?
+    for (before, after) in [
+        ("%slot_3, ptr %arg_1", "%slot_3, ptr %arg_2"), ("%arg_1, align 8", "%arg_0, align 8"),
+        ("%fcv_5, 0", "%fcv_5, 1"), ("%fcv_5, 1", "%fcv_5, 0"),
+        ("align 8 %slot_5", "align 8 %other"), ("i1 true", "i1 false"),
+        ("ptr %fce_5)", "ptr %fce_5)\n  call void %fct_5()"),
+    ] {
+        assert (try require_pin_dispatch(replace_once(ir, before, after)?)).is_err()
+    }
+}
+
+test "pinned operation captures one local error cell in the forwarded callback" {
+    let thunk = visitor_symbol(PIN_CALLBACK)?
+    let ir = "\ndefine hidden fastcc void @blood$$mssql_mssql.observe_pinned$$0123456789abcdef0123456789abcdef() {\n"
+    ir.push("  %slot_5 = alloca $PIN_CAPTURED_ERROR, align 8\n")
+    ir.push("  %closure = alloca { ptr, ptr }, align 8\n")
+    ir.push("  %call_arg_0_3_0 = alloca [1 x ptr], align 8\n")
+    ir.push("  %se_0_0 = getelementptr inbounds [1 x ptr], ptr %call_arg_0_3_0, i64 0, i64 0\n")
+    ir.push("  store ptr %slot_5, ptr %se_0_0, align 8\n")
+    ir.push("  %code = insertvalue { ptr, ptr } poison, ptr @$thunk, 0\n")
+    ir.push("  %pair = insertvalue { ptr, ptr } %code, ptr %call_arg_0_3_0, 1\n")
+    ir.push("  store { ptr, ptr } %pair, ptr %closure, align 8\n")
+    ir.push("  call void @llvm.lifetime.start.p0(i64 216, ptr %areg_13)\n")
+    let args = "ptr sret($PIN_RESULT) align 8 %areg_13, ptr %arg_0, ptr %closure, ptr %arg_1"
+    ir.push("  call fastcc void @$PIN_FORWARDER($args)\n  ret void\n}\n")
+    require_pin_capture(ir, thunk)?
+    for (before, after) in [
+        ("observe_pinned", "observe_other"), (PIN_CAPTURED_ERROR.clone(), "%other"),
+        ("store ptr %slot_5", "store ptr %arg_0"), ("ptr %call_arg_0_3_0, 1", "ptr null, 1"),
+        ("i64 216", "i64 208"), (PIN_FORWARDER.clone(), "other"), ("ptr %closure, ptr", "ptr %arg_1, ptr"),
+    ] {
+        assert (try require_pin_capture(replace_once(ir, before, after)?, thunk)).is_err()
+    }
+}

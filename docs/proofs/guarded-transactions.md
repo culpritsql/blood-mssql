@@ -13,6 +13,16 @@ Five [SAW contracts](../../verification/llvm/README.md) execute functions from t
 
 Each check has an altered postcondition that must fail. These contracts cover dispatch and early refusals. Positive request construction, complete diagnostic payloads and physical transmission need separate evidence.
 
+## Executing a pinned operation
+
+The [reachability program](../../verification/llvm/reachable_mssql.blood) forwards an operation as a parameter. This preserves a standalone QueryResult instance of [with_pinned](../../mssql/connection/tx_scope.blood) that Blood otherwise inlines at literal call sites. The [binding checks](../../tools/llvm/pin_callback.blood) trace the captured error slot, forwarding call and exact compiled callback before linking. The [direct proof](../../verification/llvm/mssql.with_pinned.saw) runs the production claim, callback and deferred return without a host assumption.
+
+Each of the transaction, prepared statement and pooled session tags has five cases. An empty pin rejects a transaction as busy at Transaction and the other issuers as StatementBusy at Bind. The callback descriptor and services are unreadable on those paths. The four occupied cases pair success and failure with two connection images. One supplies all 1,016 bytes as arbitrary words subject to the phase. The other gives the session database and language distinct borrowed storage whose bytes are uninitialized. Both pointers and both descriptors must survive.
+
+The verification callback copies the cleanup timeout into the request timeout before checking whether the session is retired. A retired owner reports Closed at Bind with outcome NotSent through its captured error slot and returns tag 2. Other represented phases return an empty query and leave the captured error absent. Both paths restore the modified owner, preserve every other field and any prepared signature, and restore the mutex and thread state including the defer depth. Two controls lose the timeout update or substitute the driver's error tag for the callback tag.
+
+These checks assume a quiescent slot, the normal untracked lock profile and one concrete callback. They cover normal and fallible return. They leave exceptions, arbitrary callbacks, concurrent use and validity of nested opaque data open.
+
 ## Compiled owner restoration
 
 The [pinning and rollback checks](opening-ownership.md) describe the retired placeholder and the branch that skips rollback. [restore_transaction](../../verification/llvm/mssql.restore_transaction.saw) starts from that placeholder and a quiescent, unlocked mutex holding a 1,016-byte connection. The stored session is either Retired with arbitrary transaction bits or idle in any of the seven valid phases. The placeholder has no channel or error, its four string capacities are zero and its phase is Retired. Other placeholder fields are uninitialized. The services are unreadable. The runtime lock tracking word is arbitrary, and the mutex has no registered tracking ID.

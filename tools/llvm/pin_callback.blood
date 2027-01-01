@@ -1,0 +1,96 @@
+// Check the unlinked, nominal ABI. The callback has an 88-byte tagged
+// query result and a separate, captured 216-byte error slot.
+namespace checks
+
+priv const PIN_FORWARDER: str =
+    "blood$$mssql_mssql.exercise_pin_operation_b459b5ef5a5899ffb84cca525b6f8$$cd3cad77532671e06907f78defdecc75"
+priv const PIN_RESULT: str = "%E_R_t_7d404559a60649cce5a8495633adf9d1b4ab7a58f0d56f3c83c4997ee3d84003"
+priv const PIN_OPERATION_RESULT: str = "%E_567d0a177870e34bab0d43e556492d7c"
+priv const PIN_CAPTURED_ERROR: str = "%E_63d273ecef9692de980ed8d284d871cf"
+
+priv fn require_pin_profile(spec: Contract) fails { Failure } {
+    if spec.name != PINNED_OPERATION || !(spec.callback is .Some(.PinnedOperation)) ||
+        spec.extraction != .LoopReader || spec.inlining != .Standard ||
+        spec.thread != .Some(pinned_operation_thread()) || spec.helpers != pinned_operation_helpers() ||
+        spec.host_clock || spec.return_shape.is_some() || spec.specialization.is_some() ||
+        spec.observes.is_some() || spec.partition_law.is_some() || !spec.instructions.is_empty() ||
+        spec.secondary_control.is_none() {
+        fail .Evidence("unexpected pinned operation profile")
+    }
+}
+
+priv fn require_pin_callback(modules: Modules, spec: Contract, body: Definition)
+    needs { std.sys.Fs } fails { Failure }
+{
+    require_pin_profile(spec)?
+    let thunk = visitor_symbol(PIN_CALLBACK)?
+    if body.symbol != PINNED_INSTANCE || body.shard != visitor_shard(modules, thunk)? ||
+        body.shard != visitor_shard(modules, PIN_CALLBACK)? {
+        fail .Evidence("misplaced pinned operation")
+    }
+    let raw = read_text("${modules.directory}/${body.shard}")?
+    require_pin_thunk(raw, thunk)?
+    require_pin_capture(raw, thunk)?
+    require_pin_dispatch(raw)?
+}
+
+priv fn require_pin_thunk(ir: str, thunk: str) fails { Failure } {
+    loan_type(ir, PIN_RESULT)?
+    loan_type(ir, PIN_CAPTURED_ERROR)?
+    if !ir.contains("\n$PIN_OPERATION_RESULT = type { i8, [10 x i64] }\n") {
+        fail .Evidence("unexpected pinned operation result")
+    }
+    let payload = "ptr noalias nonnull sret($PIN_OPERATION_RESULT) align 8"
+    let owner = "ptr noalias nonnull align 8 dereferenceable(1016) %arg_0"
+    let error = "ptr noalias nonnull align 8 dereferenceable(216) %arg_2"
+    let args = "$payload dereferenceable(88) %__sret, $owner, i1 noundef %arg_1, $error"
+    require_declaration(ir, "define hidden fastcc void @$PIN_CALLBACK($args) inlinehint #", " {")?
+    let inputs = "$payload %t_0, ptr %t_1, i1 %t_2"
+    let header = "define linkonce_odr hidden fastcc void @$thunk($inputs, ptr %env) alwaysinline #"
+    let forward = "entry:\n  %cp_0 = getelementptr inbounds [1 x ptr], ptr %env, i64 0, i64 0\n"
+    forward.push("  %c_0 = load ptr, ptr %cp_0, align 8\n")
+    forward.push("  tail call fastcc void @$PIN_CALLBACK($inputs, ptr nonnull align 8 %c_0)\n  ret void\n}\n")
+    require_thunk_body(ir, header, forward)?
+}
+
+priv fn require_pin_capture(ir: str, thunk: str) fails { Failure } {
+    let owner = visitor_site(ir, thunk)?
+    let lines = owner.split("\n")
+    let at = closure_start(lines, thunk)?
+    let .Some(issuer) = primary_symbol(lines[0]) else { fail .Evidence("missing pin fixture") }
+    if source_symbol(issuer) != .Some("mssql.observe_pinned") || at < 2 || at + 4 >= lines.len() {
+        fail .Evidence("unexpected pinned operation issuer")
+    }
+    let storage = "%call_arg_0_3_0"
+    let slot = visitor_store(owner, lines, at, thunk, storage)?
+    let args = "ptr sret($PIN_RESULT) align 8 %areg_13, ptr %arg_0, ptr $slot, ptr %arg_1"
+    if !lines.contains("  $storage = alloca [1 x ptr], align 8") ||
+        !lines.contains("  %slot_5 = alloca $PIN_CAPTURED_ERROR, align 8") ||
+        lines[at - 2] != "  %se_0_0 = getelementptr inbounds [1 x ptr], ptr $storage, i64 0, i64 0" ||
+        lines[at - 1] != "  store ptr %slot_5, ptr %se_0_0, align 8" ||
+        lines[at + 3] != "  call void @llvm.lifetime.start.p0(i64 216, ptr %areg_13)" ||
+        lines[at + 4] != "  call fastcc void @$PIN_FORWARDER($args)" {
+        fail .Evidence("misrouted pinned operation capture")
+    }
+    require_private_value(owner, "%se_0_0")?
+    require_local_count(owner, storage, 3)?
+}
+
+priv fn require_pin_dispatch(ir: str) fails { Failure } {
+    let forward = anonymous_body(ir, "@$PIN_FORWARDER")?
+    let args = "ptr sret($PIN_RESULT) align 8 %__sret, ptr %slot_3, ptr %arg_1, ptr %arg_2"
+    if !forward.contains("\n  call fastcc void @$PINNED_INSTANCE($args)\n  ret void\n") {
+        fail .Evidence("incorrect pinned operation forwarding")
+    }
+    let owner = anonymous_body(ir, "@$PINNED_INSTANCE")?
+    let output = "ptr noalias nonnull sret($PIN_OPERATION_RESULT) align 8 dereferenceable(88) %areg_30"
+    let dispatch = "  %fcv_5 = load { ptr, ptr }, ptr %arg_1, align 8\n"
+    dispatch.push("  %fct_5 = extractvalue { ptr, ptr } %fcv_5, 0\n")
+    dispatch.push("  %fce_5 = extractvalue { ptr, ptr } %fcv_5, 1\n")
+    dispatch.push("  call fastcc void %fct_5($output, ptr nonnull align 8 %slot_5, i1 true, ptr %fce_5)\n")
+    if !owner.contains(dispatch) { fail .Evidence("wrong pinned operation dispatch") }
+    require_local_count(owner, "%arg_1", 2)?
+    require_local_count(owner, "%fcv_5", 3)?
+    require_private_value(owner, "%fct_5")?
+    require_private_value(owner, "%fce_5")?
+}
