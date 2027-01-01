@@ -160,6 +160,23 @@ blood run --frozen -- symbolic --jobs 1 --target aarch64-apple-darwin \
   --subject mssql.Tx.simple_batch --subject mssql.Tx.stream_raw
 ```
 
+## Streaming a prepared statement
+
+The [compiled caller](../../verification/continuation/mssql.Prepared.stream.cfg) has 14 regions, 35 successful checks and one altered claim per region. Its prerequisites include both the [busy entry](../../verification/llvm/mssql.Prepared.stream.entry.saw) and [concrete callback adapter](../../verification/llvm/mssql.Prepared.stream.visit.saw), the claim and return contracts, [statement preparation](../../verification/continuation/mssql.prepare_statement.cfg) and the [typed receiver](#the-typed-stream-receiver).
+
+* The command holds tag 1 and the original prepared pointer. A refused claim publishes the driver diagnostic without a pin return.
+* The [execute operation](../../verification/continuation/mssql.Prepared.stream.operation.saw) borrows the statement at byte 1,040 of the same prepared object. It retains the parameter address and count for a live pointer with any count from zero to 2⁶³ − 1 and for the null empty view. This matches the entry’s signed count guard. Neither the statement fields nor parameter elements are initialized for this transfer check.
+* A preparation error and a delivery error use the same return path. On successful preparation the request passes to the typed receiver with mode zero, the captured visitor and the original services. A visitor failure produces tag 2 without a driver diagnostic.
+* Only successful delivery reaches the [104-byte result transfer](../../verification/continuation/mssql.Prepared.stream.project.saw). The caller disposes of the output vector at byte 80 exactly once. The [next transfer](../../verification/continuation/mssql.Prepared.stream.result.saw) starts with those 24 bytes unreadable, checks the complete cleared response and preserves the 80-byte query in both staging slots. Separate cases use arbitrary word images and real vector pointers.
+* Each outcome after a claim returns the latest connection once under the checked cancellation shield before publishing the query or failure. The [edge checks](../../tools/llvm/continuation_prepared_stream.blood) also require the same pin in every return and reject changed call operands and branches.
+
+The result assumes valid borrowed lifetimes, effects returning according to their contracts and a destructor that consumes exactly the supplied vector. It does not establish server execution, arbitrary callback behavior, or deallocation by the runtime. In particular, returning this pin does not release the prepared handle.
+
+```sh
+cd tools
+blood run --frozen -- symbolic --jobs 1 --subject mssql.Prepared.stream
+```
+
 ## Evidence required
 
 - Compare packet and buffered output under all splits, coalescing, partial headers and alternating modes at boundaries. Check rejected mode changes leave the original reader usable.

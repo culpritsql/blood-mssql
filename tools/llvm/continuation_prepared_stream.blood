@@ -1,0 +1,102 @@
+// Prepared.stream claims the statement's pin before preparing a
+// request, so even local preparation failures owe the same return
+// as errors in delivery. Only the successful reply owns outputs.
+namespace checks
+
+priv fn add_prepared_request(mut regions: Vec<LoopRegion>) {
+    regions.push(.{
+        name: "operation", blocks: "bb87", goals: 2,
+        transition: .{ expected: "5 : [8]", incorrect: "4 : [8]" },
+    })
+    regions.push(.{
+        name: "prepare", blocks: "verified.prepare;bb94;bb98", goals: 4,
+        transition: .{ expected: "1 : [1]", incorrect: "0 : [1]" },
+    })
+}
+
+priv fn add_prepared_result(mut regions: Vec<LoopRegion>) {
+    regions.push(.{
+        name: "project", blocks: "bb100", goals: 2,
+        transition: .{ expected: "llvm_elem owned 10", incorrect: "llvm_elem owned 9" },
+    })
+    regions.push(.{
+        name: "result", blocks: "verified.publish;bb44", goals: 2,
+        transition: .{ expected: "zero : [13][64]", incorrect: "~zero : [13][64]" },
+    })
+}
+
+priv fn prepared_submission(callee: str, result: str) -> str from {} {
+    "  call fastcc void @\"$callee\"(ptr sret($result) align 8 %i22, ptr %i10, ptr %i14)"
+}
+
+// Separate the operation, preflight, callback and result without
+// moving any instruction across an effect or a branch.
+priv fn mark_prepared_request(
+    ir: str, lines: [str], claim: u64, execute: u64, prepare: str,
+) -> str from {} fails { Failure } {
+    let count = result_site(lines, "  store i64 %arg4, ptr %i91, align 8")?
+    let admit = result_site(lines, prepared_submission(prepare, "%1"))?
+    let capture = result_site(lines, "  store ptr %arg5, ptr %i24, align 8")?
+    let transfer = command_transfer(lines, capture, 96, "%i22", "%i95")?
+    if claim >= count || count + 2 != admit || admit >= transfer || capture >= execute {
+        fail .Evidence("wrong prepared stream operation order")
+    }
+    let cut = split_after(ir, lines[count], .BeforeSubmit)?
+    cut = split_after(cut, lines[admit], .AfterPreparation)?
+    cut = split_after(cut, lines[transfer], .BeforeExecution)?
+    output_handoff(cut, lines, execute, "%i102", "%i7")?
+}
+
+// The first two pointers preserve the output vector and connection
+// pin across extracted calls. The signed count guard belongs to this
+// exact public entry, including executions with no parameters.
+priv fn prepared_slots() -> Vec<str> from {} {
+    let slots: Vec<str> = []
+    for pair in [
+        ("%i102.loc", "ptr"), ("%i39.loc", "ptr"), ("%i", "%1"), ("%i7", "%7"), ("%i8", "%11"),
+        ("%i9", "%12"), ("%i10", "%12"), ("%i11", "%8"), ("%i12", "%18"), ("%i13", "%8"),
+        ("%i14", "%20"), ("%i15", "{ ptr, ptr }"), ("%i16", "%18"), ("%i17", "%8"),
+        ("%i18", "%12"), ("%i19", "%12"), ("%i20", "%12"), ("%i21", "%21"),
+        ("%i22", "%0"), ("%i23", "%0"), ("%i24", "[1 x ptr]"),
+    ] {
+        let (slot, shape) = pair
+        slots.push("  $slot = alloca $shape, align 8")
+    }
+    slots.append_move([
+        "  ${initialize_response("%i7")}", row_clear("%i9", 1016),
+        "  %i25 = icmp sgt i64 %arg4, -1", "  call void @llvm.assume(i1 %i25)",
+    ])
+    move slots
+}
+
+priv fn prepared_dispatch(
+    block: str, active: str, frame: PinnedStreamFrame,
+) -> (str, str, str) fails { Failure } {
+    let lines = active.split("\n")
+    let expected = issued_pin_transfer(frame.pin, frame.claim, frame.scratch)
+    expected.append_move([
+        "  call void @\"<operation.call>\"(ptr %arg2, ptr %i14, ptr %arg3, i64 %arg4)",
+        "  call void @llvm.lifetime.start.p0(i64 216, ptr nonnull %i22)",
+        prepared_submission("<$PREPARE_STATEMENT.effect>", "%0"),
+    ])
+    let n = require_transfer_prefix(lines, expected, 2)?
+    let ready = release_value(lines[n], "call i1 @\"<prepare.call>\"(ptr %i22, ptr %i, ptr ${frame.diagnostic})")?
+    let (begin, failure) = status_edges(lines[n + 1], ready, false)?
+    let (driver, value, body) = stream_capture_edges(continuation_arm(block, begin)?, .PreparedQuery, frame)?
+    if failure != driver { fail .Evidence("unrestored prepared request") }
+    (move driver, move value, move body)
+}
+
+priv fn after_stream_outputs(arm: str) -> str fails { Failure } {
+    let lines: Vec<str> = [
+        "  call void @llvm.lifetime.start.p0(i64 -1, ptr %i102.loc)",
+        "  call void @\"<project.call>\"(ptr %i23, ptr %i7, ptr %i102.loc)",
+        "  %i102.reload = load ptr, ptr %i102.loc, align 8",
+        "  call void @llvm.lifetime.end.p0(i64 -1, ptr %i102.loc)",
+        "  ${dispose_outputs("%i102")}",
+        "  call void @\"<result.call>\"(ptr %i102.reload, ptr %i13, ptr %i7, ptr %i17)", "",
+    ]
+    let prefix = std.text.join(lines, "\n")
+    if !arm.starts_with(prefix) { fail .Evidence("wrong prepared reply ownership transfer") }
+    arm[prefix.len()..].clone()
+}

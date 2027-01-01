@@ -4,7 +4,7 @@ namespace checks
 
 @derive(Copy, Eq, Show)
 priv enum StreamRoute {
-    SessionQuery, TransactionQuery, TransactionProcedure, TransactionBulkCopy, TransactionBatch, TransactionRaw,
+    SessionQuery, TransactionQuery, TransactionProcedure, TransactionBulkCopy, TransactionBatch, TransactionRaw, PreparedQuery,
 }
 
 priv const POOLED_STREAM: str = "mssql.PooledSession.stream"
@@ -18,6 +18,7 @@ priv fn stream_source(route: StreamRoute) -> str from {} {
         .TransactionBulkCopy => "mssql.Tx.bulk_copy",
         .TransactionBatch => "mssql.Tx.simple_batch",
         .TransactionRaw => "mssql.Tx.stream_raw",
+        .PreparedQuery => "mssql.Prepared.stream",
     }
 }
 
@@ -28,6 +29,7 @@ priv fn stream_receiver(route: StreamRoute) -> str from {} {
         .TransactionBulkCopy => BULK_COPY.clone(),
         .TransactionBatch => BATCH_OWNER.clone(),
         .TransactionRaw => RAW_OWNER.clone(),
+        .PreparedQuery => STREAM_REQUEST.clone(),
     }
 }
 
@@ -59,6 +61,13 @@ priv struct PinnedStreamFrame {
 
 priv fn stream_frame(route: StreamRoute) -> PinnedStreamFrame {
     match route {
+        .PreparedQuery => .{
+            pin: .{ current: "%i10", reference: "%i39", services: "%arg6" },
+            scratch: "%i9", claim: "%i21", reply: "%i23",
+            projection: .Owned(.{ stage: "%i13", value: "%i17", publication: "%i11" }),
+            diagnostic: "%i12", publish_error: "%i16",
+            visitor: "%arg5", capture: "%i24", closure: "%i15", context: "%i96",
+        },
         .TransactionProcedure => .{
             pin: .{ current: "%i8", reference: "%i35", services: "%arg6" },
             scratch: "%i7", claim: "%i18", reply: "%i19",
@@ -92,6 +101,7 @@ priv fn stream_frame(route: StreamRoute) -> PinnedStreamFrame {
 
 priv fn stream_returns(route: StreamRoute) -> Vec<PinReturn> {
     match route {
+        .PreparedQuery => pin_returns("%i18", "%i19", "%i20"),
         .TransactionRaw => pin_returns("%i10", "%i11", "%i12"),
         .SessionQuery | .TransactionQuery | .TransactionBatch => pin_returns("%i13", "%i14", "%i15"),
         .TransactionProcedure => pin_returns("%i15", "%i16", "%i17"),
@@ -104,18 +114,29 @@ priv fn stream_claim_type(route: StreamRoute) -> u64 from {} {
         .TransactionProcedure | .TransactionBulkCopy => 16,
         .SessionQuery | .TransactionQuery | .TransactionBatch => 15,
         .TransactionRaw => 12,
+        .PreparedQuery => 21,
     }
 }
 
 priv fn pinned_stream_effects(route: StreamRoute, report: bool = false) -> Vec<str> {
-    let calls: Vec<str> = [CLAIM_COMMAND.clone(), stream_receiver(route)]
-    if report { calls.append_move(["visitor capture", "thread control"]) }
+    let calls: Vec<str> = [CLAIM_COMMAND.clone()]
+    if route == .PreparedQuery { calls.push(PREPARE_STATEMENT.clone()) }
+    calls.push(stream_receiver(route))
+    if report {
+        calls.push("visitor capture")
+        if route == .PreparedQuery { calls.push("output drop") }
+        calls.push("thread control")
+    }
     calls.push(RETURN_PINNED.clone())
     move calls
 }
 
 priv fn pinned_stream_blocks(route: StreamRoute) -> (CommandBlocks, str) {
     match route {
+        .PreparedQuery => (CommandBlocks {
+            issue: "bb26", busy: "bb41", transfer: "bb37;bb43", response: "bb103;bb105;bb106",
+            driver: "bb86;bb32", value: "bb67;bb30",
+        }, "bb29"),
         .TransactionRaw => (CommandBlocks {
             issue: "bb16", busy: "bb31", transfer: "bb27;bb33", response: "bb83;bb35;bb85;bb86",
             driver: "bb76;bb22", value: "bb57;bb20",
@@ -136,12 +157,15 @@ priv fn pinned_stream_blocks(route: StreamRoute) -> (CommandBlocks, str) {
 }
 
 priv fn pinned_stream_handoff(route: StreamRoute) -> ContinuationProof {
-    let borrower: CommandBorrower = if route == .SessionQuery { .Session } else { .Transaction }
     let (blocks, body) = pinned_stream_blocks(route)
-    let regions = claim_regions(borrower, blocks.issue, blocks.busy, blocks.transfer)
+    let visitor = stream_visitor(route)
+    let regions = pin_regions(visitor.issuer, blocks.issue, blocks.busy, blocks.transfer)
+    let prepared = route == .PreparedQuery
+    if prepared { add_prepared_request(mut regions) }
+    let branch = if prepared { entry_name(.AfterExecution) } else { entry_name(.AfterCallback) }
     regions.push(.{
-        name: "response", blocks: "verified.visited;${blocks.response}",
-        goals: if route == .TransactionRaw { 4 } else { 5 },
+        name: "response", blocks: "$branch;${blocks.response}",
+        goals: if prepared || route == .TransactionRaw { 4 } else { 5 },
         transition: .{ expected: "0 : [16]", incorrect: "1 : [16]" },
     })
     if route == .TransactionRaw {
@@ -150,6 +174,7 @@ priv fn pinned_stream_handoff(route: StreamRoute) -> ContinuationProof {
             transition: .{ expected: "output (llvm_term count)", incorrect: "output (llvm_term {{ ~count }})" },
         })
     }
+    if prepared { add_prepared_result(mut regions) }
     add_pin_returns(mut regions, stream_returns(route))
     regions.push(tx_publication("drivererror", blocks.driver, true))
     let published = tx_publication("success", blocks.value, false)
@@ -159,7 +184,7 @@ priv fn pinned_stream_handoff(route: StreamRoute) -> ContinuationProof {
         name: "bodyerror", blocks: move body, goals: 1,
         transition: .{ expected: "2 : [8]", incorrect: "1 : [8]" },
     })
-    specialized_continuation("entry", stream_visitor(route).entry, .{
+    specialized_continuation("entry", visitor.entry, .{
         subject: stream_source(route), boundary: .PinnedStream(route), helpers: [], regions: move regions,
     })
 }
