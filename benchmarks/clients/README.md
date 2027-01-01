@@ -29,6 +29,27 @@ machine’s native architecture for timings. The image supports Linux ARM64
 and x86-64. [Dockerfile](Dockerfile) pins the compiler images and checks
 the Blood release against the repository’s checksum file.
 
+### Compare both streaming APIs
+
+From `tools`, run the complete replay with each delivery method.
+
+```sh
+blood run --frozen -- compare --types --reports ../.blood/evidence
+blood run --frozen -- compare --types --visit --reports ../.blood/evidence
+```
+
+The first command measures `QueryStream.next_into`. The second selects
+[`QueryStream.for_each`](../../docs/proofs/owned-stream.md#visiting-buffered-events)
+and labels its results `blood-visit`. Both runs validate every field and use
+the same Rust, Go, Node.js and .NET clients. A full visitor run writes a
+`complete` marker and records its delivery method in `delivery.tsv`.
+A shape or client filter produces `focused-complete` instead.
+
+CI runs these comparisons independently and uploads `client-replay` and
+`visitor-replay` artifacts with the attempt number. Compare each Blood
+result to the Rust measurements in the same artifact. Runners may differ
+in CPU model and background load.
+
 ### Native runs
 
 On Linux or macOS, install the workspace Blood toolchain, Go 1.25 or newer
