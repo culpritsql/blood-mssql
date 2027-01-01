@@ -8,7 +8,7 @@ The [field reader](../../tds/codec/data.blood) uses three length formats. A SQL 
 
 | Contract | Checks | Scope | Rejected expectation |
 | --- | ---: | --- | --- |
-| [read_data](../../verification/llvm/tds.read_data.saw) | 16 | Short UTF-8 and Windows-1252 fields below. All short header and body truncations, width violations and non-NULL rowversion lengths other than eight. Typed NULL in all three formats, empty short binary and odd UTF-16. Every complete VECTOR body whose length disagrees with its dimension count, after the short-field checks. | Advance only one byte on a complete rejected short prefix. |
+| [read_data](../../verification/llvm/tds.read_data.saw) | 18 | Short UTF-8 and Windows-1252 fields below. All short header and body truncations, width violations and non-NULL rowversion lengths other than eight. Typed NULL in all three formats, empty short binary and odd UTF-16. Every complete VECTOR body whose length disagrees with its dimension count, after the short-field checks. | Advance only one byte on a complete rejected short prefix, or copy the length prefix as payload. |
 | [read_legacy](../../verification/llvm/tds.read_legacy.saw) | 15 | Short UTF-8 and Windows-1252 fields below. Every incomplete or illegal span, complete fields with the wrong logical kind, NULL, empty IMAGE, odd NTEXT and TEXT with odd UTF-16. | Report Protocol for a length exceeding the local limit but allowed by metadata. |
 | [read_plp](../../verification/llvm/tds.read_plp.saw) | 3 | All failures before the first append or conversion, including total, capacity and first-chunk checks. Typed NULL, empty binary and empty UDT, including the fixed CLR rule. | Treat a quota failure as Protocol. |
 | [decode_data](../../verification/llvm/tds.decode_data.saw) | 12 | Short UTF-8 and Windows-1252 fields below. Empty binary and rowversion at the conversion layer. Text errors determined by byte length alone. | Return the text discriminant for binary. |
@@ -20,6 +20,18 @@ The two-byte short prefix is consumed before checking the width. A complete perm
 The PLP entry contract applies the advertised capacity to bounded UDT data. A nonzero known total over that capacity can fail before reading any chunk count. A permitted total includes both zero and the unknown sentinel. An empty value needs a zero chunk count and a compatible total. The contract checks a final fixed UDT width mismatch even with a valid empty terminator. Positive appends belong to the separate [chunk contract](../../verification/llvm/tds.read_plp_chunk.saw).
 
 The two conversion entry contracts use uninitialized source storage for rejected lengths from zero through 2⁶³ − 1. Odd UTF-16 lengths return Protocol even when oversized. Even UTF-16 lengths over 16 MiB and oversized custom code pages return Limit. The custom code pages exclude the standard-library CP1252 and UTF-8 paths, which have different entry points.
+
+### Retained binary storage
+
+Two compiled checks exercise the inline and bulk copy paths of a complete
+short binary value. They cover every length from 1 through 8,000 and the
+eight-byte rowversion case. The prior allocation is uniquely owned, with
+enough capacity for the new value and at most 8,000 bytes. Its old length
+and contents are independent of the source. The reader must return that
+same address and capacity, set the exact new length, copy only the body
+and preserve every byte after it. The counterexample changes the source
+offset to include the length prefix. Empty, shared, undersized and
+oversized allocations fall outside this reuse claim.
 
 ### Short UTF-8 and Western European fields
 
