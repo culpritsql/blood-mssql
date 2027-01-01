@@ -1,0 +1,94 @@
+namespace checks
+
+test "proof shards keep aliases and groups together in a stable order" {
+    let selected = grouped_selection()
+    let subjects = proof_shards(selected.contracts, selected.regions, 2)?
+    assert subjects.len() == 2
+    assert subjects[0] == ["tds.read_feature_ack"]
+    assert subjects[1] == ["tds.unrelated"]
+    let first = select_proofs(selected.contracts, selected.regions, subjects[0])?
+    let plan = proof_plan(first)?
+    assert first.contracts.len() == 2 && first.regions.len() == 1
+    assert plan.len() == 6 && plan[5].requires_jobs == [1, 2, 3, 4]
+}
+
+priv fn shared_shard_example() -> ProofSelection from {} {
+    let example = ProofSelection { contracts: [contract("tds.common", .Direct, 1, "x", "y")] }
+    for name in ["tds.left", "tds.right"] {
+        example.contracts.push(contract(name, .Reader, 1, "x", "y"))
+        let caller = acknowledgement_loop()
+        caller.subject = name.clone()
+        caller.calls = [.{ subject: "tds.common" }]
+        example.regions.push(.Loop(move caller))
+    }
+    move example
+}
+
+test "proof shards replay shared prerequisites locally only when their callers separate" {
+    let example = shared_shard_example()
+    let split = proof_shards(example.contracts, example.regions, 2)?
+    assert split == [["tds.left"], ["tds.right"]]
+    for roots in split {
+        let local = select_proofs(example.contracts, example.regions, roots)?
+        assert selected_subjects(local) == ["tds.common", roots[0].clone()]
+        let plan = proof_plan(local)?
+        assert plan.len() == 4 && plan[3].requires_jobs == [0, 1, 2]
+    }
+    // Independent work leaves room for both callers and one shared check.
+    example.contracts.push(contract("tds.heavy", .AllocatedReader, 1, "x", "y"))
+    for name in ["tds.next", "tds.last"] { example.contracts.push(contract(name, .Direct, 1, "x", "y")) }
+    let paired = proof_shards(example.contracts, example.regions, 2)?
+    assert paired[0] == ["tds.left", "tds.right"]
+    assert paired[1] == ["tds.heavy", "tds.next", "tds.last"]
+    assert paired == proof_shards(example.contracts, example.regions, 2)?
+}
+
+test "proof shards reject empty assignments and unavailable dependencies" {
+    let example = shared_shard_example()
+    for count in [0u64, 3, 4] {
+        assert (try proof_shards(example.contracts, example.regions, count)) is .Err(.Usage(_))
+    }
+    assert (try proof_shards([], [], 1)) is .Err(.Usage(_))
+    let absent = example.contracts.try_remove(0)
+    assert absent.is_some()
+    assert (try proof_shards(example.contracts, example.regions, 1)) is .Err(.Evidence(_))
+}
+
+priv fn shard_prerequisites(selection: ProofSelection, plan: [ProofNode], item: ProofNode) -> Vec<str> from {} {
+    let names: Vec<str> = []
+    for id in item.requires_jobs { names.push(proof_job_name(selection, plan[id].job)) }
+    move names
+}
+
+test "proof shards cover every registered job with exactly its full plan prerequisites" {
+    let catalog = llvm_contracts()
+    let regions = outlined_proofs()
+    let full = select_proofs(catalog, regions, [])?
+    let plan = proof_plan(full)?
+    let dependencies = Map.new<str, Vec<str>>()
+    for item in plan {
+        let name = proof_job_name(full, item.job)
+        assert !dependencies.contains(name)
+        dependencies.insert(move name, shard_prerequisites(full, plan, item))
+    }
+    let covered = Map.new<str, bool>()
+    let owners = Map.new<str, bool>()
+    let split = proof_shards(catalog, regions, 8)?
+    assert split.len() == 8
+    for roots in split {
+        assert !roots.is_empty()
+        for name in roots {
+            assert !owners.contains(name)
+            owners.insert(name.clone(), true)
+        }
+        let local = select_proofs(catalog, regions, roots)?
+        let jobs = proof_plan(local)?
+        for item in jobs {
+            let name = proof_job_name(local, item.job)
+            let assert .Ok(required) = try dependencies.get(name)
+            assert shard_prerequisites(local, jobs, item) == required
+            covered.insert(move name, true)
+        }
+    }
+    assert covered.len() == plan.len()
+}

@@ -1,0 +1,134 @@
+/// Split the registered source families, never individual proof groups.
+/// The result is a list of ordinary focus requests for each worker pool.
+namespace checks
+
+// Coarse relative costs from the hosted proof-job timings. Estimates affect
+// placement only. Each group still runs its own law and all assigned checks.
+priv fn contract_work(spec: Contract) -> u64 from {} {
+    let groups = std.num.max(1u64, spec.groups.len())
+    if spec.extraction is .AllocatedReader | .OptimizedReader { return 5 * groups }
+    if groups > 1 || spec.partition_law.is_some() { return 3 * groups }
+    1
+}
+
+priv struct FamilyWork {
+    priv order: Vec<str> = [],
+    priv units: Map<str, u64> = Map.new<str, u64>(),
+    priv total: u64 = 0,
+}
+
+priv fn add_family_work(mut work: FamilyWork, move name: str, units: u64) {
+    let prior = work.units.remove(name) ?? 0
+    if prior == 0 { work.order.push(name.clone()) }
+    work.units.insert(move name, prior + units)
+    work.total += units
+}
+
+priv fn family_work(catalog: [Contract], regions: [OutlinedProof]) -> FamilyWork from {} {
+    let work = FamilyWork {}
+    for spec in catalog { add_family_work(mut work, contract_subject(spec), contract_work(spec)) }
+    for proof in regions {
+        add_family_work(mut work, outlined_owner(proof), if proof is .Loop(_) { 3u64 } else { 1u64 })
+    }
+    move work
+}
+
+priv struct ProofShard {
+    priv roots: Vec<str> = [],
+    priv included: Map<str, bool> = Map.new<str, bool>(),
+    priv load: u64 = 0,
+}
+
+priv fn additional_work(shard: ProofShard, names: [str], work: FamilyWork) -> u64 from {} fails { Failure } {
+    let extra = 0u64
+    for name in names {
+        if shard.included.contains(name) { continue }
+        let .Ok(units) = try work.units.get(name) else { fail .Evidence("unknown proof family $name") }
+        extra += units
+    }
+    extra
+}
+
+priv struct FamilyClosure {
+    priv position: u64,
+    priv subjects: Vec<str>,
+    priv units: u64,
+}
+
+priv fn ordered_closures(index: ProofIndex, regions: [OutlinedProof], work: FamilyWork)
+    -> Vec<FamilyClosure> from {} fails { Failure }
+{
+    let closures: Vec<FamilyClosure> = []
+    let empty = ProofShard {}
+    for position in 0..work.order.len() {
+        let owner = work.order[position]
+        let subjects = proof_closure(index, regions, [owner.clone()])?
+        if subjects.is_empty() || subjects[0] != owner { fail .Evidence("ambiguous shard owner $owner") }
+        let units = additional_work(empty, subjects, work)?
+        closures.push(.{ position, subjects: move subjects, units })
+    }
+    // A caller precedes every proper subset of its dependency closure.
+    // Registration order breaks ties independently of map iteration order.
+    closures.sort_by(|a: FamilyClosure, b: FamilyClosure| -> Ordering {
+        b.units.cmp(a.units).then(a.position.cmp(b.position))
+    })
+    move closures
+}
+
+@derive(Copy)
+priv struct ShardPlacement {
+    priv index: u64,
+    priv added: u64,
+    priv load: u64,
+    priv excess: u64,
+}
+
+// Within the load limit prefer sharing existing prerequisites. If no pool
+// fits, minimize the excess first. A tie keeps the lower shard number.
+priv fn place_closure(shards: [ProofShard], subjects: [str], work: FamilyWork, limit: u64)
+    -> ShardPlacement from {} fails { Failure }
+{
+    let best: Option<ShardPlacement> = .None
+    for i in 0..shards.len() {
+        let added = additional_work(shards[i], subjects, work)?
+        let load = shards[i].load + added
+        let excess = std.num.max(load, limit) - limit
+        if best is .Some(prior) {
+            let order = excess.cmp(prior.excess).then(added.cmp(prior.added)).then(load.cmp(prior.load))
+            if order != .Less { continue }
+        }
+        best = .Some(.{ index: i, added, load, excess })
+    }
+    let .Some(choice) = best else { fail .Evidence("missing proof shard") }
+    choice
+}
+
+priv fn proof_shards(catalog: [Contract], regions: [OutlinedProof], count: u64)
+    -> Vec<Vec<str>> from {} fails { Failure }
+{
+    let _ = outline_batches(regions)?
+    let work = family_work(catalog, regions)
+    if count == 0 || count > work.order.len() { fail .Usage("invalid proof shard count") }
+    // Leave one quarter of the average weight for indivisible closures.
+    let limit = (work.total + work.total / 4) / count
+    let shards: Vec<ProofShard> = []
+    for _ in 0..count { shards.push(.{}) }
+    let assigned = Map.new<str, bool>()
+    for family in ordered_closures(proof_index(catalog, regions), regions, work)? {
+        let root = work.order[family.position]
+        if assigned.contains(root) { continue }
+        let choice = place_closure(shards, family.subjects, work, limit)?
+        shards[choice.index].roots.push(root.clone())
+        shards[choice.index].load = choice.load
+        for subject in family.subjects {
+            assigned.insert(subject.clone(), true)
+            shards[choice.index].included.insert(subject.clone(), true)
+        }
+    }
+    let result: Vec<Vec<str>> = []
+    for shard in shards {
+        if shard.roots.is_empty() { fail .Usage("too few independent proof subjects") }
+        result.push(shard.roots.clone())
+    }
+    move result
+}
