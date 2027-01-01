@@ -1,10 +1,11 @@
 # Streaming reads across six SQL Server clients
 
-On Linux x86-64, Blood led all five other clients in **8 of 8 passes**
-on [`5893245`](https://github.com/culpritsql/blood-mssql/commit/5893245a9032b54e6082086c37be58302f17ca77). The smallest lead was **8.5%** on nullable
-rows. The largest was **43.9%** on mixed text. Two earlier builds lost
-individual passes to Rust mssql-rs. The ARM64 measurements below use
-a different build.
+Blood led five other clients in **24 of 24 passes** across three Linux
+x86-64 runs with the same driver code. Its throughput lead ranged from
+**16.4%** on mixed text to **66.7%** on Unicode. It also used the least
+client CPU per row and had the lowest p95 query time in each pass.
+These results cover four streaming reads on a local replay server.
+Earlier revisions lost individual passes to Rust mssql-rs.
 
 [Run the comparison](../benchmarks/clients/README.md#reproduce-the-comparison) · [Workloads](../benchmarks/clients/README.md#what-each-client-reads) · [Recorded results](../benchmarks/clients/results)
 
@@ -16,21 +17,21 @@ waiting for the peer.
 
 ## Hosted Linux x86-64
 
-### Six clients on [`87a3688`](https://github.com/culpritsql/blood-mssql/commit/87a368889f1deb30b5c1c677ef06df140852a893)
+### Six clients on [`7c9783b`](https://github.com/culpritsql/blood-mssql/commit/7c9783b42450eaea8a276c2b472e7c524ee0caa6)
 
 These are millions of validated rows per second, averaged over the two
-client orders in [this replay](https://github.com/culpritsql/blood-mssql/actions/runs/53153246073/job/164596987605).
+client orders in [this replay](https://github.com/culpritsql/blood-mssql/actions/runs/53156996377/job/164608751707).
 Each pass times 25 queries. Blood also used the least client CPU per row
 and had the lowest p95 query time in all eight passes.
 
 | Client | Numeric | Nullable | Unicode | Mixed text |
 | --- | ---: | ---: | ---: | ---: |
-| Blood mssql | **8.57** | **7.74** | **1.87** | **3.02** |
-| Rust mssql-rs | 5.65 | 5.28 | 1.24 | 2.50 |
-| Rust Tiberius | 3.23 | 2.82 | 0.38 | 0.82 |
-| .NET SqlClient | 5.05 | 4.08 | 0.31 | 0.89 |
-| Go go-mssqldb | 1.83 | 1.74 | 0.28 | 0.81 |
-| Node.js Tedious | 3.03 | 2.79 | 0.96 | 1.41 |
+| Blood mssql | **12.43** | **11.08** | **2.69** | **4.58** |
+| Rust mssql-rs | 8.67 | 7.99 | 1.61 | 3.58 |
+| Rust Tiberius | 5.31 | 4.53 | 0.66 | 1.32 |
+| .NET SqlClient | 6.23 | 5.97 | 0.94 | 1.56 |
+| Go go-mssqldb | 3.60 | 3.38 | 0.52 | 1.52 |
+| Node.js Tedious | 4.99 | 4.53 | 1.48 | 2.32 |
 
 ### Results across builds
 
@@ -46,6 +47,7 @@ in all 48 passes. A negative percentage means it finished ahead of Blood.
 | [`5893245`](https://github.com/culpritsql/blood-mssql/commit/5893245a9032b54e6082086c37be58302f17ca77) | +9.9% / +10.7% | +14.1% / +8.5% | +21.4% / +42.3% | +43.9% / +33.2% |
 | [`5216d78`](https://github.com/culpritsql/blood-mssql/commit/5216d78455a320933e065d8b6227557fd02a572a) | +37.9% / +43.7% | +31.5% / +33.7% | +38.5% / +41.3% | +18.9% / +16.4% |
 | [`87a3688`](https://github.com/culpritsql/blood-mssql/commit/87a368889f1deb30b5c1c677ef06df140852a893) | +55.8% / +47.6% | +47.4% / +46.1% | +46.4% / +56.4% | +17.5% / +24.1% |
+| [`7c9783b`](https://github.com/culpritsql/blood-mssql/commit/7c9783b42450eaea8a276c2b472e7c524ee0caa6) | +42.0% / +44.8% | +34.4% / +43.4% | +66.7% / +66.1% | +28.9% / +27.0% |
 
 The three counts below are the number of passes out of eight in which
 Blood led that metric. A hosted runner can be faster or slower than
@@ -60,11 +62,12 @@ alone cannot tell us how much a code change improved throughput.
 | [`5893245`](https://github.com/culpritsql/blood-mssql/commit/5893245a9032b54e6082086c37be58302f17ca77) | 8 | 8 | 8 | [Job 164580087466](https://github.com/culpritsql/blood-mssql/actions/runs/53147858116/job/164580087466) · [Both orders](../benchmarks/clients/results/x86-64/job-164580087466.txt) |
 | [`5216d78`](https://github.com/culpritsql/blood-mssql/commit/5216d78455a320933e065d8b6227557fd02a572a) | 8 | 8 | 8 | [Job 164589746856](https://github.com/culpritsql/blood-mssql/actions/runs/53150944350/job/164589746856) · [Both orders](../benchmarks/clients/results/x86-64/job-164589746856.txt) |
 | [`87a3688`](https://github.com/culpritsql/blood-mssql/commit/87a368889f1deb30b5c1c677ef06df140852a893) | 8 | 8 | 8 | [Job 164596987605](https://github.com/culpritsql/blood-mssql/actions/runs/53153246073/job/164596987605) · [Both orders](../benchmarks/clients/results/x86-64/job-164596987605.txt) |
+| [`7c9783b`](https://github.com/culpritsql/blood-mssql/commit/7c9783b42450eaea8a276c2b472e7c524ee0caa6) | 8 | 8 | 8 | [Job 164608751707](https://github.com/culpritsql/blood-mssql/actions/runs/53156996377/job/164608751707) · [Both orders](../benchmarks/clients/results/x86-64/job-164608751707.txt) |
 
-The latest two builds use identical driver sources. Across these
-16 passes Blood had the highest throughput, lowest client CPU per row
-and lowest p95. The margin over mssql-rs was smallest on mixed text
-at 16–24%. All six replays passed the value and error checks.
+The latest three revisions used identical driver sources. Across
+these runs, the numeric rate varied from 8.57M to 12.43M rows/s.
+Mixed text had the smallest margin over mssql-rs at 16–29%.
+All seven replays in the table passed the value and error checks.
 
 The separate
 [compiled proof job for `e7d056d`](https://github.com/culpritsql/blood-mssql/actions/runs/53143547851/job/164566508028)
@@ -72,7 +75,11 @@ rejected a renumbered LLVM layout for the bulk packet constructor.
 The next build added an exact layout comparison. The
 [proof job for `5216d78`](https://github.com/culpritsql/blood-mssql/actions/runs/53150944350/job/164589746841)
 found a duplicate SAW binding. `87a3688` disambiguated the name and
-extended the same scope check to focused proof runs.
+extended the same scope check to focused proof runs. Its
+[compiled proof job](https://github.com/culpritsql/blood-mssql/actions/runs/53153246073/job/164596987496)
+then exposed a second issue in the transaction-stream checker.
+`7c9783b` binds return types to the original stack allocations so that
+the module can number those types differently in different builds.
 
 ### Earlier runs with the same driver sources
 
