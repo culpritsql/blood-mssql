@@ -56,6 +56,10 @@ On all four exits after acquisition, the [return checks](../../tools/llvm/contin
 
 These are continuation proofs with the matching cursor and channel release as prerequisites. They require returning, correctly typed decoder and visitor effects, valid disjoint ownership and the direct checks of start, interruption, finish and discard within their own domains. They establish caller decisions at those boundaries. They make no claim of arbitrary callback termination, allocator or destructor behavior, a successful recovery or wire completion.
 
+The [visitor induction](../../verification/smt/pull.smt2) follows each finite sequence of returned effects from either a failed start or a live cursor. At a loop head the numbers of acquired items and calls agree. Only a successful callback can reach the backedge. The model splits the 64-bit visitor result into status and action bytes, permits any remaining bits, and requires a valid action only on success. A decoder honoring `discard_events` cannot return another item after a drain. Under that explicit assumption the next step finishes or fails. Cancel bypasses the next pull. The terminal ownership equations count the caller's release even when that release retires the channel.
+
+Six checks each include a feasible case, a refutation of an invariant violation and a witness for an incorrect alternative. The alternatives introduce stale initial Drain, lose an empty fragment, decode Drain from the status byte, skip release on visitor failure, accept a late failure as a drained success or poll after Cancel. This state model neither bounds time spent in the visitor nor proves the host or server will respond.
+
 ## A visitor that holds the connection
 
 [Four live schedules](../../tests/live/stream_scheduling_tests.blood) exercise the point at which the callback gives control back to the reader. A sibling can cancel the surrounding task while the callback is active. The callback can also take longer than the request deadline. The local test host cannot interrupt arbitrary application code. The driver must check cancellation and time again before delivering another event or beginning a drain.

@@ -586,3 +586,221 @@
              (not (accounted 0))))
 (check-sat)
 (pop 1)
+
+; mssql/connection/stream.blood, stream_delivery. This separate induction
+; follows arbitrary finite prefixes of returned visitor calls. The inputs
+; below are independent of QueryStream.next. An acquired channel is counted
+; only after start_delivery has returned it to the caller. A release denotes
+; a transfer into release_exchange, whether replacement or retirement wins.
+;
+; Calls return with a valid active payload and take the owners indicated
+; by their signatures. The decoder returns no new item after discard_events
+; has returned. No assumption here chooses success for a terminal exchange.
+(declare-const visit-started Bool)
+(declare-const visit-takes Int)
+(declare-const visit-calls Int)
+(declare-const visit-discards Int)
+(declare-const visit-action Int)
+(declare-const visit-read-ok Bool)
+(declare-const visit-raw Bool)
+(declare-const visit-field Int)
+(declare-const visit-result Int)
+(declare-const visit-finish-ok Bool)
+(define-fun visit-continue () Int 0)
+(define-fun visit-drain () Int 1)
+(define-fun visit-cancel-action () Int 2)
+(define-fun visit-prefix ((takes Int) (calls Int) (discards Int) (last Int)) Bool
+    (and (<= 0 calls) (= takes calls) (<= visit-continue last visit-cancel-action)
+         (=> (= calls 0) (= last visit-continue))
+         (= discards (tick (= last visit-drain)))))
+(define-fun visit-initial () Bool
+    (and (= visit-takes 0) (= visit-calls 0) (= visit-discards 0) (= visit-action visit-continue)))
+(assert (ite visit-started
+             (visit-prefix visit-takes visit-calls visit-discards visit-action)
+             visit-initial))
+
+; A transfer into a handler consumes the original cursor. A visitor error
+; reaches neither handler and drops that cursor in the caller.
+(define-fun visit-cancel () Bool (and visit-started (= visit-action visit-cancel-action)))
+(define-fun visit-fetch () Bool (and visit-started (not visit-cancel)))
+(define-fun visit-option () Bool (and visit-fetch visit-read-ok))
+; On successful pull the event discriminator is a byte in 0..1. For
+; a raw fragment the discriminator is the capacity word, all ones for
+; absence. The other option fields are never needed by the two tests.
+(define-fun visit-sentinel () Int 18446744073709551615)
+(assert (=> visit-option (<= 0 visit-field (ite visit-raw visit-sentinel 1))))
+(define-fun visit-acquired () Bool
+    (and visit-option (ite visit-raw (< visit-field visit-sentinel) (= visit-field 1))))
+(assert (=> (= visit-discards 1) (not visit-acquired)))
+(define-fun visit-empty () Bool
+    (ite visit-raw (= visit-field visit-sentinel) (= visit-field 0)))
+(define-fun visit-drop () Bool
+    (ite visit-raw (not (= visit-field visit-sentinel)) (= visit-field 1)))
+(define-fun visit-item () Bool (and visit-option (not visit-empty)))
+(define-fun visit-finish () Bool (and visit-option visit-empty))
+(define-fun visit-stop () Bool (or visit-cancel (and visit-fetch (not visit-read-ok))))
+
+; The visitor returns its status in the low byte, followed by its action.
+; No constraint on the upper 48 bits or the action of a failed callback.
+(assert (<= 0 visit-result visit-sentinel))
+(define-fun visit-body-failed () Bool (and visit-item (not (= (mod visit-result 256) 0))))
+(define-fun visit-returned () Int (mod (div visit-result 256) 256))
+(define-fun visit-loop () Bool (and visit-item (not visit-body-failed)))
+(assert (=> visit-loop (<= visit-continue visit-returned visit-cancel-action)))
+(define-fun visit-suppress () Bool (and visit-loop (= visit-returned visit-drain)))
+(define-fun visit-advance ((last Int) (suppress Bool)) Bool
+    (visit-prefix (+ visit-takes (tick visit-acquired)) (+ visit-calls (tick visit-item))
+                  (+ visit-discards (tick suppress)) last))
+
+; A refused start has only the outer request. A successful start enters
+; the same invariant independently of mode and of the visitor's behavior.
+(echo "pull.visit_entry")
+(push 1)
+(assert (and (not visit-started) visit-initial))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (and (visit-prefix 0 0 0 visit-continue)
+                  (=> (not visit-started)
+                      (not (or visit-fetch visit-loop visit-stop visit-finish visit-body-failed)))
+                  (=> (and visit-started visit-initial) (and visit-fetch (not visit-cancel))))))
+(check-sat)
+(pop 1)
+(push 1)
+; Use a stale Drain action before the first visitor.
+(assert (and visit-started visit-initial (not (visit-prefix 0 0 0 visit-drain))))
+(check-sat)
+(pop 1)
+
+; Only the absent branch asks the compiler's destructor question. Even
+; an empty live raw vector must reach its visitor without a local drop.
+(define-fun visit-transfer ((called Bool) (destroyed Bool)) Bool
+    (and (= called visit-acquired) (not destroyed)
+         (= visit-finish (and visit-option (not visit-acquired)))))
+(echo "pull.visit_item")
+(push 1)
+(assert (and visit-raw visit-option (= visit-field 0) visit-item))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (visit-transfer visit-item (and visit-finish visit-drop))))
+(check-sat)
+(pop 1)
+(push 1)
+; Confuse the capacity-zero empty vector with the all-ones sentinel.
+(assert (and visit-raw visit-option (= visit-field 0)
+             (not (visit-transfer (> visit-field 0) false))))
+(check-sat)
+(pop 1)
+
+(echo "pull.visit_step")
+(push 1)
+(assert (and visit-loop (= visit-calls 57) (= visit-returned visit-drain)
+             (visit-advance visit-returned visit-suppress)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (and visit-loop
+             (not (and (= visit-action visit-continue)
+                       (= visit-discards 0)
+                       (visit-advance visit-returned visit-suppress)
+                       (= visit-suppress (= visit-returned visit-drain))))))
+(check-sat)
+(pop 1)
+(push 1)
+; A caller that tests the status byte for Drain skips the one required
+; discard and then uses the actual action to decide the next iteration.
+(assert (and visit-loop (= visit-returned visit-drain)
+             (not (visit-advance visit-returned (= (mod visit-result 256) visit-drain)))))
+(check-sat)
+(pop 1)
+
+; For any prefix, count the independently selected arm at each consumer.
+; One cursor reaches stop, finish or the local destructor. The same three
+; exits each transfer the original channel and consume the original request.
+(define-fun visit-channel-transfers () Int
+    (+ (tick visit-stop) (tick visit-finish) (tick visit-body-failed)))
+(define-fun visit-request-drops () Int (+ (tick (not visit-started)) visit-channel-transfers))
+(define-fun visit-returns () Bool (not visit-loop))
+(define-fun visit-balanced ((transfers Int) (drops Int)) Bool
+    (and (= (tick visit-started) (+ transfers (tick visit-loop)))
+         (= (+ drops (tick visit-loop)) 1)
+         (= drops (tick visit-returns))
+         (=> visit-started (= transfers drops))
+         (= (+ visit-takes (tick visit-acquired))
+            (+ visit-calls (tick visit-body-failed) (tick visit-loop)))))
+(echo "pull.visit_ownership")
+(push 1)
+(assert (and visit-body-failed (= visit-result 1) (= visit-channel-transfers 1)
+             (visit-balanced visit-channel-transfers visit-request-drops)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (visit-balanced visit-channel-transfers visit-request-drops)))
+(check-sat)
+(pop 1)
+(push 1)
+; A visitor exception bypasses the common release but still drops its request.
+(assert (and visit-body-failed
+             (not (visit-balanced (+ (tick visit-stop) (tick visit-finish)) visit-request-drops))))
+(check-sat)
+(pop 1)
+
+; Outcome of the current iteration, -1 for a backedge. The caller publishes
+; after its chosen release returned. A successful result alone has the
+; completed-delivery flag, which describes a visitor-requested drain.
+(define-fun visit-success () Bool (and visit-finish visit-finish-ok))
+(define-fun visit-answer () Int
+    (ite (not visit-started) 1
+        (ite visit-stop 1
+            (ite visit-finish (ite visit-finish-ok 0 1)
+                (ite (= (mod visit-result 256) 0) (- 1) 2)))))
+(define-fun visit-drained () Bool (and visit-success (= visit-action visit-drain)))
+(define-fun visit-publication ((answer Int) (drained Bool)) Bool
+    (and (= (= answer 0) (and visit-started visit-finish visit-finish-ok))
+         (= drained (and (= answer 0) (= visit-discards 1)))
+         (= (= answer 2) visit-body-failed)
+         (= (= answer (- 1)) visit-loop)
+         (= (= answer 1) (or (not visit-started) visit-stop (and visit-finish (not visit-finish-ok))))
+         (=> (or (= visit-action visit-drain) (= visit-action visit-cancel-action))
+             (and (not visit-item) visit-returns (= visit-channel-transfers 1)))))
+(echo "pull.visit_publication")
+(push 1)
+(assert (and visit-drained (= visit-answer 0) (> visit-calls 0)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (visit-publication visit-answer visit-drained)))
+(check-sat)
+(pop 1)
+(push 1)
+; Treat absence after a drain as final permission before checking the
+; terminal result. The mutant succeeds despite a late error.
+(assert (and visit-finish (= visit-action visit-drain) (not visit-finish-ok)
+             (not (visit-publication 0 true))))
+(check-sat)
+(pop 1)
+
+; Cancel must stop with the cursor, before polling. A drain still polls
+; to get either the final absence or a late failure, never an item.
+(define-fun visit-gate ((poll Bool)) Bool
+    (and (=> (= visit-action visit-cancel-action)
+             (and (not poll) visit-stop (= visit-answer 1) (not visit-finish)))
+         (=> (= visit-action visit-drain)
+             (and poll (not visit-item) (xor visit-stop visit-finish)))
+         (=> (and visit-item (not visit-loop))
+             (and (= visit-answer 2) (not (or visit-finish visit-stop))))))
+(echo "pull.visit_gate")
+(push 1)
+(assert (and visit-cancel (= visit-calls 1) (= visit-answer 1) (not visit-fetch)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (visit-gate visit-fetch)))
+(check-sat)
+(pop 1)
+(push 1)
+; Check Cancel only after an extra pull from the active decoder.
+(assert (and visit-cancel (not (visit-gate visit-started))))
+(check-sat)
+(pop 1)
