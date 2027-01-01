@@ -446,3 +446,80 @@ let published_channel typed = if typed then do {
     raw <- llvm_fresh_var "channel" image;
     return (\base -> llvm_points_to_at_type base image (llvm_term raw));
 };
+
+// Keep the allocated server message distinct from all other owners.
+let login_diagnostic_owner = do {
+    message <- llvm_alloc (llvm_array 32 (llvm_int 8));
+    let original item = do {
+        llvm_points_to_at_type (llvm_elem item 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+        retain_vector item 1 2 3 message {{ 24 : [64] }} {{ 32 : [64] }};
+        llvm_points_to_at_type (llvm_elem item 19) (llvm_int 8) (llvm_term {{ 12 : [8] }});
+        error_stage item {{ 6 : [8] }} {{ 0 : [8] }};
+    };
+    return original;
+};
+
+// An opened endpoint ends in the actual port and federated-auth flag.
+// Both login methods consume the channel and clear the staging copy.
+let take_opened_endpoint integrated typed = do {
+    state <- published_channel typed;
+    let channel_image = llvm_array 72 (llvm_int 64);
+    endpoint <- llvm_alloc_readonly (llvm_struct_type [channel_image,llvm_int 16,llvm_int 8]);
+    state (llvm_elem endpoint 0);
+    port <- llvm_fresh_var "actual port" (llvm_int 16);
+    flag <- llvm_fresh_var "federated" (llvm_int 8);
+    llvm_precond {{ flag <= 1 }};
+    llvm_points_to (llvm_elem endpoint 1) (llvm_term port);
+    llvm_points_to (llvm_elem endpoint 2) (llvm_term flag);
+    let size = if integrated then {{ 576 : [64] }} else {{ 578 : [64] }};
+    temporary <- llvm_symbolic_alloc false 8 size;
+    channel <- llvm_alloc (llvm_array 72 (llvm_int 64));
+    selected <- llvm_alloc (if integrated then llvm_int 16 else llvm_int 8);
+    llvm_execute_func [temporary,endpoint,channel,selected];
+    state channel;
+    llvm_points_to_at_type temporary (llvm_array 72 (llvm_int 64)) (llvm_term {{ zero : [72][64] }});
+    return (selected,port,flag);
+};
+
+// The candidate session is transferred before finish_open clones the
+// login snapshot. Its database and language may already own allocations.
+let returned_session typed = do {
+    let image = llvm_array 10 (llvm_int 64);
+    raw <- llvm_fresh_var "session" image;
+    if typed then do {
+        database <- llvm_alloc_readonly (llvm_array 32 (llvm_int 8));
+        language <- llvm_alloc_readonly (llvm_array 32 (llvm_int 8));
+        return (\slot -> do {
+            let item = llvm_cast_pointer slot image;
+            retain_vector item 0 1 2 database {{ 24 : [64] }} {{ 32 : [64] }};
+            retain_vector item 3 4 5 language {{ 24 : [64] }} {{ 32 : [64] }};
+            llvm_points_to_at_type (llvm_elem item 6) (llvm_array 4 (llvm_int 64)) (llvm_term {{ drop `{6} raw }});
+        });
+    } else return (\slot -> llvm_points_to_at_type slot image (llvm_term raw));
+};
+
+let pass_login_session typed expected = verify_reader (do {
+    state <- returned_session typed;
+    result <- result_buffer 26;
+    result_tag result {{ 0 : [8] }};
+    state (llvm_elem result 1);
+    saved <- result_buffer 26;
+    llvm_execute_func [result,llvm_elem saved 1,saved];
+    result_tag saved expected;
+    state (llvm_elem saved 1);
+});
+
+let pass_login_failure typed expected = verify_reader (do {
+    state <- if typed then login_diagnostic_owner else do {
+        raw <- llvm_fresh_var "diagnostic" (llvm_array 26 (llvm_int 64));
+        return (\item -> llvm_points_to item (llvm_term raw));
+    };
+    result <- result_buffer 26;
+    result_tag result {{ 1 : [8] }};
+    state (llvm_elem result 1);
+    temporary <- llvm_alloc (llvm_array 26 (llvm_int 64));
+    saved <- result_buffer 26;
+    llvm_execute_func [result,temporary,saved];
+    result_tag saved expected;
+    state (llvm_elem saved 1);
+});
