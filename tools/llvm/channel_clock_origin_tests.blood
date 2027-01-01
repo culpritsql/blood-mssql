@@ -1,5 +1,14 @@
 namespace checks
 
+priv fn login_checkpoint_aliases() -> str from {} {
+    let source = "!3 = !{!4, !6}\n"
+    source.push("!4 = distinct !{!4, !5, !\"checkpoint: %__sret\"}\n")
+    source.push("!5 = distinct !{!5, !\"checkpoint\"}\n")
+    source.push("!6 = distinct !{!6, !7, !\"budget: %__sret\"}\n")
+    source.push("!7 = distinct !{!7, !\"budget\"}\n")
+    move source
+}
+
 priv fn channel_clock_case(name: str) -> str from {} {
     let ir = clock_fixture("  %tick = call i64 @clock_gettime_nsec_np(i32 8)")
     let output = "sret(%E_aabedffcbbc633af455675dc0495885a) align 8"
@@ -8,10 +17,11 @@ priv fn channel_clock_case(name: str) -> str from {} {
     if name == CHECK_LOGIN_BUDGET || name == CONFIGURE_SOCKET {
         let limit = if name == CONFIGURE_SOCKET { "%arg_2" } else { "%arg_0" }
         ir.push("$call, i64 $limit), !noalias !3\n  ret void\n}\n")
+        ir.push(example_aliases(3, false))
         return move ir
     }
-    let alias = if name == READ_PACKET { "0" } else if name == READ_REPLY { "24" }
-        else if name == RECEIVE_RESPONSE { "26" } else { "3" }
+    let alias = if name == READ_PACKET { 0u64 } else if name == READ_REPLY { 24u64 }
+        else if name == RECEIVE_RESPONSE { 26u64 } else { 3u64 }
     let result = if name == READ_PACKET { "%areg_26" } else { "%areg_27" }
     ir.push("  br label %bb_1\nbb_1:\n$call, i64 %arg_2), !noalias !$alias\n")
     ir.push("  call fastcc void @\"supply\"(ptr $output $result, ptr %arg_0, i64 %arg_2, ptr %arg_3)\n")
@@ -25,12 +35,15 @@ priv fn channel_clock_case(name: str) -> str from {} {
         ir.push("define hidden fastcc void @\"reply\"() {\nentry_alloca:\n")
         ir.push("  call fastcc void @\"receive\"(ptr $output %areg_41, ptr %arg_0, i16 %arg_1, i64 %arg_3, ptr %arg_5)\n  ret void\n}\n")
     }
+    ir.push(example_aliases(alias, false))
     move ir
 }
 
 priv fn channel_clock_modules() -> Modules from {} {
     let modules = Modules { directory: "", triple: DARWIN_ARM64 }
     modules.primary.insert("mssql.time_left", .{ shard: "", symbol: "clock_owner" })
+    modules.primary.insert("mssql.checkpoint", .{ shard: "", symbol: "checkpoint" })
+    modules.primary.insert(CHECK_LOGIN_BUDGET.clone(), .{ shard: "", symbol: "budget" })
     modules.primary.insert("mssql.supply_input", .{ shard: "", symbol: "supply" })
     modules.primary.insert(READ_MESSAGE.clone(), .{ shard: "", symbol: "receive" })
     modules.primary.insert(READ_REPLY.clone(), .{ shard: "", symbol: "reply" })
@@ -79,20 +92,42 @@ test "channel clock binds first read, retry dependency and login deadline forwar
     }
 }
 
+test "a channel checkpoint follows the exact owner across reordered modules" {
+    let modules = channel_clock_modules()
+    let owner = channel_clock_case(READ_PACKET)
+    let moved = replace_once(owner, example_aliases(0, false), example_aliases(159, false))?
+    let ir = replace_once(moved, "!noalias !0", "!noalias !159")?
+    check_clock_origin(ir, modules, READ_PACKET, "receive")?
+    for (old, bad) in [
+        ("!noalias !159", "!noalias !160"), ("!noalias !159", "!noalias !159, !other !2"),
+        ("!159 = !{!160}", "!159 = !{!160, !160}"), ("!{!160}", "!{!160no}"),
+        ("!159 = !{!160}", "!159 = !{!160}\n!159 = !{!160}"),
+        ("!160 = distinct", "!160 ="), ("!{!160, !161", "!{!161, !161"),
+        ("!160, !161", "!160, !160"), ("checkpoint: %__sret", "checkpoint: %arg_0"),
+        ("checkpoint: %__sret", "budget: %__sret"), ("!\"checkpoint\"}", "!\"budget\"}"),
+        ("!161 = distinct", "!166 = distinct"),
+    ] {
+        let changed = replace_once(ir, old, bad)?
+        assert (try check_clock_origin(changed, modules, READ_PACKET, "receive")).is_err()
+    }
+}
+
 test "provider clock binds the first deadline to the login argument" {
-    let modules = Modules { directory: "", triple: DARWIN_ARM64 }
-    modules.primary.insert("mssql.time_left", .{ shard: "", symbol: "clock_owner" })
+    let modules = channel_clock_modules()
     let call = "  call fastcc void @\"clock_owner\"(ptr sret(%E_aabedffcbbc633af455675dc0495885a) align 8"
     let first = "$call %areg_4.i.i, i64 %arg_3), !noalias !3"
     let ir = clock_fixture("  %tick = call i64 @clock_gettime_nsec_np(i32 8)")
     ir.push("define internal fastcc void @\"provider\"() {\nentry_alloca:\n$first\n")
     ir.push("  call void @advance()\n")
     ir.push("  ret void\n}\n")
+    ir.push(login_checkpoint_aliases())
     check_clock_origin(ir, modules, SEND_INITIAL, "provider")?
     assert (try check_clock_origin(ir, modules, INTEGRATED_LOGIN, "provider")).is_err()
     let changes: Vec<(str, str)> = [
         (first.clone(), "  call void @advance()\n$first"), (first.clone(), "$first\n$first"),
         ("%areg_4.i.i, i64 %arg_3", "%areg_4.i.i, i64 %arg_1"), ("!noalias !3", "!noalias !9"),
+        ("!{!4, !6}", "!{!4}"), ("!{!4, !6}", "!{!6, !4}"), ("!{!4, !6}", "!{!4, !4}"),
+        ("budget: %__sret", "budget: %arg_0"), ("!6, !7", "!6, !5"),
     ]
     for (old, bad) in changes {
         let changed = replace_once(ir, old, bad)?

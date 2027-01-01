@@ -4,18 +4,68 @@ namespace checks
 
 priv const RECOVERY_RESULT: str = "%E_9d5f0a0959b82025a95d938e0b4bc374"
 
-priv fn interrupt_budget_call(recovery: str) -> str from {} {
+// Bind the aliases on an inlined callee to one instance of its ABI.
+// LLVM numbers the same scopes differently as the shard order changes.
+priv fn terminal_aliases(
+    records: [str], index: str, owner: str, arguments: [str],
+) -> Vec<str> from {} fails { Failure } {
+    let scopes = alias_indices(records, index)?
+    if scopes.len() != arguments.len() + 1 { fail .Evidence("wrong terminal alias count") }
+    let result = sample_domain(records, scopes[0], owner, "__sret")?
+    for i in 0..arguments.len() {
+        if sample_domain(records, scopes[i + 1], owner, arguments[i])? != result {
+            fail .Evidence("mixed terminal alias domains")
+        }
+    }
+    move scopes
+}
+
+priv const INTERRUPT_CURSOR_COPY: str = "  call void @llvm.memmove.p0.p0.i64(ptr noundef nonnull align 8 dereferenceable(480) %mef_8.i, "
+
+priv struct InterruptAliases {
+    priv budget: str,
+    priv transfer: str,
+    priv recovery: str,
+}
+
+priv fn interrupt_alias(lines: [str], prefix: str) -> str from {} fails { Failure } {
+    let tail = metadata_tail(lines, prefix)?
+    let .Ok(pair) = try std.text.split_once(tail, ", !noalias !") else { fail .Evidence("missing interruption scope") }
+    move pair.after
+}
+
+// The budget load, lifetime start and tag store share the same list.
+// The move omits the cursor. Recovery uses only the result and cursor.
+// Bind the latter two lists to the exact references on the budget load.
+priv fn interrupt_aliases(ir: str, caller: str, owner: str) -> InterruptAliases from {} fails { Failure } {
+    let lines = caller.split("\n")
+    let sites = InterruptAliases {
+        budget: interrupt_alias(lines, "  %r_8.i = ")?,
+        transfer: interrupt_alias(lines, INTERRUPT_CURSOR_COPY)?,
+        recovery: interrupt_alias(lines, "  %r_10.i = ")?,
+    }
+    let records = ir.split("\n")
+    let scope = terminal_aliases(records, sites.budget, owner, ["arg_2", "arg_3", "arg_4", "arg_5"])?
+    let transfer = [scope[0].clone(), scope[1].clone(), scope[3].clone(), scope[4].clone()]
+    if alias_indices(records, sites.transfer)? != transfer ||
+        alias_indices(records, sites.recovery)? != [scope[0].clone(), scope[2].clone()] {
+        fail .Evidence("different interruption transfer or recovery scopes")
+    }
+    move sites
+}
+
+priv fn interrupt_budget_call(recovery: str, sites: InterruptAliases) -> str from {} {
     let edge = "  %gep_f_7.i = getelementptr inbounds nuw i8, ptr %slot_3, i64 960\n"
-    edge.push("  %r_8.i = load i64, ptr %gep_f_7.i, align 8, !noalias !116\n")
-    edge.push("  call void @llvm.lifetime.start.p0(i64 488, ptr nonnull %areg_5.i), !noalias !116\n")
-    edge.push("  store i8 1, ptr %areg_5.i, align 1, !noalias !116\n")
+    edge.push("  %r_8.i = load i64, ptr %gep_f_7.i, align 8, !noalias !${sites.budget}\n")
+    edge.push("  call void @llvm.lifetime.start.p0(i64 488, ptr nonnull %areg_5.i), !noalias !${sites.budget}\n")
+    edge.push("  store i8 1, ptr %areg_5.i, align 1, !noalias !${sites.budget}\n")
     edge.push("  %mef_8.i = getelementptr inbounds nuw i8, ptr %areg_5.i, i64 8\n")
-    edge.push("  call void @llvm.memmove.p0.p0.i64(ptr noundef nonnull align 8 dereferenceable(480) %mef_8.i, ")
-    edge.push("ptr noundef nonnull align 8 dereferenceable(480) %areg_13, i64 480, i1 false), !noalias !117\n")
+    edge.push(INTERRUPT_CURSOR_COPY)
+    edge.push("ptr noundef nonnull align 8 dereferenceable(480) %areg_13, i64 480, i1 false), !noalias !${sites.transfer}\n")
     edge.push("  %gep_f_9.i = getelementptr inbounds nuw i8, ptr %slot_3, i64 760\n")
     edge.push("  %r_10.i = call fastcc i8 @\"$recovery\"(ptr nonnull align 8 dereferenceable(536) %slot_5, ")
     edge.push("ptr %gep_f_9.i, ptr nonnull readonly align 8 %slot_4, i64 %r_8.i, ptr %areg_5.i, ")
-    edge.push("ptr nonnull align 8 dereferenceable(208) %slot_10, ptr nonnull readonly align 8 dereferenceable(8) %arg_1), !noalias !118\n")
+    edge.push("ptr nonnull align 8 dereferenceable(208) %slot_10, ptr nonnull readonly align 8 dereferenceable(8) %arg_1), !noalias !${sites.recovery}\n")
     move edge
 }
 
@@ -47,14 +97,15 @@ priv fn recovery_callee(ir: str, modules: Modules, owner: str, subject: str) -> 
     if subject == RECOVER_INTERRUPTION { return owner.clone() }
     let caller = interrupt_caller(ir, modules, owner, subject)?
     let target = sole_statement_target(ir, modules, RECOVER_INTERRUPTION)?
-    if !caller.contains("\n${interrupt_budget_call(target)}") {
+    let .Ok(stop) = try modules.primary.get(STOP_DELIVERY) else { fail .Evidence("missing delivery stop") }
+    let sites = interrupt_aliases(ir, caller, stop.symbol)?
+    if !caller.contains("\n${interrupt_budget_call(target, sites)}") {
         fail .Evidence("changed cancellation budget or cursor move")
     }
     anonymous_body(ir, "@\"$target\"")?
 }
 
-priv fn terminal_pull_route(item: str, wrapped: bool) -> str from {} fails { Failure } {
-    let scope = if wrapped { 203u64 } else { 146u64 }
+priv fn terminal_pull_route(item: str, scope: str) -> str from {} fails { Failure } {
     let thunk = visitor_symbol(NEXT_EVENT_PULL)?
     let route = "  store ptr @$thunk, ptr %slot_6.i, align 8, !noalias !$scope\n"
     route.push("  %.fca.1.gep = getelementptr inbounds nuw i8, ptr %slot_6.i, i64 8\n")
@@ -65,14 +116,17 @@ priv fn terminal_pull_route(item: str, wrapped: bool) -> str from {} fails { Fai
     move route
 }
 
-priv fn recovery_cursor(ir: str, modules: Modules, response: str, wrapped: bool) -> str from {} fails { Failure } {
+priv fn recovery_cursor(ir: str, modules: Modules, response: str) -> str from {} fails { Failure } {
     let drain = sole_statement_target(ir, modules, "mssql.drain_cursor")?
     let item = sole_statement_target(ir, modules, "$NEXT_ITEM.typed")?
     let output = "ptr sret($RECOVERY_RESULT) align 8 %areg_38"
     let inputs = "ptr %arg_0, ptr %slot_9, i16 %arg_1, i8 %arg_2, i64 %arg_4, ptr %arg_7"
     let call = "  call fastcc void @\"$drain\"($output, $inputs)"
     let decoder = anonymous_body(ir, "@\"$drain\"")?
-    let route = terminal_pull_route(item, wrapped)?
+    let binding = "  store ptr null, ptr %.fca.1.gep, align 8, !noalias !"
+    let index = metadata_tail(decoder.split("\n"), binding)?
+    let _ = terminal_aliases(ir.split("\n"), index, NEXT_EVENT_ENTRY, ["arg_1", "arg_4"])?
+    let route = terminal_pull_route(item, index)?
     if item != item_symbol(.Typed) || !response.split("\n").contains(call) || !decoder.contains("\n$route") {
         fail .Evidence("wrong deadline or event adapter in terminal pull")
     }
@@ -110,7 +164,7 @@ priv fn require_terminal_clocks(ir: str, modules: Modules, owner: str, subject: 
     let target = sole_statement_target(ir, modules, "mssql.interrupt_request")?
     let worker = anonymous_body(ir, "@\"$target\"")?
     let reply = terminal_reply_clock(ir, modules, worker)?
-    let cursor = recovery_cursor(ir, modules, reply, terminal_interruption(subject))?
+    let cursor = recovery_cursor(ir, modules, reply)?
     let .Ok(reader) = try modules.primary.get("mssql.time_left") else { fail .Evidence("missing recovery deadline") }
     let symbol = "@\"${reader.symbol}\""
     if ir.split(reader.symbol).len() != 7 || !ir.split("\n").contains("uselistorder ptr $symbol, { 2, 3, 1, 0 }") {

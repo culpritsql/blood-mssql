@@ -13,14 +13,41 @@ priv fn wait_dependency(ir: str, modules: Modules, name: str) -> str from {} fai
     move symbol
 }
 
-priv fn stream_wait_body(ir: str, modules: Modules, owner: str) -> str from {} fails { Failure } {
+// Both reads descend through Stream and Wire. Only the length read
+// borrows the underlying Bytes, and the two enclosing scopes are shared.
+priv fn require_wait_scopes(records: [str], length: str, offset: str) fails { Failure } {
+    let bytes = alias_indices(records, scope_number(length)?)?
+    let cursor = alias_indices(records, scope_number(offset)?)?
+    if bytes.len() != 3 || cursor.len() != 2 || bytes[1] != cursor[0] || bytes[2] != cursor[1] {
+        fail .Evidence("wrong socket wait alias scopes")
+    }
+    let owners = [
+        "blood$$std.bytes.Bytes.len$$cf55d97c978d0d7cd2bb41646dca0266",
+        "blood$$tls.io_tls.io.Wire.wants_write$$1cd1a37ef3ec2dd5f3b8fddf834ebf10",
+        "blood$$tls.io_tls.io.Stream.wants_write$$0022779e9e29b4eb0c141f68fe896031",
+    ]
+    for i in 0..owners.len() { let _ = sample_domain(records, bytes[i], owners[i], "arg_0")? }
+}
+
+priv fn stream_wait_body(
+    ir: str, modules: Modules, owner: str, records: [str], defined: str,
+) -> str from {} fails { Failure } {
     let wait = wait_dependency(ir, modules, WAIT_READY)?
     let arguments = "$WAIT_OUTPUT %__sret, ptr %arg_0, i32 %r_1.i.i.i, i8 %slot_2.sroa.0.0, i64 %arg_1"
     let prefix = entry_prefix(owner, "  call fastcc void $wait($arguments)\n", ["entry_alloca"])?
+    let range = metadata_leaf(records, "!{i64 0, i64 281474976710656}")?
+    let length = "  %r_1.i.i.i.i = load i64, ptr %r_1.lp.i.i.i.i, align 8, !range $range, !alias.scope "
+    let offset = "  %r_2.i.i.i = load i64, ptr %gep_f_2.i.i.i, align 8, !alias.scope "
+    let lines = prefix.split("\n")
+    let .Ok(load) = try std.text.split_once(metadata_tail(lines, length)?, ", !noundef ") else {
+        fail .Evidence("missing socket wait length metadata")
+    }
+    let position = metadata_tail(lines, offset)?
+    require_wait_scopes(records, load.before, position)?
     let expected = "  %r_1.lp.i.i.i.i = getelementptr inbounds nuw i8, ptr %arg_0, i64 352\n"
-    expected.push("  %r_1.i.i.i.i = load i64, ptr %r_1.lp.i.i.i.i, align 8, !range !6, !alias.scope !7, !noundef !4\n")
+    expected.push("$length${load.before}, !noundef $defined\n")
     expected.push("  %gep_f_2.i.i.i = getelementptr inbounds nuw i8, ptr %arg_0, i64 376\n")
-    expected.push("  %r_2.i.i.i = load i64, ptr %gep_f_2.i.i.i, align 8, !alias.scope !14\n")
+    expected.push("$offset$position\n")
     expected.push("  %r_3.i.i.i21 = icmp ult i64 %r_2.i.i.i, %r_1.i.i.i.i\n")
     expected.push("  %slot_2.sroa.0.0 = select i1 %r_3.i.i.i21, i8 3, i8 1\n")
     expected.push("  %gep_f_0.i.i = getelementptr inbounds nuw i8, ptr %arg_0, i64 384\n")
@@ -41,15 +68,19 @@ priv fn starts_wait_block(body: str, label: str, first: str) -> bool {
 }
 
 priv fn require_wait_clock(ir: str, modules: Modules, owner: str, name: str) fails { Failure } {
+    let records = ir.split("\n")
+    let defined = metadata_leaf(records, "!{}")?
+    let status = metadata_leaf(records, "!{i8 0, i8 2}")?
+    let weights = metadata_leaf(records, "!{!\"branch_weights\", i32 10000, i32 1}")?
     let stream = name == WAIT_FOR_STREAM
-    let body = if stream { stream_wait_body(ir, modules, owner)? } else { owner.clone() }
+    let body = if stream { stream_wait_body(ir, modules, owner, records, defined)? } else { owner.clone() }
     let update = wait_dependency(ir, modules, "mssql.set_interest")?
     let clock = wait_dependency(ir, modules, "mssql.time_left")?
     let register = "$update($WAIT_OUTPUT %areg_43, ptr %arg_0, i32 %arg_1, i8 %arg_2)"
     let _ = mandatory_dispatch(body, register)?
-    let success = "  call fastcc void $register\n  %r_54 = load i8, ptr %areg_43, align 1, !range !3, !noundef !4\n"
+    let success = "  call fastcc void $register\n  %r_54 = load i8, ptr %areg_43, align 1, !range $status, !noundef $defined\n"
     success.push("  %trunc = trunc nuw i8 %r_54 to i1\n  %cond = icmp eq i1 %trunc, false\n")
-    success.push("  br i1 %cond, label %bb_1, label %bb_2, !prof !5\n\nbb_1:")
+    success.push("  br i1 %cond, label %bb_1, label %bb_2, !prof $weights\n\nbb_1:")
     let resume = "  call void @llvm.lifetime.end.p0(i64 56, ptr nonnull %areg_43)\n  br label %bb_3\n"
     let first = "  call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %areg_45)\n"
     if !body.contains(success) || !starts_wait_block(body, "bb_1", resume) ||

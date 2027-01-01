@@ -34,11 +34,22 @@ priv fn dispatch_read_body(ir: str, modules: Modules, owner: str, name: str) -> 
     dispatched_reader(ir, modules, caller, READ_MESSAGE, out)?
 }
 
-priv fn read_clock_scope(name: str) -> str from {} {
-    if name == READ_PACKET { return "0" }
-    if name == READ_REPLY { return "24" }
-    if name == RECEIVE_RESPONSE { return "26" }
-    "3"
+// A nested login sample belongs to both projected result slots. Packet
+// readers only borrow the checkpoint slot. Check the owning definitions
+// before using the alias index in a dispatch or control-flow comparison.
+priv fn channel_checkpoint(records: [str], modules: Modules, body: str, call: str, login: bool) -> str from {} fails { Failure } {
+    let .Ok(check) = try modules.primary.get("mssql.checkpoint") else { fail .Evidence("missing checkpoint") }
+    let index = metadata_tail(body.split("\n"), "  call fastcc void $call, !noalias !")?
+    let aliases = alias_indices(records, index)?
+    let width = if login { 2u64 } else { 1u64 }
+    if aliases.len() != width { fail .Evidence("wrong channel checkpoint scope count") }
+    let sample = sample_domain(records, aliases[0], check.symbol, "__sret")?
+    if login {
+        let .Ok(budget) = try modules.primary.get(CHECK_LOGIN_BUDGET) else { fail .Evidence("missing login budget") }
+        let guard = sample_domain(records, aliases[1], budget.symbol, "__sret")?
+        if sample == guard { fail .Evidence("shared login checkpoint scope") }
+    }
+    move index
 }
 
 priv fn require_first_iteration(body: str, call: str) fails { Failure } {
@@ -78,18 +89,26 @@ priv fn require_channel_clock(ir: str, modules: Modules, owner: str, name: str) 
     if ir.split(clock.symbol).len() != 3 { fail .Evidence("unexpected channel deadline uses") }
     let symbol = "@\"${clock.symbol}\""
     let call = "$symbol(ptr sret(%E_aabedffcbbc633af455675dc0495885a) align 8"
-    if name == FINISH_OPEN {
-        require_login_publication_clock(owner, call)?
-    } else if provider_clock_subject(name) {
-        let _ = mandatory_dispatch(owner, "$call %areg_4.i.i, i64 %arg_3), !noalias !3")?
+    let records = ir.split("\n")
+    if name == FINISH_OPEN || provider_clock_subject(name) {
+        let inner = "$call %areg_4.i.i, i64 %arg_3)"
+        let alias = channel_checkpoint(records, modules, owner, inner, true)?
+        let sample = "$inner, !noalias !$alias"
+        if name == FINISH_OPEN {
+            require_login_publication_clock(records, owner, sample, alias)?
+        } else {
+            let _ = mandatory_dispatch(owner, sample)?
+        }
     } else if name == CHECK_LOGIN_BUDGET || name == CONFIGURE_SOCKET {
         let limit = if name == CONFIGURE_SOCKET { "%arg_2" } else { "%arg_0" }
-        let _ = mandatory_dispatch(owner, "$call %areg_4.i, i64 $limit), !noalias !3")?
+        let inner = "$call %areg_4.i, i64 $limit)"
+        let alias = channel_checkpoint(records, modules, owner, inner, false)?
+        let _ = mandatory_dispatch(owner, "$inner, !noalias !$alias")?
     } else {
-        let packet = name == READ_PACKET
         let reader = dispatch_read_body(ir, modules, owner, name)?
-        let alias = read_clock_scope(name)
-        require_channel_loop(ir, modules, reader, "$call %areg_4.i, i64 %arg_2), !noalias !$alias", packet)?
+        let inner = "$call %areg_4.i, i64 %arg_2)"
+        let alias = channel_checkpoint(records, modules, reader, inner, false)?
+        require_channel_loop(ir, modules, reader, "$inner, !noalias !$alias", name == READ_PACKET)?
     }
     require_clock_read(anonymous_body(ir, symbol)?)?
 }
