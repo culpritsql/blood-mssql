@@ -1,0 +1,108 @@
+namespace checks
+
+test "mixed stream bodies pin sampled entry and unconditional decoder aliases" {
+    let entries = sampled_visitor_streams()
+    let adapters = [batch_adapter(), fragment_adapter()]
+    assert entries.len() == 2 && adapters.len() == 2
+    for i in 0..2u64 {
+        let open = entries[i]
+        let pull = adapters[i]
+        assert open.host_clock && !pull.host_clock
+        let .Some(caller) = open.specialization else { fail Failure.Evidence("missing stream entry") }
+        let .Some(decoder) = pull.specialization else { fail Failure.Evidence("missing stream decoder") }
+        let source = if i == 0 { BATCH_OWNER } else { RAW_OWNER }
+        assert caller.source == source && decoder.source == source
+        let wanted = RequestedModules {}
+        request_contract(mut wanted, pull)?
+        request_contract(mut wanted, open)?
+        assert requested_body(wanted, source, caller.symbol)? == .Some(open.name.clone())
+        assert requested_body(wanted, source, decoder.symbol)? == .Some(pull.name.clone())
+        assert (try request_contract(mut wanted, pull)).is_err()
+        assert (try requested_body(wanted, source, "unknown")).is_err()
+    }
+}
+
+test "stream adapter storage and allocation controls reject mismatched roles" {
+    let entries = sampled_visitor_streams()
+    let adapters = [batch_adapter(), fragment_adapter()]
+    for i in 0..2u64 {
+        let proof = adapters[i]
+        require_reader_allocation(proof)?
+        let wrong = proof.clone()
+        wrong.specialization = entries[i].specialization.clone()
+        assert (try require_reader_allocation(wrong)).is_err()
+        wrong.specialization = .None
+        assert (try require_reader_allocation(wrong)).is_err()
+        wrong = proof.clone()
+        wrong.thread = adapters[1 - i].thread
+        assert (try require_reader_allocation(wrong)).is_err()
+        wrong = proof.clone()
+        wrong.inlining = adapters[1 - i].inlining
+        assert (try require_reader_allocation(wrong)).is_err()
+        wrong = proof.clone()
+        wrong.helpers.push("--rfunc=^extra")
+        assert (try require_reader_allocation(wrong)).is_err()
+        wrong = proof.clone()
+        wrong.host_clock = true
+        assert (try require_reader_allocation(wrong)).is_err()
+        wrong = proof.clone()
+        wrong.incorrect = wrong.expected.clone()
+        assert (try require_reader_allocation(wrong)).is_err()
+        wrong = proof.clone()
+        wrong.secondary_control = .None
+        assert (try require_reader_allocation(wrong)).is_err()
+    }
+}
+
+test "the stream callback cannot replace the sampled opener on the same source" {
+    let calls = sampled_visitor_streams()
+    let adapters = [batch_adapter(), fragment_adapter()]
+    for i in 0..calls.len() {
+        let open = calls[i]
+        let pull = adapters[i]
+        let catalog = clock_contracts()
+        let changed = false
+        for slot in 0..catalog.len() {
+            if catalog[slot].name != open.name { continue }
+            catalog[slot].specialization = pull.specialization.clone()
+            changed = true
+        }
+        assert changed && (try check_clock_catalog(catalog)).is_err()
+        let source = contract_subject(open)
+        let selected = ProofSelection { contracts: [open.clone(), pull.clone()] }
+        let other = "x86_64-unknown-linux-gnu"
+        assert (try restrict_clocks(mut selected, other, [source.clone()])) is .Err(.Usage(_))
+        assert restrict_clocks(mut selected, other, [])? == 1
+        assert selected.contracts.len() == 1 && selected.contracts[0].name == pull.name
+        assert selected.omitted_clock_sources == [source.clone()]
+    }
+}
+
+test "the stream clock dispatch checks the concrete opener identity" {
+    let raw = "${RAW_OWNER}.open"
+    let batch = "${BATCH_OWNER}.open"
+    assert statement_path(raw, RAW_OPEN)? is .Some(.RawVisit)
+    assert statement_path(batch, BATCH_OPEN)? is .Some(.BatchVisit)
+    assert (try statement_path(raw, RAW_PULL)).is_err()
+    assert (try statement_path(batch, BATCH_PULL)).is_err()
+    assert (try statement_path(raw, BATCH_OPEN)).is_err()
+    assert (try statement_path(batch, RAW_OPEN)).is_err()
+}
+
+test "the batch adapter requires both input boundaries before a single stream dispatch" {
+    let source = "define hidden fastcc void @\"batch\"() {\nentry_alloca:\n"
+    let trap = "34f7e9ac003551dbc90f155c8f3b539f_5) #11"
+    for line in checked_text_route(false, 6, 11, trap) { source.push("$line\n") }
+    source.push("  call fastcc void @\"prep\"(ptr nonnull sret(%E_9d5f0a0959b82025a95d938e0b4bc374) ")
+    source.push("align 8 dereferenceable(216) %areg_18, ptr nonnull readonly align 8 %arg_0, ptr %slot_6.i)\n")
+    source.push("  ret void\n}\n")
+    require_batch_clock(source, "prep")?
+    for (old, bad) in [
+        ("i1 %uc_2", "i1 %uc_3"), ("label %ubad_3", "label %uok_3"),
+        ("%strv_1.unpack11", "%strv_1.unpack9"), ("%areg_18", "%areg_19"),
+        ("%slot_6.i", "%slot_7.i"), ("ret void", "br label %uok_3"),
+    ] {
+        let changed = replace_once(source, old, bad)?
+        assert (try require_batch_clock(changed, "prep")).is_err()
+    }
+}

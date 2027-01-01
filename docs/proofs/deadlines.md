@@ -35,6 +35,8 @@ The [origin check](../../tools/llvm/clock_origin.blood) matches the compiler tar
 | [Conn.ping](../../verification/llvm/mssql.Conn.ping.saw) | The health probe retains its exact static SQL, reaches the ordinary batch gate and propagates the binding failure. |
 | [Conn.call](../../verification/llvm/mssql.Conn.call.saw), [stream_call](../../verification/llvm/mssql.Conn.stream_call.saw) | Six procedure-name and argument layouts reach the same refusal gate. The visitor path needs no callback contents. |
 | [Conn.stream](../../verification/llvm/mssql.Conn.stream.saw) | Each of the six borrowed stream layouts propagates the binding failure with an unreadable visitor. |
+| [Conn.simple_batch](../../verification/llvm/mssql.Conn.simple_batch.open.saw) | A denied batch with any of the three SQL descriptor forms leaves its visitor uninspected. |
+| [Conn.stream_raw](../../verification/llvm/mssql.Conn.stream_raw.open.saw) | Both stream operations and all six SQL and argument layouts reach the same refusal gate before sink delivery. |
 | [Conn.query_stream](../../verification/llvm/mssql.Conn.query_stream.saw) | For all six stream layouts, refusal returns the original owned connection with a binding error and rejected outcome. |
 | [Pool admission and release](pool.md) | Check publication, checkout and reservation under the pool's mutex and storage assumptions. The cases include a clock earlier than the connection's birth, exhaustion and closure. |
 | [Bulk writer](bulk-client.md#bulk-writer-deadlines) | Check expiration before sending a packet or writing a row and validation before the timeout check for a malformed row width. |

@@ -1,0 +1,118 @@
+// Neither a byte-starved decoder nor a diagnostic returns a fragment.
+// The raw delivery owner is deliberately unreadable on those paths.
+let empty_fragment invoke absent out stream rejected emit = do {
+    owner <- llvm_alloc_readonly (llvm_array 2 (llvm_int 64));
+    invoke out owner stream;
+    let none = llvm_term absent;
+    llvm_conditional_points_to_at_type {{ ~rejected }} (llvm_elem out 1)
+        (llvm_array 3 (llvm_int 64)) none;
+};
+
+// The raw reader consumes EndSet itself. Visit the decoder again with
+// the new phase, even on a shape failure that suppresses later events.
+let fragment_end_set invoke completed = verify_reader (do {
+    (stream,reported,trailing,more,observe) <- completed_set {{ 1 : [8] }};
+    state <- llvm_fresh_var "phase and padding" (llvm_int 64);
+    delivered <- llvm_fresh_var "delivered" (llvm_int 64);
+    let phase = {{ drop state : [8] }};
+    llvm_precond {{ phase < 4 }};
+    let discard = {{ (if phase == 1 then 0 else 1) : [8] }};
+    let next = {{ (if phase == 1 then completed else 3) : [8] }};
+    let stopped = {{ (if trailing then 1 else 0) : [8] }};
+    let cause = llvm_term {{ (if more then 1 else 0) : [8] }};
+    delivery <- llvm_alloc (llvm_array 2 (llvm_int 64));
+    llvm_points_to delivery (llvm_term {{ [delivered,state] }});
+    out <- result_buffer 16;
+    invoke out delivery stream;
+    result_tag out stopped;
+    let word i = llvm_elem (llvm_elem out 1) i;
+    llvm_conditional_points_to_at_type {{ ~trailing }} (word 0)
+        (llvm_array 3 (llvm_int 64)) (llvm_term {{ [0,0,~zero] : [3][64] }});
+    llvm_conditional_points_to_at_type trailing (word 0) (llvm_array 12 (llvm_int 64))
+        (llvm_term {{ zero : [12][64] }});
+    llvm_conditional_points_to_at_type trailing (word 12) (llvm_int 8) cause;
+    llvm_conditional_points_to_at_type trailing (llvm_elem stream 12) (llvm_int 8) cause;
+    llvm_points_to delivery (llvm_term {{ [delivered,(take `{56} state) # next] }});
+    observe discard stopped;
+});
+
+// VARBINARY(128), both forms of null, a real empty fragment and every
+// positive length through the first runtime allocation class.
+let wire_fragment = do {
+    bytes <- llvm_fresh_var "queue" (llvm_array 32 (llvm_int 8));
+    let compressed = {{ bytes@1 == 0xd2 }};
+    let omitted = {{ compressed && ((bytes@2 && 1) != 0) }};
+    let start = {{ (if compressed then 5 else 4) : [64] }};
+    let prefix = {{ bytes@(start-1) # bytes@(start-2) }};
+    let isNull = {{ omitted || (~compressed && (prefix == 0xffff)) }};
+    llvm_precond {{ (bytes@1 == 0xd1) || compressed }};
+    llvm_precond {{ isNull || (prefix <= 24) }};
+    let n = {{ if isNull then 0 else (zero : [48]) # prefix }};
+    let end = {{ if omitted then 3 else start + n }};
+    saved <- llvm_fresh_var "saved boundary" (llvm_int 2);
+    llvm_precond {{ saved <= 2 }};
+    let offset = {{ if saved == 0 then 0 else if saved == 1 then start-3 else end-1 }};
+    let scan = {{ [0,0,0,if saved == 2 then 1 else 0,offset] }};
+    let word = llvm_int 64;
+    columns <- llvm_alloc_readonly (llvm_array 1 (llvm_array 7 word));
+    wires <- llvm_alloc_readonly (llvm_array 1 (llvm_array 2 word));
+    llvm_points_to columns (llvm_term {{ [[0,0,0,0,128,1,0x01000008000000a5]] : [1][7][64] }});
+    llvm_points_to wires (llvm_term {{ [[128,0xa500000000080000]] : [1][2][64] }});
+    source <- llvm_alloc_readonly (llvm_array 32 (llvm_int 8));
+    llvm_points_to source (llvm_term bytes);
+    return ((columns,wires,{{1 : [64]}}),source,bytes,scan,start,n,end,isNull);
+};
+
+// Only the initialized prefix belongs to the caller. The trailing guard
+// follows capacity, independently of the payload length.
+let check_fragment result bytes start n = do {
+    slab <- llvm_alloc (llvm_array 4 (llvm_int 64));
+    retain_vector result 0 1 2 slab n {{ 24 : [64] }};
+    let data = llvm_cast_pointer slab (llvm_array 32 (llvm_int 8));
+    checked <- for (eval_list {{ [0..23] : [24][64] }}) (\index ->
+        llvm_conditional_points_to_at_type {{ index < n }} (llvm_elem data (eval_int index))
+            (llvm_int 8) (llvm_term {{ bytes@(start+index) }}));
+    llvm_points_to (llvm_elem slab 3) (llvm_term {{ 0 : [64] }});
+};
+
+let fragment_row_case invoke allocated accepted = verify_reader (do {
+    (metadata,source,bytes,scan,start,n,end,isNull) <- wire_fragment;
+    phase <- llvm_fresh_var "phase and padding" (llvm_int 64);
+    total <- llvm_fresh_var "prior delivery" (llvm_int 64);
+    let state = {{ drop phase : [8] }};
+    let canDeliver = {{ ~isNull && (state == 1) && (total <= 2^^30 - n) }};
+    llvm_precond {{ state < 4 }};
+    if allocated then llvm_precond {{ n > 0 }} else llvm_precond {{ n == 0 }};
+    if accepted then llvm_precond canDeliver else llvm_precond {{ ~canDeliver }};
+    let count = if allocated then {{2 : [64]}} else {{1 : [64]}};
+    let charge = if allocated then {{96 : [64]}} else {{64 : [64]}};
+    uncached_with_limit count;
+    (clean,pending) <- row_disposal {{ 0 : [1] }};
+    let room = {{ 32 : [64] }};
+    let extent = if accepted then room else end;
+    (stream,finish) <- row_stream_image ({{ False }},false,{{1 : [8]}}) metadata
+        (llvm_elem source 0,room,extent,scan);
+    owner <- llvm_alloc (llvm_array 2 (llvm_int 64));
+    llvm_points_to owner (llvm_term {{ [total,phase] }});
+    out <- result_buffer 16;
+    invoke out owner stream;
+    result_tag out {{ 0 : [8] }};
+    let result = llvm_cast_pointer (llvm_elem out 1) (llvm_array 3 (llvm_int 64));
+    if accepted then do {
+        if allocated then check_fragment result bytes start n else
+            llvm_points_to result (llvm_term {{ zero : [3][64] }});
+    } else llvm_points_to result (llvm_term {{ [0,0,~zero] : [3][64] }});
+    let next = {{ if canDeliver then phase else (phase || 3) }};
+    llvm_points_to owner (llvm_term {{ [if canDeliver then total+n else total,next] }});
+    finish end {{ ~canDeliver }};
+    llvm_points_to source (llvm_term bytes);
+    clean;
+    check_uncached_state count count charge;
+});
+let fragment_rows invoke = do {
+    payload <- fragment_row_case invoke true true;
+    refused <- fragment_row_case invoke true false;
+    empty <- fragment_row_case invoke false true;
+    invalid <- fragment_row_case invoke false false;
+    return ();
+};
