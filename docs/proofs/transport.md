@@ -168,6 +168,18 @@ For packet, message, login, reset and command reads the [clock binding](../../to
 
 Negative controls shift the expected body start back into the header, shorten the expected head advance, reverse the write result, change the timeout cause, accept equality or alter the login outcome. The buffered cases cover a single packet at the current cursor. Allocation on growth, waiting for more input and combinations of several queued continuation packets remain outside these direct checks.
 
+## Releasing the first integrated login token
+
+The [compiled caller](../../verification/continuation/mssql.send_initial.cfg) checks the original deadline before exposing the first token. On admission, [the view](../../verification/continuation/mssql.send_initial.view.saw) carries the same address, length and location of the length field. The caller uses the runtime’s empty slice for length zero. The [dispatch check](../../tools/llvm/continuation_initial_control.blood) requires the original configuration, the integrated token, a false federated-auth flag and the exact fields returned by `login_fields`. Only this branch reaches `send_login`, with the original channel, deadline and services.
+
+There are three exits. The budget fails, the send fails, or the send succeeds. On each exit the [deferred cleanup](../../verification/llvm/handshake.saw) saves the calling thread’s cancellation depth and saturates its increment. It restores the saved depth from any subsequent control word, preserving the current upper bits.
+
+* A zero-capacity borrow with a nonzero length loses its descriptor without a write to its backing storage. An empty borrow skips that reset.
+* With a live allocation and positive capacity below 2⁴⁸, the [timeout](../../verification/continuation/mssql.send_initial.wipe.saw), [success](../../verification/continuation/mssql.send_initial.erase.saw) and [failure](../../verification/continuation/mssql.send_initial.clear.saw) executions wipe the full capacity. Tests include an allocation with no spare space and an arbitrary eight-byte neighboring suffix. The [caller checks](../../tools/llvm/continuation_initial_disposal.blood) bind the volatile stores to a compiler barrier, reset the original length and require one sized release of the same address with byte stride one.
+* Both errors preserve the entire 208-byte diagnostic across cleanup. Typed cases preserve a server message or distinct primary and cleanup pointers. Success preserves [the provider’s completion byte](../../verification/continuation/mssql.send_initial.complete.saw). Neither failure reads it.
+
+The proof assumes a valid live token descriptor and uses the compiler’s 48-bit length bound. The runtime implements deallocation. Provider behavior, the outcome of an actual login and erasure of any copies outside this token remain outside this check.
+
 ## Rejection before sending login bytes
 
 The [send_login](../../verification/llvm/mssql.send_login.saw) proof runs the compiled LOGIN7 encoder and checks the first failing credential, packet-size or field guard and the 131,071-byte total limit. It reuses the [encoder’s inputs](../../verification/llvm/tds.encode_login7.saw) for SQL, token and integrated authentication. Integrated admission checks the non-credential fields before the provider runs. Its later output can still be empty, exceed the credential bound or put the total over the limit. The wrapper must preserve the exact wire diagnostic at the login stage with `NotSent`.

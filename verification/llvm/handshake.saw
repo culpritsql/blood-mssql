@@ -120,34 +120,111 @@ let seed_decision observe = verify_reader (do {
 
 // The upper word of the thread control slot belongs to the runtime.
 // Save the original depth even when entering the defer saturates it.
-let shield_seed stored observe = verify_reader (do {
-    capacity <- llvm_fresh_var "capacity" (llvm_int 64);
+let defer_control = do {
     slot <- llvm_alloc (llvm_int 64);
     prior <- llvm_fresh_var "prior control" (llvm_int 64);
     llvm_points_to slot (llvm_term prior);
     saved <- llvm_alloc (llvm_int 64);
-    current <- llvm_alloc (llvm_int 64);
-    llvm_execute_func [slot,llvm_term capacity,saved,current];
     let depth = {{ drop `{32} prior }};
     let entered = {{ take `{32} prior # (if depth == 0xffffffff then depth else depth + 1) }};
-    llvm_points_to slot (llvm_term (stored entered));
-    llvm_points_to saved (llvm_term {{ (0 : [32]) # depth }});
+    let retained expected = do {
+        llvm_points_to slot (llvm_term expected);
+        llvm_points_to saved (llvm_term {{ (0 : [32]) # depth }});
+    };
+    return (slot,saved,entered,retained);
+};
+
+let shield_seed stored observe = verify_reader (do {
+    capacity <- llvm_fresh_var "capacity" (llvm_int 64);
+    (slot,saved,entered,retained) <- defer_control;
+    current <- llvm_alloc (llvm_int 64);
+    llvm_execute_func [slot,llvm_term capacity,saved,current];
+    retained (stored entered);
     llvm_points_to current (llvm_term entered);
     llvm_return (llvm_term (observe capacity));
 });
 
 // The release can change the control word. Reinstall the saved low
 // half while preserving the upper half observed after the release.
-let finish_seed failed publish = verify_reader (do {
+let resume_control = do {
     depth <- llvm_fresh_var "saved depth" (llvm_int 32);
     latest <- llvm_fresh_var "current control" (llvm_int 64);
     slot <- llvm_alloc (llvm_int 64);
     llvm_points_to slot (llvm_term latest);
-    result <- seed_result;
-    let current = llvm_term latest;
     let saved = llvm_term {{ (0 : [32]) # depth }};
+    let restored = llvm_points_to slot (llvm_term {{ take `{32} latest # depth }});
+    return (slot,saved,llvm_term latest,restored);
+};
+
+let finish_seed failed publish = verify_reader (do {
+    (slot,saved,current,restored) <- resume_control;
+    result <- seed_result;
     if failed then llvm_execute_func [current,saved,slot,result,llvm_elem result 1]
     else llvm_execute_func [current,saved,slot,result];
-    llvm_points_to slot (llvm_term {{ take `{32} latest # depth }});
+    restored;
     publish result;
 });
+
+// These exits store the saved depth and the allocation extent. Only
+// a successful send is allowed to read the completion byte.
+let shield_initial transfer observe = verify_reader (do {
+    step <- llvm_alloc_readonly (llvm_array 4 (llvm_int 64));
+    capacity <- llvm_fresh_var "token capacity" (llvm_int 64);
+    llvm_points_to (llvm_elem step 2) (llvm_term capacity);
+    (slot,saved,entered,retained) <- defer_control;
+    extent <- llvm_alloc (llvm_int 64);
+    transfer step slot saved extent;
+    retained entered;
+    llvm_points_to extent (llvm_term capacity);
+    llvm_return (llvm_term (observe capacity));
+});
+
+let expired_initial step slot saved extent = do {
+    location <- llvm_alloc (llvm_pointer (llvm_int 64));
+    llvm_execute_func [slot,llvm_elem step 2,step,saved,extent,location];
+    llvm_points_to location (llvm_elem step 1);
+};
+
+let rejected_initial step slot saved extent =
+    llvm_execute_func [slot,llvm_elem step 2,saved,extent];
+
+let provider_completion = do {
+    done <- llvm_fresh_var "provider complete" (llvm_int 8);
+    llvm_precond {{ done <= 1 }};
+    return done;
+};
+
+let accepted_initial step slot saved extent = do {
+    done <- provider_completion;
+    llvm_points_to_at_type (llvm_elem step 3) (llvm_int 8) (llvm_term done);
+    completion <- llvm_alloc (llvm_int 8);
+    sent <- result_buffer 26;
+    result_tag sent {{ 0 : [8] }};
+    llvm_execute_func [sent,step,slot,llvm_elem step 2,completion,saved,extent];
+    llvm_points_to completion (llvm_term done);
+};
+
+// A nonempty borrow loses its descriptor. No payload access is needed.
+// Check all storage words and a real, unreadable borrowed allocation.
+let forget_initial cleared = do {
+    raw <- verify_reader (do {
+        let layout = llvm_array 4 (llvm_int 64);
+        image <- llvm_fresh_var "moved step" layout;
+        step <- llvm_alloc layout;
+        llvm_points_to step (llvm_term image);
+        llvm_execute_func [step];
+        llvm_points_to step (llvm_term {{ cleared # (drop `{3} image : [1][64]) }});
+    });
+    borrowed <- verify_reader (do {
+        count <- backing_capacity;
+        token <- llvm_symbolic_alloc true 1 count;
+        step <- llvm_alloc (llvm_array 4 (llvm_int 64));
+        done <- provider_completion;
+        retain_vector step 0 1 2 token count {{ 0 : [64] }};
+        llvm_points_to_at_type (llvm_elem step 3) (llvm_int 8) (llvm_term done);
+        llvm_execute_func [step];
+        retain_vector step 0 1 2 llvm_null {{ 0 : [64] }} {{ 0 : [64] }};
+        llvm_points_to_at_type (llvm_elem step 3) (llvm_int 8) (llvm_term done);
+    });
+    return ();
+};
