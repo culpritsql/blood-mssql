@@ -1,41 +1,49 @@
 namespace tds
 
+// Complete an accepted token only after the decoder has consumed the exact
+// boundary and any procedure-specific ordering checks have succeeded.
+priv fn commit_token(mut s: ReplyStream, token: ReplyToken, end: u64, reader: std.bytes.Reader) fails { Error } {
+    if !reader.is_empty() { fail .Protocol("incorrect response token length") }
+    if token is .Metadata && s.decoder.raw { project_raw_column(mut s.decoder.pending) }
+    if s.procedure is .Some(outputs) { check_outer_outputs(s.decoder, outputs.view().values)? }
+    advance_input(mut s, end)
+}
+
+priv fn advance_input(mut s: ReplyStream, end: u64) {
+    s.head += end
+    s.scan = TokenScan {}
+}
+
 priv fn advance_reply(mut s: ReplyStream, mut reuse: Vec<Value>) -> Option<ReplyEvent> from {} fails { Error } {
     let limits = RowLimits { rows: MAX_STREAM_ROWS, cells: MAX_STREAM_CELLS }
     while s.head < s.queue.len() {
         if s.decoder.phase == .Final { fail .Protocol("data after final DONE") }
         let data = s.queue.view_range(s.head, s.queue.len())
-        let (end, event): (u64, Option<ReplyEvent>) = if data[0] == RETURN_VALUE_TAG &&
-            s.procedure.take() is .Some(outputs) {
+        if data[0] == RETURN_VALUE_TAG && s.procedure.take() is .Some(outputs) {
             require_return_phase(s.decoder)?
             let state = outputs.view_of_mut()
             let size = scan_output(mut s.scan, data, mut state[0], s.decoder.decoding)?
             s.procedure = .Some(move outputs)
             let .Some(end) = size else { return .None }
-            (end, .None)
-        } else {
-            let token = reply_token(data[0])?
-            let size = token_window(mut s.scan, data, token, s.decoder, s.sets, limits)?
-            let .Some(end) = size else { return .None }
-
-            // Reuse the complete grammar. A disagreement about the boundary
-            // rejects the response before either cursor or event can advance.
-            let r = std.bytes.Reader.new(data[1..end])
-            let row_event: Option<ReplyEvent> = if token is .Row(compressed) {
-                let deliver = publish_events(s.decoder)
-                let row = consume_row(mut s.decoder, mut r, compressed, deliver, std.mem.take(mut reuse))?
-                if deliver { .Some(.Row(move row)) } else { .None }
-            } else {
-                decode_token(mut s.decoder, mut r, token, limits)?
-                .None
-            }
-            if !r.is_empty() { fail .Protocol("incorrect response token length") }
-            if token is .Metadata && s.decoder.raw { project_raw_column(mut s.decoder.pending) }
-            if s.procedure is .Some(outputs) { check_outer_outputs(s.decoder, outputs.view().values)? }
-            if token is .Row(_) { (end, move row_event) } else { (end, take_event(mut s, token)) }
+            advance_input(mut s, end)
+            continue
         }
-        s.head += end
-        s.scan = TokenScan {}
+
+        let token = reply_token(data[0])?
+        let size = token_window(mut s.scan, data, token, s.decoder, s.sets, limits)?
+        let .Some(end) = size else { return .None }
+        let r = std.bytes.Reader.new(data[1..end])
+        if token is .Row(compressed) {
+            let deliver = publish_events(s.decoder)
+            let row = consume_row(mut s.decoder, mut r, compressed, deliver, std.mem.take(mut reuse))?
+            commit_token(mut s, token, end, r)?
+            if deliver { return .Some(.Row(move row)) }
+            continue
+        }
+
+        decode_token(mut s.decoder, mut r, token, limits)?
+        commit_token(mut s, token, end, r)?
+        let event = take_event(mut s, token)
         if event.is_some() { return move event }
     }
     .None
