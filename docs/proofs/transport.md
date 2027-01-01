@@ -10,6 +10,12 @@ Check the initial state, the offered interval, positive progress, a blocked writ
 
 Exercise the corresponding code with the [simulated encrypted pair](../../mssql/fault/flow_tests.blood). The peer checks plaintext record boundaries and reassembles the entire request independently. The [lifetime tests](../../mssql/lifetime) separately try backpressure, interruptions, stalls, failures and cleanup. The algebra establishes bounds and byte accounting, while the implementation tests cover specific schedules.
 
+## Constructor admission
+
+[connect_with_roots](../../verification/llvm/mssql.connect_with_roots.saw) and [connect_integrated_with_roots](../../verification/llvm/mssql.connect_integrated_with_roots.saw) use an empty supplied trust store. The [clock check](../../tools/llvm/constructor_clock_origin.blood) follows the connect timeout through saturating conversion and addition to the constructor’s authentication gate. A mismatched mechanism fails with only the timeout and mechanism tag readable. With a matching mechanism, the constructors share the [configuration checks](../../verification/llvm/mssql.validate_config.saw) for an absent or invalid discovery instance, parallel discovery, a missing database or SQL password, and any zero or overflowing timeout. These checks cover empty and one-byte ASCII instance names, inline and external database and password descriptors, and every TCP port.
+
+The emitted code returns a configuration error marked `NotSent` with the exact first diagnostic, including when several guards fail. The trust store’s two vector descriptors are empty and both cleanup paths execute without a backing allocation to free. Service storage is unreadable. The controls change the stage or one byte of the constructor diagnostic. Successful validation, a populated trust store, dialing and TLS remain outside these paths.
+
 ## Direct channel and login checks
 
 On ARM64 Darwin, the [channel contracts](../../tools/llvm/targets/channel_clock.blood) execute the emitted wrappers with [one arbitrary clock sample](deadlines.md) and masked cancellation. The [origin check](../../tools/llvm/channel_clock_origin.blood) follows the initial deadline into `time_left` and checks the login reader's 4,096-byte packet size. The transport service slot stays unreadable. A read that needs additional input reaches an unresolved call and cannot pass this proof.
