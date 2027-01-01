@@ -80,6 +80,8 @@ Both calls use the actual uncontended mutex on one thread. A 64-byte [shared all
 
 The [address check](../../tools/llvm/handshake_address.blood) isolates the generated checked addition of the payload offset. SAW represents the allocation address as a pointer. The runner replaces that one intrinsic with a wrapping sum and a carry comparison, preserving the pair store, cold overflow trap and pointer load. Each contract proves both outputs against a 65-bit sum for all inputs and checks that all 56 payload bytes fit at offset eight in a non-wrapping block.
 
+The [compiled close layer](../../tools/llvm/continuation_report_close.blood) borrows the raw descriptor before passing the same descriptor to the external network close. A [successful close](../../verification/continuation/mssql.ReportHandshakeClose.outcome.saw) bypasses the recorder with no readable error payload. Failure hands the I/O error, closed descriptor, expected descriptor and original shared handle to the recorder. The [return path](../../verification/continuation/mssql.ReportHandshakeClose.return.saw) returns the same I/O fault after that borrow. The recorder proof above governs the uncontended, allocation-free copies. The operating system's choice of close result remains external.
+
 ## TLS to PRELOGIN
 
 The [secure_endpoint control check](../../tools/llvm/continuation_secure.blood) follows the descriptor, identity, trust store, deadline and service reference into `secure_socket`. It checks the handoff around the handshake and PRELOGIN calls for both results.
