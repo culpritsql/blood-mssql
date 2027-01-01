@@ -1,0 +1,77 @@
+namespace checks
+
+test "the preparation clock is reached through the original type bound on every path" {
+    let modules = Modules { directory: "", triple: DARWIN_ARM64 }
+    let count = "  %slen_2 = icmp sgt i64 %arg_2_len, -1\n$QUERY_RANGE"
+    let read = "  %tick = call i64 @clock_gettime_nsec_np(i32 8)"
+    let ir = clock_fixture("$count\n$read")
+    check_clock_origin(ir, modules, PREPARE_ON_SERVER, "clock_owner")?
+    for (before, after) in [
+        ("sgt i64", "ugt i64"), ("%arg_2_len", "%other"), ("i1 %slen_2", "i1 true"),
+        (read.clone(), "  br label %skip\n$read"), (read.clone(), "  call void @other()\n$read"),
+        ("ret i64 %tick", "br label %entry_alloca"),
+    ] {
+        let changed = replace_once(ir, before, after)?
+        assert (try check_clock_origin(changed, modules, PREPARE_ON_SERVER, "clock_owner")).is_err()
+    }
+}
+
+test "preparation borrows forward the original descriptor and count before issuing a pin" {
+    let modules = Modules { directory: "", triple: DARWIN_ARM64 }
+    let count = "  %slen_2 = icmp sgt i64 %arg_2_len, -1\n$QUERY_RANGE"
+    let server = clock_fixture("$count\n  %tick = call i64 @clock_gettime_nsec_np(i32 8)")
+    let start = "  call void @llvm.lifetime.start.p0(i64 216, ptr nonnull %areg_47)"
+    let args = "ptr %arg_0, ptr %arg_1, ptr %arg_2_ptr, i64 %arg_2_len, ptr %arg_4"
+    let call = "  call fastcc void @\"clock_owner\"($SQL_RESULT_SLOT %areg_47, $args)"
+    modules.primary.insert(PREPARE_ON_SERVER.clone(), .{ symbol: "clock_owner", shard: "" })
+    for kind in [PreparedReturn.Unit, .Query] {
+        let symbol = statement_instance(kind)
+        let name = statement_scope(kind).subject
+        let other = if kind == .Unit { PreparedReturn.Query } else { PreparedReturn.Unit }
+        let ir = server.clone()
+        ir.push("define hidden fastcc void @\"$symbol\"() {\nentry_alloca:\n$count\n$start\n$call\n  ret void\n}\n")
+        check_clock_origin(ir, modules, name, symbol)?
+        assert (try check_clock_origin(ir, modules, statement_scope(other).subject, symbol)).is_err()
+        for (before, after) in [
+            ("i64 216", "i64 208"), ("align 8 %areg_47", "align 8 %other"),
+            ("ptr %arg_0", "ptr %arg_1"), ("ptr %arg_1", "ptr %arg_3"),
+            ("ptr %arg_2_ptr", "ptr %arg_1"), ("i64 %arg_2_len, ptr", "i64 0, ptr"),
+            ("ptr %arg_4", "ptr %arg_3"), (start.clone(), "  call void @pin()\n$start"),
+            (start.clone(), "  br label %skip\n$start"), (call.clone(), "$call\n$call"),
+            ("  ret void", "  br label %entry_alloca"), ("  %tick =", "  call void @other()\n  %tick ="),
+        ] {
+            let changed = replace_once(ir, before, after)?
+            assert (try check_clock_origin(changed, modules, name, symbol)).is_err()
+        }
+    }
+}
+
+test "both direct preparation instances retain their ordinary callback continuations" {
+    let direct = sampled_preparations()
+    assert direct.len() == 3 && direct[0].name == PREPARE_ON_SERVER
+    let selected = select_proofs(llvm_contracts(), outlined_proofs(), [statement_scope(.Unit).subject])?
+    let plan = proof_plan(selected)?
+    let wanted = RequestedModules {}
+    let names = ""
+    for spec in direct {
+        assert sampled_packet_thread(spec.name) && spec.host_clock && spec.goals == 2
+        let .Some(kind) = preparation_callback(spec.name) else { continue }
+        let role = statement_scope(kind)
+        assert spec.specialization == role.specialization
+        request_contract(mut wanted, spec)?
+        request_continuation(mut wanted, role)?
+        let index = single_owner_job(selected, plan, spec.name)?
+        let prior = completed_parents(selected, plan, index)?
+        assert prior.continuations.contains(PREPARE_ON_SERVER)
+        assert !prior.checked.contains(PREPARE_ON_SERVER) && !prior.checked.contains(STATEMENT_SCOPE)
+        names.push("define hidden void @${statement_instance(kind)}()\n")
+    }
+    let modules = Modules { directory: "" }
+    index_shard(mut modules, "statement.ll", names, wanted)?
+    let records = direct_evidence(direct[1..], modules)?
+    assert records.clock.functions == 2 && records.clock.goals == 4 && records.clock.controls == 4
+    let wrong = direct[1].clone()
+    wrong.specialization = direct[2].specialization.clone()
+    assert (try request_contract(mut wanted, wrong)).is_err()
+    assert (try direct_evidence([direct[1].clone(), wrong], modules)).is_err()
+}

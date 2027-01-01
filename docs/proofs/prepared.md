@@ -66,6 +66,14 @@ The [reviewed owner](../../verification/loops/tds.prepared_declarations.cfg) bin
 
 These checks do not establish complete byte-for-byte construction at every multi-argument offset or runtime allocation and destruction. The [one-argument fixture](../../tds/requests/prepared_tests.blood) compares an INT declaration in a complete prepare request with the expected bytes.
 
+### Admission before preparing a statement
+
+The [server helper](../../verification/llvm/mssql.prepare_on_server.saw) and the compiled [unit](../../verification/llvm/mssql.Conn.prepare.unit.saw) and [query](../../verification/llvm/mssql.Conn.prepare.query.saw) forms of `Conn.prepare` have separate direct contracts. They use the Darwin ARM64 assumption that one call to `clock_gettime_nsec_np(8)` returns any 64-bit value without writing memory. The [clock checks](../../tools/llvm/clock_preparation.blood) follow the exact wrapper operands and count bound to the single sample.
+
+Each [refusal](../../verification/llvm/pins.saw) covers all 19 denied phase and transaction combinations with arbitrary request timeout. A retired session reports Closed, a Ready rollback-only session reports Transaction and every other non-ready phase reports Wire. Each returns Bind and NotSent with no server or cleanup diagnostics. Changing the rollback cause or the reported stage must fail.
+
+All three entry points preserve the read-only connection and every byte of the calling thread. Only the phase, transaction status and request timeout are readable in the connection. SQL storage, parameter types, host services and the wrapper callback descriptor are unreadable. The type slice has an extent of three bytes per element without overflow, or a null pointer and zero length. Accepted preparations and callback cleanup use the separate returning regions below. Those jobs keep their original prerequisites independently of the direct clock assumption.
+
 ### Preparing on the server
 
 Both callback instances first require the [server preparation wrapper](../../verification/continuation/mssql.prepare_on_server.cfg). Its 20 returning regions have 48 checks and 20 altered postconditions. The [caller checks](../../tools/llvm/continuation_preparation_edges.blood) follow the real status values through all 22 blocks. They require a nonnegative signed count for the type slice and a single request deadline, including an explicit checkpoint after readiness.
