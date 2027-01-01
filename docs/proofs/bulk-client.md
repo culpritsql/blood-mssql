@@ -729,6 +729,11 @@ is the local transaction-busy diagnostic at Transaction with NotSent.
   capacity. Exactly one inline record must hold the original address,
   count, capacity and row disposal callback. Every byte of the backing
   allocation and its trailing guard must survive.
+* With an idle disposer, one row holding a scalar and two rows holding
+  one and two scalars exercise the nested drain. Only live scalar tags
+  0–7 or 10–19 and the guards are initialized in each value allocation.
+  The worklist must end empty. Its vacated slots retain the exact
+  allocation, length, capacity and value disposer in insertion order.
 
 The [release profile](../../tools/llvm/allocated_reader.blood) uses one
 non-migrating thread, uncached private storage, an empty slab and an
