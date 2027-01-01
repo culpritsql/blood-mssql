@@ -1,0 +1,65 @@
+// A drained worklist alone cannot distinguish release from abandonment.
+// Bind each generated callback to its live range and actual release site.
+namespace checks
+
+// LLVM's verified printer can append use-list order directives after
+// the last block and at module scope. These carry no executable uses.
+priv fn require_disposal_blocks(body: str, count: u64) fails { Failure } {
+    let parts = body.split("\n\n")
+    if parts.len() == count { return }
+    if parts.len() != count + 1 { fail .Evidence("wrong disposal block count") }
+    let metadata = parts[count].split("\n")
+    if metadata.len() < 2 || metadata[0] != "; uselistorder directives" {
+        fail .Evidence("unexpected disposal trailer")
+    }
+    for line in metadata[1..] {
+        if !line.starts_with("  uselistorder ") { fail .Evidence("unexpected disposal instruction") }
+    }
+}
+
+priv fn require_live_elements(body: str, element: str, destructor: str) fails { Failure } {
+    require_disposal_blocks(body, 4)?
+    if !body.starts_with("newFuncRoot:\n") {
+        fail .Evidence("wrong disposal loop shape")
+    }
+    require_stream_arm(body, "newFuncRoot", ["br label %dloop"])?
+    let step = storage_arm(body, "dbody", 6)?
+    let index = release_value(step[0], "load i64, ptr %di.reg2mem, align 8")?
+    let storage = release_value(step[1], "load ptr, ptr %hv.unpack.reg2mem, align 8")?
+    let slot = release_value(step[2], "getelementptr inbounds $element, ptr $storage, i64 $index")?
+    let next = release_value(step[4], "add nuw i64 $index, 1")?
+    if step[3] != "  call void @$destructor(ptr nonnull $slot)" || step[5] != "  br label %dloop" {
+        fail .Evidence("wrong disposal step")
+    }
+    let condition = storage_arm(body, "dloop", 5)?
+    let current = release_value(condition[0], "phi i64 [ 0, %newFuncRoot ], [ $next, %dbody ]")?
+    let length = release_value(condition[2], "load i64, ptr %hv.unpack2.reg2mem, align 8")?
+    let live = release_value(condition[3], "icmp ult i64 $current, $length")?
+    let (active, done) = status_edges(condition[4], live, false)?
+    if condition[1] != "  store i64 $current, ptr %di.reg2mem, align 8" ||
+        active != "dbody" || done != "dfree.exitStub" {
+        fail .Evidence("wrong disposal range")
+    }
+    require_stream_arm(body, done, ["ret void"])?
+}
+
+priv fn require_disposal_storage(body: str, callback: str, width: u64) fails { Failure } {
+    require_disposal_blocks(body, 1)?
+    if !body.starts_with("free_blk:\n") { fail .Evidence("wrong disposal entry") }
+    let lines = storage_arm(body, "free_blk", 15)?
+    require_vector_storage(lines[..5], "%node")?
+    require_vector_length(lines[5..8], "%node")?
+    let room = storage_field(lines[8], "%node", 16)?
+    let capacity = release_value(lines[9], "load i64, ptr $room, align 8")?
+    if lines[10] != "  call void @$callback.dloop($VECTOR_LOOP_SLOTS)" || lines[14] != "  ret void" {
+        fail .Evidence("wrong disposal dispatch or exit")
+    }
+    require_release_operands(lines[11..14], .SizedBuffer, capacity, "%hv.unpack.reg2mem", width)?
+}
+
+priv fn require_vector_disposer(ir: str, callback: str, width: u64, element: str, destructor: str) fails { Failure } {
+    let owner = "define internal void @$callback(ptr nonnull captures(none) %node)"
+    let visit = "define internal void @$callback.dloop($VECTOR_LOOP_SLOTS)"
+    require_disposal_storage(storage_definition(ir, owner, true)?, callback, width)?
+    require_live_elements(storage_definition(ir, visit)?, element, destructor)?
+}
