@@ -40,6 +40,10 @@ blood run --frozen -- symbolic --jobs 1 --subject mssql.rollback_uncommitted
 
 ## The compiled transaction caller
 
+The [direct check](../../verification/llvm/mssql.Conn.tx.saw) starts at the same emitted QueryResult instance as the continuation checks. Its [clock route](../../tools/llvm/clock_transaction.blood) requires the original connection, isolation level and services to reach BEGIN before any pin or callback access. It permits the [single host sample](deadlines.md). All six isolation levels and all request timeouts are covered on the refusal branch.
+
+A non-ready phase or an active or failed transaction in Ready returns the BEGIN diagnostic at Bind with outcome NotSent. Only the phase, transaction status and request timeout are initialized in the read-only connection. The borrowed callback and services have no initialized bytes. All 512 arbitrary bytes of the calling thread must remain unchanged. Two controls change the transaction cause or the stage. Successful BEGIN, user code and cleanup lie outside this direct check.
+
 The [Conn.tx wrapper](../../verification/continuation/mssql.Conn.tx.cfg) checks the emitted `QueryResult` specialization reached from `PooledSession.tx`. The [registered regions](../../tools/llvm/continuation_scope.blood) have 26 obligations and ten altered postconditions.
 
 * A failed BEGIN copies the 208-byte diagnostic and returns tag 1 before pinning. On success the caller transfers a 1,040-byte pin and calls the visitor loaded from the closure with the original environment. The callback has an 88-byte tagged result.
