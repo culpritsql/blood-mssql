@@ -29,6 +29,23 @@ The required [raw close check](../../tools/llvm/continuation_socket.blood) verif
 
 These proofs quantify over endpoint admission and the network close result. The [independent admission check](../../verification/llvm/mssql.prepare_endpoint.saw) covers a mismatched authentication mechanism. The proof does not establish that the descriptor denotes a connected socket or that the operating system closes it.
 
+## Trust selection on an owned socket
+
+The three compiled continuations of `mssql.open_supplied` check seven cases.
+They move the complete 208-byte lookup error, the full 120-byte admitted
+store, or either refusal into the mutable cause passed to the socket closer.
+Separate cases retain the nested lookup diagnostic, both independent trust
+vectors and their policy, and the empty-store configuration error.
+
+The wrapper checks the lookup tag, the result of `require_roots` and both
+DNS-only name drops. A rejected store reaches its destructor once. Each
+failure closes the original descriptor and copies the diagnostic **after**
+that call. Success hands the descriptor, configured port, name, accepted
+store and deadline to `secure_endpoint`. The checks require prior proofs for
+both continuations and the root validator. They check destructor calls and
+ownership transfer without assuming the implementation of host trust lookup
+or proving allocator reclamation.
+
 ## Checked cases
 
 Six native tests exercise 23 distinct handoffs.
