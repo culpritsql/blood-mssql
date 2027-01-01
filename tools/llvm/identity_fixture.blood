@@ -1,0 +1,102 @@
+// Optimizing the caller together with the fixture would erase the
+// post-provider paths. Link the original emitted refusal after the
+// driver pass so all deadline sites remain visible for checking.
+namespace checks
+
+priv const NO_IDENTITY_ADVANCE: str = "blood$$mssql.sql_mssql.sql.NoIdentity_ea8cadfef5da1609cb689b18062c73b58$$1608b45b3611d308c8868c89cda01d5d"
+priv const CHALLENGE_RESULT: str = "%E_6b06994fccca49cd362873de8ec6e465"
+priv const NO_IDENTITY_START: str = "blood$$mssql.sql_mssql.sql.NoIdentity_80e6de5782f4e068c1447b5e7a707c2a9$$77ab6996227a4e28a1d1f19d12fde44a"
+priv const IDENTITY_START_RESULT: str = "%E_a15c1182142894479fbd0edf565038e4"
+
+@derive(Copy, Eq)
+priv enum IdentityStep { Start, Advance }
+
+priv struct IdentityBinding {
+    priv owner: str,
+    priv symbol: str,
+    priv accesses: u64,
+}
+
+// Each owner retains three task-slot accesses plus every shield
+// operation over all deferred exits in its generated body.
+priv fn identity_fixture(step: IdentityStep) -> IdentityBinding from {} {
+    match step {
+        .Start => .{ owner: INTEGRATED_LOGIN, symbol: NO_IDENTITY_START, accesses: 49 },
+        .Advance => .{ owner: PROCESS_CHALLENGE, symbol: NO_IDENTITY_ADVANCE, accesses: 11 },
+    }
+}
+
+priv fn identity_binding(name: str) -> Option<IdentityBinding> from {} {
+    if name == INTEGRATED_LOGIN { return .Some(identity_fixture(.Start)) }
+    if name == PROCESS_CHALLENGE { return .Some(identity_fixture(.Advance)) }
+    .None
+}
+
+priv fn link_identity_fixture(dir: str, modules: Modules, binding: IdentityBinding)
+    needs { std.sys.Process } fails { Failure }
+{
+    let provider = "$dir/${binding.owner}.fixture.bc"
+    let caller = "$dir/${binding.owner}.driver.bc"
+    let out = "$dir/${binding.owner}.bc"
+    let _ = run(modules.directory, [
+        "llvm-extract", "--func=${binding.symbol}", LINKED_IR, "-o", provider.clone(),
+    ])?
+    let _ = run(dir, ["opt", "-passes=verify", out.clone(), "-o", caller.clone()])?
+    let _ = run(dir, ["llvm-link", move caller, move provider, "-o", move out])?
+}
+
+priv fn provider_signature(step: IdentityStep, symbol: str) -> str from {} {
+    let (layout, arguments) = match step {
+        .Start => (
+            "sret($IDENTITY_START_RESULT) align 8 dereferenceable(48)",
+            "ptr noalias nonnull readonly align 8 dereferenceable(24) %arg_0, i16 noundef %arg_1, i64 noundef %arg_2",
+        ),
+        .Advance => (
+            "sret($CHALLENGE_RESULT) align 8 dereferenceable(40)",
+            "i64 noundef %arg_0, ptr noalias readonly align 1 %arg_1_ptr, i64 noundef %arg_1_len, i64 noundef %arg_2",
+        ),
+    }
+    "define hidden fastcc void @\"$symbol\"(ptr noalias nonnull $layout %__sret, $arguments)"
+}
+
+priv fn require_declining_provider(ir: str, step: IdentityStep) fails { Failure } {
+    let symbol = identity_fixture(step).symbol
+    if ir.split(symbol).len() != 3 { fail .Evidence("wrong fixture reference count") }
+    let provider = storage_definition(ir, provider_signature(step, symbol))?
+    require_disposal_blocks(provider, 2)?
+    let entry = std.text.join(row_operations(provider.split("\n\n")[0])?, "\n")
+    let operations: Vec<str> = ["entry_alloca:"]
+    if step == .Start {
+        operations.push("store i16 %arg_1, ptr %slot_1, align 2")
+    } else {
+        operations.append_move([
+            "%slen_1 = icmp ule i64 %arg_1_len, 9223372036854775807",
+            "call void @llvm.assume(i1 %slen_1)",
+            "store i64 %arg_0, ptr %slot_0, align 8",
+        ])
+    }
+    operations.append_move(["store i64 %arg_2, ptr %slot_2, align 8", "br label %bb_0"])
+    require_transport_block(entry, "declining provider", operations)?
+    require_stream_arm(provider, "bb_0", [
+        "store i8 1, ptr %__sret, align 1",
+        "%mef_0 = getelementptr inbounds i8, ptr %__sret, i64 8",
+        "ret void",
+    ])?
+}
+
+priv fn provider_budget(ir: str, modules: Modules, sites: u64, scope: u64) -> str from {} fails { Failure } {
+    let .Ok(budget) = try modules.primary.get(CHECK_LOGIN_BUDGET) else { fail .Evidence("missing provider budget") }
+    require_sample_uses(ir, budget.symbol, sites, true)?
+    let name = "@\"${budget.symbol}\""
+    let output = "ptr noalias nonnull sret($DRIVER_RESULT) align 8 dereferenceable(216) %__sret"
+    let args = "$output, i64 noundef %arg_0"
+    let body = storage_definition(ir, "define internal fastcc void $name($args)")?
+    let alias = ", !noalias !$scope"
+    require_clock_read(anonymous_body(ir, name)?, alias)?
+    let sample = "  %r_69.i.i.i.i = call i64 @$CLOCK_PRIMITIVE(i32 8)$alias"
+    let state = "  %r_0.i.i.i = call fastcc i8 @\"$CANCELLATION_STATE\"()$alias"
+    if !body.starts_with("entry_alloca:\n$sample\n$state\n  %r_2.i.i.i = icmp eq i8 %r_0.i.i.i, 2\n") {
+        fail .Evidence("wrong provider cancellation check")
+    }
+    "$name(ptr sret($DRIVER_RESULT) align 8"
+}
