@@ -4,18 +4,20 @@
 namespace checks
 
 priv const RELEASE_REPORT_SYMBOL: str = "blood$$mssql_mssql.handshake_release$$316579ad72a0bc3dbc8f9d5b5bc5adda"
+priv const REPORT_LAYER_SYMBOL: str = "blood$$mssql_mssql.ReportHandshakeClose_6bdae22474c36cfeb1834a33ec9856c$$4c0dd6b72a8e98b7ad93a5f8fa7e108b"
 priv const RECORD_REPORT_SYMBOL: str = "blood$$mssql_mssql.record_handshake_close$$db8b536fbbf8d054075e44ff6481c515"
 
 priv fn report_symbol(access: ReportAccess) -> str {
-    match access { .Record => RECORD_REPORT_SYMBOL, .Release => RELEASE_REPORT_SYMBOL }
+    match access { .Record => RECORD_REPORT_SYMBOL, .Release => RELEASE_REPORT_SYMBOL, .Layer => REPORT_LAYER_SYMBOL }
 }
 
 priv fn require_report_scope(spec: Contract, access: ReportAccess, symbol: str) fails { Failure } {
+    let assumption: HostAssumption = if access == .Layer { .DarwinClose } else { .None }
     if report_access(spec.name) != .Some(access) || symbol != report_symbol(access) ||
         !allocation_scope(spec, .LoopReader, report_thread()) || spec.inlining != .Standard ||
         spec.helpers != report_helpers(access) || spec.partition_law != .Some(REPORT_OFFSET_LAW.clone()) ||
         spec.secondary_control.is_none() || spec.observes.is_some() || spec.specialization.is_some() ||
-        spec.assumption != .None || spec.callback.is_some() || !spec.instructions.is_empty() {
+        spec.assumption != assumption || spec.callback.is_some() || !spec.instructions.is_empty() {
         fail .Evidence("unreviewed handshake report storage")
     }
 }
@@ -27,6 +29,11 @@ priv fn report_signature(access: ReportAccess) -> str from {} {
     let prefix = "define hidden fastcc"
     match access {
         .Record => "$prefix i8 @\"$symbol\"($shared, i32 noundef %arg_1, i32 noundef %arg_2, $owned(32) %arg_3)",
+        .Layer => {
+            let result = "sret(%E_6b06994fccca49cd362873de8ec6e465) align 8 dereferenceable(40) %__sret"
+            let inputs = "i32 noundef %arg_0, i32 noundef %arg_1, $owned(8) %arg_2"
+            "$prefix void @\"$symbol\"(ptr noalias nonnull $result, $inputs)"
+        },
         .Release => {
             let option = "sret(%E_aabedffcbbc633af455675dc0495885a) align 8 dereferenceable(56) %__sret"
             "$prefix void @\"$symbol\"(ptr noalias nonnull $option, $shared)"
@@ -35,51 +42,91 @@ priv fn report_signature(access: ReportAccess) -> str from {} {
 }
 
 priv fn report_cold_call(access: ReportAccess) -> str from {} {
-    "@\"${report_symbol(access)}.cold.9\"()"
+    let index = if access == .Layer { 11u64 } else { 9u64 }
+    "@\"${report_symbol(access)}.cold.$index\"()"
 }
 
 priv fn require_report_trap(ir: str, access: ReportAccess) fails { Failure } {
     let body = storage_definition(ir, "define internal void ${report_cold_call(access)}")?
-    let (label, site) = match access {
-        .Record => ("ov_trap_2", "@.site_.fn_db8b536fbbf8d054075e44ff6481c515_8"),
-        .Release => ("ov_trap_7", "@.site_.fn_316579ad72a0bc3dbc8f9d5b5bc5adda_1"),
+    let (label, site, suffix) = match access {
+        .Layer => ("ov_trap_2.i", "@.site_.fn_db8b536fbbf8d054075e44ff6481c515_8", ", !noalias !13"),
+        .Record => ("ov_trap_2", "@.site_.fn_db8b536fbbf8d054075e44ff6481c515_8", ""),
+        .Release => ("ov_trap_7", "@.site_.fn_316579ad72a0bc3dbc8f9d5b5bc5adda_1", ""),
     }
     require_disposal_blocks(body, 2)?
     require_stream_arm(body, "newFuncRoot", ["br label %$label"])?
     let lines = storage_arm(body, label, 2)?
-    require_declaration(lines[0], "  call void @__blood_trap_integer_overflow(ptr nonnull $site) #", "")?
+    require_declaration(lines[0], "  call void @__blood_trap_integer_overflow(ptr nonnull $site) #", suffix)?
     if lines[1] != "  unreachable" { fail .Evidence("returning shared address trap") }
+}
+
+// In the layer, record_handshake_close is inlined on the failure
+// branch. Its two local slots gain lifetimes and scoped alias metadata.
+priv struct ReportOperands {
+    priv shared: str = "%slot_5",
+    priv owner: str = "%arg_0",
+    priv offset: str = "%slot_1.i",
+    priv handle: str,
+    priv local_alias: str = "",
+    priv owner_alias: str = "",
+}
+
+priv fn report_operands(access: ReportAccess) -> ReportOperands from {} {
+    match access {
+        .Layer => .{
+            shared: "%slot_5.i14", owner: "%arg_2", offset: "%slot_1.i.i9", handle: "%r_14.i",
+            local_alias: ", !noalias !8", owner_alias: ", !noalias !13",
+        },
+        .Record => .{ handle: "%r_14" },
+        .Release => .{ handle: "%r_15" },
+    }
+}
+
+// Ignore the use-list annotation when counting executable uses.
+priv fn report_slot_uses(body: str, slot: str, expected: u64) fails { Failure } {
+    let ordering = if body.contains("\n  uselistorder ptr $slot, { ") { 1u64 } else { 0u64 }
+    require_local_count(body, slot, expected + ordering)?
 }
 
 // Only the argument can supply the base. The sole offset store
 // places the payload just beyond the reference count.
-priv fn require_report_inputs(body: str) fails { Failure } {
+priv fn require_report_inputs(body: str, access: ReportAccess) -> ReportOperands from {} fails { Failure } {
+    let input = report_operands(access)
+    let alias = input.local_alias
     for instruction in [
-        "%slot_5 = alloca ptr, align 8",
-        "store ptr %arg_0, ptr %slot_5, align 8",
-        "%slot_1.i = alloca i64, align 8",
-        "call void @llvm.lifetime.start.p0(i64 8, ptr nonnull %slot_1.i)",
-        "store i64 8, ptr %slot_1.i, align 8",
+        "${input.shared} = alloca ptr, align 8",
+        "store ptr ${input.owner}, ptr ${input.shared}, align 8$alias",
+        "${input.offset} = alloca i64, align 8",
+        "call void @llvm.lifetime.start.p0(i64 8, ptr nonnull ${input.offset})$alias",
+        "store i64 8, ptr ${input.offset}, align 8$alias",
     ] {
         if !body.contains("\n  $instruction\n") { fail .Evidence("wrong shared report input") }
     }
-    require_local_count(body, "%slot_5", 3)?
-    // Ignore the use-list annotation when counting executable uses.
-    let uses = if body.contains("\n  uselistorder ptr %slot_1.i, { ") { 6u64 } else { 5u64 }
-    require_local_count(body, "%slot_1.i", uses)?
+    if access != .Layer {
+        require_local_count(body, input.shared, 3)?
+    } else {
+        let local = "i64 8, ptr nonnull ${input.shared}"
+        if body.split("\n  call void @llvm.lifetime.start.p0($local)\n").len() != 2 ||
+            body.split("\n  call void @llvm.lifetime.end.p0($local)\n").len() != 3 {
+            fail .Evidence("wrong report handle lifetime")
+        }
+        report_slot_uses(body, input.shared, 6)?
+    }
+    report_slot_uses(body, input.offset, 5)?
+    move input
 }
 
 priv fn report_offset(body: str, access: ReportAccess) -> AddressAddition from {} fails { Failure } {
-    require_report_inputs(body)?
-    let load = "load i64, ptr %slot_1.i, align 8"
+    let input = require_report_inputs(body, access)?
+    let load = "load i64, ptr ${input.offset}, align 8${input.local_alias}"
     let lines = growth_sequence(body, load, 5)?
     let offset = release_value(lines[0], load)?
-    let handle = if access == .Record { "%r_14" } else { "%r_15" }
-    if lines[1] != "  call void @llvm.lifetime.end.p0(i64 8, ptr nonnull %slot_1.i)" ||
-        !lines[2].starts_with("  $handle = load ptr, ptr %slot_5, align 8, !nonnull !") {
+    let handle = "  ${input.handle} = load ptr, ptr ${input.shared}, align 8${input.local_alias}, !nonnull !"
+    if lines[1] != "  call void @llvm.lifetime.end.p0(i64 8, ptr nonnull ${input.offset})${input.local_alias}" ||
+        !lines[2].starts_with(handle) {
         fail .Evidence("wrong shared report handle")
     }
-    let base = release_value(lines[3], "load i64, ptr $handle, align 8")?
+    let base = release_value(lines[3], "load i64, ptr ${input.handle}, align 8${input.owner_alias}")?
     let pair = release_value(lines[4], "call { i64, i1 } $UNSIGNED_ADD(i64 $base, i64 $offset)")?
     require_private_value(body, offset)?
     require_private_value(body, base)?

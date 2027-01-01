@@ -6,10 +6,25 @@ priv const CLOSE_TRACE: str = "__mssql_close_trace"
 priv const CLOSE_PRIMITIVE: str = "close"
 priv const ERRNO_PRIMITIVE: str = "__error"
 
-priv fn require_close_sites(ir: str, owner: str) fails { Failure } {
+priv fn require_close_sites(ir: str, symbol: str) fails { Failure } {
     for name in [CLOSE_PRIMITIVE, ERRNO_PRIMITIVE] {
         if ir.split("@$name").len() != 3 { fail .Evidence("unreviewed references to $name") }
     }
+    let owner = anonymous_body(ir, "@\"$symbol\"")?
+    if symbol == REPORT_LAYER_SYMBOL { require_layer_close(owner)? } else { require_failed_close(owner)? }
+}
+
+priv fn require_errno_read(owner: str, packed: [str] = []) fails { Failure } {
+    let instructions: Vec<str> = [
+        "%ceptr_4.i.i = call ptr @$ERRNO_PRIMITIVE(), !noalias !1",
+        "%ceval_4.i.i = load i32, ptr %ceptr_4.i.i, align 4, !noalias !1",
+    ]
+    for line in packed { instructions.push(line.clone()) }
+    instructions.push("br label %cdone_4.i.i")
+    dial_arm(owner, "cerr_4.i.i", instructions)?
+}
+
+priv fn require_failed_close(owner: str) fails { Failure } {
     let entry = entry_prefix(owner, "\n\n")?
     let os = "blood$$std.os.close$$4dac8fe30b12c68d3056ee624f3bc77c.exit.i"
     let guard = "  %r_3.i.i = icmp slt i32 %arg_0, 0\n"
@@ -21,12 +36,41 @@ priv fn require_close_sites(ir: str, owner: str) fails { Failure } {
         "%cneg_4.i.i = icmp slt i32 %r_14.i.i, 0",
         "br i1 %cneg_4.i.i, label %cerr_4.i.i, label %cdone_4.i.i",
     ])?
-    dial_arm(owner, "cerr_4.i.i", [
-        "%ceptr_4.i.i = call ptr @$ERRNO_PRIMITIVE(), !noalias !1",
-        "%ceval_4.i.i = load i32, ptr %ceptr_4.i.i, align 4, !noalias !1",
+    require_errno_read(owner, [
         "%0 = zext i32 %ceval_4.i.i to i64", "%1 = shl nuw i64 %0, 32",
-        "%2 = or disjoint i64 %1, 1", "br label %cdone_4.i.i",
+        "%2 = or disjoint i64 %1, 1",
     ])?
+}
+
+// The layer borrows the raw descriptor before moving it into
+// Net.Live.close. Keep its saved number separate from the watched one.
+priv fn require_layer_close(owner: str) fails { Failure } {
+    let entry = entry_prefix(owner, "\n\n")?
+    let input = "  store i32 %arg_0, ptr %slot_0, align 4\n  store i32 %arg_1, ptr %slot_1, align 4\n"
+    if !entry.ends_with("$input  br label %bb_0") { fail .Evidence("wrong layer descriptor inputs") }
+    require_local_count(owner, "%slot_0", 3)?
+    require_local_count(owner, "%slot_1", 3)?
+    require_local_count(owner, "%slot_2.i.i", 5)?
+    dial_arm(owner, "bb_0", [
+        "%r_1.i = load i32, ptr %slot_0, align 4",
+        "store i32 %r_1.i, ptr %slot_3, align 4",
+        "call void @llvm.experimental.noalias.scope.decl(metadata !1)",
+        "%areg_6.i = getelementptr inbounds nuw i8, ptr %__sret, i64 8",
+        "store ptr %areg_6.i, ptr %areg_6.i.reg2mem, align 8",
+        "store i32 %r_1.i, ptr %slot_2.i.i, align 4, !noalias !1",
+        "%r_3.i.i = icmp slt i32 %r_1.i, 0",
+        "br i1 %r_3.i.i, label %bb_3.i.i, label %bb_4.i.i",
+    ])?
+    let success = "bb_4.i.i.cdone_4.i.i_crit_edge"
+    dial_arm(owner, "bb_4.i.i", [
+        "%r_13.i.i = load i32, ptr %slot_2.i.i, align 4, !noalias !1",
+        "%r_14.i.i = call i32 @$CLOSE_PRIMITIVE(i32 %r_13.i.i), !noalias !1",
+        "store i32 %r_14.i.i, ptr %r_14.i.i.reg2mem, align 4",
+        "%cneg_4.i.i = icmp slt i32 %r_14.i.i, 0",
+        "br i1 %cneg_4.i.i, label %cerr_4.i.i, label %$success",
+    ])?
+    dial_arm(owner, success, ["br label %cdone_4.i.i"])?
+    require_errno_read(owner)?
 }
 
 // Word zero records the phase. The driver starts at zero and must
@@ -65,7 +109,7 @@ priv fn errno_body(group: str) -> str from {} {
 priv fn bind_close_model(ir: str, symbol: str) -> str from {} fails { Failure } {
     require_shard_target(ir.split("\n"), DARWIN_ARM64, true)?
     if ir.contains(CLOSE_TRACE) { fail .Evidence("existing Darwin close trace") }
-    require_close_sites(ir, anonymous_body(ir, "@\"$symbol\"")?)?
+    require_close_sites(ir, symbol)?
     let close = "declare i32 @$CLOSE_PRIMITIVE(i32) #"
     let error = "declare ptr @$ERRNO_PRIMITIVE() #"
     let first = nounwind_group(ir, close)?
