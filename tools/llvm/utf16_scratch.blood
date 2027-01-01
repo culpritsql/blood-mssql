@@ -1,0 +1,69 @@
+// Blood initializes a fixed scratch array with a single memset. Keep
+// the clear in a separately verified region, including when LLVM has
+// folded it into the entry block with the caller's stack allocations.
+namespace checks
+
+priv const NARROW_WRITER: str = "tds.write_narrow_utf16"
+priv const UTF16_DECODER: str = "tds.decode_utf16"
+priv const SCRATCH_BLOCK: str = "verified.scratch"
+
+@derive(Copy, Eq)
+priv enum Utf16Scratch { Order, Units }
+
+priv struct ScratchLayout {
+    priv subject: str,
+    priv array: str,
+    priv bytes: u64,
+    priv alignment: u64,
+}
+
+priv fn scratch_layout(owner: Utf16Scratch) -> ScratchLayout {
+    match owner {
+        .Order => .{ subject: NARROW_WRITER.clone(), array: "[32 x i8]", bytes: 32, alignment: 1 },
+        .Units => .{ subject: UTF16_DECODER.clone(), array: "[128 x i16]", bytes: 256, alignment: 2 },
+    }
+}
+
+priv fn scratch_slot(body: str, prefix: str, suffix: str, layout: ScratchLayout) -> str from {} fails { Failure } {
+    let .Ok(start) = try std.text.split_once(body, prefix) else { fail .Evidence("missing UTF-16 scratch operand") }
+    let .Ok(end) = try std.text.split_once(start.after, suffix) else { fail .Evidence("incomplete UTF-16 scratch operand") }
+    let slot = end.before
+    if !local_value(slot) || !body.contains("  $slot = alloca ${layout.array}, align ${layout.alignment}\n") {
+        fail .Evidence("wrong UTF-16 scratch slot")
+    }
+    slot.clone()
+}
+
+// Split only the verified instruction sequence. The order writer checks
+// clear and copy together. The decoder proves the copy independently
+// for every initialized source and both destinations of the size gate.
+priv fn marked_utf16_scratch(ir: str, symbol: str, owner: Utf16Scratch) -> str from {} fails { Failure } {
+    let layout = scratch_layout(owner)
+    if source_symbol(symbol) != .Some(layout.subject.clone()) { fail .Evidence("wrong UTF-16 scratch owner") }
+    let body = outline_body(ir, symbol)?
+    let size = layout.bytes
+    let lifetime = "  call void @llvm.lifetime.start.p0(i64 $size, ptr nonnull "
+    let source = scratch_slot(body, lifetime, ")\n", layout)?
+    require_local_count(body, source, 5)?
+    let start = "$lifetime$source)"
+    let span = "ptr noundef nonnull align ${layout.alignment} dereferenceable($size)"
+    let clear = "  call void @llvm.memset.p0.i64($span $source, i8 0, i64 $size, i1 false)"
+    let copy = "  call void @llvm.memcpy.p0.p0.i64($span "
+    let suffix = ", $span $source, i64 $size, i1 false)"
+    let destination = scratch_slot(body, "$start\n$clear\n$copy", suffix, layout)?
+    let finish = "  call void @llvm.lifetime.end.p0(i64 $size, ptr nonnull $source)"
+    if source == destination || !body.contains("$copy$destination$suffix\n$finish\n") {
+        fail .Evidence("wrong UTF-16 scratch transfer")
+    }
+    let last = if owner == .Order { start.clone() } else { "$start\n$clear" }
+    split_after(ir, last, .Utf16Scratch)?
+}
+
+priv fn split_utf16_scratch(
+    dir: str, path: str, symbol: str, owner: Utf16Scratch, source: str, passes: str,
+) -> str from {} needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let file = "$path.straight.ll"
+    let _ = run(dir, ["opt", "-S", passes.clone(), source.clone(), "-o", file.clone()])?
+    let marked = marked_utf16_scratch(read_text(file)?, symbol, owner)?
+    verified_outline(dir, path, marked)?
+}

@@ -37,9 +37,11 @@ priv layer BrowserDatagrams(server: std.os.Fd, answer: BrowserAnswer): std.sys.N
             fail std.sys.io(.Invalid, "unexpected instance request")
         }
         if answer.inject_foreign {
-            foreign_browser_reply(std.sys.SocketAddr.localhost(0), from.addr)?
-            let other = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000002), 1434)
-            foreign_browser_reply(other, from.addr)?
+            foreign_browser_reply(answer.endpoint.with_port(0), from.addr)?
+            if !answer.endpoint.is_v6() {
+                let other = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000002), 1434)
+                foreign_browser_reply(other, from.addr)?
+            }
         }
         let packet = browser_fixture(answer.record)
         let saved = std.sim.NetCtrl.faults()
@@ -100,7 +102,7 @@ priv fn check_named_socket(v6: bool)
     let listener = std.sys.Net.listen(endpoint.with_port(0), .{ backlog: 1 })?
     defer std.sys.Net.close_quiet(move listener)
     let port = std.sys.Net.local_port(listener)?
-    let answer = BrowserAnswer { endpoint, record: "${BROWSER_FIELDS}tcp;$port;;", delay_ms: 7, inject_foreign: !v6 }
+    let answer = BrowserAnswer { endpoint, record: "${BROWSER_FIELDS}tcp;$port;;", delay_ms: 7, inject_foreign: true }
     if v6 { std.sys.DnsTable.set(BROWSER_ALIAS, ["::1"]) }
     else { std.sys.DnsTable.set(BROWSER_ALIAS, ["127.0.0.1"]) }
     let (client, selected) = provide { BrowserDatagrams(browser, answer), SingleResolution } {
@@ -139,5 +141,30 @@ test "a multicast, unspecified or limited broadcast address creates no browser s
         std.sys.DnsTable.set(BROWSER_ALIAS, ["127.0.0.1", "ff02::1"])
         assert failed_named_dial(BROWSER_ALIAS, after_ms(2))?.kind == .NoAddress
         assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "browser discovery keeps first occurrence order beyond the parallel race limit" {
+    provide { SimulatedNetwork } {
+        defer assert_no_handles()
+        let answers: Vec<str> = ["::1", "0:0:0:0:0:0:0:1"]
+        for i in 1..67 {
+            answers.push("192.0.2.$i")
+            answers.push("::1")
+            answers.push("192.0.2.$i")
+        }
+        std.sys.DnsTable.set(BROWSER_ALIAS, answers)
+        let assert .Ok(targets) = try browser_targets(BROWSER_ALIAS, after_ms(50))
+        assert targets.len() == 67 && targets[0] == local_browser(true)
+        for i in 1..targets.len() {
+            assert targets[i] == std.sys.SocketAddr.parse_ip("192.0.2.$i", SQL_BROWSER_PORT)?
+        }
+
+        // A trailing rejected address cancels the entire accumulated list.
+        answers.push("::ffff:224.0.0.1")
+        std.sys.DnsTable.set(BROWSER_ALIAS, answers)
+        let assert .Err(refused) = try browser_targets(BROWSER_ALIAS, after_ms(50))
+        assert refused == .NoAddress
     }
 }

@@ -1,99 +1,115 @@
-// Inspect the original pre-optimization owner. Each edge must be the
-// reviewed conditional transfer into a complete append block, including
-// the exact assumption operands, byte extent and outgoing branch.
+// Check the complete generated write before requesting any outline.
+// The original projection needs no cut. LLVM consumes its sole hint.
 namespace checks
 
-priv fn require_builder_literal(ir: str, name: str, literal: str) fails { Failure } {
-    let expected = " = hidden unnamed_addr constant [${literal.len() + 1} x i8] c\"$literal\\00\", align 1"
-    if !name.starts_with(STRING_PREFIX) || generated_name(name).is_none() || literal_definition(ir, name)? != expected {
-        fail .Evidence("wrong SQL builder literal")
-    }
-}
-
-priv fn name_literal(ir: str, source: str, write: TableWrite) -> (str, u64) from {} fails { Failure } {
+priv fn descriptor_push(write: TableWrite, operand: str, reserve: bool) -> str from {} fails { Failure } {
     let n = write.index
-    let .Ok(call) = try std.text.split_once(source, "ptr align 1 %sp_tail_$n, ptr align 1 ") else {
-        fail .Evidence("missing literal append")
-    }
-    let .Ok(token) = try std.text.split_once(call.after, ",") else { fail .Evidence("missing name literal") }
-    let name = token.before
-    let literal = match write.operation {
-        .Catalog => ".sys.columns",
-        .CatalogFilter => " WHERE object_id=OBJECT_ID(@P1)",
-        .ClauseEnd => ")",
-        .TypeSeparator => " ",
-        .AssignmentPrefix => " SET ",
-        .Separator | .QueueSeparator => ".",
-        .QueueTimeout => "), TIMEOUT @P1",
-        _ => fail .Evidence("expected a literal write"),
-    }
-    require_builder_literal(ir, name, literal)?
-    (name.clone(), literal.len())
-}
-
-priv fn check_name_write(ir: str, source: str, write: TableWrite) fails { Failure } {
-    let n = write.index
+    let site = n + 1
     let slot = table_slot(write.operation)
-    let branch = "  br i1 %sp_go_$n, label %sp_fast_$n, label %sp_slow_$n, !prof !"
-    require_declaration(source, branch, "")?
-    let body = "sp_fast_$n:"
-    // LLVM aligns its predecessor comment at column 51.
-    while body.len() < 50 { body.push(" ") }
-    body.push("; preds = %sp_chk_$n\n")
-    let guard = "  %sp_go_$n = "
-    let transfer = ""
-    if write.operation is .Component | .Collation {
-        guard.push("and i1 %sp_ok0_$n, %sp_ok1_$n")
-        let part = table_fragment_index(write)
-        transfer.push("  call void @llvm.memmove.p0.p0.i64(ptr align 1 %sp_tail_$n, ptr align 1 %strp_$part, i64 %strl_$part, i1 false)\n")
-        transfer.push("  %sp_sum_$n = add nuw nsw i64 %sp_n_$n, %strl_$part\n")
-    } else {
-        let (literal, width) = name_literal(ir, source, write)?
-        guard = "  %sp_sum_$n = add nuw i64 %sp_n_$n, $width\n${guard}icmp ule i64 %sp_sum_$n, %sp_c_$n"
-        body.push("  %sp_dg_$n = getelementptr inbounds { ptr, i64, i64 }, ptr $slot, i64 0, i32 0\n")
-        body.push("  %sp_d_$n = load ptr, ptr %sp_dg_$n, align 8\n")
-        transfer.push("  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %sp_tail_$n, ptr align 1 $literal, i64 $width, i1 false)\n")
-    }
-    body.push("  call void @llvm.assume(i1 true) [ \"separate_storage\"(ptr %sp_d_$n, ptr $slot) ]\n")
-    body.push("  %sp_tail_$n = getelementptr inbounds i8, ptr %sp_d_$n, i64 %sp_n_$n\n")
-    body.push(transfer)
-    body.push("  store i64 %sp_sum_$n, ptr %sp_ng_$n, align 8\n  br label %sp_done_$n\n")
-    let _ = replace_once(source, "$guard\n$branch", "<name guard>")?
-    let _ = replace_once(source, "\n$body\n", "<name append>")?
-}
-
-// Constant clauses are copied with a conditional retain. The dynamic
-// ORDER result moves directly into its slot and has no retain edge.
-priv fn descriptor_retain(n: u64, site: u64) -> str from {} {
-    let body = "  %srcp_$site = getelementptr inbounds { ptr, i64, i64 }, ptr %bpwep_$n, i64 0, i32 2\n"
-    body.push("  %srcap_$site = load i64, ptr %srcp_$site, align 8\n")
-    body.push("  %srown_$site = icmp sgt i64 %srcap_$site, 0\n")
-    body.push("  %srbor_$site = icmp eq i64 %srcap_$site, -5764607523034234880\n")
-    body.push("  %srdeep_$site = or i1 %srown_$site, %srbor_$site\n")
-    body.push("  br i1 %srdeep_$site, label %srcl_$site, label %srdn_$site, !prof !1\n\n")
-    body.push("srcl_$site:                                          ; preds = %bp_write_$n\n")
-    body.push("  call void @__blood_retain_t_Str_ba7992b8bbece8fbe2a98561824a235a(ptr nonnull %bpwep_$n)\n")
-    body.push("  br label %srdn_$site\n\n")
-    body.push("srdn_$site:                                          ; preds = %srcl_$site, %bp_write_$n\n")
+    let helper = if reserve { "__blood_buf_reserve" } else { "__blood_buf_push_slot" }
+    let body = "  %rtsite_$site = ptrtoint ptr ${table_site(write)?} to i64\n"
+    body.push("  %bpwep_$n = call fastcc ptr @$helper(ptr nonnull align 8 $slot, i64 24, i64 %rtsite_$site)\n")
+    body.push("  call void @llvm.assume(i1 true) [ \"separate_storage\"(ptr %bpwep_$n, ptr $slot) ]\n")
+    body.push("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 %bpwep_$n, ptr nonnull align 8 $operand, i64 24, i1 false)")
     move body
 }
 
-priv fn check_projection_write(source: str) fails { Failure } {
-    check_descriptor_append(source, 54, table_slot(.Projection), .{ argument: 62, successor: 26 })?
+priv fn check_projection_write(ir: str, write: TableWrite) fails { Failure } {
+    let source = anonymous_body(ir, "@\"$BULK_PROJECTION\"")?
+    if ir.split("\"separate_storage\"").len() != 2 { fail .Evidence("unexpected projection hints") }
+    let guard = "  switch i8 %r_84, label %bb_29 [\n    i8 0, label %bb_28\n  ], !prof !1\n"
+    let _ = replace_once(source, guard, "<identifier accepted>")?
+    let body = "  %eef_50 = getelementptr inbounds i8, ptr %areg_80, i64 8\n"
+    body.push("  %r_59 = select i1 true, i8 0, i8 0\n")
+    body.push("  call void @llvm.lifetime.end.p0(i64 56, ptr %areg_80)\n")
+    body.push("  %lp_51 = load ptr, ptr %lptr_15, align 8\n")
+    body.push("  %callb_52 = call fastcc { ptr, i64, i64 } @\"$QUOTE_OWNER\"(ptr %lp_51)\n")
+    body.push("  store { ptr, i64, i64 } %callb_52, ptr %areg_62, align 8\n")
+    body.push(descriptor_push(write, "%areg_62", false)?)
+    body.push("\n  br label %bb_26")
+    if continuation_arm(source, "bb_28")? != body { fail .Evidence("unreviewed projection append") }
 }
 
-priv fn check_descriptor_append(source: str, n: u64, slot: str, append: DescriptorAppend) fails { Failure } {
-    let branch = "  br i1 %bpfull_$n, label %bp_grow_$n, label %bp_write_$n, !prof !"
-    require_declaration(source, branch, "")?
-    let _ = replace_once(source, "  %bpfull_$n = icmp uge i64 %bp${n}_l, %bp${n}_c\n$branch", "<descriptor guard>")?
-    let body = "  br label %bp_write_$n\n\nbp_write_$n:                                      ; preds = %bp_alloc_$n, %bp_pre_$n\n"
-    body.push("  %bpwh_$n = phi ptr [ %bp${n}_h, %bp_pre_$n ], [ %bpgrh_$n, %bp_alloc_$n ]\n")
-    body.push("  call void @llvm.assume(i1 true) [ \"separate_storage\"(ptr %bpwh_$n, ptr $slot) ]\n")
-    body.push("  %bpwant_$n = add nuw i64 %bp${n}_l, 1\n")
-    body.push("  %bpwep_$n = getelementptr inbounds { ptr, i64, i64 }, ptr %bpwh_$n, i64 %bp${n}_l\n")
-    body.push("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 %bpwep_$n, ptr nonnull align 8 %areg_${append.argument}, i64 24, i1 false)\n")
-    if append.retain is .Some(site) { body.push(descriptor_retain(n, site)) }
-    body.push("  %bpwh_${n}_lp = getelementptr inbounds { ptr, i64, i64 }, ptr $slot, i64 0, i32 1\n")
-    body.push("  store i64 %bpwant_$n, ptr %bpwh_${n}_lp, align 8\n  br label %bb_${append.successor}\n")
-    let _ = replace_once(source, "\n$body\n", "<descriptor append>")?
+priv fn require_projection_call(ir: str) fails { Failure } {
+    let args = "ptr noalias nonnull readonly align 8 dereferenceable(24)"
+    let call = "fastcc { ptr, i64, i64 } @\"$QUOTE_OWNER\""
+    require_declaration(ir, "declare hidden $call($args) #", "")?
+    let source = anonymous_body(ir, "@\"$BULK_PROJECTION.bb_23\"")?
+    if ir.split(QUOTE_OWNER).len() != 3 || !source.split("\n").contains("  %callb_52 = call $call(ptr %lp_51)") {
+        fail .Evidence("wrong projection quote")
+    }
+}
+
+// Constant clauses retain a possibly owned string before publishing
+// the new length. The dynamic ORDER result transfers its descriptor.
+priv fn clause_text(block: u64) -> str fails { Failure } {
+    match block {
+        2 => "CHECK_CONSTRAINTS",
+        6 => "TABLOCK",
+        10 => "KEEP_NULLS",
+        14 => "FIRE_TRIGGERS",
+        _ => fail .Evidence("unknown constant clause"),
+    }
+}
+
+priv fn literal_descriptor(ir: str, write: TableWrite, append: DescriptorAppend, source: str) -> str from {} fails { Failure } {
+    let n = write.index - 2
+    let text = clause_text(append.block)?
+    let tuple = "{ ptr, i64, i64 }"
+    let first = "  %stsv0_$n = insertvalue $tuple poison, ptr "
+    let name = literal_operand(source, first)?
+    require_builder_literal(ir, name, text)?
+    let body = "$first$name, 0\n"
+    body.push("  %stsv1_$n = insertvalue $tuple %stsv0_$n, i64 ${text.len()}, 1\n")
+    body.push("  %stsv2_$n = insertvalue $tuple %stsv1_$n, i64 0, 2\n")
+    body.push("  store $tuple %stsv2_$n, ptr %areg_${append.argument}, align 8\n")
+    move body
+}
+
+priv fn check_clause_retain(source: str, n: u64, body: str, block: u64) fails { Failure } {
+    let site = n + 2
+    let expected = "$body\n"
+    expected.push("  %srcp_$site = getelementptr inbounds { ptr, i64, i64 }, ptr %bpwep_$n, i64 0, i32 2\n")
+    expected.push("  %srcap_$site = load i64, ptr %srcp_$site, align 8\n")
+    expected.push("  %srown_$site = icmp sgt i64 %srcap_$site, 0\n")
+    expected.push("  %srbor_$site = icmp eq i64 %srcap_$site, -5764607523034234880\n")
+    expected.push("  %srdeep_$site = or i1 %srown_$site, %srbor_$site\n")
+    expected.push("  br i1 %srdeep_$site, label %srcl_$site, label %srdn_$site, !prof !1")
+    if continuation_arm(source, "bb_$block")? != expected { fail .Evidence("unreviewed constant clause") }
+    require_stream_arm(source, "srcl_$site", [
+        "call void @__blood_retain_t_Str_ba7992b8bbece8fbe2a98561824a235a(ptr nonnull %bpwep_$n)",
+        "br label %srdn_$site",
+    ])?
+    require_stream_arm(source, "srdn_$site", [
+        "%bpwh_${n}_lp = getelementptr inbounds { ptr, i64, i64 }, ptr %slot_6, i64 0, i32 1",
+        "%bpl_$n = load i64, ptr %bpwh_${n}_lp, align 8",
+        "%bpwant_$n = add nuw i64 %bpl_$n, 1",
+        "store i64 %bpwant_$n, ptr %bpwh_${n}_lp, align 8",
+        "br label %bb_${block + 2}",
+    ])?
+}
+
+priv fn descriptor_blocks(ir: str, write: TableWrite, append: DescriptorAppend) -> str from {} fails { Failure } {
+    let source = anonymous_body(ir, "@\"$INSERT_BULK_QUERY\"")?
+    let block = append.block
+    let label = "bb_$block"
+    let input = "%areg_${append.argument}"
+    if block == 20 {
+        let guard = "  switch i8 %r_80, label %bb_21 [\n    i8 0, label %bb_20\n  ], !prof !2\n"
+        let _ = replace_once(source, guard, "<order clause accepted>")?
+        let body = "  %eef_61 = getelementptr inbounds i8, ptr %areg_77, i64 8\n"
+        body.push("  call void @llvm.memcpy.p0.p0.i64(ptr nonnull align 8 $input, ptr nonnull align 8 %eef_61, i64 24, i1 false)\n")
+        body.push("  call void @llvm.lifetime.end.p0(i64 56, ptr %areg_77)\n")
+        body.push(descriptor_push(write, input, false)?)
+        body.push("\n  br label %bb_22")
+        if continuation_arm(source, label)? != body { fail .Evidence("unreviewed order clause") }
+        return move label
+    }
+    let guard = "  br i1 %r_${append.argument - 1}, label %$label, label %bb_${block + 1}\n"
+    let _ = replace_once(source, guard, "<clause enabled>")?
+    let body = literal_descriptor(ir, write, append, source)?
+    body.push(descriptor_push(write, input, true)?)
+    check_clause_retain(source, write.index, body, block)?
+    let retain = write.index + 2
+    "$label;srcl_$retain;srdn_$retain"
 }

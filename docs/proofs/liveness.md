@@ -55,12 +55,13 @@ The compiled shape proof covers a borrowed result, after TDS decoding. It does n
 ## Completion of a compiled ping
 
 The [reviewed owner](../../verification/continuation/mssql.Conn.ping.cfg)
-ties seven LLVM regions to one synchronous `simple_query` call. Twelve
-region checks and seven altered postconditions cover these decisions.
+ties five LLVM regions to one synchronous `simple_query` call. Ten
+region checks and five altered postconditions cover these decisions.
 
-* The query receives the borrowed 13-byte literal `SELECT 1 AS i`. The
-  descriptor stays live across the call. The capacity test covers every
-  64-bit pattern, including the zero capacity of that literal.
+* The query receives a static descriptor borrowing `SELECT 1 AS i`.
+  The reviewed call names the immutable global. The [entry proof](../../verification/llvm/mssql.Conn.ping.saw)
+  also checks its payload pointer, length 13, capacity zero and all
+  14 bytes including the NUL terminator under the external clock assumption.
 * A failed query returns its 208-byte diagnostic immediately. A successful
   query transfers its 80-byte result before the session phase is read.
   Both transfers check arbitrary byte images. Separate checks preserve a

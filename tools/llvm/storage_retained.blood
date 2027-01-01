@@ -1,67 +1,79 @@
-// The compiler emits a separate barrier for truncation. Split only
-// around that exact instruction and compare the rejoined modules.
+// Separate the volatile fill on an owned row from its compiler barrier.
+// A zero-capacity borrow would use copy-on-write. Its separate branch
+// stays in the caller, outside the writable row contract.
 namespace checks
 
-priv const REJOIN_RESET: str = "  br label %cleanup.reset\n\ncleanup.reset:\n"
 priv const ROW_MEMSET: str =
-    "  tail call void @llvm.memset.p0.i64(ptr writeonly align 1 %i18, i8 0, i64 %i2, i1 true), !noalias !0"
-priv const ROW_TRUNCATE: str = "  store i64 0, ptr %i1, align 8, !alias.scope !0"
+    "  tail call void @llvm.memset.p0.i64(ptr nonnull writeonly align 1 %i6, i8 0, i64 %i3, i1 true), !noalias !7"
+priv const ROW_TRUNCATE: str = "  store i64 0, ptr %i2, align 8, !alias.scope !7"
 
 priv fn row_barrier(pointer: str, attributes: u64, scope: u64) -> str {
-    let instruction = compiler_barrier(pointer, attributes, scope)
-    "tail ${std.text.trim_view(instruction)}"
+    let asm = release_barrier(pointer, attributes)
+    "${std.text.trim_view(asm)}, !noalias !$scope"
 }
 
-// Bind the two separate alias domains and the visible-length range
-// before and after the stock outlining passes.
+priv fn borrowed_barrier(attributes: u64, scope: u64) -> str {
+    let asm = compiler_barrier("%i11", attributes, scope)
+    "tail ${std.text.trim_view(asm)}"
+}
+
+priv fn borrowed_fill(scope: u64) -> str {
+    "tail call void @llvm.memset.p0.i64(ptr writeonly align 1 %i11, i8 0, i64 %i3, i1 true), !noalias !$scope"
+}
+
+// Bind the descriptor and vector alias domains and the visible-length
+// range before and after the stock outlining passes.
 priv fn retained_aliases() -> str {
     let bytes = "blood$$std.bytes.Bytes.truncate_zeroize$$ded336d39d6e18dc9845f6cf6aad0a79"
+    let entries = "blood$$std.Vec.truncate_zeroize$$001eacd6e1dbf59639033dc218191be0"
     let cells = "blood$$std.Vec.clear_4a55953cbd72a0299ab9ba60f6c4e8a78bebb3c649ac2c9952$$8b443ac9f6f507c137022a43312152d9"
     let definitions = "!0 = !{!1}\n"
     definitions.push(argument_aliases(bytes, 1, 2))
-    definitions.push("!3 = !{i64 0, i64 281474976710656}\n!4 = !{}\n")
-    definitions.push("!5 = !{!\"branch_weights\", i32 1, i32 10000}\n!6 = !{!7}\n")
-    definitions.push(argument_aliases(cells, 7, 8))
+    definitions.push("!3 = !{!4}\n")
+    definitions.push(argument_aliases(entries, 4, 5))
+    definitions.push("!6 = !{i64 0, i64 281474976710656}\n!7 = !{!4, !1}\n!8 = !{}\n")
+    definitions.push("!9 = !{!\"branch_weights\", i32 1, i32 10000}\n!10 = !{!11}\n")
+    definitions.push(argument_aliases(cells, 11, 12))
     move definitions
 }
 
-// CodeExtractor can omit assumes. Pin every assumption before extraction.
-// The wipe contract supplies a separate live allocation for exactly this
-// descriptor field, so the nonnull premise holds independently.
-priv fn require_row_pointer(body: str) fails { Failure } {
-    let pointer = "  %i5 = load ptr, ptr %arg, align 8, !alias.scope !0"
-    let guard = "  %i13 = icmp ne ptr %i5, null\n  tail call void @llvm.assume(i1 %i13)"
-    if !body.contains("\n$pointer\n") || !body.contains("\n$guard\n") ||
-        body.split("@llvm.assume").len() != 2 {
-        fail .Evidence("unexpected row pointer assumption")
+// The region proof supplies a live allocation at this field, satisfying
+// the load's non-null precondition independently of LLVM metadata.
+priv fn require_row_wipes(source: str) fails { Failure } {
+    let pointer = "  %i6 = load ptr, ptr %i1, align 8, !alias.scope !7, !nonnull !8, !noundef !8"
+    let borrowed = "  ${borrowed_fill(7)}\n  ${borrowed_barrier(7, 7)}"
+    if !source.contains("\n$pointer\n") || !source.contains("\n$borrowed\n") ||
+        !source.contains("\n$ROW_TRUNCATE\n") || !source.contains("\n$ROW_MEMSET\n") ||
+        source.split("call void @llvm.memset.").len() != 3 || source.split("call void asm ").len() != 3 ||
+        source.contains("@llvm.assume") {
+        fail .Evidence("unexpected retained row write or barrier")
     }
 }
 
 priv fn marked_row_owner(ir: str, symbol: str) -> str from {} fails { Failure } {
-    let signature = "ptr noalias nonnull align 8 captures(none) dereferenceable(72)"
-    let head = "\ndefine hidden fastcc noundef i8 @\"$symbol\"($signature %arg) local_unnamed_addr #5 {"
+    let signature = "ptr noalias nonnull align 8 captures(none) dereferenceable(64)"
+    let head = "\ndefine hidden fastcc noundef i8 @\"$symbol\"($signature %arg) local_unnamed_addr #3 {"
     let .Ok(entry) = try std.text.split_once(ir, head) else { fail .Evidence("missing retained row owner") }
     let .Ok(body) = try std.text.split_once(entry.after, "\n}") else { fail .Evidence("incomplete retained row") }
-    if source_symbol(symbol) != .Some("tds.BulkEncoder.clear") || body.before.contains("cleanup.reset") ||
-        !ir.contains(retained_aliases()) || !ir.contains("\nattributes #10 = { nounwind }\n") {
+    if source_symbol(symbol) != .Some("tds.BulkEncoder.clear") || body.before.contains("cleanup.barrier") ||
+        !ir.contains(retained_aliases()) || !ir.contains("\nattributes #7 = { nounwind }\n") {
         fail .Evidence("unknown retained row profile")
     }
-    require_single_wipe(body.before)?
-    require_row_pointer(body.before)?
-    let barrier = "  ${row_barrier("%i18", 10, 0)}"
-    let original = "$ROW_MEMSET\n$barrier\n$ROW_TRUNCATE"
-    let exposed = "$ROW_MEMSET\n$REJOIN_BARRIER$barrier\n$REJOIN_RESET$ROW_TRUNCATE"
-    let marked = replace_once(body.before, original, exposed)?
-    let rejoined = replace_once(replace_once(marked, REJOIN_BARRIER, "")?, REJOIN_RESET, "")?
-    if rejoined != body.before { fail .Evidence("row split changed an instruction") }
+    require_row_wipes(body.before)?
+    let barrier = "  ${row_barrier("%i6", 7, 7)}"
+    let original = "$ROW_MEMSET\n$barrier"
+    let marked = replace_once(body.before, original, "$ROW_MEMSET\n$REJOIN_BARRIER$barrier")?
+    if replace_once(marked, REJOIN_BARRIER, "")? != body.before {
+        fail .Evidence("row split changed an instruction")
+    }
     replace_once(ir, "$head${body.before}\n}", "$head$marked\n}")?
 }
 
 priv fn require_retained_wipe(ir: str) fails { Failure } {
-    let barrier = row_barrier("%i18.reload", 9, 0)
-    if !ir.contains("\n$ROW_MEMSET\n") || !ir.contains("\n  $barrier\n") ||
-        !ir.contains(retained_aliases()) || !ir.contains("\nattributes #9 = { nounwind }\n") ||
-        ir.split("call void @llvm.memset.").len() != 2 || ir.split("call void asm ").len() != 2 {
+    let barrier = row_barrier("%i6.reload", 7, 7)
+    if !ir.contains("\n  $barrier\n") || !ir.contains(retained_aliases()) ||
+        !ir.contains("\nattributes #7 = { nounwind }\n") {
         fail .Evidence("changed volatile row wipe or compiler barrier")
     }
+    require_row_wipes(ir)?
 }

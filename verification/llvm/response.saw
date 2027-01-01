@@ -132,15 +132,63 @@ let local_stream_message = {{ \(diagnostic:[12][64]) ->
 let local_stream_cause = {{ \(cause:[4][64]) ->
     (drop `{56} (cause@0) < 4) && local_string_word (cause@3) }};
 
+// The stream ends with a three-word byte queue at offset 416,
+// the optional procedure address and three input counters.
+let reply_stream_type = llvm_array 59 (llvm_int 64);
+let queued_stream_type = llvm_struct_type [
+    llvm_array 52 (llvm_int 64), bytes_buffer_type, llvm_array 4 (llvm_int 64)
+];
+
+// Prove initialization of each active field in both stream constructors.
+// Ignore padding and inactive option payloads.
+let construct_stream deny expectedTag raw = verify_contract (do {
+    kind <- llvm_fresh_var "kind" (llvm_int 8);
+    policy <- llvm_fresh_var "policy" (llvm_array 2 (llvm_int 8));
+    llvm_precond {{ (kind < 5) && (policy@0 < 2) && (policy@1 < 2) }};
+    let rejected = deny kind;
+    let valid = {{ ~rejected }};
+    decoding <- llvm_alloc_readonly (llvm_array 2 (llvm_int 8));
+    llvm_points_to decoding (llvm_term policy);
+    features <- llvm_fresh_var "features" (llvm_array 2 (llvm_int 8));
+    llvm_precond {{ (features@0 < 3) && (features@1 < 2) }};
+    native <- llvm_alloc_readonly (llvm_array 2 (llvm_int 8));
+    llvm_points_to native (llvm_term features);
+    out <- result_buffer 59;
+    llvm_execute_func [out, llvm_term kind, decoding, native];
+    result_tag out (expectedTag rejected);
+    let word index = llvm_elem (llvm_elem out 1) index;
+    // Both alternatives begin with an absent ServerMessage.
+    llvm_points_to_at_type (word 0) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    llvm_conditional_points_to_at_type rejected (word 12) (llvm_int 8) (llvm_term {{ 3 : [8] }});
+
+    let empty index words = llvm_conditional_points_to_at_type valid (word index)
+        (llvm_array words (llvm_int 64)) (llvm_term {{ zero : [words][64] }});
+    // Result sets, counts, messages, return status, changes and flags.
+    empty 12 13;
+    llvm_conditional_points_to_at_type valid (word 25) (llvm_int 32) (llvm_term {{ 0 : [32] }});
+    // Pending set and wire columns, row phase, rows, cells, diagnostics.
+    empty 26 11;
+    llvm_conditional_points_to_at_type valid (word 37) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    empty 38 3;
+    llvm_conditional_points_to_at_type valid (word 41) (llvm_array 8 (llvm_int 8))
+        (llvm_term {{ policy # features # [kind,0,0,raw] }});
+    // No PLP, scan coordinates zero, no failure, no queued bytes or
+    // pending procedure. Head, aggregate byte count and set count are zero.
+    llvm_conditional_points_to_at_type valid (word 42) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    empty 45 2;
+    llvm_conditional_points_to_at_type valid (word 47) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    empty 52 7;
+});
+
 // A stopped stream owns the original failure. Calls that borrow it
 // cannot replace the cause, consume queue bytes or change any other word.
 let stopped_stream = do {
-    state <- llvm_fresh_var "failed stream" (llvm_array 60 (llvm_int 64));
+    state <- llvm_fresh_var "failed stream" reply_stream_type;
     let diagnostic = {{ take state : [12][64] }};
     let cause = {{ take (drop `{48} state) : [4][64] }};
     llvm_precond {{ (drop `{56} (state@47) == 1) &&
         local_stream_message diagnostic && local_stream_cause cause }};
-    stream <- llvm_alloc (llvm_array 60 (llvm_int 64));
+    stream <- llvm_alloc reply_stream_type;
     llvm_points_to stream (llvm_term state);
     out <- result_buffer 16;
     let observe = do {
@@ -182,7 +230,7 @@ let terminal_image = do {
     let makeReply result = {{ diagnostic # (zero : [9][64]) # [result,0,0,0,flags] }};
     let previous = makeReply status;
     let input = {{ previous # (zero : [15][64]) # [control] # (zero : [5][64])
-                    # [(zero : [56]) # sticky] # cause # (zero : [8][64]) }};
+                    # [(zero : [56]) # sticky] # cause # (zero : [7][64]) }};
     let valid = {{ (phase == 3) && (sticky == 0) }};
     let keep = {{ (kind < 3) && (failed == 0) }};
     let expected = makeReply {{ if keep then status else 0 }};
@@ -191,7 +239,7 @@ let terminal_image = do {
 
 let stream_terminal = do {
     (input,_,valid,expected,sticky,cause,diagnostic) <- terminal_image;
-    stream <- llvm_alloc (llvm_array 60 (llvm_int 64));
+    stream <- llvm_alloc reply_stream_type;
     llvm_points_to stream (llvm_term input);
     return (stream,valid,expected,sticky,cause,diagnostic);
 };
@@ -611,13 +659,11 @@ let first_stream_byte invoke batch precedence = verify_reader (do {
     let stopped = {{ (if rejected then 1 else 0) : [8] }};
     src <- llvm_alloc_readonly (llvm_int 8);
     llvm_points_to src (llvm_term tag);
-    let one = llvm_term {{ 1 : [64] }};
-    let queue = llvm_struct_value [src, one, one, llvm_term len];
-    let buffer = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64];
+    let queue = bytes_buffer src {{ 1 : [64] }} len;
     stream <- llvm_alloc (llvm_struct_type [
         llvm_array 12 (llvm_int 64), llvm_array 29 (llvm_int 64), llvm_array 8 (llvm_int 8),
         llvm_array 5 (llvm_int 64), llvm_int 8, llvm_array 4 (llvm_int 64),
-        buffer, llvm_array 4 (llvm_int 64)
+        bytes_buffer_type, llvm_array 4 (llvm_int 64)
     ]);
     let empty = llvm_term {{ zero : [5][64] }};
     let ctl = llvm_elem stream 2;
@@ -733,8 +779,7 @@ let stream_diagnostic invoke ordered = verify_reader (do {
     sets <- llvm_fresh_var "closed" (llvm_int 64);
     let len = {{ 3 + available }};
     llvm_precond {{ (available <= 18) && (received >= len) && (received <= 2^^30) && (sets <= 256) }};
-    let room = llvm_term {{ 21 : [64] }};
-    let queue used = llvm_struct_value [llvm_elem src 0, room, room, llvm_term used];
+    let queue = bytes_buffer (llvm_elem src 0) {{ 21 : [64] }};
     old <- llvm_fresh_var "previousError" (llvm_array 12 (llvm_int 64));
     prior <- llvm_fresh_var "diagnostics" (llvm_int 64);
     failed <- llvm_fresh_var "failed" (llvm_int 8);
@@ -752,13 +797,12 @@ let stream_diagnostic invoke ordered = verify_reader (do {
     llvm_precond {{ (prior <= 256) && (count <= 1) && (count <= prior) }};
     let seen = {{ drop `{56} (old@0) }};
     (record,infoData,capacity,verifySlots) <- diagnostic_slots count;
-    let buffer = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64];
     stream <- llvm_alloc (llvm_struct_type [
         llvm_array 12 (llvm_int 64), llvm_array 6 (llvm_int 64),
         llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_array 4 (llvm_int 64),
         llvm_array 8 (llvm_int 8), llvm_array 14 (llvm_int 64), llvm_int 64, llvm_array 8 (llvm_int 8),
         llvm_array 5 (llvm_int 64), llvm_int 8, llvm_array 4 (llvm_int 64),
-        buffer, llvm_array 4 (llvm_int 64)
+        bytes_buffer_type, llvm_array 4 (llvm_int 64)
     ]);
     // Make known zero high bits explicit at the memory boundary.
     // The full-width inputs and preconditions above still drive the
@@ -1188,12 +1232,11 @@ let completed_set raw = do {
     let word = llvm_int 64;
     let vec = llvm_struct_type [llvm_pointer word,word,word];
     let one ptr n = llvm_struct_value [ptr,llvm_term n,llvm_term {{ 1 : [64] }}];
-    let queueType = llvm_struct_type [llvm_pointer (llvm_int 8),word,word,word];
     let octets = llvm_array 8 (llvm_int 8);
     stream <- llvm_alloc (llvm_struct_type [
         llvm_array 12 word,vec,vec,llvm_array 7 word,octets,llvm_array 8 word,
         llvm_array 3 word,octets,llvm_array 3 word,octets,llvm_array 5 word,
-        llvm_int 8,llvm_array 4 word,queueType,llvm_array 4 word
+        llvm_int 8,llvm_array 4 word,bytes_buffer_type,llvm_array 4 word
     ]);
     let field n = llvm_elem stream n;
     spare <- llvm_fresh_var "old count slot" word;
@@ -1202,8 +1245,7 @@ let completed_set raw = do {
     llvm_points_to counts (llvm_term spare);
     source <- llvm_alloc_readonly (llvm_array 14 (llvm_int 8));
     llvm_points_to source (llvm_term bytes);
-    let extent = llvm_term {{ 14 : [64] }};
-    let queue = llvm_struct_value [llvm_elem source 0,extent,extent,llvm_term len];
+    let queue = bytes_buffer (llvm_elem source 0) {{ 14 : [64] }} len;
     columns <- llvm_fresh_var "column address" word;
     wire <- llvm_fresh_var "wire address" word;
     llvm_points_to (field 0) (llvm_term {{ zero : [12][64] }});

@@ -1,25 +1,21 @@
 namespace checks
 
-// Use local names different from opt's output so the checker must
-// follow the actual gate, release operands and cleanup slot.
 priv fn encoder_owner_fixture() -> str {
-    let owner = "%0 = type { { ptr, i64, i64 }, i64 }\ndefine hidden fastcc i8 @\"<SUBJECT>\"(ptr noalias nonnull align 8 dereferenceable(72) %arg) #3 {\nbb:\n"
-    owner.push("  %saved = alloca %0, align 8\n")
-    owner.push("  %bytes = alloca %0, align 8\n")
-    let descriptor = "ptr noundef nonnull align 8 dereferenceable(32)"
-    owner.push("  call void @llvm.memcpy.p0.p0.i64($descriptor %saved, $descriptor %arg, i64 32, i1 false)\n")
-    owner.push("  %cap = getelementptr inbounds nuw i8, ptr %arg, i64 48\n")
+    let owner = cleanup_header("ptr noalias nonnull align 8 dereferenceable(64)")
+    owner.push("  %saved = alloca { ptr, i64, i64 }, align 8\n  %bytes = alloca %0, align 8\n")
+    owner.push("  %base = load ptr, ptr %arg, align 8\n")
+    owner.push("  %cap = getelementptr inbounds nuw i8, ptr %arg, i64 16\n")
     owner.push("  %total = load i64, ptr %cap, align 8\n")
+    owner.push("  %source = getelementptr inbounds nuw i8, ptr %arg, i64 24\n")
+    let place = "ptr noundef nonnull align 8 dereferenceable(24)"
+    owner.push("  call void @llvm.memcpy.p0.p0.i64($place %saved, $place %source, i64 24, i1 false)\n")
     owner.push("  %skip = icmp eq i64 %total, 0\n")
     owner.push("  br i1 %skip, label %codeRepl, label %bb9\n\nbb9:\n")
-    owner.push("  %base = getelementptr inbounds nuw i8, ptr %arg, i64 32\n")
-    owner.push("  %buffer = load ptr, ptr %base, align 8\n  %address = ptrtoint ptr %buffer to i64\n")
-    owner.push("  %unit = call fastcc i8 @\"<plans.release>\"(i64 %address, i64 %total, i64 56) #23\n")
+    owner.push("  %address = ptrtoint ptr %base to i64\n")
+    owner.push("  %sent = call fastcc i8 @\"<plans.release>\"(i64 %address, i64 %total, i64 56) #23\n")
     owner.push("  br label %codeRepl\n\ncodeRepl:\n")
     owner.push("  call void @\"<transfer.call>\"(ptr nonnull %bytes, ptr nonnull %saved)\n")
-    owner.push("  %wiped = call fastcc i8 @\"<wipe.call>\"(ptr %bytes)\n")
-    owner.push("  call void @<runtime.call>(ptr nonnull %bytes)\n")
-    owner.push("  ret i8 %wiped\n}\n")
+    owner.push(cleanup_tail(false))
     move owner
 }
 
@@ -28,13 +24,13 @@ test "encoder release ties the free branch to the plan pointer and capacity" {
     let owner = encoder_owner_fixture()
     require_composition_edges(spec, owner)?
     for bad in [
-        replace_once(owner, "ptr, i64, i64", "ptr, i64, i32")?,
-        replace_once(owner, "dereferenceable(72)", "dereferenceable(32)")?,
-        replace_once(owner, "%arg, i64 48", "%arg, i64 40")?,
-        replace_once(owner, "icmp eq", "icmp ne")?,
+        replace_once(owner, "%1 = type { { ptr, i64, i64", "%1 = type { { ptr, i64, i32")?,
+        replace_once(owner, "dereferenceable(64)", "dereferenceable(32)")?,
+        replace_once(owner, "%arg, i64 16", "%arg, i64 40")?,
+        replace_once(owner, "icmp eq i64 %total", "icmp ne i64 %total")?,
         replace_once(owner, "br i1 %skip", "br i1 true")?,
         replace_once(owner, "%codeRepl, label %bb9", "%bb9, label %codeRepl")?,
-        replace_once(owner, "i8, ptr %arg, i64 32", "i8, ptr %arg, i64 0")?,
+        replace_once(owner, "i8, ptr %arg, i64 24", "i8, ptr %arg, i64 0")?,
         replace_once(owner, "ptr %base", "ptr %cap")?,
         replace_once(owner, "i64 %address, i64 %total", "i64 %total, i64 %address")?,
         replace_once(owner, "i64 56)", "i64 1)")?,
@@ -51,11 +47,11 @@ test "the encoder wipe consumes exactly the transferred descriptor before destru
     let owner = encoder_owner_fixture()
     for bad in [
         replace_once(owner, "%bytes = alloca", "%saved = alloca")?,
-        replace_once(owner, "32, i1 false", "24, i1 false")?,
+        replace_once(owner, "24, i1 false", "32, i1 false")?,
         replace_once(owner, "<transfer.call>", "wrong_data")?,
         replace_once(owner, "ptr nonnull %bytes, ptr nonnull %saved", "ptr nonnull %saved, ptr nonnull %bytes")?,
         replace_once(owner, "(ptr %bytes)", "(ptr %arg)")?,
-        replace_once(owner, "@<runtime.call>(ptr nonnull %bytes)", "@<runtime.call>(ptr nonnull %arg)")?,
+        replace_once(owner, "ptr, ptr %bytes", "ptr, ptr %arg")?,
         replace_once(owner, "  ret i8", "  call void @other()\n  ret i8")?,
         replace_once(owner, "ret i8 %wiped", "ret i8 0")?,
     ] {
@@ -64,7 +60,7 @@ test "the encoder wipe consumes exactly the transferred descriptor before destru
     let bound = bind_composition(spec, owner, Modules { directory: "" }, Map.new(), [])?
     let released = replace_once(owner, "<plans.release>", FREE_PAYLOAD_SYMBOL)?
     let wiped = replace_once(released, "<wipe.call>", WIPE_BYTES_SYMBOL)?
-    assert bound == replace_once(wiped, "<runtime.call>", DROP_BYTES_SYMBOL)?
+    assert bound == replace_once(wiped, "<runtime.call>", FREE_PAYLOAD_SYMBOL)?
     spec.regions[0].split_header = true
     assert (try require_composition_edges(spec, owner)).is_err()
     spec.regions[0].split_header = false
@@ -72,19 +68,6 @@ test "the encoder wipe consumes exactly the transferred descriptor before destru
     assert (try require_composition_edges(spec, owner)).is_err()
 }
 
-test "encoder cleanup requires exact signatures at all three runtime calls" {
-    let plans = "${runtime_declaration(.DropBytes)?} #5 align 64"
-    let wipe = "declare hidden fastcc i8 @\"$WIPE_BYTES_SYMBOL\"(ptr noalias nonnull align 8 dereferenceable(32)) #31"
-    let drop = "${runtime_declaration(.WipeAndDrop)?} #3"
-    let ir = "$plans\n$wipe\n$drop"
-    require_runtime_declaration(ir, .ReleaseEncoder)?
-    for bad in [
-        "$plans\n$wipe", "$plans\n$drop", "$wipe\n$drop", "$ir\n$plans",
-        replace_once(ir, FREE_PAYLOAD_SYMBOL, "unknown")?,
-        replace_once(ir, "align 64", "align 32")?,
-        replace_once(ir, "dereferenceable(32)", "dereferenceable(24)")?,
-        replace_once(ir, "captures(none)", "")?,
-    ] {
-        assert (try require_runtime_declaration(bad, .ReleaseEncoder)).is_err()
-    }
+test "encoder cleanup requires sized release and wipe signatures" {
+    check_release_declarations(.ReleaseEncoder)?
 }

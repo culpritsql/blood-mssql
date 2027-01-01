@@ -196,20 +196,26 @@
 
 ; Pool.close consumes the ledger with no live loans. At this boundary
 ; retiring denotes the policy's own list. Reserve is assumed to return
-; storage for both lists. The compiled vector lengths have 48 value bits.
+; storage for both lists. Both lengths are u64. The signed byte extents
+; bound them more tightly and imply representable successors.
+(define-fun connection-bytes () Int 976)
+(define-fun idle-bytes () Int 992)
+(define-fun signed-limit () Int 9223372036854775807)
+(define-fun length-limit () Int 18446744073709551616)
+(define-fun short-length () Bool (< (+ idle retiring) 281474976710656))
 (declare-const idle-room Int)
 (declare-const owner-room Int)
 (declare-const cursor Int)
 (declare-const owners Int)
 (define-fun closing () Bool
     (and valid (= in-use 0)
-         (< (+ idle retiring) 281474976710656)
          (<= idle idle-room) (<= (+ idle retiring) owner-room)
-         (<= (* idle-room 1032) 9223372036854775807)
-         (<= (* owner-room 1016) 9223372036854775807)))
+         (<= (* idle-room idle-bytes) signed-limit)
+         (<= (* owner-room connection-bytes) signed-limit)))
 (define-fun collected ((i Int) (n Int)) Bool
     (and (<= 0 i idle) (= n (+ retiring i))
-         (<= 0 n owner-room) (< n 281474976710656)
+         (<= 0 n owner-room) (< n length-limit)
+         (=> short-length (< n 281474976710656))
          (= (+ n (- idle i) permits) capacity)))
 
 ; Read every byte of this idle entry. Forward exactly the connection
@@ -217,28 +223,30 @@
 (declare-const byte Int)
 (define-fun entry-source ((offset Int)) Bool
     (and (<= 0 offset)
-         (= (+ offset 1016 16) (* (+ cursor 1) 1032))
-         (<= (+ offset 1032) (* idle-room 1032))
-         (< (+ offset byte) (- (* (+ cursor 1) 1032) 16))))
+         (= (+ offset connection-bytes 16) (* (+ cursor 1) idle-bytes))
+         (<= (+ offset idle-bytes) (* idle-room idle-bytes))
+         (< (+ offset byte) (- (* (+ cursor 1) idle-bytes) 16))))
 (echo "pool.close.bounds")
 (push)
-(assert (and closing (collected cursor owners) (< cursor idle) (<= 0 byte 1015)))
+(assert (and closing (collected cursor owners) (< cursor idle) (<= 0 byte) (< byte connection-bytes)))
 (push)
-(assert (and (> retiring 0) (> cursor 0) (= byte 1015)
+(assert (and (> retiring 0) (> cursor 0) (= byte (- connection-bytes 1))
+             (not short-length)
              (= idle-room idle) (= (+ owners 1) owner-room)))
 (check-sat)
 (pop)
 (push)
 (assert (not (and
-    (entry-source (* cursor 1032))
-    (< cursor 281474976710656) (< owners 281474976710655)
+    (entry-source (* cursor idle-bytes))
+    (< (+ cursor 1) length-limit) (< (+ owners 1) length-limit)
+    (=> short-length (and (< cursor 281474976710656) (< owners 281474976710655)))
     (< owners owner-room)
-    (<= 0 (* owners 1016) (+ (* owners 1016) byte))
-    (< (+ (* owners 1016) byte) (* (+ owners 1) 1016))
-    (<= (* (+ owners 1) 1016) (* owner-room 1016)))))
+    (<= 0 (* owners connection-bytes) (+ (* owners connection-bytes) byte))
+    (< (+ (* owners connection-bytes) byte) (* (+ owners 1) connection-bytes))
+    (<= (* (+ owners 1) connection-bytes) (* owner-room connection-bytes)))))
 (check-sat)
 (pop)
-(assert (not (entry-source (* cursor 1016))))
+(assert (not (entry-source (* cursor connection-bytes))))
 (check-sat)
 (pop)
 

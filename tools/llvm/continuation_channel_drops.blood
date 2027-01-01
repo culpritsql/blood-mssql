@@ -1,0 +1,73 @@
+// The owner directly frees its scratch bytes before handing off the
+// transport. Its residual-region proof additionally retains the real
+// generated destructors. Pin every one of those bodies, including the
+// nested allocator sites, without counting them as calls by the owner.
+namespace checks
+
+priv const RELEASE_REVIEW: str = "continuation/mssql.release_channel.cfg"
+priv const CHANNEL_REFERENCE_PREFIX: str = "define weak_odr hidden void @"
+priv const RETAINED_TEXT: str = "__blood_retain_t_Str_ba7992b8bbece8fbe2a98561824a235a"
+
+priv struct ChannelReleaseGraph {
+    priv active: str = "",
+    priv retained: str = "",
+}
+
+priv fn retained_release_bodies(ir: str, owner: str, parts: [str]) -> str from {} fails { Failure } {
+    if source_symbol(owner) != .Some("mssql.release_channel") { return "" }
+    let graph = channel_release_graph(ir, owner, parts)?
+    graph.retained.clone()
+}
+
+priv fn channel_release_graph(ir: str, owner: str, parts: [str]) -> ChannelReleaseGraph from {} fails { Failure } {
+    let graph = ChannelReleaseGraph {}
+    let pending = channel_reference_names()
+    let dropping = false
+    for line in ir.split("\n") {
+        if line.starts_with("define ") {
+            if dropping { fail .Evidence("malformed channel destructor") }
+            if line.starts_with(CHANNEL_REFERENCE_PREFIX) {
+                let _ = channel_reference(line, mut pending)?
+                dropping = true
+            } else {
+                let function = effect_function(line)
+                let listed = function == owner
+                for part in parts { if function == part { listed = true } }
+                if !listed {
+                    fail .Evidence("unexpected channel release definition")
+                }
+            }
+        }
+        if dropping {
+            graph.retained.push("$line\n")
+            if line == "}" { dropping = false }
+        } else {
+            graph.active.push("$line\n")
+            if line.starts_with("declare ") &&
+                (line.contains("@\"$FREE_PAYLOAD_SYMBOL\"") || line.contains("@\"$STRING_FREE\"") || line.contains("@\"$CLONE_TEXT\"")) {
+                graph.retained.push("$line\n")
+            }
+        }
+    }
+    if dropping || !pending.is_empty() {
+        fail .Evidence("incomplete channel destructor inventory")
+    }
+    // The string helpers are retained as a pair. Only the destructor
+    // may be reached here, and its body is included in the review.
+    if ir.split("@$RETAINED_TEXT").len() != 2 || ir.split("@\"$CLONE_TEXT\"").len() != 3 {
+        fail .Evidence("unexpected retained string operation")
+    }
+    move graph
+}
+
+priv fn require_scratch_release(ir: str, owner: str, spec: ContinuationProof) fails { Failure } {
+    let parts = region_symbols(spec.subject, spec.regions, owner)?
+    let graph = channel_release_graph(ir, owner, parts)?
+    require_runtime_effect(graph.active, owner, release_dial_storage())?
+    require_declaration(graph.active, "declare hidden fastcc i8 @\"$STRING_FREE\"(i64 noundef, i64 noundef) #", "")?
+    let clone = "declare hidden fastcc { i64, i64, i64 } @\"$CLONE_TEXT\"(i64 noundef, i64 noundef, i64 noundef) #"
+    require_declaration(graph.active, clone, "")?
+    if graph.active.split("@\"$STRING_FREE\"").len() != 2 {
+        fail .Evidence("unexpected release outside the channel destructors")
+    }
+}

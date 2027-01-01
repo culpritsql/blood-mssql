@@ -5,6 +5,7 @@ namespace checks
 
 priv const LAYOUT_DIGITS: u64 = 32
 priv const STRING_DIGITS: u64 = 64
+priv const STRING_HEADER_PREFIX: str = "@.qstrh_"
 priv const STRING_PREFIX: str = "@.qstr_"
 
 priv fn identifier_byte(c: u8) -> bool {
@@ -12,9 +13,10 @@ priv fn identifier_byte(c: u8) -> bool {
 }
 
 priv fn generated_name(token: str) -> Option<str> from {} {
-    let literal = token.starts_with(STRING_PREFIX)
+    let header = token.starts_with(STRING_HEADER_PREFIX)
+    let literal = header || token.starts_with(STRING_PREFIX)
     if !literal && !token.starts_with("%S_") && !token.starts_with("%E_") { return .None }
-    let start = if literal { STRING_PREFIX.len() } else { 3u64 }
+    let start = if header { STRING_HEADER_PREFIX.len() } else if literal { STRING_PREFIX.len() } else { 3u64 }
     let end = start + (if literal { STRING_DIGITS } else { LAYOUT_DIGITS })
     if token.len() < end { return .None }
     for i in start..end {
@@ -59,7 +61,9 @@ priv fn LinkedNames.record(mut names: LinkedNames, stable: str, move actual: str
         return
     }
     names.spellings.insert(stable.clone(), move actual)
-    if stable.starts_with(STRING_PREFIX) { names.literals.push(stable.clone()) }
+    if stable.starts_with(STRING_PREFIX) || stable.starts_with(STRING_HEADER_PREFIX) {
+        names.literals.push(stable.clone())
+    }
 }
 
 // Constants are looked up by the spelling used at the call site. No
@@ -74,6 +78,45 @@ priv fn literal_definition(ir: str, actual: str) -> str from {} fails { Failure 
     }
     let .Some(value) = move body else { fail .Evidence("missing loop literal") }
     value
+}
+
+// A constant str names its bytes through a separate header. Each global
+// can be renumbered independently by llvm-link. Keep both definitions,
+// including the original sizes, bytes and linkage, in the reviewed image.
+priv fn header_payload(header: str) -> str from {} fails { Failure } {
+    let .Some(name) = generated_name(header) else { fail .Evidence("invalid literal header") }
+    if !name.starts_with(STRING_HEADER_PREFIX) { fail .Evidence("expected a literal header") }
+    "$STRING_PREFIX${name[STRING_HEADER_PREFIX.len()..]}"
+}
+
+priv const HEADER_STORAGE: str = " unnamed_addr constant { ptr, i64, i64 } { ptr "
+
+priv fn header_target(definition: str) -> str from {} fails { Failure } {
+    let .Ok(fields) = try std.text.split_once(definition, HEADER_STORAGE)
+        else { fail .Evidence("missing literal initializer") }
+    if fields.before != " = hidden" && fields.before != " = private" && fields.before != " = internal" {
+        fail .Evidence("unexpected literal linkage")
+    }
+    let .Ok(value) = try std.text.split_once(fields.after, ", i64 ")
+        else { fail .Evidence("missing literal length") }
+    let length = strip_terminator(value.after, ", i64 0 }, align 8")?
+    if !decimal_id(length) { fail .Evidence("invalid literal length") }
+    value.before.clone()
+}
+
+priv fn linked_literal(mut names: LinkedNames, ir: str, index: u64) -> str from {} fails { Failure } {
+    let stable = names.literals[index]
+    let .Ok(actual) = try names.spellings.get(stable) else { fail .Evidence("unbound loop literal") }
+    let definition = literal_definition(ir, actual)?
+    if !stable.starts_with(STRING_HEADER_PREFIX) { return "$stable$definition\n" }
+    let payload = header_payload(stable)?
+    let spelling = header_target(definition)?
+    let .Some(target) = generated_name(spelling) else { fail .Evidence("malformed literal target") }
+    if target != payload { fail .Evidence("literal header points to different bytes") }
+    let entry = "$stable$definition\n"
+    let text = if spelling == payload { move entry } else { replace_once(entry, spelling, payload)? }
+    names.record(payload, move spelling)?
+    move text
 }
 
 priv fn linked_control(ir: str, control: str) -> str from {} fails { Failure } {
@@ -108,10 +151,10 @@ priv fn linked_control(ir: str, control: str) -> str from {} fails { Failure } {
         copied = pos
     }
     out.push(control[copied..])
-    for stable in names.literals {
-        let .Ok(actual) = try names.spellings.get(stable) else { fail .Evidence("unbound loop literal") }
-        let definition = literal_definition(ir, actual)?
-        out.push("$stable$definition\n")
+    let index = 0u64
+    while index < names.literals.len() {
+        out.push(linked_literal(mut names, ir, index)?)
+        index += 1
     }
     move out
 }

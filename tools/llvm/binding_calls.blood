@@ -1,87 +1,98 @@
-// Expose exactly one opaque call at every cut. No helper has a body or
-// alternative call site. Only LLVM's numeric reload suffixes and metadata
-// numbers may vary on the module sent to SAW.
+// Expose exactly one opaque call at every cut. Require the exact
+// arguments both after deletion and at the final SAW boundary.
 namespace checks
 
-priv fn table_write_signature(w: TableWrite) -> str {
-    match w.operation {
-        .Component | .Collation => "ptr, i64, ptr, i64, ptr",
-        .Separator | .Catalog | .AssignmentPrefix | .TypeSeparator | .ClauseEnd | .CatalogFilter |
-        .QueueSeparator | .QueueTimeout => "ptr, i64, i64, ptr",
-        .Clause(append) => if append.retain.is_some() { "ptr, i64, ptr, ptr" } else { "i64, ptr, ptr, ptr" },
-        .Projection => "i64, ptr, ptr, ptr",
-    }
-}
-
-priv fn clause_inputs(n: u64, append: DescriptorAppend, normalized: bool) -> str from {} {
-    let attr = if normalized { " nonnull" } else { "" }
-    let reload = if normalized { ".reg2mem.0" } else { "" }
-    let operands = "ptr %bpwh_$n$reload, ptr$attr %areg_${append.argument}"
-    let size = if normalized && n == 25 { "0" } else { "%bp${n}_l" }
-    if append.retain.is_some() { return "ptr$attr %slot_6, i64 $size, $operands" }
-    "i64 $size, $operands, ptr$attr %slot_6"
-}
-
-priv fn table_write_inputs(write: TableWrite, normalized: bool, nested: bool) -> str from {} {
-    let n = write.index
-    let field = table_fragment_index(write)
-    let owner = table_slot(write.operation)
-    if !normalized {
-        return match write.operation {
-            .Component | .Collation => "ptr %sp_d_$n, i64 %sp_n_$n, ptr %strp_$field, i64 %strl_$field, ptr %sp_ng_$n",
-            .Clause(append) => clause_inputs(n, append, false),
-            .Separator | .Catalog | .AssignmentPrefix | .TypeSeparator | .ClauseEnd | .CatalogFilter |
-            .QueueSeparator | .QueueTimeout => "ptr $owner, i64 %sp_n_$n, i64 %sp_sum_$n, ptr %sp_ng_$n",
-            .Projection => "i64 %bp54_l, ptr %bpwh_54, ptr %areg_62, ptr %slot_9",
-        }
-    }
-    let scope = if nested { ".i" } else { "" }
-    let load = "$scope.reload"
-    let size = "i64 %sp_n_$n$load"
-    let length = "ptr nonnull %sp_ng_$n$load"
+priv fn table_cut_label(write: TableWrite) -> str from {} fails { Failure } {
     match write.operation {
-        .Collation => "ptr nonnull %sp_d_$n$load, $size, ptr %rh23_p$load, i64 %rh23_n$load, $length",
-        .Component => "ptr nonnull %sp_d_$n$load, $size, ptr %strp_$field$load, i64 %strl_$field$load, $length",
-        .QueueSeparator | .QueueTimeout => "ptr nonnull $owner, i64 %sp_n_$n, i64 %sp_sum_$n, ptr nonnull %sp_ng_$n",
-        .Separator | .TypeSeparator => "ptr nonnull $owner$scope, $size, i64 %sp_sum_$n$scope, $length",
-        .Catalog | .AssignmentPrefix => "ptr nonnull $owner, $size, i64 %sp_sum_$n$load, $length",
-        .Clause(append) => clause_inputs(n, append, true),
-        .CatalogFilter => "ptr nonnull %slot_3, i64 %sp_n_17.reg2mem131.0, i64 %sp_sum_17, ptr nonnull %areg_7.sroa.2.0.slot_3.sroa_idx",
-        .ClauseEnd => "ptr nonnull %slot_8, i64 %sp_n_85, i64 %sp_sum_85, ptr nonnull %areg_60.sroa.2.0.slot_8.sroa_idx",
-        .Projection => "i64 %bp54_l.reload, ptr %bpwh_54.reload, ptr nonnull %areg_62, ptr nonnull %slot_9",
+        .Clause(append) => "bb_${append.block}",
+        .CatalogFilter | .ClauseEnd => "fast.i",
+        _ => fail .Evidence("unexpected table cut"),
     }
 }
 
-priv fn canonical_reloads(call: str) -> str from {} {
-    let parts = call.split(".reload")
-    let out = parts[0].clone()
-    for i in 1..parts.len() {
-        let part = parts[i]
-        let n = 0u64
-        while n < part.len() && std.text.is_ascii_digit(part.byte(n)) { n += 1 }
-        out.push(".reload")
-        out.push(part[n..])
+priv fn table_cut_arguments(write: TableWrite, normalized: bool) -> (str, str) from {} fails { Failure } {
+    let ptr = if normalized { "ptr nonnull" } else { "ptr" }
+    if write.operation is .Clause(append) {
+        let inputs = "$ptr %areg_${append.argument}, $ptr %slot_6"
+        if append.block == 20 { return ("ptr, ptr, ptr", "$ptr %areg_77, $inputs") }
+        return ("ptr, ptr", move inputs)
     }
-    move out
+    let slot = table_slot(write.operation)
+    let count = if normalized && write.operation is .CatalogFilter { "%n.i.reg2mem146.0" } else { "%n.i" }
+    let length = if !normalized { "%ng.i" }
+        else if write.operation is .CatalogFilter { "%areg_7.sroa.2.0.slot_3.sroa_idx" }
+        else if write.operation is .ClauseEnd { "%areg_60.sroa.2.0.slot_8.sroa_idx" }
+        else { fail .Evidence("unexpected literal append") }
+    ("ptr, i64, i64, ptr, ptr", "$ptr $slot, i64 $count, i64 %sum.i, $ptr $length, $ptr %sptmp.i")
 }
 
-priv fn check_table_call(ir: str, write: TableWrite, subject: str, phase: BindingPhase) fails { Failure } {
-    let normalized = phase is .Normalized
-    let nested = normalized && write.owner == TABLE_REFERENCE && subject != "mssql.table_reference"
-    let caller = if nested && subject == "mssql.Update.new" { UPDATE_CONSTRUCTOR.clone() }
-        else if nested { TABLE_ADDRESS.clone() }
-        else if normalized && write.operation is .Projection { "$BULK_PROJECTION.bb_23" }
-        else { write.owner.clone() }
-    let source = observed_loop(ir, caller, [])?
-    let token = "@\"${table_write_helper(write)}\"("
-    require_declaration(ir, "declare hidden void $token${table_write_signature(write)}) #", "")?
-    if ir.split(token).len() != 3 { fail .Evidence("expected one isolated append call") }
-    let expected = "  call void $token${table_write_inputs(write, normalized, nested)})"
-    let .Ok(site) = try std.text.split_once(source, "\n  call void $token") else { fail .Evidence("missing isolated append") }
-    let .Ok(line) = try std.text.split_once(site.after, "\n") else { fail .Evidence("unterminated isolated append") }
-    let actual = "  call void $token${line.before}"
-    let checked = if normalized { canonical_reloads(actual) } else { move actual }
-    if nested {
-        release_call(checked, expected)?
-    } else if checked != expected { fail .Evidence("unrecognized table append operands") }
+priv fn check_table_cut(ir: str, write: TableWrite, phase: BindingPhase) fails { Failure } {
+    let helper = "${write.owner}.${table_cut_label(write)?}"
+    let source = anonymous_body(ir, "@\"${write.owner}\"")?
+    let (signature, inputs) = table_cut_arguments(write, phase is .Normalized)?
+    let token = "@\"$helper\""
+    require_declaration(ir, "declare hidden void $token($signature) #", "")?
+    if ir.split(token).len() != 3 || !source.split("\n").contains("  call void $token($inputs)") {
+        fail .Evidence("unrecognized table append call")
+    }
+}
+
+priv fn select_table_cut(mut edges: BindingEdges, ir: str, write: TableWrite, blocks: str) fails { Failure } {
+    let helper = "${write.owner}.${table_cut_label(write)?}"
+    if ir.contains("@\"$helper\"") { fail .Evidence("preexisting table writer") }
+    edges.blocks.push("${write.owner} $blocks\n")
+    edges.helpers.push(move helper)
+}
+
+priv fn require_live_hints(ir: str, owner: str, operands: [str]) -> u64 fails { Failure } {
+    let symbol = if owner.starts_with("__blood_") { "@$owner" } else { "@\"$owner\"" }
+    let source = anonymous_body(ir, symbol)?
+    for pair in operands {
+        let line = "  call void @llvm.assume(i1 true) [ \"separate_storage\"($pair) ]\n"
+        let _ = replace_once(source, line, "<unmodified storage>")?
+    }
+    operands.len()
+}
+
+// The two shared string helpers and both Vec capacity branches remain
+// executable. Only the single measured fast append may be outlined.
+priv fn shared_builder_hints(ir: str) -> u64 fails { Failure } {
+    let count = require_live_hints(ir, BYTE_VECTOR_CAPACITY_SYMBOL, ["ptr %bgw0_h, ptr %slot_1", "ptr %bgwn_0, ptr %slot_1"])?
+    count += require_live_hints(ir, STACK_LITERAL, ["ptr %d, ptr %p"])?
+    count += require_live_hints(ir, STACK_FRAGMENT, ["ptr %d, ptr %p"])?
+    count
+}
+
+priv fn live_storage_hints(ir: str, owner: str) -> u64 fails { Failure } {
+    let count = shared_builder_hints(ir)?
+    if owner == INSERT_BULK_QUERY {
+        count += require_live_hints(ir, owner, ["ptr %d.i53, ptr %slot_4", "ptr %d.i36, ptr %slot_4", "ptr %d.i58, ptr %slot_5"])?
+    } else if owner == METADATA_QUERY {
+        count += require_live_hints(ir, PROJECTED_QUERY, ["ptr %d.i, ptr %slot_2"])?
+        count += require_live_hints(ir, owner, ["ptr %d.i32, ptr %slot_2", "ptr %d.i15, ptr %slot_2", "ptr %d.i37, ptr %slot_2"])?
+    } else { fail .Evidence("unknown live storage owner") }
+    count
+}
+
+priv fn require_fast_literal(ir: str, write: TableWrite) fails { Failure } {
+    let source = anonymous_body(ir, "@\"${write.owner}\"")?
+    let slot = table_slot(write.operation)
+    let literal = stack_literal(write.operation)?
+    let guard = "  %sum.i = add nuw i64 %n.i, ${literal.len()}\n"
+    guard.push("  %go.i = icmp ule i64 %sum.i, %c.i\n")
+    guard.push("  br i1 %go.i, label %fast.i, label %slow.i, !prof !3\n")
+    let _ = replace_once(source, guard, "<literal fits>")?
+    let body = continuation_arm(source, "fast.i")?
+    let copy = "call void @llvm.memcpy.p0.p0.i64(ptr align 1 %tail.i, ptr align 1 "
+    let name = literal_operand(body, copy)?
+    require_builder_literal(ir, name, literal)?
+    require_transport_block(body, "fast literal append", [
+        "%d.i = load ptr, ptr $slot, align 8",
+        "call void @llvm.assume(i1 true) [ \"separate_storage\"(ptr %d.i, ptr $slot) ]",
+        "%tail.i = getelementptr inbounds i8, ptr %d.i, i64 %n.i",
+        "$copy$name, i64 ${literal.len()}, i1 false)",
+        "store i64 %sum.i, ptr %ng.i, align 8",
+        "call void @llvm.lifetime.end.p0(i64 24, ptr %sptmp.i)",
+        "br label %__blood_str_push_lit_stack.exit",
+    ])?
 }

@@ -249,8 +249,8 @@ temporary capacity and two eight-byte guards. Negative controls change
 the parameter marker and reduce the charge by eight.
 
 The temporary `FROM ` fragment fits inline before the 31-byte predicate.
-[One isolated call](../../tools/llvm/binding_table.blood) makes its
-in-place heap append unreachable. The compiled growth path runs instead.
+[One isolated call](../../tools/llvm/binding_calls.blood) checks that the
+in-place heap append is unreachable. The compiled growth path runs.
 The [release checks](../../tools/llvm/metadata_address.blood) bind the
 disposal call to the temporary pointer and capacity under the positive
 tag. They replace the base-alignment tests in the two string disposal routines with aligned
@@ -313,13 +313,16 @@ nor the other column fields are readable.
 The required error is the configuration variant with the complete static
 message `order key outside bulk projection`. Both scratch vectors use
 the compiled allocator and disposal paths on the same thread. The proof
-checks two allocations charging 136 bytes, a limit of two and an
+checks two 32-byte allocations, each for a 24-byte descriptor and an
+8-byte guard. It requires a limit of two and an
 unchanged disabled cache, inert root and empty buffer sentinel. The two
 controls change the message and the aggregate charge.
 
 The [reservation check](../../tools/llvm/order_storage.blood) pins
-the requested count and 24-byte stride, keeps the capacity bound and
-expresses the non-null hint on the same returned pointer as a comparison.
+the two requested counts and 24-byte stride, keeps both capacity bounds
+and checks the non-null hints on the original returned pointers. The
+name vector must use a fresh allocation base and a private stack
+descriptor. The check compares those two bases for inequality.
 Only the longer byte comparison is isolated in the equality routine.
 Both resulting calls are checked in the hint loop and must be unreachable.
 The allocation checks reuse the vector arithmetic identities and aligned
@@ -368,20 +371,27 @@ outside this proof.
 
 ### Boundaries of the table proofs
 
-SAW cannot load the compiler's `separate_storage` operand bundles. Before
-optimization the [binding reader](../../tools/llvm/binding_reader.blood)
-checks the entry signature and [entire affected write blocks](../../tools/llvm/binding_writes.blood),
-including their guard, operands and outgoing edge. Stock LLVM outlines five
-identifier writes, a sixth when the catalog is included, or one projection
-write. For column declarations the two affected writes are the
-single space before the type and the collation suffix. LLVM can
-discard assumptions in the outlined bodies. The checks
-therefore retain the original input and expose each outlined body only as an
-[unresolved call](../../tools/llvm/binding_calls.blood). Entering one fails
-verification. The independently extracted original-symbol and global closure
-must match the isolated module. Header identity follows attribute definitions
-through renumbering. The controls reject changes to the branch, object identity,
-transfer width, call multiplicity, operand roles and ABI.
+For rejected names the [binding reader](../../tools/llvm/binding_reader.blood)
+preserves each validation branch and the compiler's stack string calls.
+The [call checks](../../tools/llvm/binding_stacks.blood) verify five qualified
+name appends plus the catalog suffix where needed. For column declarations
+they bind the space before the type and the collation suffix. Each call
+must have its exact source site, destination, input, length and ABI.
+The compiler helpers have declarations only, so entering one fails the
+proof. For the projection vector, the [write check](../../tools/llvm/binding_writes.blood)
+binds the quote, the slot and the complete 24-byte transfer. Stock LLVM
+consumes the storage hint there and the quote remains unresolved.
+
+The successful metadata and bulk SQL checks execute the string helpers.
+SAW cannot load the remaining `separate_storage` bundles. Stock LLVM
+outlines the five conditional descriptor writes in the bulk builder
+before inlining. After inlining, the [literal checks](../../tools/llvm/binding_calls.blood)
+pin the guard and complete in-place copy for the optional closing
+parenthesis or the catalog predicate. LLVM outlines that single branch
+and keeps the slow path. At each step, the extracted original-symbol
+and global closure must match the isolated module. The headers retain
+the same attribute definitions through renumbering. Reaching an
+outlined declaration fails verification.
 
 The evidence stops at these early exits. Formatting valid qualified names,
 building nonempty projections and receiving catalog metadata remain outside
@@ -563,7 +573,7 @@ checks the exact buffer transfer into cleanup. It checks retained
 storage twice, once for preservation of arbitrary contents and once
 with no payload reads or writes available. The checker inspects the
 [compiled caller](../../verification/composition/tds.BulkEncoder.release.cfg)
-for the conditional plan deallocation, byte wipe and destructor calls.
+for the conditional plan release, byte wipe and sized free calls.
 SAW 1.6 cannot execute the inline assembly barrier in the volatile wipe.
 The checks leave physical erasure, allocator behavior, general multi-column
 composition and arbitrary producer behavior open. The
@@ -576,9 +586,9 @@ The [packet constructor](../../tds/framing/bulk.blood) has three checks.
 2. The [admission region](../../verification/composition/tds.BulkPackets.new.admit.saw) checks all 65,536 sizes. It returns code 1 and requests exactly the supplied size for 512 through 32,767. Every other size returns code 2 with a value error. The [reviewed caller](../../verification/composition/tds.BulkPackets.new.cfg) tests the return code before using the requested size. LLVM may reload the temporary on the error edge, where the value has no consumer. The compiler's zero-length allocation bypass disappears after propagating the region's result range.
 3. Given a fresh successful reservation, the [completion region](../../verification/composition/tds.BulkPackets.new.finish.saw) publishes the returned pointer, extent and capacity. The visible length is eight, the packet number is one and no packet is outstanding. The first check starts with uninitialized memory and requires the exact nonfinal bulk header. The second checks an arbitrary byte after the header against its prior contents. Neither check allows access to any capacity beyond the requested extent.
 
-The [release](../../verification/composition/tds.BulkPacket.release.cfg) and [discard](../../verification/composition/tds.BulkPackets.discard.cfg) callers use the [same transfer contract](../../verification/llvm/framing.saw). It checks every valid backing length, visible length and allocator capacity on this target. It requires the complete descriptor in the cleanup slot and clears the moved descriptor in the local staging area. Arbitrary packetizer state, including the issued flag, cannot alter the transfer. No payload byte is available to the proof.
+The [release](../../verification/composition/tds.BulkPacket.release.cfg) and [discard](../../verification/composition/tds.BulkPackets.discard.cfg) callers use the [same transfer contract](../../verification/llvm/framing.saw). For packet sizes 512 through 32,767, the initialized length ranges from eight bytes to the packet size. The allocation may have any capacity from the packet size through the signed 64-bit maximum. Release receives the descriptor by value. Discard reads it from the packetizer. Both checks require the original data pointer, initialized length and capacity in the cleanup slot. Arbitrary packetizer state, including the issued flag, cannot alter the transfer. No payload byte is available to the proof.
 
-The [control checker](../../tools/llvm/composition_cleanup.blood) verifies the slot passed to the wipe, the subsequent destructor call and the final return. It also checks the exact 32-byte descriptor copy and lifetime for the inlined release on discard. [ABI checks](../../tools/llvm/composition_runtime.blood) pin both callees. The runtime still owns allocation, physical erasure and deallocation. These proofs establish the handoff under successful allocation and normal runtime returns. They do not prove resource availability, physical zeroization or that every higher-level error and cancellation reaches one of these callers.
+The [control checker](../../tools/llvm/composition_cleanup.blood) verifies the slot passed to the wipe, the conditional sized release and the final return. For discard it also checks the lifetime of the 24-byte descriptor. A [reversible split](../../tools/llvm/discard_cut.blood) separates the final capacity store from the inlined wipe call. [ABI checks](../../tools/llvm/composition_runtime.blood) pin both callees. The runtime still owns allocation, physical erasure and deallocation. These proofs establish the handoff under successful allocation and normal runtime returns. They do not prove resource availability, physical zeroization or that every higher-level error and cancellation reaches one of these callers.
 
 ## The connection owner
 
@@ -592,7 +602,7 @@ the exact static configuration message at `Bind` with outcome `NotSent`
 and no optional diagnostics. Controls change the stage and outcome.
 The connection cannot be modified. The producer, options and services
 provide no readable fields. The [binding checks](../../tools/llvm/binding_table.blood)
-keep the same six isolated appends as the planner, so executing any of
+keep the same six unresolved appends as the planner, so executing any of
 them would fail. Valid names and successful planning are outside this
 direct contract.
 
@@ -1100,28 +1110,32 @@ procedure output vector remain outside these checks.
 The row writer also requires the
 [compiled nonempty clear](../../verification/continuation/tds.BulkEncoder.clear.cfg).
 For every physical capacity from 1 through 2^48 − 1 and every
-`0 < used ≤ accessible ≤ capacity` the
+`0 < used ≤ capacity` the
 [wipe region](../../verification/continuation/tds.BulkEncoder.clear.wipe.saw)
 checks each initialized byte becomes zero and the rest of the allocation
 plus eight guard bytes retain their original contents. The returned barrier
 operand is the exact original data pointer. A separate typed 64-byte
-check uses lengths 29, 32 and 56 and rejects the claim that clearing
-also overwrites the next three spare bytes.
+check uses length 29 and capacity 56 and rejects the claim that
+clearing also overwrites the next three spare bytes.
 
 The [storage cut](../../tools/llvm/storage_retained.blood) preserves the
-volatile write and empty compiler barrier. Two unconditional branches
-isolate the barrier from the real functions on either side. Each cut
-must reverse exactly. LLVM must also emit identical canonical modules
-after rejoining. The outlined precondition for a non-null data pointer
-can disappear during block extraction. The runner checks its operand
-and source before extraction, and the proof supplies a distinct live
-allocation for this pointer. The two cold exits require inconsistent
-sizes or unowned backing storage, outside this domain.
+volatile write and empty compiler barrier. The extra unconditional
+branch between them must reverse exactly. LLVM must also emit identical
+canonical modules after rejoining. A pointer load carries a non-null
+condition. The runner checks its operand and metadata, and the proof
+supplies a distinct live allocation for this pointer.
+
+Every owned nonempty row takes the direct wipe edge. A third check
+supplies a nonempty borrowed descriptor with zero capacity. The
+decision must return the original pointer and select copy-on-write
+without accessing any payload byte. The caller retains the separate
+copy, fill and barrier for that path. The copy itself, allocation
+and subsequent writes on borrowed storage remain outside this proof.
 
 The [caller check](../../tools/llvm/continuation_clear.blood) requires the
 current logical length for the wipe, the returned pointer at the barrier
 and the original length address for the [reset](../../verification/continuation/tds.BulkEncoder.clear.reset.saw).
-Both branches clear the [plan count](../../verification/continuation/tds.BulkEncoder.clear.plans.saw).
+Both empty and nonempty owned rows clear the [plan count](../../verification/continuation/tds.BulkEncoder.clear.plans.saw).
 The two reset proofs take arbitrary 64-bit lengths and capacities,
 preserve all three typed addresses and all other descriptor fields,
 and reject a length of one. No cell or row payload is needed by these
@@ -1135,13 +1149,13 @@ claim about registers, deallocated copies, or hardware erasure.
 The [packet](../../verification/llvm/tds.BulkPacket.release.saw),
 [packetizer](../../verification/llvm/tds.BulkPackets.discard.saw) and
 [encoder](../../verification/llvm/tds.BulkEncoder.release.saw) also run
-directly with empty owned storage. The argument is read-only. Inactive
+directly with empty owned storage. Packet release takes a value, and the other two arguments are read-only. Inactive
 fields outside the owned descriptors stay uninitialized. The empty
 path must return normally without calling the host deallocator.
 
 For each nonempty byte buffer, the [region checks](../../tools/llvm/storage.blood)
 retain the compiler barrier in the actual caller. SAW checks the
-instructions on either side separately. The [splitter](../../tools/llvm/storage_cut.blood)
+release arguments and volatile fill separately. The [splitter](../../tools/llvm/storage_cut.blood)
 adds unconditional branches, requires an exact inverse and compares the
 original and split modules after LLVM simplifies control flow and
 renumbers local names. The checked wrappers for
@@ -1150,31 +1164,32 @@ renumbers local names. The checked wrappers for
 and [encoder cleanup](../../verification/composition/tds.BulkEncoder.release.storage.cfg)
 bind both region signatures and every intervening instruction.
 The [operand checks](../../tools/llvm/storage_control.blood) follow distinct
-slots for the scratch descriptor, its capacity address, the barrier
-pointer and both destructor arguments. They also require the encoder
-to release any plan allocation first, using a 56-byte stride.
+slots for the capacity and address passed to each consumer. They
+require the encoder to release any plan allocation first, using
+a 56-byte stride.
 
-Let `C` be the capacity of an owned, eight-byte-aligned allocation
-and `B` the bytes exposed by its backing buffer. The
-[pre-barrier proof](../../verification/composition/tds.BulkPacket.release.wipe.saw)
-covers every `1 ≤ C < 2^48` with `0 ≤ B ≤ C`. The two symbolic cases
-cover `B = C` and `B < C` separately. Starting with arbitrary bytes
-in the block, the postcondition requires zeros throughout `[0,C)`,
-including the spare tail, and the original bytes in `[C,C+8)`.
-The returned edge selects the barrier and the scratch descriptor
-contains the original pointer and two copies of `C`. A separate
-typed readback uses 32 exposed bytes, capacity 56 and eight guard
-bytes. Counterexamples reject clearing only 32 bytes, writing a
-nonzero byte and clearing one byte of the guard.
+For every capacity `C` with `1 ≤ C < 2^48`, the
+[release argument proof](../../verification/composition/tds.BulkEncoder.release.dispose.saw)
+allows an initialized length from zero through `C`. It requires the
+correct pointer and capacity without reading any payload bytes.
+Packet owners must return the same address for the barrier and
+deallocator and select the active branch. The encoder must also
+preserve the plan capacity. Changing `C` by one must fail.
 
-The barrier is the original empty inline assembly with the memory
-clobber and the same pointer passed to the volatile fill. SAW does
-not execute or replace it. Starting with the same descriptor and
-capacity address, the
-[post-barrier proof](../../verification/composition/tds.BulkEncoder.release.dispose.saw)
-checks that control reaches the sized release with the original
-pointer and capacity. The data need not be readable. The wrapper
-must pass a byte stride of one. Changing the capacity by one must fail.
+The [pre-barrier proof](../../verification/composition/tds.BulkPacket.release.wipe.saw)
+executes the real volatile fill. One symbolic check grants exactly
+`C` arbitrary bytes. A second adds eight arbitrary bytes at the end.
+Both require zeros throughout `[0,C)`, including all spare capacity.
+The second also requires the original bytes in `[C,C+8)`.
+A concrete readback uses capacity 56 and eight guard bytes.
+Counterexamples reject clearing only 32 bytes, writing a nonzero
+byte and clearing one byte of the guard.
+
+The barrier remains the original empty inline assembly with the
+memory clobber and the same pointer passed to the volatile fill.
+SAW does not execute or replace it. The checked wrapper must
+subsequently free the same address with capacity `C` and a byte
+stride of one.
 
 Joining the two observations depends on the empty compiler barrier
 preserving the descriptor and on normal runtime returns. The proofs

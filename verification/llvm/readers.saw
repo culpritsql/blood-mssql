@@ -4,6 +4,17 @@ enable_experimental;
 let verify_reader spec = llvm_verify m target [] true spec w4;
 let verify_yices spec = llvm_verify m target [] true spec (w4_unint_yices []);
 
+// Bytes wraps its backing Vec directly. Its length and capacity occupy
+// the second and third words, including when a cleared buffer is retained.
+let bytes_buffer_type = llvm_struct_type [
+    llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64
+];
+let bytes_buffer data room used = llvm_struct_value [data, llvm_term used, llvm_term room];
+
+let message_reader_type = llvm_struct_type [
+    bytes_buffer_type, bytes_buffer_type, llvm_int 64, llvm_int 16, llvm_int 8
+];
+
 // The caller chooses a free index before executing LLVM. Bind the entire
 // post-state at offset zero so that the value at this index comes from
 // the actual allocation, including any prefix or spare bytes.
@@ -128,19 +139,19 @@ let packet_case extract deliver borrow atZero skip settingsFault which = verify_
     let failure = {{ (which == 0) || (which == 3) || (which == 4) }};
     let progress = {{ (if ~pulled then 0 else if final then 2 else 1) : [8] }};
     let fault = {{ (if which == 0 then settingsFault else if which == 3 then 0 else 2) : [8] }};
-    let bytes = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64];
     data <- llvm_symbolic_alloc true 1 used;
     memory <- llvm_symbolic_alloc false 1 cap;
     llvm_points_to_array_prefix data wire used;
     llvm_points_to_array_prefix memory prefix cap;
-    let queue = llvm_struct_value [data, llvm_term used, llvm_term used, llvm_term used];
-    let payload = llvm_struct_value [memory, llvm_term cap, llvm_term cap, llvm_term prior];
-    r <- llvm_alloc (llvm_struct_type [bytes, bytes, llvm_int 64, llvm_int 16, llvm_int 8]);
+    let queue = bytes_buffer data used used;
+    let payload = bytes_buffer memory cap prior;
+    r <- llvm_alloc message_reader_type;
     llvm_points_to r (llvm_struct_value [
         queue,payload,llvm_term cursor,llvm_term oldPin,llvm_term oldMode
     ]);
-    out <- result_buffer 6;
-    let assembled = llvm_struct_value [memory, llvm_term cap, llvm_term cap, llvm_term newSize];
+    let ownedPacket = if extract then (if borrow then false else true) else false;
+    out <- result_buffer (if ownedPacket then 5 else 4);
+    let assembled = bytes_buffer memory cap newSize;
     let expected = {{ if (which >= 7) && (delivery != 2) then arrayCopy prefix prior wire (cursor + 8) (count - 8) else prefix }};
     if extract then llvm_execute_func [out,r,llvm_term size]
         else llvm_execute_func [out,r,llvm_term size,llvm_term delivery];
@@ -150,12 +161,12 @@ let packet_case extract deliver borrow atZero skip settingsFault which = verify_
     let value = if extract then present else progress;
     llvm_points_to inner (llvm_term {{ if failure then fault else value }});
     let zero64 = llvm_term {{ 0 : [64] }};
-    let cleared = llvm_struct_value [llvm_null,zero64,zero64,zero64];
+    let cleared = llvm_struct_value [llvm_null,zero64,zero64];
     let transfer = if borrow then false else deliver;
     let held = if transfer then cleared else assembled;
     if transfer then do {
-        llvm_points_to (llvm_cast_pointer (llvm_elem (llvm_elem out 1) 1) bytes) assembled;
-        llvm_points_to (llvm_cast_pointer (llvm_elem (llvm_elem out 1) 5) (llvm_int 8))
+        llvm_points_to (llvm_cast_pointer (llvm_elem (llvm_elem out 1) 1) bytes_buffer_type) assembled;
+        llvm_points_to (llvm_cast_pointer (llvm_elem (llvm_elem out 1) 4) (llvm_int 8))
             (llvm_term {{ (if final then 1 else 0) : [8] }});
     } else return ();
     let inspect = if borrow then deliver else false;
@@ -201,9 +212,8 @@ let bulk_state rotated = do {
     memory <- llvm_fresh_cryptol_var "packet" {| Array [64] [8] |};
     data <- llvm_symbolic_alloc false 1 size;
     llvm_points_to_array_prefix data memory size;
-    let bytes = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64];
-    owner <- llvm_alloc (llvm_struct_type [bytes, llvm_int 64]);
-    let buffer = llvm_struct_value [data, llvm_term size, llvm_term size, llvm_term len];
+    owner <- llvm_alloc (llvm_struct_type [bytes_buffer_type, llvm_int 64]);
+    let buffer = bytes_buffer data size len;
     llvm_points_to owner (llvm_struct_value [buffer, llvm_term {{ padding # num # flag # width }}]);
     let fresh = {{ arrayUpdate memory 6 id }};
     let prepared = if rotated then fresh else memory;
@@ -215,7 +225,7 @@ let bulk_state rotated = do {
 let bulk_append state result chunk offset count emits flag = do {
     let (owner, data, size, start, id, padding, width, prepared) = state;
     let expected = {{ if count == 0 then prepared else arrayCopy prepared start chunk offset count }};
-    let buffer = llvm_struct_value [data, llvm_term size, llvm_term size, llvm_term {{ start + count }}];
+    let buffer = bytes_buffer data size {{ start + count }};
     let packet = if emits then data else llvm_null;
     let extent = if emits then size else {{ 0xffffffffffffffff : [64] }};
     llvm_points_to result (llvm_struct_value [packet, llvm_term extent, llvm_term count]);
@@ -441,8 +451,8 @@ let check_utf16_write encode_octet progress width = verify_reader (do {
     prior <- llvm_fresh_cryptol_var "prior" {| Array [64] [8] |};
     data <- llvm_symbolic_alloc false 1 room;
     llvm_points_to_array_prefix data prior room;
-    buf <- llvm_alloc (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64]);
-    let allocation = \n -> llvm_struct_value [data,llvm_term room,llvm_term room,llvm_term n];
+    buf <- llvm_alloc bytes_buffer_type;
+    let allocation = bytes_buffer data room;
     llvm_points_to buf (allocation used);
     let finish = {{ used + 2 * units }};
     probe <- llvm_fresh_var "probe" (llvm_int 64);
@@ -459,26 +469,24 @@ let check_utf16_write encode_octet progress width = verify_reader (do {
     llvm_postcond {{ (used <= finish) && (finish <= room) }};
 });
 
-// The owner supplies a std.bytes.Bytes at a known offset. Check
-// the returned pointer and logical length without granting any payload,
-// physical capacity or remaining metadata to the callee.
+// A zero-length view points at the sentinel even if storage is retained.
+// Give the callee neither payload contents nor the capacity word.
 let bytes_view_at owner empty = do {
-    extent <- llvm_fresh_var "extent" (llvm_int 64);
     used <- llvm_fresh_var "used" (llvm_int 64);
-    llvm_precond {{ (extent < 2^^48) && (used <= extent) }};
+    llvm_precond {{ used < 2^^48 }};
     (data, returned) <- if empty then do {
-        llvm_precond {{ extent == 0 }};
+        llvm_precond {{ used == 0 }};
+        memory <- llvm_fresh_pointer (llvm_int 8);
         llvm_alloc_global "__blood_buf_empty";
         llvm_points_to (llvm_global "__blood_buf_empty") (llvm_global_initializer "__blood_buf_empty");
-        return (llvm_null, llvm_global "__blood_buf_empty");
+        return (memory, llvm_global "__blood_buf_empty");
     } else do {
-        llvm_precond {{ extent > 0 }};
-        memory <- llvm_symbolic_alloc true 1 extent;
+        llvm_precond {{ used > 0 }};
+        memory <- llvm_symbolic_alloc true 1 used;
         return (memory, memory);
     };
     llvm_points_to (llvm_elem owner 0) data;
-    llvm_points_to (llvm_elem owner 1) (llvm_term extent);
-    llvm_points_to (llvm_elem owner 3) (llvm_term {{ used : [64] }});
+    llvm_points_to (llvm_elem owner 1) (llvm_term used);
     return (returned, used);
 };
 let bytes_view_input owner_type empty = do {

@@ -1,21 +1,15 @@
-// Expose complete basic blocks for LLVM's extractor. Insert unconditional
-// branches only. The original memory barrier stays inside the caller.
+// The capacity guard, byte write, compiler barrier and sized release
+// stay in their original order. Split only at unconditional boundaries.
 namespace checks
 
-priv const WIPE_ENTRY: str = "  call void @llvm.lifetime.start.p0(i64 24, ptr nonnull %i17)"
 priv const REJOIN_WIPE: str = "  br label %bb\n\nbb:\n"
 priv const REJOIN_BARRIER: str = "  br label %cleanup.barrier\n\ncleanup.barrier:\n"
+priv const REJOIN_RANGE: str = "  br label %cleanup.wipe\n\ncleanup.wipe:\n"
+priv const REJOIN_PLANS: str = "  br label %cleanup.plans\n\ncleanup.plans:\n"
 
 priv fn compiler_barrier(data: str, attributes: u64, scope: u64 = 0) -> str {
     let asm = "  call void asm sideeffect \"\", \"r,~{memory}\""
     "$asm(ptr captures(none) $data) #$attributes, !noalias !$scope"
-}
-
-priv fn checked_clear(plans: bool, scope: u64 = 0) -> str {
-    let data = if plans { "%i57" } else { "%i48" }
-    let size = if plans { "%i56" } else { "%i47" }
-    let zero = "  call void @llvm.memset.p0.i64(ptr writeonly align 1 $data, i8 0, i64 $size, i1 true), !noalias !$scope"
-    "$zero\n${compiler_barrier(data, 9, scope)}"
 }
 
 priv fn require_single_wipe(body: str) fails { Failure } {
@@ -25,35 +19,48 @@ priv fn require_single_wipe(body: str) fails { Failure } {
     }
 }
 
-priv fn storage_cut(body: str, plans: bool, scope: u64) -> str from {} fails { Failure } {
+priv fn volatile_clear(plans: bool, discard: bool) -> str from {} {
+    let data = if plans { "nonnull writeonly align 1 %i10" }
+        else if discard { "writeonly align 1 %i8" } else { "writeonly align 1 %i7" }
+    let size = if plans { "%i12" } else if discard { "%i4" } else { "%i" }
+    "  tail call void @llvm.memset.p0.i64(ptr $data, i8 0, i64 $size, i1 true)"
+}
+
+priv fn release_barrier(pointer: str, attributes: u64) -> str from {} {
+    let asm = "  tail call void asm sideeffect \"\", \"r,~{memory}\""
+    "$asm(ptr nonnull captures(none) $pointer) #$attributes"
+}
+
+priv fn storage_cut(body: str, plans: bool, discard: bool) -> str from {} fails { Failure } {
     require_single_wipe(body)?
-    let pair = checked_clear(plans, scope)
-    let .Ok(ops) = try std.text.split_once(pair, "\n") else { fail .Evidence("missing wipe pair") }
-    let exposed = "${ops.before}\n$REJOIN_BARRIER${ops.after}"
-    let marked = replace_once(body, pair, exposed)?
-    if !plans {
-        // Preserve the original entry label at every PHI predecessor.
-        marked = replace_once(marked, "\nbb:\n", "\ncleanup.read:\n")?
-        marked = replace_once(marked, WIPE_ENTRY, "$REJOIN_WIPE$WIPE_ENTRY")?
-    }
-    let restored = replace_once(marked, exposed, pair)?
-    if !plans {
-        restored = replace_once(restored, REJOIN_WIPE, "")?
-        restored = replace_once(restored, "\ncleanup.read:\n", "\nbb:\n")?
-    }
-    if restored != body { fail .Evidence("storage region split changed an instruction") }
+    if body.contains("cleanup.") || body.contains("blockaddress") { fail .Evidence("preexisting release cut") }
+    let clear = volatile_clear(plans, discard)
+    let pointer = if plans { "%i10" } else if discard { "%i8" } else { "%i7" }
+    let barrier = release_barrier(pointer, if plans { 5 } else { 4 })
+    let original = "$clear\n$barrier"
+    let pair = "$clear\n$REJOIN_BARRIER$barrier"
+    let marked = replace_once(body, original, pair)?
+    let split = if plans { REJOIN_PLANS.clone() } else { REJOIN_RANGE.clone() }
+    let anchor = if plans { "  %i13 = icmp eq i64 %i8, 0" } else { clear.clone() }
+    marked = replace_once(marked, "\n$anchor\n", "\n$split$anchor\n")?
+    marked = replace_once(marked, "\nbb:\n", "\ncleanup.read:\n$REJOIN_WIPE")?
+    let restored = replace_once(marked, "\ncleanup.read:\n$REJOIN_WIPE", "\nbb:\n")?
+    restored = replace_once(restored, "\n$split$anchor\n", "\n$anchor\n")?
+    if replace_once(restored, pair, original)? != body { fail .Evidence("release split changed an instruction") }
     move marked
 }
 
 priv fn marked_storage_owner(ir: str, symbol: str, boundary: RuntimeBoundary) -> str from {} fails { Failure } {
-    if !(boundary is .WipeAndDrop | .ReleaseEncoder) || !ir.contains("\nattributes #9 = { nounwind }\n") {
+    let plans = boundary == .ReleaseEncoder
+    let flag = if plans { 5u64 } else { 4u64 }
+    if !(boundary is .WipeAndDrop | .ReleaseEncoder) || !ir.contains("\nattributes #$flag = { nounwind }\n") {
         fail .Evidence("unknown compiler barrier profile")
     }
+    let is_discard = source_symbol(symbol) is .Some("tds.BulkPackets.discard")
     let head = "\ndefine hidden fastcc noundef i8 @\"$symbol\"("
     let .Ok(entry) = try std.text.split_once(ir, head) else { fail .Evidence("missing bulk release") }
     let .Ok(body) = try std.text.split_once(entry.after, "\n}") else { fail .Evidence("incomplete bulk release") }
-    let scope = if source_symbol(symbol) is .Some("tds.BulkPackets.discard") { 3u64 } else { 0u64 }
-    let marked = storage_cut(body.before, boundary == .ReleaseEncoder, scope)?
+    let marked = storage_cut(body.before, plans, is_discard)?
     replace_once(ir, "$head${body.before}\n}", "$head$marked\n}")?
 }
 

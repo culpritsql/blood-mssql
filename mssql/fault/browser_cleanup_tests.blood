@@ -97,6 +97,79 @@ test "a browser cleanup error never loses the initiating failure or permits a TC
     }
 }
 
+priv layer StopWildcardBind(expected: std.sys.SocketAddr): std.sys.Net
+    needs { std.sys.Net, std.sim.NetCtrl }
+{
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        let id = simulated_socket_id(fd.borrow().virtual_id())?
+        if addr != expected || !std.sim.NetCtrl.is_nonblocking(id) {
+            fail std.sys.io(.Invalid, "unexpected browser bind")
+        }
+        fail browser_fault()
+    }
+    ..
+}
+
+@tag("fault")
+test "browser setup binds a nonblocking wildcard of the selected family before polling" {
+    provide { SimulatedNetwork } {
+        defer assert_no_handles()
+        for family in [std.sys.IpFamily.V4, .V6] {
+            let fd = std.sys.Net.socket(family, .Datagram)?
+            defer std.sys.Net.close_quiet(move fd)
+            let local = if family == .V4 { std.sys.SocketAddr.unspecified(0) } else { std.sys.SocketAddr.unspecified_v6(0) }
+            let result = provide { StopWildcardBind(local) } { try browser_watch(fd, family) }
+            match move result {
+                .Err(error) => {
+                    assert error.kind == .Io(browser_fault()) && error.cleanup.is_none()
+                    assert error.stage == .Resolve && error.outcome == .NotSent
+                },
+                .Ok(watch) => {
+                    assert release_watch(move watch).is_none()
+                    assert false
+                },
+            }
+            assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+        }
+    }
+}
+
+@tag("fault")
+test "failed browser registration retains both close reports in release order" {
+    provide { SimulatedNetwork, RejectPoll(.Register), RejectPoll(.Close), ReportClosedSocket } {
+        let failed = count_browser_failure(1, 1)?
+        assert failed.kind == .Io(poll_fault(.Register))
+        assert failed.cleanup == .Some(reported_closes())
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "each datagram failure survives poll and socket cleanup for both address families" {
+    provide { SimulatedNetwork } {
+        defer assert_no_handles()
+        let request = browser_request("DEV")?
+        for v6 in [false, true] {
+            let endpoint = local_browser(v6)
+            for at in [BrowserFault.Send, .ShortSend, .Receive] {
+                let reason: ErrorKind = if at == .ShortSend { .NoProgress } else { .Io(browser_fault()) }
+                let released = provide { FailBrowser(at) } {
+                    query_browser(endpoint, "DEV", request.view_of(), after_ms(50))?
+                }
+                assert released == .Err(reason.clone())
+                assert_no_handles()
+                let result = provide { FailBrowser(at), RejectPoll(.Close), ReportClosedSocket } {
+                    try query_browser(endpoint, "DEV", request.view_of(), after_ms(50))
+                }
+                let assert .Err(error) = result
+                assert error.stage == .Resolve && error.outcome == .NotSent && error.server.is_none()
+                assert error.kind == reason && error.cleanup == .Some(reported_closes())
+                assert_no_handles()
+            }
+        }
+    }
+}
+
 @tag("fault")
 test "browser closure moves owned diagnostics and retains the poll then socket order" {
     provide { SimulatedNetwork } {

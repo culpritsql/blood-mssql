@@ -1,6 +1,5 @@
-/// A linear owner transfers the byte descriptor into a single cleanup
-/// slot. That same slot must reach the standard wipe and the generated
-/// destructor, in that order. Neither runtime operation is a SAW proof.
+/// A linear owner transfers the byte descriptor to a private slot.
+/// Check the wipe and conditional release of that same allocation.
 namespace checks
 
 priv const WIPE_BYTES_SYMBOL: str = "blood$$std.bytes.Bytes.zeroize$$3045e770ad6f94ef3b14d3f409229099"
@@ -10,61 +9,55 @@ priv fn packet_cleanup(discard: bool) -> CompositionProof from {} {
     let calls: Vec<str> = []
     if discard { calls.push("--rfunc=^blood[$$]tds_tds[.]BulkPacket[.]release[$$]") }
     .{
-        subject: if discard { "tds.BulkPackets.discard" } else { "tds.BulkPacket.release" },
+        subject: if discard { DISCARD_PACKET.clone() } else { "tds.BulkPacket.release" },
         boundary: .WipeAndDrop,
         inline_selection: move calls,
         regions: [
             .{
-                name: "transfer", blocks: if discard { "bb5" } else { "bb2" }, goals: 1,
+                name: "transfer", blocks: if discard { "bb8" } else { "bb4" }, goals: 1,
                 transition: .{ expected: "{{ count }}", incorrect: "{{ count + 1 }}" },
             },
         ],
     }
 }
 
-priv fn check_cleanup_entry(lines: [str], discard: bool) -> str from {} fails { Failure } {
-    let width = if discard { 40u64 } else { 32u64 }
-    let base = if discard { 1u64 } else { 0u64 }
-    let staging = if discard { "alloca %1, align 8" } else { "alloca %0, align 8" }
-    let scratch = release_value(lines[base], staging)?
-    let moved = release_value(lines[base + 1], "alloca %0, align 8")?
-    if scratch == moved || scratch == "%arg" || moved == "%arg" {
-        fail .Evidence("overlapping cleanup slots")
-    }
-    let address = "ptr noundef nonnull align 8 dereferenceable($width)"
-    let at = base + 2
-    expect_llvm_line(lines, mut at, "  call void @llvm.memset.p0.i64($address $scratch, i8 0, i64 $width, i1 false)")?
-    let transfer = "  call void @\"<transfer.call>\"(ptr nonnull $scratch, ptr nonnull %arg, ptr nonnull $moved)"
-    expect_llvm_line(lines, mut at, transfer)?
-    if !discard { return move moved }
-
-    // The inlined release takes one final private copy of the descriptor.
-    let slot = release_value(lines[0], "alloca %0, align 8")?
-    if slot == scratch || slot == moved || slot == "%arg" { fail .Evidence("aliased cleanup copy") }
-    let pointer = "ptr noundef nonnull align 8 dereferenceable(32)"
-    expect_llvm_line(lines, mut at, "  call void @llvm.lifetime.start.p0(i64 32, ptr nonnull $slot)")?
-    expect_llvm_line(lines, mut at, "  call void @llvm.memcpy.p0.p0.i64($pointer $slot, $pointer $moved, i64 32, i1 false)")?
-    move slot
+priv fn release_subject(reviewed: str, argument: str) fails { Failure } {
+    let descriptor = "%0 = type { %1 }\n%1 = type { { ptr, i64, i64 } }"
+    let header = "define hidden fastcc i8 @\"<SUBJECT>\"($argument %arg) #"
+    if !reviewed.starts_with("$descriptor\n$header") { fail .Evidence("wrong cleanup owner argument") }
 }
 
-priv fn check_cleanup_exit(lines: [str], slot: str, inline_release: bool) fails { Failure } {
-    let count = if inline_release { 4u64 } else { 3u64 }
-    if lines.len() < count { fail .Evidence("incomplete wipe and drop") }
-    let start = lines.len() - count
-    let .Ok(wipe) = try std.text.split_once(lines[start], " = ") else { fail .Evidence("missing wipe result") }
-    if !wipe.before.starts_with("  %") || !local_value(wipe.before[2..]) { fail .Evidence("invalid wipe result") }
-    let result = wipe.before[2..]
-    let zero = "  $result = call fastcc i8 @\"<wipe.call>\"(ptr $slot)"
-    let drop = "  call void @<runtime.call>(ptr nonnull $slot)"
-    if inline_release {
-        release_call(lines[start], zero)?
-        release_call(lines[start + 1], drop)?
-        let at = start + 2
-        expect_llvm_line(lines, mut at, "  call void @llvm.lifetime.end.p0(i64 32, ptr nonnull $slot)")?
-    } else if lines[start] != zero || lines[start + 1] != drop {
-        fail .Evidence("expected a single wipe followed by destruction")
+// The same temporary must be wiped, conditionally freed and retired.
+// The caller returns the wipe result even on the empty-capacity edge.
+priv fn check_cleanup_exit(
+    gate: [str], release: str, completion: str, slot: str, temporary: bool,
+) fails { Failure } {
+    if gate.len() != 5 { fail .Evidence("incomplete wipe and drop") }
+    let status = release_value(gate[0], "call fastcc i8 @\"<wipe.call>\"(ptr $slot)")?
+    let capacity = storage_field(gate[1], slot, 16)?
+    let exit = completion.split("\n")
+    let count = if temporary { 3u64 } else { 2u64 }
+    if exit.len() != count || exit[count - 1] != "  ret i8 $status" { fail .Evidence("wrong cleanup result") }
+    if temporary && exit[1] != "  call void @llvm.lifetime.end.p0(i64 24, ptr nonnull $slot)" {
+        fail .Evidence("unterminated packet owner")
     }
-    if lines[lines.len() - 1] != "  ret i8 $result" { fail .Evidence("invalid cleanup return") }
+    let .Ok(label) = try std.text.split_once(exit[0], ":") else { fail .Evidence("missing cleanup return") }
+    if !local_value("%${label.before}") || !has_block_label(exit[0], label.before) {
+        fail .Evidence("invalid cleanup return block")
+    }
+    let fields = ReleaseFields { bytes: slot.clone(), size: move capacity }
+    require_byte_release(gate[2..], release.split("\n"), label.before, fields, "runtime.call")?
+}
+
+priv fn check_cleanup_entry(lines: [str], discard: bool) -> str from {} fails { Failure } {
+    let slot = release_value(lines[0], "alloca %0, align 8")?
+    if slot == "%arg" { fail .Evidence("overlapping cleanup slots") }
+    let at = 1u64
+    if discard { expect_llvm_line(lines, mut at, "  call void @llvm.lifetime.start.p0(i64 -1, ptr $slot)")? }
+    let inputs = if discard { "ptr %arg, ptr $slot" }
+        else { "${aggregate_type(.Triple)} %arg, ptr nonnull $slot" }
+    expect_llvm_line(lines, mut at, "  call void @\"<transfer.call>\"($inputs)")?
+    move slot
 }
 
 priv fn require_cleanup_edges(spec: CompositionProof, reviewed: str) fails { Failure } {
@@ -72,18 +65,16 @@ priv fn require_cleanup_edges(spec: CompositionProof, reviewed: str) fails { Fai
         spec.regions.len() != 1 || spec.regions[0].name != "transfer" || spec.regions[0].split_header {
         fail .Evidence("invalid packet cleanup profile")
     }
-    let discard = match spec.subject {
-        "tds.BulkPacket.release" => false,
-        "tds.BulkPackets.discard" => true,
-        _ => fail .Evidence("unknown cleanup owner"),
-    }
-    let width = if discard { 40u64 } else { 32u64 }
-    let owner = "define hidden fastcc i8 @\"<SUBJECT>\"(ptr noalias nonnull align 8 dereferenceable($width) %arg) #"
-    if !reviewed.contains(owner) { fail .Evidence("wrong cleanup owner argument") }
-    let block = composition_body(reviewed)?
-    let lines = block.split("\n")
-    let count = if discard { 11u64 } else { 7u64 }
-    if lines.len() != count { fail .Evidence("unexpected packet cleanup operation") }
-    let slot = check_cleanup_entry(lines, discard)?
-    check_cleanup_exit(lines, slot, discard)?
+    let discard = spec.subject == DISCARD_PACKET
+    if !discard && spec.subject != "tds.BulkPacket.release" { fail .Evidence("unknown cleanup owner") }
+    let argument = if discard { "ptr noalias nonnull align 8 dereferenceable(32)" } else { aggregate_type(.Triple) }
+    release_subject(reviewed, argument)?
+    let body = composition_body(reviewed)?
+    let blocks = body.split("\n\n")
+    if blocks.len() != 3 { fail .Evidence("unexpected packet cleanup graph") }
+    let entry = blocks[0].split("\n")
+    let fields = if discard { 3u64 } else { 2u64 }
+    if entry.len() != fields + 5 { fail .Evidence("unexpected packet cleanup operation") }
+    let slot = check_cleanup_entry(entry[..fields], discard)?
+    check_cleanup_exit(entry[fields..], blocks[1], blocks[2], slot, discard)?
 }

@@ -1,0 +1,164 @@
+namespace checks
+
+test "receive registers every datagram role in the production proof inventory" {
+    let owner = receive_datagram()
+    let files: Vec<str> = []
+    register_region_files(mut files, owner.subject, owner.regions)?
+    let (subject, names) = browser_roles(.Receive)
+    assert files.len() == names.len() + 1
+    for name in names { assert files.contains("$subject.$name.saw") }
+}
+
+test "receive keeps reservation, retry, checkpoint and parser as distinct owners" {
+    let owner = receive_datagram()
+    assert (try require_prior_continuations(owner, ["mssql.checkpoint"])).is_err()
+    assert (try require_prior_continuations(owner, [RETRY_DATAGRAM.clone()])).is_err()
+    require_prior_continuations(owner, ["mssql.checkpoint", RETRY_DATAGRAM.clone()])?
+    let checked = Map.new<str, bool>()
+    checked.insert(RETRY_DATAGRAM.clone(), true)
+    assert (try require_continuation_sources(owner, checked)).is_err()
+    checked.insert(BROWSER_REPLY.clone(), true)
+    require_continuation_sources(owner, checked)?
+    let output = "ptr noalias nonnull sret(%0) align 8 dereferenceable(56)"
+    let payload = "ptr noalias readonly align 1, i64 noundef"
+    let instance = "ptr noalias nonnull readonly align 8 dereferenceable(24)"
+    let parser = "@\"parse\""
+    let declaration = "declare hidden fastcc void $parser($output, $payload, $instance) #3"
+    require_receive_abi(declaration, BROWSER_REPLY, parser)?
+    for (before, after) in [
+        ("(%0)", "(%2)"), ("(56)", "(48)"), ("readonly align 1", "align 1"),
+        ("i64", "i32"), ("(24)", "(32)"), ("#3", "#3 align 64"),
+    ] {
+        let wrong = replace_once(declaration, before, after)?
+        assert (try require_receive_abi(wrong, BROWSER_REPLY, parser)).is_err()
+    }
+    assert (try require_receive_abi(declaration, RETRY_DATAGRAM, parser)).is_err()
+}
+
+test "recv_from borrows a descriptor and mutates the owned buffer with a full-width bound" {
+    let output = "ptr noalias nonnull sret(%6) align 8 dereferenceable(48)"
+    let socket = "ptr noalias nonnull readonly align 4 dereferenceable(4)"
+    let buffer = "ptr noalias nonnull align 8 dereferenceable(24)"
+    let inputs = "$output, $socket, $buffer, i64 noundef"
+    let declared = "declare hidden fastcc void @\"$RECV_FROM\"($inputs) #3"
+    let call = datagram_read("%6")
+    let ir = "$declared\ndefine hidden fastcc void @\"owner\"() {\n  $call\n  ret void\n}"
+    let receive = live_datagram_receive("%6")
+    require_runtime_effect(ir, "owner", receive)?
+    for (before, after) in [
+        ("(48)", "(40)"), ("readonly align 4", "align 4"), ("(4)", "(8)"), ("(24)", "(32)"),
+        ("i64 noundef", "i32 noundef"), ("#3", "#3 align 64"), (call, "$call\n  $call"),
+    ] {
+        let wrong = replace_once(ir, before, after)?
+        assert (try require_runtime_effect(wrong, "owner", receive)).is_err()
+    }
+}
+
+test "the receive outline keeps variant payloads whole and isolates each transfer once" {
+    let options = aggregate_owner_options()?
+    let plain = before_extraction(true)?
+    assert options[0] == replace_once(plain[0], "function(sroa,", "function(mem2reg,")?
+    assert options[1..] == plain[1..]
+    let lines: Vec<str> = []
+    for edge in datagram_edges() {
+        lines.push(datagram_boundary(edge, "parse"))
+    }
+    let body = std.text.join(lines, "\n")
+    let ir = "define hidden fastcc void @\"owner\"() {\nbb:\n$body\n  ret void\n}\n"
+    let marked = mark_datagram_receive(ir, "owner", "parse")?
+    assert (try mark_datagram_receive(marked, "owner", "parse")).is_err()
+    for line in lines {
+        let absent = replace_once(ir, line, "  unreachable")?
+        let repeated = replace_once(ir, line, "$line\n$line")?
+        assert (try mark_datagram_receive(absent, "owner", "parse")).is_err()
+        assert (try mark_datagram_receive(repeated, "owner", "parse")).is_err()
+    }
+    assert (try mark_datagram_receive(ir, "owner", "other")).is_err()
+    let wrong = replace_once(ir, "ptr %i46, i64 1027", "ptr %i46, i64 1026")?
+    assert (try mark_datagram_receive(wrong, "owner", "parse")).is_err()
+}
+
+test "receive reserves exactly one three-word buffer of the requested size" {
+    let effects = receive_runtime()
+    let (reservation, count) = effects[1]
+    let result = "{ i64, i64, i64 }"
+    let declared = "declare hidden fastcc $result @\"$BYTES_CAPACITY_SYMBOL\"(i64 noundef) #2"
+    let call = datagram_reservation()
+    let ir = "$declared\ndefine hidden fastcc void @\"owner\"() {\n  $call\n  ret void\n}"
+    require_runtime_effect(ir, "owner", reservation, count)?
+    for (before, after) in [
+        ("declare hidden fastcc $result", "declare hidden fastcc void"), ("i64 noundef", "i32 noundef"), ("#2", "#2 align 64"),
+        (call.clone(), ""), (call, "$call\n  $call"),
+    ] {
+        let changed = replace_once(ir, before, after)?
+        assert (try require_runtime_effect(changed, "owner", reservation, count)).is_err()
+    }
+}
+
+@tag("host")
+test "one capped response deadline guards the initial receive, reply and readable retry" {
+    provide { std.sys.Host } {
+        reject_channel_edits(receive_datagram(), [
+            ("store i64 %arg41", "store i64 0"),
+            ("ptr %i44, ptr %i45", "ptr %i45, ptr %i44"),
+            ("$BYTES_CAPACITY_SYMBOL\"(i64 1027)", "$BYTES_CAPACITY_SYMBOL\"(i64 1026)"),
+            ("%i273, ptr %i46", "%i273, ptr %i48"),
+            ("%i72 = load i64, ptr %i45", "%i72 = load i64, ptr %i44"),
+            ("label %codeRepl2, label %codeRepl3", "label %codeRepl3, label %codeRepl2"),
+            ("<clear.call>\"(ptr %i52, ptr %i46", "<clear.call>\"(ptr %i52, ptr %i48"),
+            ("ptr %arg37, ptr %i46, i64 1027", "ptr %arg37, ptr %i46, i64 1026"),
+            ("ptr %i49, ptr %i50", "ptr %i50, ptr %i49"),
+            ("label %bb106, label %bb248", "label %bb248, label %bb106"),
+            ("<expired.call>\"(ptr %i52, ptr %i57)", "<expired.call>\"(ptr %i54, ptr %i57)"),
+            ("%i107 = load i64, ptr %i45", "%i107 = load i64, ptr %i44"),
+            ("label %codeRepl7, label %codeRepl9", "label %codeRepl9, label %codeRepl7"),
+            ("<late.call>\"(ptr %i54, ptr %i59)", "<late.call>\"(ptr %i52, ptr %i59)"),
+            ("%i249 = load i64, ptr %i45", "%i249 = load i64, ptr %i44"),
+            ("ptr %arg38, ptr %arg37", "ptr %arg37, ptr %arg38"),
+            ("i8 1, i64 %i249", "i8 2, i64 %i249"),
+            ("label %bb252, label %codeRepl19", "label %codeRepl19, label %bb252"),
+            ("%i55)\n  br label %bb71", "%i55)\n  br label %codeRepl2"),
+            ("<failed.call>\"(ptr %i55, ptr %i60)", "<failed.call>\"(ptr %i52, ptr %i60)"),
+        ])?
+    }
+}
+
+@tag("host")
+test "peer and count gate parser access to the borrowed receive buffer" {
+    provide { std.sys.Host } {
+        let parser = "ptr %i235.reload, i64 %i227.reload, ptr %arg40)"
+        reject_channel_edits(receive_datagram(), [
+            ("ptr %i49, ptr %arg39", "ptr %i49, ptr %arg40"),
+            ("label %bb71, label %codeRepl12", "label %codeRepl12, label %bb71"),
+            ("ptr %i46, ptr %i49", "ptr %i46, ptr %i50"),
+            ("label %codeRepl16, label %codeRepl14", "label %codeRepl14, label %codeRepl16"),
+            ("store i8 10, ptr %i223", "store i8 0, ptr %i223"),
+            ("ptr %i46, ptr %i227.loc", "ptr %i49, ptr %i227.loc"),
+            ("ptr %i227.loc, ptr %i235.loc", "ptr %i235.loc, ptr %i227.loc"),
+            ("%i235.reload = load ptr, ptr %i235.loc", "%i235.reload = load ptr, ptr %i46"),
+            (parser.clone(), "ptr %i235.reload, i64 1027, ptr %arg40)"),
+            (parser, "ptr %i235.reload, i64 %i227.reload, ptr %arg39)"),
+        ])?
+    }
+}
+
+@tag("host")
+test "each receive exit releases only allocated storage and uses capacity once" {
+    provide { std.sys.Host } {
+        for (next, free, address, size) in [
+            ("bb95", "bb91", "%i93", "%i88"), ("bb202", "bb198", "%i200", "%i195"),
+            ("bb222", "bb218", "%i220", "%i215"), ("UnifiedReturnBlock", "bb240", "%i242", "%i237"),
+            ("bb263", "bb259", "%i261", "%i256"),
+        ] {
+            let inputs = "i64 $address, i64 ${size}.reload, i64 1"
+            let release = "call fastcc i8 @\"$FREE_PAYLOAD_SYMBOL\"($inputs) #4"
+            reject_channel_edits(receive_datagram(), [
+                ("label %$next, label %$free", "label %$free, label %$next"),
+                ("ptr %i46, ptr ${size}.loc", "ptr %i48, ptr ${size}.loc"),
+                (inputs.clone(), "i64 $address, i64 1027, i64 1"),
+                (inputs, "i64 $address, i64 ${size}.reload, i64 4"),
+                (release.clone(), ""), (release, "$release\n  $release"),
+            ])?
+        }
+    }
+}

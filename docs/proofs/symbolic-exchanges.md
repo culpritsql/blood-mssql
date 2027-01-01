@@ -43,7 +43,7 @@ The [buffered dispatcher](../../verification/llvm/mssql.execute_request.saw) con
 
 ### Delivery boundaries
 
-The [decoder cases](../../verification/llvm/response.saw) run independently on each caller and on the decoder entries. The first uses zero or one queued byte with no pending row or named output. The second compares all 480 bytes of a stopped stream, including its original diagnostic and wire failure with inline or static strings. The diagnostic case admits every declared 16-bit length and every prefix through the next tag for one INFO or ERROR with empty names and text. It checks cursor progress, quota, storage for zero or one prior INFO with spare capacity, and the first error retained after a subsequent failure.
+The [decoder cases](../../verification/llvm/response.saw) run independently on each caller and on the decoder entries. The first uses zero or one queued byte with no pending row or named output. The second compares all 472 bytes of a stopped stream, including its original diagnostic and wire failure with inline or static strings. The diagnostic case admits every declared 16-bit length and every prefix through the next tag for one INFO or ERROR with empty names and text. It checks cursor progress, quota, storage for zero or one prior INFO with spare capacity, and the first error retained after a subsequent failure.
 
 The first three checks on the [borrowed adapter](../../verification/llvm/mssql.pull_into.saw) start with a vacant slot, any EndSet report, or a zero-capacity metadata or row vector. Rejection or sticky failure clears the slot. A successful decode with no new event must preserve its prior tag and active payload, including on short input. The prior event's inactive bytes need no initialization.
 

@@ -202,8 +202,10 @@ a client-side XML parser with network or file access.
   use a one-byte schema in 33–127. Each check preserves the exact
   configuration diagnostic. The owner returns `BeforeCommit` with
   `Bind` and `NotSent` under the [clock assumption](deadlines.md).
-  The checked append boundary isolates two fast writes on the valid
-  builder path. Reaching either would fail these checks.
+  The [append checks](../../tools/llvm/binding_stacks.blood) retain the
+  separator and timeout calls with their exact sites, literal bytes
+  and destination buffers. Each helper has a declaration only, so
+  reaching either call fails verification.
 * The [RECEIVE builder](../../verification/continuation/mssql.receive_statement.cfg)
   continues through both validation results. It requires the direct
   identifier and quoting checks. The [caller](../../tools/llvm/continuation_queue_control.blood)
@@ -234,7 +236,7 @@ a client-side XML parser with network or file access.
 * The [Broker continuation](../../verification/continuation/mssql.broker_statement.cfg)
   verifies the caller around preparation and execution. Eight regions
   cover the same three string layouts and value-slice authorities, the
-  strict two-byte policy, the 96-byte request, the 208-byte diagnostic
+  strict two-byte policy, the 88-byte request, the 208-byte diagnostic
   from either refusal, and the 104-byte response. The checked caller
   passes through its deadline. It drops the final output vector once
   before examining the status. The actual optional-integer equality
@@ -253,7 +255,12 @@ a client-side XML parser with network or file access.
   RPC has one integer argument with the original 32 wait bits. Only a
   decoded message reaches the second RPC, which uses the same deadline,
   the literal `END CONVERSATION @P1` and one GUID containing exactly the
-  provisional conversation ID. A failed END or a nonempty result-set
+  provisional conversation ID. The [direct admission checks](../../verification/llvm/mssql.receive_and_end.saw)
+  inspect the immutable string header, its pointer to the 21-byte global,
+  length 20, zero capacity and every byte through the trailing NUL.
+  The continuation checks that END borrows this exact header and
+  preserves the 16-byte conversation ID in its typed GUID argument.
+  A failed END or a nonempty result-set
   vector drops the provisional owner. The vector emptiness check executes
   on all counts below 2^48. The success arm transfers all 64 message bytes.
   Both message moves independently preserve the typed fields for every
@@ -263,8 +270,8 @@ a client-side XML parser with network or file access.
   The CFG check binds both statements, the decoder, each argument drop,
   the query drop and both message release sites. Those checks assume
   valid returned values, preservation of read-only arguments and correct
-  destructor effects. The inactive optional-message destructor and the
-  static SQL release must be unreachable. The continuation stops before
+  destructor effects. The inactive optional-message destructor must be
+  unreachable. The END literal has no release. The continuation stops before
   transaction settlement.
 * The [transaction continuation](../../verification/continuation/mssql.Conn.receive_notification.cfg)
   verifies settlement around returned effects. The queue receives the

@@ -1,6 +1,5 @@
-/// A BulkEncoder first frees the plan allocation, then passes the
-/// full Bytes descriptor to the standard wipe and generated destructor.
-/// The runtime operations themselves remain outside the outlined proof.
+/// The encoder releases the plan vector before the byte allocation.
+/// Both paths into the common cleanup must transfer the same descriptor.
 namespace checks
 
 priv const ENCODER_RELEASE: str = "tds.BulkEncoder.release"
@@ -19,6 +18,7 @@ priv fn encoder_cleanup() -> CompositionProof {
 
 priv struct PlanRelease {
     priv output: str,
+    priv pointer: str,
     priv capacity: str,
     priv release: str,
     priv scratch: str,
@@ -26,50 +26,51 @@ priv struct PlanRelease {
 
 priv fn plan_gate(body: str) -> PlanRelease from {} fails { Failure } {
     let lines = body.split("\n")
-    if lines.len() != 7 { fail .Evidence("unexpected plan capacity gate") }
-    let scratch = release_value(lines[0], "alloca %0, align 8")?
+    if lines.len() != 9 { fail .Evidence("unexpected plan capacity gate") }
+    let scratch = release_value(lines[0], "alloca { ptr, i64, i64 }, align 8")?
     let output = release_value(lines[1], "alloca %0, align 8")?
     if output == "%arg" || scratch == "%arg" || output == scratch {
         fail .Evidence("aliased encoder cleanup slot")
     }
-    let ptr = "ptr noundef nonnull align 8 dereferenceable(32)"
-    if lines[2] != "  call void @llvm.memcpy.p0.p0.i64($ptr $scratch, $ptr %arg, i64 32, i1 false)" {
+    let pointer = release_value(lines[2], "load ptr, ptr %arg, align 8")?
+    let source = storage_field(lines[3], "%arg", 16)?
+    let capacity = release_value(lines[4], "load i64, ptr $source, align 8")?
+    let bytes = storage_field(lines[5], "%arg", 24)?
+    let ptr = "ptr noundef nonnull align 8 dereferenceable(24)"
+    if lines[6] != "  call void @llvm.memcpy.p0.p0.i64($ptr $scratch, $ptr $bytes, i64 24, i1 false)" {
         fail .Evidence("detached encoder byte descriptor")
     }
-    let source = release_value(lines[3], "getelementptr inbounds nuw i8, ptr %arg, i64 48")?
-    let capacity = release_value(lines[4], "load i64, ptr $source, align 8")?
-    let empty = release_value(lines[5], "icmp eq i64 $capacity, 0")?
+    let empty = release_value(lines[7], "icmp eq i64 $capacity, 0")?
     let branch = "  br i1 $empty, label %codeRepl, label %"
-    if !lines[6].starts_with(branch) { fail .Evidence("wrong encoder plan release gate") }
-    let release = lines[6][branch.len()..]
+    if !lines[8].starts_with(branch) { fail .Evidence("wrong encoder plan release gate") }
+    let release = lines[8][branch.len()..]
     if !release.starts_with("bb") || !local_value("%$release") { fail .Evidence("invalid plan release label") }
-    .{ output: move output, capacity: move capacity, release: release.clone(), scratch: move scratch }
+    .{
+        output: move output, pointer: move pointer, capacity: move capacity,
+        release: release.clone(), scratch: move scratch,
+    }
 }
 
 priv fn release_plans(body: str, gate: PlanRelease) fails { Failure } {
     let lines = body.split("\n")
-    if lines.len() != 6 || !has_block_label(lines[0], gate.release) {
+    if lines.len() != 4 || !has_block_label(lines[0], gate.release) {
         fail .Evidence("expected a conditional plan release")
     }
-    let source = release_value(lines[1], "getelementptr inbounds nuw i8, ptr %arg, i64 32")?
-    let pointer = release_value(lines[2], "load ptr, ptr $source, align 8")?
-    let address = release_value(lines[3], "ptrtoint ptr $pointer to i64")?
+    let address = release_value(lines[1], "ptrtoint ptr ${gate.pointer} to i64")?
     let buffer = BufferAllocation { address: move address, room: gate.capacity.clone() }
-    require_sized_release(lines[4], "plans.release", buffer, 56, false)?
-    if lines[5] != "  br label %codeRepl" { fail .Evidence("missing wipe after plan release") }
+    require_sized_release(lines[2], "plans.release", buffer, 56, false)?
+    if lines[3] != "  br label %codeRepl" { fail .Evidence("missing wipe after plan release") }
 }
 
-priv fn wipe_encoder(body: str, gate: PlanRelease) fails { Failure } {
-    let lines = body.split("\n")
-    if lines.len() != 5 || !has_block_label(lines[0], "codeRepl") {
+priv fn wipe_encoder(blocks: [str], gate: PlanRelease) fails { Failure } {
+    let lines = blocks[0].split("\n")
+    if lines.len() != 7 || !has_block_label(lines[0], "codeRepl") {
         fail .Evidence("expected one common encoder wipe")
     }
     let input = "ptr nonnull ${gate.scratch}"
     let output = "ptr nonnull ${gate.output}"
-    if lines[1] != "  call void @\"<transfer.call>\"($output, $input)" {
-        fail .Evidence("detached encoder storage")
-    }
-    check_cleanup_exit(lines, gate.output, false)?
+    if lines[1] != "  call void @\"<transfer.call>\"($output, $input)" { fail .Evidence("detached encoder storage") }
+    check_cleanup_exit(lines[2..], blocks[1], blocks[2], gate.output, false)?
 }
 
 priv fn require_encoder_edges(spec: CompositionProof, reviewed: str) fails { Failure } {
@@ -79,13 +80,11 @@ priv fn require_encoder_edges(spec: CompositionProof, reviewed: str) fails { Fai
         spec.regions[0].split_header {
         fail .Evidence("invalid encoder cleanup profile")
     }
-    let header = "define hidden fastcc i8 @\"<SUBJECT>\"(ptr noalias nonnull align 8 dereferenceable(72) %arg) #"
-    let descriptor = "%0 = type { { ptr, i64, i64 }, i64 }"
-    if !reviewed.starts_with("$descriptor\n$header") { fail .Evidence("invalid encoder cleanup layout") }
+    release_subject(reviewed, "ptr noalias nonnull align 8 dereferenceable(64)")?
     let body = composition_body(reviewed)?
     let blocks = body.split("\n\n")
-    if blocks.len() != 3 { fail .Evidence("invalid encoder cleanup graph") }
+    if blocks.len() != 5 { fail .Evidence("invalid encoder cleanup graph") }
     let gate = plan_gate(blocks[0])?
     release_plans(blocks[1], gate)?
-    wipe_encoder(blocks[2], gate)?
+    wipe_encoder(blocks[2..], gate)?
 }

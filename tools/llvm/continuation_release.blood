@@ -3,52 +3,69 @@
 // alone can use the separate replacement call.
 namespace checks
 
+// The descriptor inside Some starts at offset 8, seven bytes into
+// the unaligned body temporary. Both moves consume their source.
+priv fn release_intrinsic(op: str) -> bool {
+    op.starts_with("call void @llvm.memcpy.p0.p0.i64(") ||
+        op.starts_with("call void @llvm.memset.p0.i64(")
+}
+
 priv fn require_exchange_edges(block: str) fails { Failure } {
-    let (ready, retire) = continuation_branch(block, "select", "%arg", true)?
-    let replace = continuation_arm(block, ready)?
-    let drop = continuation_arm(block, retire)?
-    if !replace.contains("call fastcc i8 @\"<mssql.replace_channel.effect>\"(ptr %arg, ptr %i, ptr %arg2)") {
-        fail .Evidence("wrong channel replacement")
-    }
-    let lines: Vec<str> = []
-    for line in drop.split("\n") { lines.push(line.clone()) }
-    if lines.len() != 4 { fail .Evidence("expected retirement before discard") }
-    let session = release_value(lines[0], "getelementptr inbounds nuw i8, ptr %arg, i64 800")?
-    if composition_operation(lines[1])? != "call fastcc i8 @\"<mssql.retire.call>\"(ptr $session)" ||
-        composition_operation(lines[2])? != "call fastcc i8 @\"<mssql.discard_channel.effect>\"(ptr %arg, ptr %arg1, ptr %arg2)" {
-        fail .Evidence("wrong session or channel at discard")
-    }
-    let exit = lines[3]
-    let prefix = "  br label %"
-    if !exit.starts_with(prefix) || !replace.ends_with("\n$exit") ||
-        continuation_arm(block, exit[prefix.len()..])? != "  ret i8 0" {
-        fail .Evidence("release must return after exactly one handoff")
-    }
+    let parts = block.split("\n\n")
+    if parts.len() != 4 { fail .Evidence("unexpected channel release path") }
+    require_transport_block(parts[0], "release", [
+        "%i = alloca %0, align 8",
+        "%i3 = alloca %18, align 8",
+        "%i4 = alloca [543 x i8], align 1",
+        "%i5 = alloca %0, align 8",
+        "%targetBlock = call i1 @\"<select.call>\"(ptr %arg)",
+        "br i1 %targetBlock, label %bb14, label %bb10",
+    ])?
+    require_stream_arm(block, "bb10", [
+        "%i11 = getelementptr inbounds nuw i8, ptr %arg, i64 760",
+        "%i12 = call fastcc i8 @\"<mssql.retire.call>\"(ptr %i11)",
+        dial_copy("%i5", "%arg1", 536),
+        dial_copy("%i", "%i5", 536),
+        std.text.trim_view(row_clear("%i5", 536)).to_owned(),
+        "%i13 = call fastcc i8 @\"<mssql.discard_channel.effect>\"(ptr %arg, ptr %i, ptr %arg2)",
+        "br label %bb19",
+    ])?
+    require_stream_arm(block, "bb14", [
+        "%i15 = getelementptr inbounds nuw i8, ptr %i4, i64 7",
+        dial_copy("%i15", "%arg1", 536, 1),
+        "store i8 1, ptr %i3, align 8",
+        "%i16 = getelementptr inbounds nuw i8, ptr %i3, i64 1",
+        dial_copy("%i16", "%i4", 543, 1, 1),
+        "call void @llvm.memset.p0.i64(ptr noundef nonnull align 1 dereferenceable(543) %i4, i8 0, i64 543, i1 false)",
+        "%i17 = call fastcc i8 @\"<mssql.replace_channel.effect>\"(ptr %arg, ptr %i3, ptr %arg2)",
+        "br label %bb19",
+    ])?
+    require_stream_arm(block, "bb19", ["ret i8 0"])?
 }
 
 priv fn require_shutdown_edges(block: str) fails { Failure } {
-    let call = "  call fastcc void @\"<mssql.release_channel.effect>\"(ptr sret(%0) align 8 "
-    let .Ok(probe) = try std.text.split_once(block, call) else { fail .Evidence("missing shutdown") }
-    let .Ok(storage) = try std.text.split_once(probe.after, ", ptr %arg1, i1 false, ptr %arg2)\n") else {
-        fail .Evidence("shutdown must discard without graceful writes")
-    }
-    let temp = storage.before
-    let reserved = "  $temp = alloca %0, align 8\n  call void @llvm.lifetime.start.p0(i64 56, ptr nonnull $temp)\n"
-    if !local_value(temp) || probe.before != reserved { fail .Evidence("wrong shutdown result") }
-    let lines: Vec<str> = []
-    for line in storage.after.split("\n") {
-        if line.is_empty() { break }
-        lines.push(line.clone())
-    }
-    if lines.len() != 4 { fail .Evidence("malformed shutdown completion") }
-    let slot = release_value(lines[0], "getelementptr inbounds nuw i8, ptr %arg, i64 936")?
-    let tag = release_value(lines[1], "load i8, ptr $slot, align 1")?
-    let check = release_value(lines[2], "icmp eq i8 $tag, 1")?
-    let (retire, record) = status_edges(lines[3], check, false)?
-    let release = "  call void @$DROP_CHANNEL_ERROR(ptr nonnull $slot)\n  br label %$record"
-    let save = "  call void @\"<record.call>\"(ptr $slot, ptr ${storage.before})"
-    let arm = continuation_arm(block, record)?
-    if continuation_arm(block, retire)? != release || arm != "$save\n  ret i8 0" {
-        fail .Evidence("unbound shutdown failure slot")
-    }
+    let parts = block.split("\n\n")
+    if parts.len() != 3 { fail .Evidence("unexpected forced shutdown path") }
+    require_transport_block(parts[0], "shutdown", [
+        "%i = alloca %0, align 8",
+        "%i3 = alloca %0, align 8",
+        "%i4 = alloca %18, align 8",
+        dial_copy("%i3", "%arg1", 536),
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i4)",
+        dial_copy("%i", "%i3", 536),
+        std.text.trim_view(row_clear("%i3", 536)).to_owned(),
+        "call fastcc void @\"<mssql.release_channel.effect>\"(ptr sret(%18) align 8 %i4, ptr %i, i1 false, ptr %arg2)",
+        "%i6 = getelementptr inbounds nuw i8, ptr %arg, i64 896",
+        "%i7 = load i8, ptr %i6, align 1",
+        "%i8 = icmp eq i8 %i7, 1",
+        "br i1 %i8, label %bb10, label %codeRepl",
+    ])?
+    require_stream_arm(block, "bb10", [
+        "call void @$DROP_CHANNEL_ERROR(ptr nonnull %i6)",
+        "br label %codeRepl",
+    ])?
+    require_stream_arm(block, "codeRepl", [
+        "call void @\"<record.call>\"(ptr %i6, ptr %i4)",
+        "ret i8 0",
+    ])?
 }

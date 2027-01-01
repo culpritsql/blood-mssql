@@ -2,15 +2,15 @@ namespace checks
 
 test "established transport shutdown takes the real owner and caller result" {
     let output = "ptr noalias nonnull sret(%0) align 8 dereferenceable(56)"
-    let value = "ptr noalias nonnull align 8 dereferenceable(464), i1 noundef"
+    let value = "$TRANSPORT_ARGUMENT, i1 noundef"
     let host = "ptr noalias nonnull readonly align 8 dereferenceable(8)"
-    let ir = "declare hidden fastcc void @\"release\"($output, $value, $host) #2 align 64\n"
+    let ir = "declare hidden fastcc void @\"release\"($output, $value, $host) #2\n"
     require_effect_abi(ir, RELEASE_TRANSPORT, "release", .TransportRelease)?
     assert (try require_effect_abi(ir, RELEASE_TRANSPORT, "release", .Shutdown)).is_err()
     for (old, bad) in [
-        ("sret(%0)", "sret(%1)"), ("(56)", "(48)"), ("(464)", "(576)"),
+        ("sret(%0)", "sret(%1)"), ("(56)", "(48)"), ("(448)", "(536)"),
         ("i1 noundef", "i8 noundef"), ("readonly ", ""), ("(8)", "(16)"),
-        ("align 64", "align 32"), ("declare hidden", "define hidden"),
+        ("#2", "#2 align 64"), ("declare hidden", "define hidden"),
     ] {
         let changed = replace_once(ir, old, bad)?
         assert (try require_effect_abi(changed, RELEASE_TRANSPORT, "release", .TransportRelease)).is_err()
@@ -18,13 +18,13 @@ test "established transport shutdown takes the real owner and caller result" {
 }
 
 test "residual storage calls the actual channel destructor once after the transfer" {
-    let dropped = "  call void @$DROP_CHANNEL(ptr nonnull %i)"
-    let fragment = "define internal void @\"owner.verified.residue\"(ptr %i) #0 {\nnewFuncRoot:\n$dropped\n  ret void\n}\n"
+    let dropped = "  call void @$DROP_CHANNEL(ptr nonnull %i4)"
+    let fragment = "define internal void @\"owner.verified.residue\"(ptr %i4) #0 {\nnewFuncRoot:\n$dropped\n  ret void\n}\n"
     let body = "define weak_odr hidden void @$DROP_CHANNEL(ptr nonnull captures(none) %p) #5 {\nentry:\n  ret void\n}\n"
     let ir = "$fragment$body"
     require_residual_drop(ir, "owner")?
     for (old, bad) in [
-        ("(ptr nonnull %i)", "(ptr nonnull %i4)"), ("$dropped\n", ""),
+        ("(ptr nonnull %i4)", "(ptr nonnull %i)"), ("$dropped\n", ""),
         ("$dropped\n", "$dropped\n$dropped\n"), ("newFuncRoot:", "prior:\n  ret void\nnewFuncRoot:"),
         ("define weak_odr", "declare"), ("captures(none)", "captures(address)"),
         ("verified.residue", "bb5"), ("$dropped\n", "$dropped\n  call void @other()\n"),
@@ -37,15 +37,81 @@ test "residual storage calls the actual channel destructor once after the transf
 test "transport disposal binds the live slot, cleared residue and both release outcomes" {
     provide { std.sys.Host } {
         reject_channel_edits(transport_release(), [
-            ("alloca %2, align 8", "alloca %1, align 8"),
-            ("ptr %i, ptr %arg1, ptr %i4", "ptr %i4, ptr %arg1, ptr %i"),
-            ("ptr %arg1, ptr %i4", "ptr %arg, ptr %i4"),
-            ("align 8 %arg, ptr %i4", "align 8 %i, ptr %i4"),
-            ("ptr %i4, i1 %arg2", "ptr %i, i1 %arg2"),
+            ("alloca %17, align 8", "alloca %1, align 8"),
+            ("ptr %i4, ptr %arg1, ptr %i8.loc", "ptr %i8.loc, ptr %arg1, ptr %i4"),
+            ("ptr %arg1, ptr %i8.loc", "ptr %arg, ptr %i8.loc"),
+            ("label %codeRepl1, label %bb13", "label %bb13, label %codeRepl1"),
+            ("load ptr, ptr %i8.reload", "load ptr, ptr %arg1"),
+            ("i64 %i15, i64 %i10.reload", "i64 %i10.reload, i64 %i15"),
+            ("%i10.reload, i64 1", "%i10.reload, i64 8"),
+            ("ptr %i5, ptr %i4, ptr %i6", "ptr %i5, ptr %i4, ptr %i5"),
+            ("align 8 %arg, ptr %i,", "align 8 %i, ptr %i,"),
+            ("ptr %i, i1 %arg2", "ptr %i4, i1 %arg2"),
             ("i1 %arg2, ptr %arg3", "i1 false, ptr %arg3"),
             ("i1 %arg2, ptr %arg3", "i1 %arg2, ptr %arg"),
-            ("<residue.call>\"(ptr %i)", "<residue.call>\"(ptr %i4)"),
+            ("<residue.call>\"(ptr %i4)", "<residue.call>\"(ptr %i)"),
             ("  ret void", "  store i8 0, ptr %arg\n  ret void"),
         ])?
+    }
+}
+
+@tag("host")
+test "only current indexed Channel helpers may contribute reviewed reference definitions" {
+    provide { std.sys.Host } {
+        let cfg = read_text("../verification/$RELEASE_REVIEW")?
+        let mac = Modules { triple: DARWIN_ARM64.clone(), directory: "" }
+        for name in channel_reference_names() {
+            if name != DROP_CHANNEL { mac.reference_ops.insert(name.clone(), true) }
+        }
+        assert (try check_reference_calls(mac, RELEASE_REVIEW, cfg)).is_err()
+        mac.reference_ops.insert(DROP_CHANNEL.clone(), true)
+        check_reference_calls(mac, RELEASE_REVIEW, cfg)?
+        assert (try check_reference_calls(mac, "continuation/other.cfg", cfg)).is_err()
+        let symbol = "$CHANNEL_REFERENCE_PREFIX$DROP_CHANNEL"
+        let found = "$symbol(ptr nonnull captures(none) %p) #3 {"
+        for changed in [
+            replace_once(cfg, found, "")?, "$cfg\n$found",
+            replace_once(cfg, found, "$symbol(ptr nonnull captures(none) %p) #3 align 64 {")?,
+            replace_once(cfg, found, "$symbol(ptr nonnull captures(address) %p) #3 {")?,
+            replace_once(cfg, symbol, "$CHANNEL_REFERENCE_PREFIX$DROP_POLLER")?,
+            replace_once(cfg, symbol, "${symbol}0")?,
+        ] {
+            assert (try check_reference_calls(mac, RELEASE_REVIEW, changed)).is_err()
+        }
+    }
+}
+
+@tag("host")
+test "the residual destructor graph preserves field offsets, free operands, control and signatures" {
+    provide { std.sys.Host } {
+        let spec = transport_release()
+        let bound = read_text("../verification/$RELEASE_REVIEW")?
+        let owner = "blood$$mssql_mssql.release_channel$$1103dc29714454aeb7bea00143d3fc59"
+        let names = region_symbols(spec.subject, spec.regions, owner)?
+        let ir = replace_once(bound, "<SUBJECT>", owner)?
+        for i in 0..names.len() {
+            let role = spec.regions[i].name
+            ir = replace_once(ir, "<$role.call>", names[i])?
+            ir = replace_once(ir, "<$role.definition>", names[i])?
+        }
+        assert require_region_control(ir, bound, spec.subject, spec.regions, owner)? == names
+        let capacity = "  %cp.i.i = getelementptr inbounds nuw i8, ptr %p, i64 528"
+        let free = "(i64 %fpi.i.i, i64 %cap.i.i, i64 1)"
+        let data = "  %fp_2 = getelementptr inbounds nuw i8, ptr %p, i64 512"
+        for changed in [
+            replace_once(ir, capacity, "$capacity\n  store i64 0, ptr %cp.i.i")?,
+            replace_once(ir, data, "  %fp_2 = getelementptr inbounds nuw i8, ptr %p, i64 448")?,
+            replace_once(ir, "$capacity\n  %cap.i.i", "$capacity\n  br label %free_blk.i.i\n  %cap.i.i")?,
+            replace_once(ir, "$data\n  %ptr.i.i", "$data\n  store i8 0, ptr %p\n  %ptr.i.i")?,
+            replace_once(ir, "declare hidden fastcc i8 @\"$FREE_PAYLOAD_SYMBOL\"", "declare hidden fastcc i32 @\"$FREE_PAYLOAD_SYMBOL\"")?,
+            "$ir\ndefine void @extra() {\n  ret void\n}",
+        ] {
+            assert (try require_region_control(changed, bound, spec.subject, spec.regions, owner)).is_err()
+        }
+        let site = std.text.split_once(ir, free)?
+        for call in ["(i64 %fpi.i.i, i64 %cap.i.i, i64 2)", "(i64 %cap.i.i, i64 %fpi.i.i, i64 1)"] {
+            let changed = "${site.before}$call${site.after}"
+            assert (try require_region_control(changed, bound, spec.subject, spec.regions, owner)).is_err()
+        }
     }
 }

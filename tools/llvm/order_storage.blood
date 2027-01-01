@@ -1,6 +1,4 @@
-// The reservation is live even when the first hint is refused.
-// Preserve the exact request and the emitted capacity comparison before
-// expressing its non-null operand bundle as an ordinary comparison.
+// Both reservations run before the first order hint can be refused.
 namespace checks
 
 priv const ORDER_LAW: str = "mssql.order_storage"
@@ -9,29 +7,92 @@ priv fn order_thread() -> ThreadBindings {
     .{ runtime: 15, allocations: 4, bytes: 4, deadline: 4 }
 }
 
-priv fn checked_order_reservation(ir: str) -> str from {} fails { Failure } {
-    let source = observed_loop(ir, ORDER_SQL, [])?
-    let site = "@.site_.fn_e4d4d0488c448ad1873c0878cf885fc1_11"
-    let request = "  %bgwv_12 = call fastcc { i64, i64, i64 } @\"$FRESH_BYTES_SYMBOL\""
-    request.push("(i64 0, i64 0, i64 0, i64 24, i64 %arg_0_len, i1 false, i64 ptrtoint (ptr $site to i64)) #")
-    require_declaration(source, request, "")?
-    let guard = "  %bgwz_12 = icmp eq i64 %arg_0_len, 0\n"
-    guard.push("  br i1 %bgwz_12, label %entry_alloca.bgw_done_12_crit_edge, label %bgw_alloc_12\n\n")
-    guard.push("entry_alloca.bgw_done_12_crit_edge:               ; preds = %entry_alloca\n")
-    guard.push("  br label %bgw_done_12\n\nbgw_alloc_12:                                     ; preds = %entry_alloca\n")
-    let _ = replace_once(source, "$guard$request", "<order reservation>")?
-    let grant = "  %bgwd_12 = extractvalue { i64, i64, i64 } %bgwv_12, 0\n"
-    grant.push("  %bgwq_12 = extractvalue { i64, i64, i64 } %bgwv_12, 2\n")
-    grant.push("  %bgwn_12 = inttoptr i64 %bgwd_12 to ptr\n")
-    grant.push("  %bgw_ok_cap_12 = icmp uge i64 %bgwq_12, %arg_0_len\n")
-    grant.push("  call void @llvm.assume(i1 %bgw_ok_cap_12)\n")
-    grant.push("$NONNULL_HINT%bgwn_12) ]\n  br label %bgw_done_12\n")
-    let .Ok(call) = try std.text.split_once(source, request) else { fail .Evidence("missing order reservation") }
-    let .Ok(rest) = try std.text.split_once(call.after, "\n") else { fail .Evidence("unterminated order reservation") }
-    if !rest.after.starts_with(grant) || ir.split("@llvm.assume(i1 true) [").len() != 2 {
-        fail .Evidence("changed order grant")
+// The generated code reserves both the column-name vector and the
+// formatted hints. Keep the two slice lengths and allocation sites
+// distinct. Both allocations must start from a zero triple.
+@derive(Copy, Eq)
+priv enum OrderVector { Names, Parts }
+
+priv fn order_grant(source: str, vector: OrderVector) -> StorageGrant from {} fails { Failure } {
+    let (index, length, site, entry, extra) = match vector {
+        .Names => (4u64, "%arg_1_len", 3u64, "entry_alloca", 5u64),
+        .Parts => (15u64, "%arg_0_len", 11u64, "bgw_done_4", 1u64),
     }
-    explicit_nonnull(ir, "%bgwn_12")?
+    let empty = "$entry.bgw_done_${index}_crit_edge"
+    let guard = "  %bgwz_$index = icmp eq i64 $length, 0\n"
+    guard.push("  br i1 %bgwz_$index, label %$empty, label %bgw_alloc_$index\n")
+    let _ = replace_once(source, guard, "<order guard>")?
+    if source.split("label %bgw_alloc_$index").len() != 2 || source.split("label %$empty").len() != 2 {
+        fail .Evidence("alternative entry into order reservation")
+    }
+    require_stream_arm(source, empty, ["br label %bgw_done_$index"])?
+    let lines = storage_arm(source, "bgw_alloc_$index", BYTE_GRANT_LINES + extra)?
+    let name = "@.site_.fn_e4d4d0488c448ad1873c0878cf885fc1_$site"
+    let request = "call fastcc { i64, i64, i64 } @\"$FRESH_BYTES_SYMBOL\""
+    request.push("(i64 0, i64 0, i64 0, i64 24, i64 $length, i1 false, i64 ptrtoint (ptr $name to i64)) #")
+    require_declaration(lines[0], "  %bgwv_$index = $request", "")?
+    let operation = composition_operation(lines[0])?
+    let grant = grant_fields(lines[..BYTE_GRANT_LINES], .Computed(length.clone()), operation)?
+    if grant.data != "%bgwn_$index" || lines[lines.len() - 1] != "  br label %bgw_done_$index" {
+        fail .Evidence("wrong order grant destination")
+    }
+    if vector == .Names { require_name_install(lines[BYTE_GRANT_LINES..], grant)? }
+    move grant
+}
+
+priv const ORDER_DISTINCT: str = "%blood.order.distinct"
+priv const ORDER_HINT: str = "  call void @llvm.assume(i1 true) [ \"separate_storage\"(ptr %bgwn_4, ptr %slot_2) ]"
+
+priv fn require_name_install(lines: [str], grant: StorageGrant) fails { Failure } {
+    if lines.len() != 5 || lines[0] != ORDER_HINT ||
+        lines[1] != "  store ptr ${grant.data}, ptr %slot_2, align 8" ||
+        lines[2] != "  store i64 0, ptr %retb_0.i.fca.1.gep, align 8" ||
+        lines[3] != "  store i64 ${grant.capacity}, ptr %retb_0.i.fca.2.gep, align 8" {
+        fail .Evidence("unreviewed name vector installation")
+    }
+}
+
+// Nothing may take or publish the stack address before allocation.
+// The only stores are the three initial zero fields.
+priv fn require_name_descriptor(source: str) fails { Failure } {
+    let before = entry_prefix(source, "  %bgwz_4 = ")?
+    let _ = replace_once(before, "  %slot_2 = $ROW_SLOT\n", "<private names>")?
+    let .Ok(split) = try std.text.split_once(before, "  %areg_46 = ") else { fail .Evidence("missing order result") }
+    for line in split.before.split("\n") {
+        if line.is_empty() { continue }
+        if !composition_operation(line)?.starts_with("alloca ") { fail .Evidence("effect before names") }
+    }
+    let body = "  %areg_46 = ${split.after}"
+    require_transport_block(body, "initial names", [
+        "%areg_46 = getelementptr inbounds nuw i8, ptr %__sret, i64 8",
+        "%slen_0 = icmp sgt i64 %arg_0_len, -1", "call void @llvm.assume(i1 %slen_0)",
+        "%slen_1 = icmp sgt i64 %arg_1_len, -1", "call void @llvm.assume(i1 %slen_1)",
+        "store i64 0, ptr %slot_2, align 8",
+        "%retb_0.i.fca.1.gep = getelementptr inbounds nuw i8, ptr %slot_2, i64 8",
+        "store i64 0, ptr %retb_0.i.fca.1.gep, align 8",
+        "%retb_0.i.fca.2.gep = getelementptr inbounds nuw i8, ptr %slot_2, i64 16",
+        "store i64 0, ptr %retb_0.i.fca.2.gep, align 8", "",
+    ])?
+}
+
+// Both operands are allocation bases. The grant's address is extracted
+// directly from a fresh call, and the slot is a private descriptor.
+// Comparing interior addresses could admit aliases within one object.
+priv fn checked_order_reservation(ir: str) -> str from {} fails { Failure } {
+    let source = anonymous_body(ir, "@\"$ORDER_SQL\"")?
+    require_name_descriptor(source)?
+    let names = order_grant(source, .Names)?
+    let _ = order_grant(source, .Parts)?
+    if ir.contains(ORDER_DISTINCT) || ir.contains("%\"blood.order.distinct\"") ||
+        ir.split("@llvm.assume(i1 true) [").len() != 4 {
+        fail .Evidence("unexpected order storage hint")
+    }
+    let check = "  $ORDER_DISTINCT = icmp ne ptr ${names.data}, %slot_2\n  call void @llvm.assume(i1 $ORDER_DISTINCT)"
+    let lowered = replace_once(ir, "\n$ORDER_HINT\n", "\n$check\n")?
+    if replace_once(lowered, "\n$check\n", "\n$ORDER_HINT\n")? != ir {
+        fail .Evidence("irreversible order separation guard")
+    }
+    checked_nonnull(lowered, .Some(2))?
 }
 
 priv fn checked_order_storage(ir: str, spec: Contract, symbol: str) -> str from {} fails { Failure } {

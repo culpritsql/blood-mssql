@@ -1,0 +1,135 @@
+namespace checks
+
+test "query registers every region and requires all six earlier handoffs" {
+    let owner = query_browser_handoff()
+    let files: Vec<str> = []
+    check_continuation_roles(owner)?
+    check_selectors(owner.inline_selection)?
+    register_continuation_files(mut files, owner)?
+    assert files.len() == 10
+    let completed: Vec<str> = [
+        "mssql.io_failure", BROWSER_WATCH.clone(), SEND_BROWSER_REQUEST.clone(),
+        RECEIVE_BROWSER_REPLY.clone(), RELEASE_WATCH.clone(), CLOSE_BROWSER.clone(),
+    ]
+    require_prior_continuations(owner, completed)?
+    for omitted in completed {
+        let partial: Vec<str> = []
+        for prior in completed {
+            if prior != omitted { partial.push(prior.clone()) }
+        }
+        assert (try require_prior_continuations(owner, partial)).is_err()
+    }
+    let direct = Map.new<str, bool>()
+    direct.insert("mssql.io_failure", true)
+    assert (try require_continuation_sources(owner, direct)).is_err()
+    direct.insert(RELEASE_WATCH.clone(), true)
+    require_continuation_sources(owner, direct)?
+}
+
+test "query binds each datagram and report to the right ABI" {
+    let head = "declare hidden fastcc void @\"effect\"(ptr noalias nonnull sret"
+    let slot = "ptr noalias nonnull align 8 dereferenceable"
+    let fd = "ptr noalias nonnull readonly align 4 dereferenceable(4)"
+    let watch = "ptr nonnull align 8 dereferenceable(320)"
+    let step = OpeningStep.Browser(.Query)
+    let setup = "$head(%18) align 8 dereferenceable(328), $fd, i8 noundef) #2"
+    reject_socket_signature(BROWSER_WATCH, setup, [
+        ("(%18)", "(%19)"), ("(328)", "(320)"), ("(4)", "(8)"), ("i8", "i16"),
+    ], step)?
+    let error = "$head(%17) align 8 dereferenceable(48), $slot(32)) #3"
+    reject_socket_signature("mssql.io_failure", error, [("(%17)", "(%18)"), ("(32)", "(40)")], step)?
+    let result = "$head(%14) align 8 dereferenceable(56)"
+    let peer = "$fd, $watch, ptr noalias nonnull readonly align 8 dereferenceable(32)"
+    let send = "$result, $peer, ptr noalias readonly align 1, i64 noundef, i64 noundef) #5 align 64"
+    reject_socket_signature(SEND_BROWSER_REQUEST, send, [
+        ("align 1", "align 8"), ("(4)", "(8)"), ("(320)", "(328)"), ("(32)", "(24)"), (" align 64", ""),
+    ], step)?
+    let text = "ptr noalias nonnull readonly align 8 dereferenceable(24)"
+    let read = "$result, $peer, $text, i64 noundef) #5 align 64"
+    reject_socket_signature(RECEIVE_BROWSER_REPLY, read, [
+        ("(24)", "(32)"), ("i64", "i32"), (" align 64", ""), ("(%14)", "(%17)"),
+    ], step)?
+    assert (try require_query_abi(send, RECEIVE_BROWSER_REPLY, "effect")).is_err()
+    let release = "$result, $watch) #3"
+    reject_socket_signature(RELEASE_WATCH, release, [
+        ("(%14)", "(%15)"), (watch, "$slot(320)"), ("#3", "#3 align 64"),
+    ], step)?
+    let close = "$head(%0) align 8 dereferenceable(216), i32 noundef, $slot(56), $slot(56)) #1"
+    reject_socket_signature(CLOSE_BROWSER, close, [
+        ("(216)", "(208)"), ("i32", "i64"), ("(56),", "(48),"), ("(56))", "(48))"),
+    ], step)?
+}
+
+test "watch transfer and clearance precede the single poll release" {
+    let register = "  ${query_setup_call("open", "%i72")}"
+    let stage = pool_copy("memcpy", "%i34", "%i28", 320)
+    let pass = pool_copy("memcpy", "%i", "%i34", 320)
+    let clear = row_clear("%i34", 320)
+    let release = "  ${query_retirement_call("release", "%15")}"
+    let calls = "$register\n$stage\n$pass\n$clear\n$release"
+    let ir = "define hidden fastcc void @\"owner\"() {\nbb:\n$calls\n  ret void\n}\n"
+    let symbols = QueryWatchCalls { setup: "open", release: "release" }
+    let marked = mark_browser_query(ir, "owner", symbols)?
+    let setup = split_after(ir, register, .AfterBrowserSetup)?
+    let moved = split_after(setup, clear, .BeforePollClose)?
+    check_outline_split(moved, marked, release, .AfterPollClose)?
+    assert (try mark_browser_query(marked, "owner", symbols)).is_err()
+    for (before, after) in [
+        ("$register\n$stage", "$stage\n$register"), ("$stage\n$pass", "$pass\n$stage"),
+        ("$pass\n$clear", "$clear\n$pass"), ("$clear\n$release", "$release\n$clear"),
+        (pass, "$pass\n$pass"), (stage, ""), (register, ""), (release, "$release\n$release"),
+        ("i8 %i72", "i8 1"), ("(%15)", "(%14)"), ("i8 0, i64 320", "i8 0, i64 312"),
+    ] {
+        let wrong = replace_once(ir, before, after)?
+        assert (try mark_browser_query(wrong, "owner", symbols)).is_err()
+    }
+}
+
+test "inactive drops keep their declarations, regions, slots and individual counts" {
+    let report = "declare hidden void @$DROP_DISCOVERY_REPORT(ptr nonnull captures(none)) #1"
+    let cleanup = "declare hidden void @$DROP_CHANNEL_ERROR(ptr nonnull captures(none)) #1"
+    let server = "  call void @$DROP_DISCOVERY_REPORT(ptr nonnull %i27)"
+    let pending = "  call void @$DROP_CHANNEL_ERROR(ptr nonnull %i24)"
+    let registration = "define internal i16 @\"owner.verified.registration\"() {\n$server\n$pending\n}"
+    let poll = "define internal void @\"owner.verified.pollreport\"() {\n$pending\n}"
+    let ir = "$report\n$cleanup\n$registration\n$poll\n"
+    require_query_drops(ir, "owner")?
+    let extra = replace_once(registration, pending, "$pending\n$pending")?
+    let missing = replace_once(poll, pending, "")?
+    assert (try require_query_drops("$report\n$cleanup\n$extra\n$missing\n", "owner")).is_err()
+    for (before, after) in [
+        (report, ""), (cleanup, ""), ("%i27", "%i24"), ("pollreport", "registration"),
+        ("$server\n$pending", "$server\n$server"), ("$server\n$pending", "$server\n$pending\n$pending"),
+        (poll, "define internal void @\"owner.verified.pollreport\"() {\n  call void @$DROP_CHANNEL_ERROR(ptr nonnull %i27)\n}"),
+    ] {
+        let wrong = replace_once(ir, before, after)?
+        assert (try require_query_drops(wrong, "owner")).is_err()
+    }
+}
+
+@tag("host")
+test "query dispatch enforces a single target, deadline and closing sequence" {
+    provide { std.sys.Host } {
+        reject_channel_edits(query_browser_handoff(), [
+            ("i64 %arg19, -1", "i64 %arg19, 0"),
+            ("store i64 %arg20", "store i64 0"),
+            ("i8 %i51.ce.reload, i8 1", "i8 %i51.ce.reload, i8 0"),
+            ("label %codeRepl1, label %codeRepl3", "label %codeRepl3, label %codeRepl1"),
+            ("ptr %i37, ptr %i22", "ptr %i37, ptr %i23"),
+            ("ptr %i23, i8 %i72.ce.reload", "ptr %i22, i8 %i72.ce.reload"),
+            ("%targetBlock5, 1", "%targetBlock5, 2"),
+            ("label %bb128, label %bb93", "label %bb93, label %bb128"),
+            ("ptr %arg18, i64 %arg19, i64 %i94", "ptr %arg18, i64 %arg19, i64 0"),
+            ("label %bb97, label %codeRepl6", "label %codeRepl6, label %bb97"),
+            ("ptr %arg16, ptr %arg17, i64 %i98", "ptr %arg17, ptr %arg16, i64 %i98"),
+            ("label %codeRepl7, label %codeRepl8", "label %codeRepl8, label %codeRepl7"),
+            ("ptr %i39, ptr %i29, ptr %i31", "ptr %i39, ptr %i29, ptr %i24"),
+            ("ptr %i40, ptr %i30, ptr %i31", "ptr %i40, ptr %i30, ptr %i24"),
+            ("ptr %i40, ptr %i31", "ptr %i40, ptr %i24"),
+            ("ptr %i34, ptr %i28", "ptr %i34, ptr %i27"),
+            ("align 8 %i35, ptr %i)", "align 8 %i35, ptr %i28)"),
+            ("ptr %i24, ptr %i35", "ptr %i35, ptr %i24"),
+            ("i32 %i129, ptr %i31, ptr %i24", "i32 %i129, ptr %i24, ptr %i31"),
+        ])?
+    }
+}

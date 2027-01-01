@@ -8,29 +8,29 @@ priv struct BindingEdges {
     priv helpers: Vec<str> = [],
 }
 
-priv fn select_slice(mut edges: BindingEdges, ir: str, owner: str, slice: BindingSlice) fails { Failure } {
+priv fn select_slice(mut edges: BindingEdges, ir: str, owner: str, slice: BindingSlice, tags: str) fails { Failure } {
     let block = "bsl_nn_${slice_suffix(slice)}"
     let helper = "$owner.$block"
     let source = observed_loop(ir, owner, [])?
-    let _ = replace_once(source, slice_guard(slice), "<reviewed slice>")?
+    let _ = replace_once(source, slice_guard(slice, tags), "<reviewed slice>")?
     if ir.contains("@\"$helper\"") { fail .Evidence("preexisting binding helper") }
     edges.blocks.push("$owner $block\n")
     edges.helpers.push(move helper)
 }
 
 priv fn binding_edges(ir: str, modules: Modules, subject: str) -> BindingEdges from {} fails { Failure } {
-    check_slice_layout(ir)?
+    let tags = check_slice_layout(ir)?
     let edges = BindingEdges {}
     if subject != "mssql.sql.exec" {
         let .Ok(query) = try modules.primary.get("mssql.sql.query") else { fail .Evidence("missing query") }
         require_binding_entry(ir, "mssql.sql.query", query.symbol)?
-        select_slice(mut edges, ir, query.symbol, .Parameters)?
+        select_slice(mut edges, ir, query.symbol, .Parameters, tags)?
     }
     if subject is "mssql.sql.exec" | "mssql.sql.run" | "mssql.sql.run_batch" {
         let .Ok(exec) = try modules.primary.get("mssql.sql.exec") else { fail .Evidence("missing execution") }
         require_binding_entry(ir, "mssql.sql.exec", exec.symbol)?
-        select_slice(mut edges, ir, exec.symbol, .Parameters)?
-        select_slice(mut edges, ir, exec.symbol, .Counts)?
+        select_slice(mut edges, ir, exec.symbol, .Parameters, tags)?
+        select_slice(mut edges, ir, exec.symbol, .Counts, tags)?
     }
     move edges
 }
@@ -80,46 +80,116 @@ priv fn check_retained_bindings(before: str, expected: str, actual: str, files: 
     if corrected != actual { fail .Evidence("binding closure changed while isolating slices") }
 }
 
-priv fn prepare_binding_reader(
-    spec: Contract, body: Definition, modules: Modules, linked: str, out: str,
-) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
-    let dir = modules.directory
-    let original = run(dir, ["opt", "-passes=verify", "-S", linked.clone(), "-o", "-"])?
-    let writes = table_writes(spec.name)
-    let edges = if writes.is_empty() {
-        require_binding_entry(original, spec.name, body.symbol)?
-        binding_edges(original, modules, spec.name)?
-    } else {
-        require_table_entry(original, spec.name, body.symbol)?
-        bind_table_writes(original, writes)?
-    }
+priv fn isolate_binding(
+    dir: str, linked: str, edges: BindingEdges, original: str,
+) -> (str, str) from {} needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    if edges.helpers.is_empty() { fail .Evidence("empty binding cut") }
     let files = BindingFiles { outlined: "$linked.outlined.bc", isolated: "$linked.early.bc" }
     write_text("$linked.blocks", edges.blocks)?
     let _ = run(dir, ["opt", "-passes=extract-blocks", "-extract-blocks-file=$linked.blocks", linked.clone(), "-o", files.outlined.clone()])?
     let removals: Vec<str> = []
     for helper in edges.helpers { removals.push("--func=$helper") }
     extract_fragments(dir, files.outlined, files.isolated, move removals)?
-    let headers = binding_headers(original)
-    let expected = retained_bindings(dir, files.outlined, headers)?
+    let expected = retained_bindings(dir, files.outlined, binding_headers(original))?
     let actual = run(dir, ["opt", "-passes=verify", "-S", files.isolated.clone(), "-o", "-"])?
     check_retained_bindings(original, expected, actual, files)?
+    (move files.isolated, move actual)
+}
+
+priv fn isolate_descriptors(
+    modules: Modules, linked: str, original: str, writes: [TableWrite],
+) -> str from {} needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let count = shared_builder_hints(original)?
+    if original.split("\"separate_storage\"").len() != writes.len() + count + 1 {
+        fail .Evidence("unexpected original descriptor hints")
+    }
+    if writes.is_empty() { return linked.clone() }
+    let edges = BindingEdges {}
+    for write in writes {
+        let .Clause(append) = write.operation else { fail .Evidence("expected a descriptor append") }
+        let blocks = descriptor_blocks(original, write, append)?
+        select_table_cut(mut edges, original, write, blocks)?
+    }
+    let (path, actual) = isolate_binding(modules.directory, linked, edges, original)?
+    for write in writes { check_table_cut(actual, write, .Isolated)? }
+    move path
+}
+
+// Retain the slow path and isolate only the direct fast copy after
+// LLVM inlines the compiler's stack helper. The admitted inputs must
+// never reach the generated declaration.
+priv fn isolate_query_writes(
+    modules: Modules, linked: str, original: str, writes: [TableWrite],
+) -> str from {} needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let dir = modules.directory
+    let literal = writes[writes.len() - 1]
+    check_stack_call(original, literal, "", false)?
+    let input = isolate_descriptors(modules, linked, original, writes[..writes.len() - 1])?
+    let expanded = "$linked.inline.bc"
+    let _ = run(dir, ["opt", "-passes=verify,always-inline,verify", move input, "-o", expanded.clone()])?
+    let source = run(dir, ["opt", "-passes=verify", "-S", expanded.clone(), "-o", "-"])?
+    if source.split("\"separate_storage\"").len() != live_storage_hints(source, literal.owner)? + 2 {
+        fail .Evidence("unexpected inlined string hints")
+    }
+    require_fast_literal(source, literal)?
+    let edges = BindingEdges {}
+    select_table_cut(mut edges, source, literal, "fast.i")?
+    let (path, actual) = isolate_binding(dir, expanded, edges, source)?
+    for write in writes { check_table_cut(actual, write, .Isolated)? }
+    move path
+}
+
+priv fn table_reader_input(
+    modules: Modules, linked: str, original: str, writes: [TableWrite],
+) -> str from {} needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let first = writes[0]
+    if first.operation is .Clause(_) | .CatalogFilter {
+        return isolate_query_writes(modules, linked, original, writes)?
+    }
+    if first.operation is .Projection {
+        check_projection_write(original, first)?
+    } else {
+        if original.contains("\"separate_storage\"") { fail .Evidence("unexpected stack writer hint") }
+        check_stack_writes(original, writes, "", false)?
+    }
+    linked.clone()
+}
+
+priv fn require_table_result(ir: str, writes: [TableWrite], spec: Contract, symbol: str) fails { Failure } {
+    if ir.contains("\"separate_storage\"") { fail .Evidence("unresolved table storage assumption") }
+    require_table_entry(ir, spec.name, symbol)?
+    match writes[0].operation {
+        .Projection => require_projection_call(ir)?,
+        .Clause(_) | .CatalogFilter => {
+            for write in writes { check_table_cut(ir, write, .Normalized)? }
+        },
+        _ => check_stack_writes(ir, writes, spec.name, true)?,
+    }
+}
+
+priv fn prepare_binding_reader(
+    spec: Contract, body: Definition, modules: Modules, linked: str, out: str,
+) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let dir = modules.directory
+    let original = run(dir, ["opt", "-passes=verify", "-S", linked.clone(), "-o", "-"])?
+    let writes = table_writes(spec.name)
+    let edges = BindingEdges {}
+    let input = if writes.is_empty() {
+        require_binding_entry(original, spec.name, body.symbol)?
+        edges = binding_edges(original, modules, spec.name)?
+        let (path, actual) = isolate_binding(dir, linked, edges, original)?
+        for helper in edges.helpers { check_opaque_slice(actual, helper, .Isolated)? }
+        move path
+    } else {
+        require_table_entry(original, spec.name, body.symbol)?
+        table_reader_input(modules, linked, original, writes)?
+    }
     let mode: Extraction = if spec.extraction == .BindingReader { .LoopReader } else { spec.extraction }
-    let passes = optimizer(mode, body.symbol, files.isolated, out, spec.inlining, .Standalone,
+    let passes = optimizer(mode, body.symbol, input, out, spec.inlining, .Standalone,
         spec.thread, .None, spec.host_clock)?
     let _ = run(dir, passes)?
     let final_ir = run(dir, ["opt", "-passes=verify", "-S", out.clone(), "-o", "-"])?
-    if !writes.is_empty() {
-        if final_ir.contains("\"separate_storage\"") { fail .Evidence("unresolved table storage assumption") }
-        require_table_entry(final_ir, spec.name, body.symbol)?
-        for write in writes {
-            check_table_call(actual, write, spec.name, .Isolated)?
-            check_table_call(final_ir, write, spec.name, .Normalized)?
-        }
-        return
-    }
+    if !writes.is_empty() { return require_table_result(final_ir, writes, spec, body.symbol)? }
     require_binding_entry(final_ir, spec.name, body.symbol)?
-    for helper in edges.helpers {
-        check_opaque_slice(actual, helper, .Isolated)?
-        check_opaque_slice(final_ir, helper, .Normalized)?
-    }
+    for helper in edges.helpers { check_opaque_slice(final_ir, helper, .Normalized)? }
 }

@@ -26,7 +26,7 @@ let rejected_bulk_binding out stage outcome = do {
 };
 
 let rejected_metadata planning stage fields = do {
-    conn <- llvm_alloc_readonly (llvm_array 127 (llvm_int 64));
+    conn <- llvm_alloc_readonly (llvm_array 122 (llvm_int 64));
     services <- llvm_alloc_readonly (llvm_int 64);
     out <- result_buffer 26;
     if planning then do {
@@ -288,7 +288,13 @@ let sql_first_field separate increment = verify_reader (do {
     llvm_points_to slot value;
 });
 
+// Inlining a stack append passes a temporary descriptor through the
+// outlined lifetime boundaries. The optimized fast paths need no read
+// or write permission on that temporary.
+let builder_temporary = llvm_fresh_pointer (llvm_int 8);
+
 let sql_string_room fits = verify_reader (do {
+    temporary <- builder_temporary;
     header <- llvm_alloc_readonly sql_descriptor_type;
     len <- llvm_fresh_var "bytes" (llvm_int 64);
     cap <- llvm_fresh_var "room" (llvm_int 64);
@@ -297,13 +303,14 @@ let sql_string_room fits = verify_reader (do {
     address <- llvm_alloc (llvm_pointer (llvm_int 64));
     size <- llvm_alloc (llvm_int 64);
     let managed = {{ (cap < (1 << 63)) && (cap != 0) }};
-    llvm_execute_func [header, address, size];
+    llvm_execute_func [temporary, header, address, size];
     llvm_points_to address (llvm_elem header 1);
     llvm_points_to size (llvm_term len);
     llvm_return (llvm_term {{ if managed && (len < cap) then fits else ~fits }});
 });
 
 let sql_append_byte literal = verify_reader (do {
+    temporary <- builder_temporary;
     used <- llvm_fresh_var "length" (llvm_int 64);
     capacity <- llvm_fresh_var "room" (llvm_int 64);
     llvm_precond {{ (used < capacity) && (capacity < (1 << 63)) }};
@@ -313,7 +320,7 @@ let sql_append_byte literal = verify_reader (do {
     header <- llvm_alloc sql_descriptor_type;
     llvm_points_to header (sql_descriptor data used capacity);
     let next = {{ used + 1 }};
-    llvm_execute_func [data, llvm_term used, llvm_term next, llvm_elem header 1];
+    llvm_execute_func [data, llvm_term used, llvm_term next, llvm_elem header 1, temporary];
     llvm_points_to header (sql_descriptor data next capacity);
     llvm_points_to_array_prefix data {{ arrayUpdate prior used literal }} capacity;
 });
@@ -321,13 +328,14 @@ let sql_append_byte literal = verify_reader (do {
 // Isolate the exact writable range. The original owner computes the
 // interior address with an inbounds GEP only on the success edge.
 let write_builder_literal stores_length size literal = verify_reader (do {
+    temporary <- builder_temporary;
     slice <- llvm_alloc (llvm_array size (llvm_int 8));
     if stores_length then do {
         count <- llvm_alloc (llvm_int 64);
         total <- llvm_fresh_var "updated length" (llvm_int 64);
-        llvm_execute_func [slice, llvm_term total, count];
+        llvm_execute_func [slice, llvm_term total, count, temporary];
         llvm_points_to count (llvm_term total);
-    } else llvm_execute_func [slice];
+    } else llvm_execute_func [slice, temporary];
     llvm_points_to slice (llvm_term literal);
 });
 
@@ -376,17 +384,19 @@ let publish_sql expected_tag allocated = verify_reader (do {
 });
 
 let sql_fixed_room width expected = builder_room width expected (\used room end_out -> do {
+    temporary <- builder_temporary;
     header <- llvm_alloc_readonly sql_descriptor_type;
     llvm_points_to (llvm_elem header 1) (llvm_term used);
     llvm_points_to (llvm_elem header 2) (llvm_term room);
     address <- llvm_alloc (llvm_pointer (llvm_int 64));
     length_out <- llvm_alloc (llvm_int 64);
-    llvm_execute_func [header, address, length_out, end_out];
+    llvm_execute_func [temporary, header, address, length_out, end_out];
     llvm_points_to address (llvm_elem header 1);
     llvm_points_to length_out (llvm_term used);
 });
 
 let sql_suffix_location empty small = verify_reader (do {
+    temporary <- builder_temporary;
     header <- llvm_alloc_readonly sql_descriptor_type;
     data <- if small then do {
         raw <- llvm_fresh_var "inline bytes" (llvm_int 64);
@@ -401,7 +411,7 @@ let sql_suffix_location empty small = verify_reader (do {
     count <- llvm_alloc (llvm_int 64);
     let start = if small then header else data;
     let size = if small then {{ zero # (drop`{3} (take`{8} tag)) : [64] }} else len;
-    llvm_execute_func [header, address, count];
+    llvm_execute_func [header, temporary, address, count];
     llvm_points_to address start;
     llvm_points_to count (llvm_term size);
     llvm_return (llvm_term (empty size));
@@ -417,6 +427,7 @@ let sql_release_suffix release_edge = verify_reader (do {
 });
 
 let sql_append_suffix length_after same_base = verify_reader (do {
+    temporary <- builder_temporary;
     used <- llvm_fresh_var "destination bytes" (llvm_int 64);
     room <- llvm_fresh_var "allocation" (llvm_int 64);
     width <- llvm_fresh_var "suffix bytes" (llvm_int 64);
@@ -431,7 +442,7 @@ let sql_append_suffix length_after same_base = verify_reader (do {
         return (input, image);
     };
     next <- llvm_alloc (llvm_int 64);
-    llvm_execute_func [data, llvm_term used, source, llvm_term width, next];
+    llvm_execute_func [data, llvm_term used, source, llvm_term width, temporary, next];
     llvm_points_to next (llvm_term (length_after used width));
     llvm_points_to_array_prefix data {{ arrayCopy prior used bytes 0 width }} room;
 });

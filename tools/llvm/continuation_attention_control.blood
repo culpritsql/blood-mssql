@@ -31,15 +31,11 @@ priv fn attention_status(arm: str, site: str, receive: bool = false) -> (str, st
         let .Ok(cursor) = try std.text.split_once(input.after, ", ptr %arg19, ptr %arg20)") else {
             fail .Evidence("wrong recovery error or host")
         }
-        let end = "  call void @llvm.lifetime.end.p0(i64 496, ptr nonnull ${cursor.before})"
+        let end = "  call void @llvm.lifetime.end.p0(i64 488, ptr nonnull ${cursor.before})"
         if !local_value(cursor.before) || !args.after.starts_with("$end\n") { fail .Evidence("wrong moved cursor") }
         result = move args.after
-        if site == "mssql.interrupted_reply.held" {
-            result = result[(end.len() + 1)..].clone()
-            if !result.starts_with("  call void @$DROP_REPLY_PLAN(") { fail .Evidence("missing held plan disposal") }
-        }
     }
-    let (ready, failed) = status_arms(result, status.before)?
+    let (ready, failed) = status_arms(result, status.before, 1, 2)?
     (move status.before, move ready, move failed)
 }
 
@@ -60,12 +56,42 @@ priv fn attention_failure(block: str, label: str) fails { Failure } {
     attention_return(block, join, 1)?
 }
 
+// The held read borrows a local plan. Every terminal edge must publish
+// its own result tag and then destroy that same plan exactly once.
+priv fn held_plan_slot(held: str) -> str from {} fails { Failure } {
+    let .Ok(read) = try std.text.split_once(held, ", i64 %arg17, ptr ") else {
+        fail .Evidence("wrong held read deadline")
+    }
+    let operand = ", ptr "
+    let .Ok(offset) = try read.before.rfind(operand) else { fail .Evidence("missing held plan") }
+    let slot = read.before[(offset + operand.len())..]
+    if !local_value(slot) || !read.before.contains("  store i8 0, ptr $slot, align 1\n") {
+        fail .Evidence("invalid held plan")
+    }
+    slot.clone()
+}
+
+priv fn require_held_returns(block: str, held: str, labels: [str]) fails { Failure } {
+    let slot = held_plan_slot(held)?
+    let release = "  call void @$DROP_REPLY_PLAN(ptr nonnull $slot)"
+    if !block.contains("  $slot = alloca %6, align 8\n") || block.split(release).len() != labels.len() + 1 {
+        fail .Evidence("wrong held plan lifetime")
+    }
+    let seen: Vec<str> = []
+    for i in 0..labels.len() {
+        let label = labels[i]
+        if seen.contains(label) { fail .Evidence("shared held plan exit") }
+        seen.push(label.clone())
+        let tag = if i == 0 { 0u8 } else { 1u8 }
+        let exit = "  store i8 $tag, ptr %arg, align 1\n$release\n  br label %common.ret"
+        if !continuation_arm(block, label)?.ends_with(exit) { fail .Evidence("wrong held plan release") }
+    }
+}
+
 priv fn require_held_edges(block: str, label: str) fails { Failure } {
     let held = continuation_arm(block, label)?
     let (result, complete, error) = attention_status(held, "mssql.interrupted_reply.held", true)?
-    attention_return(block, error, 1)?
     let (reject, accept) = continuation_branch(continuation_arm(block, complete)?, "held", result)?
-    attention_return(block, reject, 1)?
     let close = continuation_arm(block, accept)?
     let .Ok(mark) = try std.text.split_once(close, "call fastcc i8 @\"<mssql.withhold_result.call>\"(ptr %arg15,") else {
         fail .Evidence("missing withheld terminal result")
@@ -76,8 +102,7 @@ priv fn require_held_edges(block: str, label: str) fails { Failure } {
         fail .Evidence("wrong interrupted outcome")
     }
     let (_, ready, failed) = attention_status(slot.after, "mssql.checkpoint.held")?
-    attention_return(block, ready, 0)?
-    attention_return(block, failed, 1)?
+    require_held_returns(block, held, [ready, error, reject, failed])?
 }
 
 priv fn require_attention_loop(block: str, head: str) fails { Failure } {

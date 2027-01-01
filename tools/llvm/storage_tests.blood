@@ -1,17 +1,16 @@
 namespace checks
 
 test "bulk storage cut keeps the exact volatile clear and compiler barrier in order" {
-    let owner = "\ndefine hidden fastcc noundef i8 @\"$PACKET_RELEASE\"(ptr %arg) {\nbb:\n"
-    owner.push("  call void @llvm.lifetime.start.p0(i64 24, ptr nonnull %i17)\n")
-    let zero = "  call void @llvm.memset.p0.i64(ptr writeonly align 1 %i48, i8 0, i64 %i47, i1 true), !noalias !0"
-    let barrier = "  call void asm sideeffect \"\", \"r,~{memory}\"(ptr captures(none) %i48) #9, !noalias !0"
-    owner.push("$zero\n$barrier\n  ret i8 0\n}\nattributes #9 = { nounwind }\n")
+    let owner = "\ndefine hidden fastcc noundef i8 @\"$PACKET_RELEASE\"({ i64, i64, i64 } %arg) {\nbb:\n"
+    let zero = "  tail call void @llvm.memset.p0.i64(ptr writeonly align 1 %i7, i8 0, i64 %i, i1 true)"
+    let barrier = "  tail call void asm sideeffect \"\", \"r,~{memory}\"(ptr nonnull captures(none) %i7) #4"
+    owner.push("$zero\n$barrier\n  ret i8 0\n}\nattributes #4 = { nounwind }\n")
     let split = marked_storage_owner(owner, PACKET_RELEASE, .WipeAndDrop)?
     assert split.contains("$zero\n  br label %cleanup.barrier\n\ncleanup.barrier:\n$barrier")
-    assert split.contains("cleanup.read:\n  br label %bb\n\nbb:\n  call void @llvm.lifetime.start")
+    assert split.contains("cleanup.read:\n  br label %bb\n\nbb:\n  br label %cleanup.wipe")
     for (before, after) in [
-        ("i64 %i47", "i64 %i19"), ("i8 0, i64", "i8 1, i64"), ("i1 true", "i1 false"),
-        ("captures(none) %i48", "captures(none) %i49"), ("~{memory}", "~{flags}"),
+        ("i64 %i,", "i64 %i19,"), ("i8 0, i64", "i8 1, i64"), ("i1 true", "i1 false"),
+        ("captures(none) %i7", "captures(none) %other"), ("~{memory}", "~{flags}"),
         ("sideeffect \"\"", "sideeffect \"nop\""), ("{ nounwind }", "{ noinline }"),
         (barrier.clone(), ""), (zero.clone(), "$zero\n$zero"),
         ("$zero\n$barrier", "$barrier\n$zero"),
@@ -22,24 +21,22 @@ test "bulk storage cut keeps the exact volatile clear and compiler barrier in or
     assert (try marked_storage_owner(split, PACKET_RELEASE, .WipeAndDrop)).is_err()
 }
 
-test "bulk storage declarations bind the allocator ABI and noalias metadata" {
-    let module = "\ndeclare hidden fastcc i8 @\"$FREE_PAYLOAD_SYMBOL\"(i64 noundef, i64 noundef, i64 noundef) local_unnamed_addr #5 align 64\n"
-    module.push("  call void @llvm.memset.p0.i64(ptr writeonly align 1 %i48, i8 0, i64 %i47, i1 true), !noalias !0\n")
-    module.push("  call void asm sideeffect \"\", \"r,~{memory}\"(ptr captures(none) %i48.reload) #8, !noalias !0\n")
-    module.push("attributes #8 = { nounwind }\nattributes #9 = { noinline }\n")
-    module.push("!0 = !{!1}\n!1 = distinct !{!1, !2, !\"$WIPE_BYTES_SYMBOL: %arg_0\"}\n")
-    module.push("!2 = distinct !{!2, !\"$WIPE_BYTES_SYMBOL\"}\n")
+test "bulk storage binds the sized free, volatile destination and release attributes" {
+    let module = "\n${runtime_declaration(.DropBytes)?} local_unnamed_addr #3\n"
+    module.push("${volatile_clear(false, false)}\n")
+    module.push("${release_barrier("%bound", 5)}\n")
+    module.push("attributes #5 = { nounwind }\nattributes #6 = { noinline }\n")
     require_storage_bindings(false, false, module)?
     assert (try require_storage_bindings(true, false, module)).is_err()
     assert (try require_storage_bindings(false, true, module)).is_err()
-    for (before, after) in [
-        (FREE_PAYLOAD_SYMBOL.clone(), "other"), ("fastcc i8", "fastcc i64"),
-        ("{ nounwind }", "{ readnone }"), ("!0 = !{!1}", "!0 = !{!2}"),
-        ("i1 true", "i1 false"), ("call void asm ", "call void asm call void asm "),
-    ] {
-        let changed = replace_once(module, before, after)?
-        assert (try require_storage_bindings(false, false, changed)).is_err()
-    }
+    for changed in [
+        replace_once(module, "nounwind", "noreturn")?,
+        replace_once(module, "{ noinline }", "{ nounwind }")?,
+        replace_once(module, FREE_PAYLOAD_SYMBOL, "other")?,
+        replace_once(module, "i1 true", "i1 false")?,
+        replace_once(module, "i64 noundef)", "i32 noundef)")?,
+        "$module  call void asm other()\n",
+    ] { assert (try require_storage_bindings(false, false, changed)).is_err() }
 }
 
 @tag("host")
@@ -49,18 +46,20 @@ test "bulk storage validates both packet descriptors and the exact barrier succe
             let spec = packet_cleanup(discard)
             let graph = read_text("../verification/composition/${spec.subject}.storage.cfg")?
             require_storage_path(spec, graph)?
+            let size = if discard { "%i4" } else { "%i" }
+            let raw = if discard { "%i7" } else { "%i6" }
+            let ptr = if discard { "%i8" } else { "%i7" }
+            let join = if discard { "%bb11" } else { "%bb10" }
             for (before, after) in [
-                ("ptr %arg, i64 16", "ptr %arg, i64 8"),
-                ("i64 %i19, i64 %i21, ptr %i24.loc", "i64 %i21, i64 %i19, ptr %i24.loc"),
-                ("ptr %i24.loc, ptr %i48.loc", "ptr %i24.loc, ptr %i24.loc"),
-                ("label %codeRepl1, label %cleanup.barrier", "label %cleanup.barrier, label %codeRepl1"),
-                ("captures(none) %i48.reload", "captures(none) %i24.reload"),
+                ("ptr ${size}.loc, ptr ${raw}.loc", "ptr ${raw}.loc, ptr ${size}.loc"),
+                ("ptr ${raw}.loc, ptr ${ptr}.loc", "ptr ${raw}.loc, ptr ${raw}.loc"),
+                ("label $join, label %codeRepl", "label %codeRepl, label $join"),
+                ("ptr ${ptr}.reload, i64 ${size}.reload", "ptr ${ptr}.reload, i64 ${raw}.reload"),
+                ("captures(none) ${ptr}.reload", "captures(none) ${raw}.reload"),
                 ("sideeffect \"\"", "sideeffect \"nop\""),
-                ("ptr %i24.reload, ptr %i50.loc", "ptr %i48.reload, ptr %i50.loc"),
-                ("label %bb56, label %bb53", "label %bb53, label %bb56"),
-                ("ptrtoint ptr %i50.reload", "ptrtoint ptr %i24.reload"),
-                ("i64 %i51.reload, i64 1", "i64 %i19, i64 1"),
-                (FREE_PAYLOAD_SYMBOL.clone(), "other"),
+                ("i64 ${raw}.reload, i64 ${size}.reload", "i64 ${size}.reload, i64 ${raw}.reload"),
+                ("i64 ${size}.reload, i64 1", "i64 ${size}.reload, i64 8"),
+                ("ret i8 0", "ret i8 1"), (FREE_PAYLOAD_SYMBOL.clone(), "other"),
             ] {
                 let changed = replace_once(graph, before, after)?
                 assert (try require_storage_path(spec, changed)).is_err()
@@ -76,11 +75,14 @@ test "bulk storage keeps plan release separate and first" {
         let graph = read_text("../verification/composition/${spec.subject}.storage.cfg")?
         require_storage_path(spec, graph)?
         for (before, after) in [
-            ("ptr %arg, i64 48", "ptr %arg, i64 40"), ("ptr %arg, i64 32", "ptr %arg, i64 0"),
-            ("label %codeRepl, label %bb26", "label %bb26, label %codeRepl"),
-            ("ptrtoint ptr %i28", "ptrtoint ptr %i18"),
-            ("i64 %i24, i64 56", "i64 %i24, i64 1"),
-            ("i64 %i60.reload, i64 1", "i64 %i60.reload, i64 56"),
+            ("ptr %i8.loc, ptr %i10.loc", "ptr %i10.loc, ptr %i8.loc"),
+            ("ptr %i10.loc, ptr %i12.loc", "ptr %i10.loc, ptr %i10.loc"),
+            ("label %codeRepl, label %bb14", "label %bb14, label %codeRepl"),
+            ("ptrtoint ptr %i15", "ptrtoint ptr %i10.reload"),
+            ("i64 %i8.reload, i64 56", "i64 %i8.reload, i64 1"),
+            ("label %bb24, label %cleanup.barrier", "label %cleanup.barrier, label %bb24"),
+            ("ptrtoint ptr %i10.reload", "ptrtoint ptr %i15"),
+            ("i64 %i12.reload, i64 1", "i64 %i12.reload, i64 56"),
         ] {
             let changed = replace_once(graph, before, after)?
             assert (try require_storage_path(spec, changed)).is_err()
@@ -93,7 +95,7 @@ test "bulk storage evidence requires transfer, wipe and disposal in order" {
     let spec = packet_cleanup(false)
     let proof = OutlinedProof.Composition(spec.clone())
     let names = region_symbols(spec.subject, composition_regions(spec), PACKET_RELEASE)?
-    assert names == ["$PACKET_RELEASE.bb2", "$PACKET_RELEASE.bb", "$PACKET_RELEASE.bb49"]
+    assert names == ["$PACKET_RELEASE.bb4", "$PACKET_RELEASE.cleanup.wipe", "$PACKET_RELEASE.bb"]
     let evidence = RegionEvidence { symbol: PACKET_RELEASE, targets: names.clone() }
     check_region_evidence(proof, evidence)?
     let _ = evidence.targets.try_pop()

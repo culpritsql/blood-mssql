@@ -1,0 +1,106 @@
+// On rejected table and queue inputs the string pushes already have
+// declarations only. Keep the definitions, guards and calls untouched.
+// Check each operand before and after the stock inliner.
+namespace checks
+
+priv const STACK_LITERAL: str = "__blood_str_push_lit_stack"
+priv const STACK_FRAGMENT: str = "__blood_str_push_bytes_stack"
+
+priv fn require_builder_literal(ir: str, name: str, literal: str, normalized: bool = false) fails { Failure } {
+    let linkage = if normalized { "internal" } else { "hidden" }
+    let expected = " = $linkage unnamed_addr constant [${literal.len() + 1} x i8] c\"$literal\\00\", align 1"
+    if !name.starts_with(STRING_PREFIX) || generated_name(name).is_none() || literal_definition(ir, name)? != expected {
+        fail .Evidence("wrong SQL builder literal")
+    }
+}
+
+priv fn literal_operand(source: str, prefix: str) -> str from {} fails { Failure } {
+    let .Ok(call) = try std.text.split_once(source, prefix) else { fail .Evidence("missing literal append") }
+    let .Ok(token) = try std.text.split_once(call.after, ",") else { fail .Evidence("missing builder literal") }
+    move token.before
+}
+
+priv fn stack_literal(operation: TableAppend) -> str fails { Failure } {
+    match operation {
+        .Catalog => ".sys.columns",
+        .CatalogFilter => " WHERE object_id=OBJECT_ID(@P1)",
+        .ClauseEnd => ")",
+        .TypeSeparator => " ",
+        .AssignmentPrefix => " SET ",
+        .Separator | .QueueSeparator => ".",
+        .QueueTimeout => "), TIMEOUT @P1",
+        _ => fail .Evidence("expected a literal write"),
+    }
+}
+
+priv fn require_stack_abi(ir: str, name: str, calls: u64) fails { Failure } {
+    let signature = if name == STACK_LITERAL { "ptr nonnull readonly" } else { "ptr" }
+    let token = "@$name"
+    let declarations = if calls == 0 { 0u64 } else { 1u64 }
+    if ir.split(token).len() != calls + declarations + 1 { fail .Evidence("unexpected stack writer uses") }
+    if calls == 0 { return }
+    require_declaration(ir, "declare hidden fastcc void $token(ptr nonnull, $signature, i64, i64) #", "")?
+}
+
+priv fn stack_scope(write: TableWrite, subject: str) -> (str, str) from {} {
+    if write.owner != TABLE_REFERENCE && write.owner != TABLE_ADDRESS { return (write.owner.clone(), "") }
+    let nested = if write.owner == TABLE_REFERENCE { ".i.i" } else { ".i" }
+    match subject {
+        "mssql.prepare_bulk" | "mssql.Conn.bulk_copy" =>
+            ("blood$$mssql_mssql.prepare_bulk_666c15701c17ce5ea76268e6a24cd8d7a02254b$$b8d9e41595b1b4d503055f6b073fa3fd", nested),
+        "mssql.Conn.column_metadata" | "mssql.Tx.column_metadata" =>
+            ("blood$$mssql_mssql.Conn.column_metadata_bf7aae571d99888b9eda0e16592eb0c$$cbc59c0fcd1d442d1e38d70afd31d6f9", nested),
+        "mssql.Update.new" => (UPDATE_CONSTRUCTOR.clone(), ".i"),
+        "mssql.table_address" => (TABLE_ADDRESS.clone(), if write.owner == TABLE_ADDRESS { "" } else { ".i" }),
+        _ => (write.owner.clone(), ""),
+    }
+}
+
+priv fn stack_inputs(ir: str, line: str, write: TableWrite, suffix: str, normalized: bool) -> str from {} fails { Failure } {
+    let slot = "${table_slot(write.operation)}$suffix"
+    let fragment = write.operation is .Component | .Collation
+    let name = if fragment { STACK_FRAGMENT } else { STACK_LITERAL }
+    let head = "  call fastcc void @$name(ptr nonnull $slot, ptr "
+    if !fragment {
+        let literal = stack_literal(write.operation)?
+        let global = literal_operand(line, "${head}nonnull ")?
+        require_builder_literal(ir, global, literal, normalized)?
+        return "${head}nonnull $global, i64 ${literal.len()}"
+    }
+    if normalized && write.operation is .Collation { return "${head}%rh20_p, i64 %rh20_n" }
+    let field = "${write.index - 1}$suffix"
+    "${head}%strp_$field, i64 %strl_$field"
+}
+
+priv fn check_stack_call(ir: str, write: TableWrite, subject: str, normalized: bool) fails { Failure } {
+    let (owner, suffix) = if normalized { stack_scope(write, subject) } else { (write.owner.clone(), "") }
+    let body = anonymous_body(ir, "@\"$owner\"")?
+    let site = table_site(write)?
+    let name = "%rtsite_${write.index}"
+    let source = if normalized { "ptrtoint (ptr $site to i64)" } else { name.clone() }
+    let marker = ", i64 $source)"
+    let lines = body.split("\n")
+    let matches = 0u64
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if !line.contains(marker) { continue }
+        matches += 1
+        if !normalized && lines[i - 1] != "  $name = ptrtoint ptr $site to i64" {
+            fail .Evidence("wrong stack append site")
+        }
+        let call = "${stack_inputs(ir, line, write, suffix, normalized)?}$marker"
+        if !suffix.is_empty() { release_call(line, call)? }
+        else if line != call { fail .Evidence("wrong stack append operands") }
+    }
+    if matches != 1 { fail .Evidence("missing or duplicate stack append") }
+}
+
+priv fn check_stack_writes(ir: str, writes: [TableWrite], subject: str, normalized: bool) fails { Failure } {
+    let fragments = 0u64
+    for write in writes {
+        if write.operation is .Component | .Collation { fragments += 1 }
+        check_stack_call(ir, write, subject, normalized)?
+    }
+    require_stack_abi(ir, STACK_LITERAL, writes.len() - fragments)?
+    require_stack_abi(ir, STACK_FRAGMENT, fragments)?
+}

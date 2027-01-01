@@ -1,0 +1,135 @@
+// Follow the length computed by the proved guard to both unit slices.
+// The local arm consumes the entire initialized array. The heap arm must
+// provide the same number of units and release that exact allocation.
+namespace checks
+
+priv struct Utf16Slots {
+    priv output: str,
+    priv units: str,
+    priv local: str,
+    priv owned: str,
+    priv scratch: str,
+    priv count: str,
+}
+
+priv fn utf16_slots(body: str) -> Utf16Slots from {} fails { Failure } {
+    let .Ok(first) = try std.text.split_once(body, "\n\n") else { fail .Evidence("missing decoder entry") }
+    let entry = first.before.split("\n")
+    if entry.len() != 27 { fail .Evidence("unexpected decoder entry") }
+    let slot = release_value(entry[3], "alloca i64, align 8")?
+    let length = composition_arm(body, "codeRepl1", 3)?
+    let check = release_value(length[0], "call i1 @\"<length.call>\"(i64 %arg38, ptr $slot)")?
+    let _ = status_edges(length[2], check, false)?
+    let count = release_value(length[1], "load i64, ptr $slot, align 8")?
+    let array = "alloca [128 x i16], align 2"
+    let view = "alloca { ptr, i64 }, align 8"
+    let units = release_value(entry[7], array)?
+    let scratch = release_value(entry[10], array)?
+    let local = release_value(entry[8], view)?
+    let owned = release_value(entry[9], view)?
+    if local == owned || units == scratch { fail .Evidence("aliased UTF-16 slots") }
+    .{
+        output: release_value(entry[4], "alloca %1, align 8")?, count: move count,
+        units: move units, scratch: move scratch, local: move local, owned: move owned,
+    }
+}
+
+priv fn utf16_unit_call(lines: [str], data: str, view: str, count: str, site: u64) fails { Failure } {
+    let offset = release_value(lines[1], "getelementptr inbounds nuw i8, ptr $view, i64 8")?
+    let args = "ptr sret(%0) align 8 %arg, ptr %arg37, i64 %arg38, ptr $view, i8 %arg39"
+    if lines[0] != "  store ptr $data, ptr $view, align 8" ||
+        lines[2] != "  store i64 $count, ptr $offset, align 8" ||
+        lines[3] != "  call fastcc void @\"<tds.decode_utf16_units.$site.call>\"($args)" {
+        fail .Evidence("decoder disconnected from unit storage")
+    }
+}
+
+priv fn utf16_reservation(line: str, role: str, room: str, width: u64, site: u64) -> BufferAllocation from {} fails { Failure } {
+    let origin = "@.site_.fn_08cce1d59fac4caeffd36ecfeb3ed863_$site"
+    let args = "i64 $room, i64 $width, i64 ptrtoint (ptr $origin to i64)"
+    let address = release_value(line, "call fastcc i64 @\"<$role.reserve>\"($args)")?
+    .{ address: move address, room: room.clone() }
+}
+
+priv fn utf16_unit_transfer(body: str, gate: str, slots: Utf16Slots) fails { Failure } {
+    let setup = composition_arm(body, gate, 3)?
+    if setup[0] != "  call void @\"<clear.call>\"(ptr ${slots.scratch})" {
+        fail .Evidence("decoder reads uninitialized units")
+    }
+    let inputs = "ptr ${slots.units}, ptr ${slots.scratch}, i64 %arg38"
+    let choice = release_value(setup[1], "call i1 @\"<capacity.call>\"($inputs)")?
+    let (stack, heap) = status_edges(setup[2], choice, false)?
+    let local = composition_arm(body, stack, 5)?
+    utf16_unit_call(local[..4], slots.units, slots.local, slots.count, 0)?
+    let owned = composition_arm(body, heap, 10)?
+    let storage = utf16_reservation(owned[0], "units", slots.count, 2, 159)?
+    let ptr = release_value(owned[1], "inttoptr i64 ${storage.address} to ptr")?
+    let live = release_value(owned[2], "icmp ne ptr $ptr, null")?
+    if owned[3] != "  call void @llvm.assume(i1 $live)" { fail .Evidence("missing UTF-16 allocation guarantee") }
+    utf16_unit_call(owned[4..8], ptr, slots.owned, slots.count, 1)?
+    require_sized_release(owned[8], "units.release", storage, 2, false)?
+    if local[4] != "  br label %bb72" || owned[9] != local[4] || continuation_arm(body, "bb72")? != "  ret void" {
+        fail .Evidence("unexpected continuation after UTF-16 decoding")
+    }
+}
+
+// An odd input, a fallback conversion and a new output allocation
+// relinquish the incoming byte vector through identical conditional frees.
+priv fn release_utf16_output(body: str, label: str, slots: Utf16Slots, marker: str) -> str from {} fails { Failure } {
+    let output = slots.output
+    let gate = composition_arm(body, label, 4)?
+    let end = release_value(gate[0], "getelementptr inbounds nuw i8, ptr $output, i64 16")?
+    let room = release_value(gate[1], "load i64, ptr $end, align 8")?
+    let empty = release_value(gate[2], "icmp eq i64 $room, 0")?
+    let (resume, drop) = status_edges(gate[3], empty, false)?
+    let arm = composition_arm(body, drop, 4)?
+    let data = release_value(arm[0], "load ptr, ptr $output, align 8")?
+    let address = release_value(arm[1], "ptrtoint ptr $data to i64")?
+    require_sized_release(arm[2], marker, .{ address: move address, room: move room }, 1, false)?
+    if arm[3] != "  br label %$resume" { fail .Evidence("wrong UTF-16 output release edge") }
+    move resume
+}
+
+priv fn utf16_replacement(body: str, slots: Utf16Slots) fails { Failure } {
+    let output = slots.output
+    let check = composition_arm(body, "codeRepl9", 3)?
+    let args = "i64 %i133.ce.reload, ptr $output, ptr %i133.loc"
+    let decision = release_value(check[0], "call i1 @\"<output.call>\"($args)")?
+    let count = release_value(check[1], "load i64, ptr %i133.loc, align 8")?
+    let (replace, reuse) = status_edges(check[2], decision, false)?
+    let label = release_utf16_output(body, replace, slots, "output.release")?
+    let select = composition_arm(body, label, 3)?
+    let room = release_value(select[0], "call fastcc i64 @\"<tds.utf8_capacity.call>\"(i64 $count, i64 %arg41)")?
+    let empty = release_value(select[1], "icmp eq i64 $room, 0")?
+    let (join, fresh) = status_edges(select[2], empty, false)?
+    let arm = composition_arm(body, fresh, 3)?
+    let storage = utf16_reservation(arm[0], "output", room, 1, 88)?
+    let data = release_value(arm[1], "inttoptr i64 ${storage.address} to ptr")?
+    let retain = composition_arm(body, reuse, 6)?
+    let kept = release_value(retain[0], "load ptr, ptr $output, align 8")?
+    let merged = "  %i172 = phi ptr [ $kept, %$reuse ], [ $data, %$fresh ], [ null, %$label ]\n"
+    if arm[2] != "  br label %$join" || retain[5] != arm[2] || !continuation_arm(body, join)?.starts_with(merged) {
+        fail .Evidence("wrong UTF-16 output merge")
+    }
+}
+
+priv fn require_utf16_dispatch(spec: CompositionProof, reviewed: str) fails { Failure } {
+    require_utf16_profile(spec)?
+    let result = "ptr noalias nonnull sret(%0) align 8 dereferenceable(40) %arg"
+    let input = "ptr noalias readonly align 1 %arg37, i64 noundef %arg38, i8 noundef %arg39"
+    let args = "$result, $input, $ROW_TUPLE %arg40, i64 noundef %arg41"
+    require_declaration(reviewed, "define hidden fastcc void @\"<SUBJECT>\"($args) #", " {")?
+    let body = composition_body(reviewed)?
+    let slots = utf16_slots(body)?
+    if release_utf16_output(body, "bb59", slots, "runtime.call")? != "bb68" {
+        fail .Evidence("wrong odd UTF-16 rejection")
+    }
+    let fallback = composition_arm(body, "codeRepl7", 4)?
+    let args = "i8 %i113, i1 %i104, i64 %arg38, i64 ${slots.count}, ptr %i133.ce.loc"
+    let decision = release_value(fallback[1], "call i1 @\"<fallback.call>\"($args)")?
+    let (write, decode) = status_edges(fallback[3], decision, false)?
+    if write != "codeRepl9" { fail .Evidence("wrong UTF-16 conversion edge") }
+    utf16_replacement(body, slots)?
+    let gate = release_utf16_output(body, decode, slots, "fallback.release")?
+    utf16_unit_transfer(body, gate, slots)?
+}

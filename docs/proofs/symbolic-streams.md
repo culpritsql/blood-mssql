@@ -7,7 +7,7 @@ The [symbolic runner](../../verification/llvm/README.md) applies 28 postconditio
 | Emitted function | Universal domain and checked observations |
 | --- | --- |
 | [ReplyStream.push](../../verification/llvm/tds.ReplyStream.push.saw) | The full cursor and admission domain below, with or without a previous server diagnostic. Check compaction, queue length and cursor, received bytes, queue identity and capacity, saved parser state, set count, the opaque procedure handle, the retained diagnostic and both Limit tags on refusal. Also check the queued data and repeat failures separately. |
-| [ReplyStream.interrupt](../../verification/llvm/tds.ReplyStream.interrupt.saw) | For a healthy non-login stream, only the cancellation kind may change. For an already stopped stream, all 480 bytes are preserved and the call returns the complete prior failure and optional diagnostic. |
+| [ReplyStream.interrupt](../../verification/llvm/tds.ReplyStream.interrupt.saw) | For a healthy non-login stream, only the cancellation kind may change. For an already stopped stream, all 472 bytes are preserved and the call returns the complete prior failure and optional diagnostic. |
 | [token_end](../../verification/llvm/tds.token_end.saw) | Every pair of 64-bit unsigned integers. An independent 65-bit sum determines the exact endpoint or Limit, including overflowing machine sums. |
 | [token_window](../../verification/llvm/tds.token_window.saw) | After dispatch to RETURNSTATUS, a DONE-family token or a length-prefixed token, every visible length from zero through 16,809,983 and arbitrary bytes. Checks exact 5-byte, 13-byte and little-endian length-prefixed boundaries, incomplete input, the LOGINACK refusal and unchanged scanner state. Two further checks cover exact and bounded row admission, including a short fixed-width row, the NBCROW bitmap and quota failures. |
 | [scan_plp_total](../../verification/llvm/tds.scan_plp_total.saw) | An inactive scanner at any offset through 16 MiB, the same arbitrary input domain and any column index. Checks pending prefixes, NULL, unknown and known totals, required overhead, the next offset, initial reservation and preservation on failure. |
@@ -20,8 +20,8 @@ inline bytes vary. Static string words remain opaque. These checks do
 not traverse or authenticate static data, clone heap allocations or
 release borrowed strings.
 
-The stream occupies 480 bytes. The pointer-sized procedure handle at
-offset 448 stays opaque. No contract infers a valid pointee from its bits.
+The stream occupies 472 bytes. The pointer-sized procedure handle at
+offset 440 stays opaque. No contract infers a valid pointee from its bits.
 
 Let Q be 16 MiB plus 32,767. The admission check uses an exclusive 2Q
 queue with any valid head, at most Q unread bytes, any received count

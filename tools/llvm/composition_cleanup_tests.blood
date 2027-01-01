@@ -1,50 +1,62 @@
 namespace checks
 
 // Alternate register names force the checker to follow each transfer.
-priv fn cleanup_wrapper(discard: bool) -> str from {} {
-    let n = if discard { 40u64 } else { 32u64 }
-    let arg = "ptr noalias nonnull align 8 dereferenceable($n) %arg"
-    let text = "define hidden fastcc i8 @\"<SUBJECT>\"($arg) #3 {\nbb:\n"
-    if discard { text.push("  %final = alloca %0, align 8\n") }
-    let kind = if discard { "%1" } else { "%0" }
-    text.push("  %scratch = alloca $kind, align 8\n  %moved = alloca %0, align 8\n")
-    let place = "ptr noundef nonnull align 8 dereferenceable($n) %scratch"
-    text.push("  call void @llvm.memset.p0.i64($place, i8 0, i64 $n, i1 false)\n")
-    text.push("  call void @\"<transfer.call>\"(ptr nonnull %scratch, ptr nonnull %arg, ptr nonnull %moved)\n")
-    if discard {
-        let address = "ptr noundef nonnull align 8 dereferenceable(32)"
-        text.push("  call void @llvm.lifetime.start.p0(i64 32, ptr nonnull %final)\n")
-        text.push("  call void @llvm.memcpy.p0.p0.i64($address %final, $address %moved, i64 32, i1 false)\n")
-    }
-    let slot = if discard { "%final" } else { "%moved" }
-    let flags = if discard { ", !noalias !3" } else { "" }
-    text.push("  %unit = call fastcc i8 @\"<wipe.call>\"(ptr $slot)$flags\n")
-    text.push("  call void @<runtime.call>(ptr nonnull $slot)$flags\n")
-    if discard { text.push("  call void @llvm.lifetime.end.p0(i64 32, ptr nonnull %final)\n") }
-    text.push("  ret i8 %unit\n}\n")
+priv fn cleanup_header(input: str) -> str {
+    let descriptor = "%0 = type { %1 }\n%1 = type { { ptr, i64, i64 } }\n"
+    "${descriptor}define hidden fastcc i8 @\"<SUBJECT>\"($input %arg) #3 {\nbb:\n"
+}
+
+priv fn cleanup_tail(temporary: bool) -> str {
+    let text = "  %wiped = call fastcc i8 @\"<wipe.call>\"(ptr %bytes)\n"
+    text.push("  %size = getelementptr inbounds nuw i8, ptr %bytes, i64 16\n")
+    text.push("  %room = load i64, ptr %size, align 8\n")
+    text.push("  %gone = icmp eq i64 %room, 0\n")
+    text.push("  br i1 %gone, label %done, label %free\n\nfree:\n")
+    text.push("  %data = load ptr, ptr %bytes, align 8\n")
+    text.push("  %raw = ptrtoint ptr %data to i64\n")
+    text.push("  %unit = call fastcc i8 @\"<runtime.call>\"(i64 %raw, i64 %room, i64 1) #3\n")
+    text.push("  br label %done\n\ndone:\n")
+    if temporary { text.push("  call void @llvm.lifetime.end.p0(i64 24, ptr nonnull %bytes)\n") }
+    text.push("  ret i8 %wiped\n}\n")
     move text
 }
 
-test "packet cleanup binds the moved owner to a single ordered wipe and destructor" {
+priv fn cleanup_wrapper(discard: bool) -> str from {} {
+    let arg = if discard { "ptr noalias nonnull align 8 dereferenceable(32)" } else { "{ i64, i64, i64 }" }
+    let text = cleanup_header(arg)
+    text.push("  %bytes = alloca %0, align 8\n")
+    if discard { text.push("  call void @llvm.lifetime.start.p0(i64 -1, ptr %bytes)\n") }
+    let inputs = if discard { "ptr %arg, ptr %bytes" } else { "{ i64, i64, i64 } %arg, ptr nonnull %bytes" }
+    text.push("  call void @\"<transfer.call>\"($inputs)\n")
+    text.push(cleanup_tail(discard))
+    move text
+}
+
+test "packet cleanup binds the moved owner to a single ordered wipe and conditional release" {
     for discard in [false, true] {
         let spec = packet_cleanup(discard)
         let control = cleanup_wrapper(discard)
         require_composition_edges(spec, control)?
-        let slot = if discard { "%final" } else { "%moved" }
         for bad in [
             replace_once(control, " %arg) #3", " %other) #3")?,
-            replace_once(control, "  %scratch =", "  %moved =")?,
-            replace_once(control, "ptr nonnull %arg,", "ptr nonnull %scratch,")?,
-            replace_once(control, "ptr nonnull %arg,", "ptr nonnull %other,")?,
-            replace_once(control, "%arg, ptr nonnull %moved)", "%arg, ptr nonnull %scratch)")?,
-            replace_once(control, "i8 0, i64", "i8 1, i64")?,
+            replace_once(control, "  %bytes =", "  %arg =")?,
+            replace_once(control, "%arg, ptr", "%bytes, ptr")?,
+            replace_once(control, "%arg, ptr", "%other, ptr")?,
             replace_once(control, "<transfer.call>", "<wipe.call>")?,
-            replace_once(control, "(ptr $slot)", "(ptr %scratch)")?,
+            replace_once(control, "(ptr %bytes)", "(ptr %other)")?,
             replace_once(control, "<wipe.call>", "<runtime.call>")?,
-            replace_once(control, "@<runtime.call>(ptr nonnull $slot)", "@<runtime.call>(ptr nonnull %arg)")?,
-            replace_once(control, "  ret i8 %unit", "  ret i8 0")?,
+            replace_once(control, "%bytes, i64 16", "%bytes, i64 8")?,
+            replace_once(control, "i64, ptr %size", "i64, ptr %bytes")?,
+            replace_once(control, "eq i64 %room", "ne i64 %room")?,
+            replace_once(control, "%done, label %free", "%free, label %done")?,
+            replace_once(control, "ptr, ptr %bytes", "ptr, ptr %arg")?,
+            replace_once(control, "ptr %data to i64", "ptr %bytes to i64")?,
+            replace_once(control, "i64 %raw, i64 %room", "i64 %room, i64 %raw")?,
+            replace_once(control, "%room, i64 1", "%room, i64 8")?,
+            replace_once(control, "br label %done", "br label %free")?,
+            replace_once(control, "  ret i8 %wiped", "  ret i8 0")?,
             replace_once(control, "  ret i8", "  call void @other()\n  ret i8")?,
-            replace_once(control, "  %unit =", "  call void @<runtime.call>(ptr nonnull $slot)\n  %unit =")?,
+            replace_once(control, "  %wiped =", "  call void @other()\n  %wiped =")?,
         ] {
             assert (try require_composition_edges(spec, bad)).is_err()
         }
@@ -58,36 +70,56 @@ test "abandoning a partial packet requires an exact inlined copy and lifetime" {
     let spec = packet_cleanup(true)
     let control = cleanup_wrapper(true)
     for bad in [
-        replace_once(control, " %moved, i64 32", " %moved, i64 24")?,
-        replace_once(control, " %moved, i64 32", " %scratch, i64 32")?,
-        replace_once(control, " %final, ptr", " %moved, ptr")?,
+        replace_once(control, "dereferenceable(32)", "dereferenceable(24)")?,
+        replace_once(control, "ptr %arg, ptr %bytes", "ptr %arg, ptr %arg")?,
         replace_once(control, "lifetime.start", "lifetime.end")?,
         replace_once(control, "lifetime.end", "lifetime.start")?,
-        replace_once(control, "ptr %final), !noalias !3", "ptr %final), !noalias !x")?,
-    ] {
-        assert (try require_composition_edges(spec, bad)).is_err()
-    }
+        replace_once(control, "i64 -1, ptr %bytes", "i64 -1, ptr %arg")?,
+        replace_once(control, "24, ptr nonnull %bytes", "32, ptr nonnull %bytes")?,
+    ] { assert (try require_composition_edges(spec, bad)).is_err() }
+}
+
+priv fn check_release_declarations(boundary: RuntimeBoundary) fails { Failure } {
+    let drop = "${runtime_declaration(.DropBytes)?} #3"
+    let wipe = "declare hidden fastcc i8 @\"$WIPE_BYTES_SYMBOL\"(ptr noalias nonnull align 8 dereferenceable(24)) #31"
+    let ir = "$wipe\n$drop"
+    require_runtime_declaration(ir, boundary)?
+    for bad in [
+        drop.clone(), wipe.clone(), "$ir\n$drop", "$ir\n$wipe",
+        replace_once(ir, "dereferenceable(24)", "dereferenceable(32)")?,
+        replace_once(ir, WIPE_BYTES_SYMBOL, "unknown")?,
+        replace_once(ir, FREE_PAYLOAD_SYMBOL, DROP_SETS_SYMBOL)?,
+        replace_once(ir, "i64 noundef)", "i32 noundef)")?,
+        replace_once(ir, "ptr noalias", "ptr")?,
+    ] { assert (try require_runtime_declaration(bad, boundary)).is_err() }
 }
 
 test "packet cleanup needs both runtime signatures and the single transfer" {
-    let drop = "${runtime_declaration(.WipeAndDrop)?} #3"
-    let wipe = "declare hidden fastcc i8 @\"$WIPE_BYTES_SYMBOL\"(ptr noalias nonnull align 8 dereferenceable(32)) #31"
-    let ir = "$wipe\n$drop"
-    require_runtime_declaration(ir, .WipeAndDrop)?
-    for bad in [
-        drop.clone(), wipe.clone(), "$ir\n$drop", "$ir\n$wipe",
-        replace_once(ir, "dereferenceable(32)", "dereferenceable(24)")?,
-        replace_once(ir, WIPE_BYTES_SYMBOL, "unknown")?,
-        replace_once(ir, DROP_BYTES_SYMBOL, DROP_SETS_SYMBOL)?,
-        replace_once(ir, "fastcc i8", "fastcc i64")?,
-        replace_once(ir, "captures(none)", "")?,
-    ] {
-        assert (try require_runtime_declaration(bad, .WipeAndDrop)).is_err()
-    }
+    check_release_declarations(.WipeAndDrop)?
     let spec = packet_cleanup(false)
     let reviewed = cleanup_wrapper(false)
     let bound = bind_composition(spec, reviewed, Modules { directory: "" }, Map.new(), [])?
-    assert bound == replace_once(replace_once(reviewed, "<wipe.call>", WIPE_BYTES_SYMBOL)?, "<runtime.call>", DROP_BYTES_SYMBOL)?
+    assert bound == replace_once(replace_once(reviewed, "<wipe.call>", WIPE_BYTES_SYMBOL)?, "<runtime.call>", FREE_PAYLOAD_SYMBOL)?
     spec.regions[0].name = "other"
     assert (try require_composition_edges(spec, reviewed)).is_err()
+}
+
+test "packetizer transfer separates the capacity store from its unique wipe" {
+    let symbol = "blood$$tds_tds.BulkPackets.discard$$5713d64009a9ce5c6db51ae9e997c49d"
+    let owner = "\ndefine hidden fastcc i8 @\"$symbol\"(ptr %arg) {\nbb:\n  %i = alloca %0, align 8\n"
+    let capacity = "  %i15 = getelementptr inbounds nuw i8, ptr %i, i64 16"
+    let store = "  store i64 %i10, ptr %i15, align 8"
+    let wipe = "  %i16 = call fastcc i8 @\"$WIPE_BYTES_SYMBOL\"(ptr %i)"
+    owner.push("$capacity\n$store\n$wipe\n  ret i8 %i16\n}\n")
+    let split = mark_packet_transfer(owner, symbol)?
+    assert split.contains("$store\n  br label %verified.wipe\n\nverified.wipe:\n$wipe")
+    for bad in [
+        replace_once(owner, "i64 16", "i64 8")?,
+        replace_once(owner, "%i10, ptr", "%i11, ptr")?,
+        replace_once(owner, "ptr %i15,", "ptr %i14,")?,
+        replace_once(owner, "(ptr %i)", "(ptr %arg)")?,
+        replace_once(owner, WIPE_BYTES_SYMBOL, "other")?,
+        replace_once(owner, store, "$store\n$capacity\n$store")?,
+        split.clone(), "$owner; blockaddress(@taken, %bb)\n",
+    ] { assert (try mark_packet_transfer(bad, symbol)).is_err() }
 }

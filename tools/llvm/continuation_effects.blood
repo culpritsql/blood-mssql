@@ -65,9 +65,9 @@ priv fn require_effect_abi(ir: str, name: str, symbol: str, boundary: ReturnBoun
     }
     if boundary == .BufferedRead {
         if name != "tds.MessageReader.consume_packet" { fail .Evidence("wrong buffered reader effect") }
-        let inputs = "$slot(80), i16 noundef, i8 noundef"
-        let declaration = "$fast void $target($output(%1) align 8 dereferenceable(40), $inputs) #"
-        return require_declaration(ir, declaration, " align 64")?
+        let inputs = "$slot(64), i16 noundef, i8 noundef"
+        let declaration = "$fast void $target($output(%0) align 8 dereferenceable(40), $inputs) #"
+        return require_declaration(ir, declaration, "")?
     }
     if boundary == .SendRequest {
         if name == "mssql.transition" { return require_transition_abi(ir, target, "%2")? }
@@ -115,7 +115,7 @@ priv fn require_effect_abi(ir: str, name: str, symbol: str, boundary: ReturnBoun
         return require_declaration(ir, "$fast void $target($output(%2) align 8 dereferenceable(56), i64 noundef) #", "")?
     }
     if name == "mssql.control" {
-        let header = "$fast void $target($output(%0) align 8 dereferenceable(216), $slot(1016)"
+        let header = "$fast void $target($output(%0) align 8 dereferenceable(216), $CONNECTION_ARGUMENT"
         let inputs = "$borrowed dereferenceable(24), i64 noundef, $borrowed dereferenceable(8)"
         return require_declaration(ir, "$header, $inputs) #", "")?
     }
@@ -125,14 +125,14 @@ priv fn require_effect_abi(ir: str, name: str, symbol: str, boundary: ReturnBoun
             .DrainEvent => "%0",
             _ => fail .Evidence("unexpected event caller"),
         }
-        let head = "$fast void $target($output($record) align 8 dereferenceable(216), $slot(576), $slot(488)"
+        let head = "$fast void $target($output($record) align 8 dereferenceable(216), $CHANNEL_ARGUMENT, $slot(480)"
         return require_declaration(ir, "$head, i16 noundef, i64 noundef, $borrowed dereferenceable(8)) #", "")?
     }
     if name != "mssql.interrupt_request" {
         return require_handoff_abi(ir, name, target, boundary)?
     }
-    let head = "$fast void $target($output(%1) align 8 dereferenceable(56), $slot(576), $slot(80)"
-    let inputs = "$borrowed, i64 noundef, $slot(496), $slot(208), $borrowed dereferenceable(8)"
+    let head = "$fast void $target($output(%1) align 8 dereferenceable(56), $CHANNEL_ARGUMENT, $slot(80)"
+    let inputs = "$borrowed, i64 noundef, $slot(488), $slot(208), $borrowed dereferenceable(8)"
     require_declaration(ir, "$head, $inputs) #", " align 64")?
 }
 
@@ -175,18 +175,29 @@ priv fn effect_function(line: str) -> str from {} {
 priv fn require_effect_count(
     ir: str, owner: str, symbol: str, count: u64, form: EffectForm = .Function, copies: [str] = [],
 ) fails { Failure } {
+    let pending = effect_inventory(ir, owner, count, copies)?
+    require_effect_inventory(ir, symbol, form, move pending)?
+}
+
+// Several active regions may guard the same destructor. Each entry
+// counts only the sites in that function. A spare call in another
+// region cannot satisfy the sum.
+priv fn require_effect_inventory(
+    ir: str, symbol: str, form: EffectForm, move pending: Map<str, u64>, site: str = "",
+) fails { Failure } {
+    if pending.is_empty() { fail .Evidence("empty effect inventory") }
     let (effect, operation) = match form {
         .Function => ("@\"$symbol\"", " call fastcc "),
         .Destructor => ("@$symbol(", " call void "),
     }
-    let pending = effect_inventory(ir, owner, count, copies)?
     let current = ""
     for line in ir.split("\n") {
         if line.starts_with("define ") { current = effect_function(line) }
         if line == "}" { current = "" }
         if !line.contains(effect) || line.starts_with("declare ") { continue }
         let .Some(left) = pending.remove(current) else { fail .Evidence("unexpected opaque call") }
-        if !line.contains(operation) { fail .Evidence("unexpected effect reference") }
+        if left == 0 || !line.contains(operation) { fail .Evidence("unexpected effect reference") }
+        if !site.is_empty() && line != site { fail .Evidence("unexpected effect arguments") }
         let _ = replace_once(line, effect, "")?
         if left > 1 { pending.insert(current.clone(), left - 1) }
     }
@@ -199,6 +210,12 @@ priv fn continuation_sites(boundary: ReturnBoundary, name: str) -> Vec<str> from
     if boundary == .QueueBuilder { return ["<$name.schema.effect>", "<$name.queue.effect>"] }
     if boundary == .EndConversation && name == BROKER_STATEMENT {
         return ["<$name.receive.effect>", "<$name.end.effect>"]
+    }
+    if boundary == .Opening(.Watch) && name == "mssql.io_failure" {
+        return ["<$name.open.effect>", "<$name.register.effect>"]
+    }
+    if boundary == .Opening(.Browser(.Receive)) && name == "mssql.checkpoint" {
+        return ["<$name.entry.effect>", "<$name.response.effect>"]
     }
     if boundary == .Opening(.Browser(.Release)) && name == DISCOVERY_FAILURE {
         return ["<$name.poll.effect>", "<$name.socket.effect>"]
@@ -379,7 +396,11 @@ priv fn bind_continuation(
         require_runtime_effect(ir, owner, operation)?
         if spec.boundary == .PollEvents { require_result_destructor(ir, owner, DROP_IO_FAULT)? }
     }
-    if spec.boundary == .TransportRelease { require_residual_drop(ir, owner)? }
+    if spec.boundary == .TransportRelease {
+        require_residual_drop(ir, owner)?
+        require_scratch_release(ir, owner, spec)?
+        bound = replace_once(bound, "<std.rt.buf_free_sized.effect>", FREE_PAYLOAD_SYMBOL)?
+    }
     if spec.boundary is .OwnerClose(kind) {
         require_continuation_sources(spec, checked)?
         require_owner_drops(ir, owner, spec, kind)?

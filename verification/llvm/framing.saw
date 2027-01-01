@@ -25,9 +25,16 @@ let frame_denied words outcome = verify_reader (do {
     llvm_points_to_at_type (llvm_elem (llvm_elem out 1) 0) (llvm_int 8) (llvm_term error);
 });
 
-// The descriptor is moved into the sole cleanup slot. Runtime erasure
-// and destruction follow outside the region. All bits in the extra
-// packetizer state can vary, including any padding and the issued flag.
+// Release uses the three-word descriptor itself. Discard instead
+// borrows the packetizer, preserving every possible extra state bit.
+let packet_owner hasState descriptor = if hasState then do {
+    source <- llvm_alloc_readonly (llvm_struct_type [bytes_buffer_type, llvm_int 64]);
+    llvm_points_to (llvm_elem source 0) descriptor;
+    state <- llvm_fresh_var "packetizer state" (llvm_int 64);
+    llvm_points_to (llvm_elem source 1) (llvm_term state);
+    return source;
+} else return descriptor;
+
 let transfer_packet hasState observedSize = verify_reader (do {
     extent <- llvm_fresh_var "accessible length" (llvm_int 64);
     room <- llvm_fresh_var "capacity" (llvm_int 64);
@@ -35,49 +42,31 @@ let transfer_packet hasState observedSize = verify_reader (do {
     llvm_precond {{ (extent >= 512) && (extent <= 32767) && (used >= 8) && (used <= extent) }};
     llvm_precond {{ (room >= extent) && (room <= 0x7fffffffffffffff) }};
     data <- llvm_symbolic_alloc true 1 extent;
-    let payload = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64];
-    let descriptor = llvm_struct_value [data, llvm_term extent, llvm_term room, llvm_term used];
-    let owner = if hasState then llvm_struct_type [payload, llvm_int 64] else llvm_struct_type [payload];
-    source <- llvm_alloc_readonly owner;
-    llvm_points_to (llvm_elem source 0) descriptor;
-    state <- llvm_fresh_var "packetizer state" (llvm_int 64);
-    if hasState then llvm_points_to (llvm_elem source 1) (llvm_term state) else return ();
-    scratch <- llvm_alloc owner;
-    cleanup <- llvm_alloc payload;
-    llvm_execute_func [scratch, source, cleanup];
-    llvm_points_to cleanup (llvm_struct_value [
-        data, llvm_term extent, llvm_term room, llvm_term (observedSize used)
-    ]);
-    llvm_points_to_at_type (llvm_elem scratch 0) (llvm_array 4 (llvm_int 64)) (llvm_term {{ zero : [4][64] }});
-    if hasState then llvm_points_to (llvm_elem scratch 1) (llvm_term state) else return ();
+    source <- packet_owner hasState (bytes_buffer data room used);
+    cleanup <- llvm_alloc bytes_buffer_type;
+    llvm_execute_func [source, cleanup];
+    llvm_points_to cleanup (bytes_buffer data room (observedSize used));
 });
 
-// Bytes exposes room bytes. Its private backing Vec may have a larger
-// physical capacity. Only addressable storage participates in the proof.
+// Cover an unallocated buffer and every retained row capacity.
 let row_backing reserved unreadable_payload = do {
-    room <- llvm_fresh_var "accessible capacity" (llvm_int 64);
-    backing <- llvm_fresh_var "backing capacity" (llvm_int 64);
-    llvm_precond {{ (room <= 16777216) && (room <= backing) }};
+    room <- llvm_fresh_var "capacity" (llvm_int 64);
+    llvm_precond {{ room <= 16777216 }};
     data <- if reserved then do {
         llvm_precond {{ room > 0 }};
         llvm_symbolic_alloc unreadable_payload 1 room;
     } else do {
-        llvm_precond {{ backing == 0 }};
+        llvm_precond {{ room == 0 }};
         return llvm_null;
     };
     prior <- llvm_fresh_cryptol_var "prior" {| Array [64] [8] |};
     if unreadable_payload then return () else if reserved then llvm_points_to_array_prefix data prior room else return ();
-    let allocation = \used -> llvm_struct_value [
-        data, llvm_term room, llvm_term backing, llvm_term used
-    ];
-    return (data,room,prior,allocation);
+    return (data,room,prior,bytes_buffer data room);
 };
 
 let row_allocation reserved = row_backing reserved false;
 
-let row_buffer_type = llvm_struct_type [
-    llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64
-];
+let row_buffer_type = bytes_buffer_type;
 
 // No plan payload is needed on these paths. Model the accessible slots
 // and allow the backing capacity to exceed the projection width.
@@ -101,9 +90,9 @@ let idle_encoder reserved = do {
     let ptr = llvm_pointer (llvm_int 8);
     let u64 = llvm_int 64;
     let vector = llvm_struct_type [ptr,u64,u64];
-    owner <- llvm_alloc (llvm_struct_type [row_buffer_type,vector,ptr,u64]);
+    owner <- llvm_alloc (llvm_struct_type [vector,row_buffer_type,ptr,u64]);
     let state = \cells -> llvm_struct_value [
-        allocation {{ 0 : [64] }}, plans cells, layout, llvm_term fields
+        plans cells, allocation {{ 0 : [64] }}, layout, llvm_term fields
     ];
     llvm_points_to owner (state planned);
     return (owner,state,fields,data,room,prior);
@@ -114,20 +103,20 @@ let idle_encoder reserved = do {
 let row_length_reset plans cleared = do {
     let ptr = llvm_pointer (llvm_int 8);
     let word = llvm_int 64;
-    let memory = llvm_struct_type [row_buffer_type, ptr, word, word, ptr, word];
+    let memory = llvm_struct_type [ptr, word, word, row_buffer_type, ptr, word];
     output <- llvm_alloc_readonly (llvm_int 8);
     cells <- llvm_alloc_readonly word;
     fields <- llvm_alloc_readonly word;
-    owner <- llvm_alloc (llvm_array 9 word);
-    words <- llvm_fresh_var "capacities and counts" (llvm_array 6 word);
+    owner <- llvm_alloc (llvm_array 8 word);
+    words <- llvm_fresh_var "capacities and counts" (llvm_array 5 word);
     let state = \used count -> llvm_struct_value [
-        llvm_struct_value [output, llvm_term {{ words@0 }}, llvm_term {{ words@1 }}, llvm_term used],
-        cells, llvm_term count, llvm_term {{ words@4 }}, fields, llvm_term {{ words@5 }}
+        cells, llvm_term count, llvm_term {{ words@1 }},
+        bytes_buffer output {{ words@3 }} used, fields, llvm_term {{ words@4 }}
     ];
     let used = {{ words@2 }};
-    let count = {{ words@3 }};
+    let count = {{ words@0 }};
     llvm_points_to_at_type owner memory (state used count);
-    llvm_execute_func [if plans then owner else llvm_elem owner 3];
+    llvm_execute_func [if plans then owner else llvm_elem owner 4];
     let expected = if plans then state used cleared else state cleared count;
     llvm_points_to_at_type owner memory expected;
 };
@@ -142,31 +131,19 @@ let empty_release width active result = verify_reader (do {
     llvm_return (llvm_term result);
 });
 
-// Match the descriptor and both outgoing aliases immediately before
-// the compiler barrier. A false result selects the barrier successor.
-let clearing_descriptor = llvm_array 3 (llvm_int 64);
-let clearing_pointer = llvm_pointer (llvm_int 8);
-let clear_backing data used capacity = do {
-    scratch <- llvm_alloc clearing_descriptor;
-    address <- llvm_alloc clearing_pointer;
-    pinned <- llvm_alloc clearing_pointer;
-    llvm_execute_func [scratch,data,llvm_term used,llvm_term capacity,address,pinned];
-    llvm_points_to_at_type (llvm_elem scratch 0) clearing_pointer data;
-    llvm_points_to (llvm_elem scratch 1) (llvm_term capacity);
-    llvm_points_to (llvm_elem scratch 2) (llvm_term capacity);
-    llvm_points_to address (llvm_elem scratch 2);
-    llvm_points_to pinned data;
+// The volatile write receives exactly the nonempty allocation. The
+// encoder region also returns the branch leading to the real barrier.
+let clear_backing plans data capacity = if plans then do {
+    llvm_execute_func [llvm_term capacity,data];
     llvm_return (llvm_term {{ 0 : [1] }});
-};
+} else llvm_execute_func [data,llvm_term capacity];
 
-// Independent typed readback for a 32-byte accessible buffer, 24
-// hidden bytes and eight arbitrary bytes after the usable extent.
-let clear_concrete expected = verify_reader (do {
+let clear_concrete plans expected = verify_reader (do {
     bytes <- llvm_alloc (llvm_array 8 (llvm_int 64));
     initial <- llvm_fresh_var "before" (llvm_array 64 (llvm_int 8));
     let image = llvm_cast_pointer bytes (llvm_array 64 (llvm_int 8));
     llvm_points_to image (llvm_term initial);
-    clear_backing bytes {{ 32 : [64] }} {{ 56 : [64] }};
+    clear_backing plans bytes {{ 56 : [64] }};
     llvm_points_to image (llvm_term (expected initial));
 });
 
@@ -175,32 +152,55 @@ let backing_capacity = do {
     llvm_precond {{ (0 < capacity) && (capacity < 0x0001000000000000) }};
     return capacity;
 };
-let clear_symbolic spare = verify_reader (do {
+
+// One symbolic execution has no writable slack. The other compares
+// the complete result with an arbitrary eight-byte neighboring suffix.
+let clear_symbolic plans spare = verify_reader (do {
     capacity <- backing_capacity;
-    used <- if spare then llvm_fresh_var "accessible bytes" (llvm_int 64) else return capacity;
-    if spare then llvm_precond {{ used < capacity }} else return ();
-    let span = {{ capacity + 8 }};
-    bytes <- llvm_symbolic_alloc false 8 span;
+    let span = if spare then {{ capacity + 8 }} else capacity;
+    bytes <- llvm_symbolic_alloc false 1 span;
     old <- llvm_fresh_cryptol_var "before" {| Array [64] [8] |};
     llvm_points_to_array_prefix bytes old span;
-    clear_backing bytes used capacity;
+    clear_backing plans bytes capacity;
     let expected = {{ arraySet old 0 (0 : [8]) capacity }};
     llvm_points_to_array_prefix bytes expected span;
 });
 
-// The post-barrier region must select the sized release and supply
-// the very same pointer and physical capacity, without reading payload.
-let dispose_storage observe = verify_reader (do {
+// The projection must return both address representations and the
+// physical extent even when part of the allocation is unused. Data
+// is deliberately unreadable at this boundary.
+let disposal_buffer = do {
     capacity <- backing_capacity;
-    data <- llvm_symbolic_alloc true 8 {{ capacity + 8 }};
-    scratch <- llvm_alloc clearing_descriptor;
-    llvm_points_to_at_type (llvm_elem scratch 0) clearing_pointer data;
-    llvm_points_to (llvm_elem scratch 1) (llvm_term capacity);
-    llvm_points_to (llvm_elem scratch 2) (llvm_term capacity);
-    out <- llvm_alloc clearing_pointer;
+    used <- llvm_fresh_var "visible length" (llvm_int 64);
+    llvm_precond {{ used <= capacity }};
+    data <- llvm_symbolic_alloc true 1 capacity;
+    return (data,capacity,bytes_buffer data capacity used);
+};
+
+let dispose_packet hasState observe = verify_reader (do {
+    (data,capacity,descriptor) <- disposal_buffer;
+    source <- packet_owner hasState descriptor;
     size <- llvm_alloc (llvm_int 64);
-    llvm_execute_func [scratch,llvm_elem scratch 2,out,size];
-    llvm_points_to out data;
+    address <- llvm_alloc (llvm_pointer (llvm_int 8));
+    pinned <- llvm_alloc (llvm_pointer (llvm_int 8));
+    llvm_execute_func [source,size,address,pinned];
     llvm_points_to size (llvm_term (observe capacity));
+    llvm_points_to address data;
+    llvm_points_to pinned data;
     llvm_return (llvm_term {{ 0 : [1] }});
+});
+
+let dispose_encoder observe = verify_reader (do {
+    (data,capacity,descriptor) <- disposal_buffer;
+    source <- llvm_alloc_readonly (llvm_array 8 (llvm_int 64));
+    slots <- llvm_fresh_var "plan capacity" (llvm_int 64);
+    llvm_points_to (llvm_elem source 2) (llvm_term slots);
+    llvm_points_to_at_type (llvm_elem source 3) bytes_buffer_type descriptor;
+    plans <- llvm_alloc (llvm_int 64);
+    pinned <- llvm_alloc (llvm_pointer (llvm_int 8));
+    size <- llvm_alloc (llvm_int 64);
+    llvm_execute_func [source,plans,pinned,size];
+    llvm_points_to plans (llvm_term slots);
+    llvm_points_to pinned data;
+    llvm_points_to size (llvm_term (observe capacity));
 });

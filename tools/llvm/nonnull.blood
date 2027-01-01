@@ -1,0 +1,71 @@
+/// SAW 1.6 cannot load LLVM operand bundles. Express only the exact
+/// non-null pointer fact as a predicate at the original call site.
+namespace checks
+
+priv const NONNULL_HINT: str = "  call void @llvm.assume(i1 true) [ \"nonnull\"(ptr "
+priv const NONNULL_LOCAL: str = "blood.check.nonnull."
+
+priv fn nonnull_operand(line: str) -> str from {} fails { Failure } {
+    if !line.starts_with(NONNULL_HINT) || !line.ends_with(") ]") {
+        fail .Evidence("malformed nonnull assumption")
+    }
+    let pointer = line[NONNULL_HINT.len()..line.len() - 3]
+    if !local_value(pointer) { fail .Evidence("expected a single nonnull pointer") }
+    pointer.clone()
+}
+
+priv fn checked_nonnull(ir: str, expected: Option<u64> = .None) -> str from {} fails { Failure } {
+    if ir.contains(NONNULL_LOCAL) { fail .Evidence("reserved nonnull predicate name") }
+    let output = ""
+    let restored = ""
+    let count = 0u64
+    let at = 0u64
+    while at < ir.len() {
+        let start = std.bytes.find(ir, at, ir.len(), NONNULL_HINT)
+        if start >= ir.len() { break }
+        let end = std.bytes.find_byte(ir, start, ir.len(), '\n')
+        if (start > 0 && ir.byte(start - 1) != '\n') || end >= ir.len() {
+            fail .Evidence("noncanonical nonnull assumption")
+        }
+        let line = ir[start..end].clone()
+        let pointer = nonnull_operand(line)?
+        let name = "%$NONNULL_LOCAL$count"
+        let check = "  $name = icmp ne ptr $pointer, null\n  call void @llvm.assume(i1 $name)"
+        output.push(ir[at..start])
+        output.push(check)
+        restored.push(ir[at..start])
+        restored.push(restored_nonnull(check, name)?)
+        at = end
+        count += 1
+    }
+    if expected is .Some(required) && count != required { fail .Evidence("wrong nonnull assumption count") }
+    output.push(ir[at..])
+    restored.push(ir[at..])
+    if restored != ir { fail .Evidence("irreversible nonnull predicate") }
+    move output
+}
+
+// Read back the local used by both instructions. Preserve the original
+// SSA operand and reject a guard that consumes any other predicate.
+priv fn restored_nonnull(check: str, name: str) -> str from {} fails { Failure } {
+    let head = "  $name = icmp ne ptr "
+    let tail = ", null\n  call void @llvm.assume(i1 $name)"
+    if !check.starts_with(head) || !check.ends_with(tail) || check.len() <= head.len() + tail.len() {
+        fail .Evidence("invalid nonnull predicate")
+    }
+    let pointer = check[head.len()..check.len() - tail.len()]
+    if !local_value(pointer) { fail .Evidence("invalid nonnull pointer") }
+    "$NONNULL_HINT$pointer) ]"
+}
+
+// The intrinsic name in the bitcode string table is a cheap negative
+// filter. A miss cannot admit a bundle because SAW rejects it on load.
+priv fn prepare_nonnull(dir: str, name: str) needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let binary = try { std.sys.Fs.read("$dir/$name.bc")? } catch { _ => fail .Action("unreadable bitcode for $name") }
+    if std.bytes.find(binary, 0, binary.len(), "llvm.assume") >= binary.len() { return }
+    let ir = run(dir, ["opt", "-passes=verify", "-preserve-ll-uselistorder", "-S", "$name.bc", "-o", "-"])?
+    if !ir.contains(NONNULL_HINT) { return }
+    let verified = checked_nonnull(ir)?
+    write_text("$dir/$name.bundles.ll", ir)?
+    write_verified_ir(dir, name, .Predicates, verified)?
+}

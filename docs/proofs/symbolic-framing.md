@@ -34,11 +34,14 @@ goals and two witnessed changes to the postconditions.
 * The [progress region](../../verification/continuation/tds.MessageReader.next.progress.saw)
   maps incomplete to exit 0 and continuation to exit 2. Both leave the
   reader untouched, even without any readable reader fields. Incomplete
-  publishes `None`. Continuation leaves the result slot intact and repeats.
-  Final executes the compiled `take_payload`, publishes `Some` and takes
-  exit 1. The source descriptor clears, the queue and cursor fields
+  publishes `None` using an all-ones capacity in the three-word byte
+  descriptor. Continuation leaves the 40-byte result slot intact and repeats.
+  On a final packet the compiled `take_payload` runs inline, publishes
+  `Some` and takes exit 1. The source descriptor clears, the queue and cursor fields
   survive and the result holds the original payload by identity. This
   covers both a vacant descriptor and one with distinct backing storage.
+  The result’s final inactive word and the padding around its status byte
+  remain unchanged on either successful exit.
 * The [failure region](../../verification/continuation/tds.MessageReader.next.failed.saw)
   returns the entire TDS error for all four tags without executing the
   progress region. A typed check retains the diagnostic pointer through

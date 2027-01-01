@@ -7,7 +7,10 @@ priv fn require_opening_abi(ir: str, name: str, symbol: str, step: OpeningStep) 
     if step is .Attempt(operation) { return require_attempt_abi(ir, name, symbol, operation)? }
     if step == .FinishRace { return require_finish_race_abi(ir, name, target)? }
     if step is .Serial | .Race {
-        if name == "mssql.io_failure" { return require_io_error_abi(ir, symbol, "%1")? }
+        if name == "mssql.io_failure" {
+            let layout = if step == .Race { "%10" } else { "%1" }
+            return require_io_error_abi(ir, symbol, layout)?
+        }
         if step == .Serial { return require_serial_abi(ir, name, target)? }
         return require_open_race_abi(ir, name, target)?
     }
@@ -21,6 +24,7 @@ priv fn require_opening_abi(ir: str, name: str, symbol: str, step: OpeningStep) 
         if name != RECORD_RELEASE { fail .Evidence("unexpected socket release") }
         return require_record_release_abi(ir, target)?
     }
+    if step == .Watch { return require_watch_abi(ir, name, symbol)? }
     if step == .Prepare { return require_prepare_socket_abi(ir, name, target)? }
     if step is .Login(method) { return require_login_handoff_abi(ir, name, target, method)? }
     if step is .Stream(profile) { return require_stream_constructor_abi(ir, name, target, profile)? }
@@ -31,17 +35,17 @@ priv fn require_opening_abi(ir: str, name: str, symbol: str, step: OpeningStep) 
     if step == .Supplied { return require_supplied_effect(ir, name, target)? }
     let head = "declare hidden fastcc void $target(ptr noalias nonnull sret"
     if name == CHECK_LOGIN_BUDGET {
-        return require_declaration(ir, "$head(%9) align 8 dereferenceable(216), i64 noundef) #", "")?
+        return require_declaration(ir, "$head(%25) align 8 dereferenceable(216), i64 noundef) #", "")?
     }
     if name != CLOSE_OPENING { fail .Evidence("unexpected final login effect") }
-    require_opening_close_abi(ir, target, "%5")?
+    require_opening_close_abi(ir, target, "%21")?
 }
 
 priv fn require_opening_close_abi(ir: str, target: str, layout: str) fails { Failure } {
     let head = "declare hidden fastcc void $target(ptr noalias nonnull sret"
     let slot = "ptr noalias nonnull align 8 dereferenceable"
     let host = "ptr noalias nonnull readonly align 8 dereferenceable(8)"
-    require_declaration(ir, "$head($layout) align 8 dereferenceable(208), $slot(576), $slot(208), $host) #", "")?
+    require_declaration(ir, "$head($layout) align 8 dereferenceable(208), ptr nonnull align 8 dereferenceable(536), $slot(208), $host) #", "")?
 }
 
 priv fn bind_opening_runtime(ir: str, owner: str, step: OpeningStep, move reviewed: str) -> str from {} fails { Failure } {
@@ -55,11 +59,13 @@ priv fn bind_opening_runtime(ir: str, owner: str, step: OpeningStep, move review
             return replace_once(reviewed, "<${call.label}.effect>", call.symbol)?
         },
         .Supplied | .Prepare | .Secure | .Dial | .Login(_) | .FailedHandshake => {},
-        .Resolution | .Serial | .Targets | .Attempt(_) | .Browser(_) | .Race | .FinishRace => {
+        .Resolution | .Serial | .Targets | .Attempt(_) | .Browser(_) | .Watch | .Race | .FinishRace => {
             for (call, count) in address_runtime(step) { require_runtime_effect(ir, owner, call, count)? }
             if step == .Resolution { require_builder_cleanup(ir, owner, DROP_DNS_ADDRESSES, 3)? }
             if step == .Serial { require_result_destructor(ir, owner, DROP_DIAL_CAUSE, 4)? }
             if step == .Browser(.Retry) { require_result_destructor(ir, owner, DROP_IO_FAULT, 2)? }
+            if step == .Browser(.Query) { require_query_drops(ir, owner)? }
+            if step == .Browser(.Targets) { require_result_destructor(ir, owner, DROP_BROWSER_SET, 2)? }
             if step is .Attempt(operation) { require_attempt_cleanup(ir, owner, operation)? }
             if step == .FinishRace { require_race_drops(ir, owner)? }
         },
@@ -86,13 +92,14 @@ priv fn opening_intrinsic(step: OpeningStep, op: str) -> bool {
     if step == .Resolution { return resolution_intrinsic(op) }
     if step == .Targets { return target_intrinsic(op) }
     if step is .Browser(operation) { return browser_intrinsic(op, operation) }
-    if step is .Lookup | .Dial | .ReportClose | .FailedHandshake { return false }
+    if step is .Lookup | .Dial | .ReportClose | .FailedHandshake | .Watch { return false }
     if step is .Stream(profile) {
-        return op == CLEAR_SUPPLIED_IDENTITY ||
+        let scratch = if profile.trust == .System { "%i15" } else { "%i13" }
+        return op == CLEAR_SUPPLIED_IDENTITY || opening_move(op, scratch, 544) ||
             (profile.trust == .Explicit && op == "call void @$DROP_TRUST_STORE(ptr nonnull %arg7)")
     }
-    if step is .Login(_) {
-        return op.starts_with("call void @llvm.memset.p0.i64(") || op.starts_with("call void @llvm.memcpy.p0.p0.i64(")
+    if step is .Login(method) {
+        return op == cleared_login_input(method) || opening_move(op, "%i10", 536)
     }
     if step == .Endpoint {
         return op == "call void @$DROP_SERVER_NAME(ptr nonnull %arg4)" ||
@@ -102,7 +109,16 @@ priv fn opening_intrinsic(step: OpeningStep, op: str) -> bool {
         return op == "call void @$DROP_SERVER_NAME(ptr nonnull %arg5)" ||
             op == "call void @$DROP_TRUST_STORE(ptr nonnull %i9)"
     }
-    if step is .Supplied | .Prepare | .Secure { return op.starts_with("call void @llvm.memcpy.p0.p0.i64(") }
-    if step == .Close { return op == "call void @$DROP_CHANNEL_ERROR(ptr nonnull %i5)" }
-    op == "call void @$DROP_LOGIN_SESSION(ptr nonnull %i)" || op.starts_with("call void @llvm.memcpy.p0.p0.i64(")
+    if step == .Secure {
+        return opening_move(op, "%i15", 448) || op == opening_clear("%i16", 536)
+    }
+    if step is .Supplied | .Prepare { return op.starts_with("call void @llvm.memcpy.p0.p0.i64(") }
+    if step == .Close {
+        return op == "call void @$DROP_CHANNEL_ERROR(ptr nonnull %i7)" || opening_move(op, "%i4", 536)
+    }
+    op == "call void @$DROP_LOGIN_SESSION(ptr nonnull %i7)" || opening_move(op, "%i12", 536)
+}
+
+priv fn opening_move(op: str, scratch: str, size: u64) -> bool {
+    op.starts_with("call void @llvm.memcpy.p0.p0.i64(") || op == opening_clear(scratch, size)
 }

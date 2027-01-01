@@ -50,6 +50,81 @@ would fail this proof. The [driver test](../../mssql/fault/browser_tests.blood)
 exercises the same precedence at an expired deadline. Valid names continue
 to address resolution outside this admission check.
 
+## Browser target selection
+
+The [target control graph](../../verification/continuation/mssql.browser_targets.cfg)
+checks the opening deadline before resolving the original host on
+UDP port 1434. The [cursor proof](../../verification/continuation/mssql.browser_targets.cursor.saw)
+covers every 64-bit index and length. For a live list of fewer than
+2⁴⁸ entries, a [step](../../verification/continuation/mssql.browser_targets.address.saw)
+copies all 32 bytes of an in-range address and advances once.
+The [IP projection](../../verification/continuation/mssql.browser_targets.ip.saw)
+reads only the active IPv4 or IPv6 bytes before the unicast decision.
+The set receives a separate copy of the complete socket address.
+A duplicate advances the input cursor without extending the result.
+
+The [append proof](../../verification/continuation/mssql.browser_targets.commit.saw)
+checks each possible byte of the selected storage after a successful
+reservation. Only the next 32-byte slot changes. The count advances
+once without a parallel connection limit. If any address fails
+admission, the caller discards the partial list before returning
+`NoAddress`. Both exits dispose of the set and release the resolver's
+storage by capacity. This contract assumes DNS, set membership,
+destruction and allocation follow their runtime specifications.
+The [native tests](../../mssql/fault/browser_tests.blood) exercise
+duplicate IPv4 and IPv6 records, more than 64 unique addresses and
+a forbidden address after the last admitted target.
+
+## Poll registration
+
+The [watch handoff](../../verification/continuation/mssql.watch_socket.cfg)
+checks that a poller opens before the descriptor is registered.
+[The initialization proof](../../verification/continuation/mssql.watch_socket.ready.saw)
+tracks the full poller, its embedded pointers, an empty event queue
+and the readable and writable interest bits. Registration borrows the
+original descriptor under token 1. A failure to open leaves no poller
+for the caller to close. A registration failure moves the complete
+watch into `handshake_failure` with no earlier cleanup. The
+[transfer proof](../../verification/continuation/mssql.watch_socket.cleanup.saw)
+checks the outgoing watch image and all 320 bytes of the cleared
+temporary. Success moves the watch to the caller. The provider
+operations and their platform implementations remain assumptions.
+
+[Browser setup](../../verification/continuation/mssql.browser_watch.cfg)
+derives a wildcard address from the selected family and binds port
+zero on the same nonblocking descriptor. The
+[wildcard proof](../../verification/continuation/mssql.browser_watch.wildcard.saw)
+reads the compiler's IPv4 and IPv6 constants. Poll registration starts
+only after a successful bind. The [status proof](../../verification/continuation/mssql.browser_watch.acquired.saw)
+checks both result tags and preserves the full payload in the caller's
+slot. On failure, the [stage change](../../verification/continuation/mssql.browser_watch.rejected.saw)
+from handshake to resolution preserves the primary diagnostic, outcome
+and cleanup details in place. The simulated bind check covers both families.
+
+## One browser exchange
+
+The [query control graph](../../verification/continuation/mssql.query_browser.cfg)
+uses a single peer to select the UDP family, bind the socket and send
+the request. A failed socket acquisition returns the classified I/O
+error without a close. A failed bind or registration bypasses both
+datagrams. The [watch proof](../../verification/continuation/mssql.query_browser.watch.saw)
+separates the primary error and optional cleanup report before socket
+release. This path assumes a local setup error without a SQL Server
+diagnostic and an initially empty cleanup slot. SAW checks that the
+inactive diagnostic destructors cannot run on these inputs.
+
+Both datagrams borrow the same descriptor, watch, peer and absolute
+deadline. Only a successful send admits receive. A reply can provide
+any [candidate port](../../verification/continuation/mssql.query_browser.port.saw).
+The parser determines which ports are valid. Every exchange with a
+registered watch [transfers it once](../../verification/continuation/mssql.query_browser.retire.saw)
+and clears its 320-byte temporary. The primary result and the
+[poll release report](../../verification/continuation/mssql.query_browser.cleanup.saw)
+reach socket close separately. The proofs cover arbitrary payload bytes
+and separate fixtures with live pointers. They rely on the provider
+and each called operation to return values matching its declared
+contract. They do not establish OS behavior or eventual network progress.
+
 ## Datagram deadline and retry policy
 
 The [send contract](../../verification/llvm/mssql.send_browser_request.saw)
@@ -90,6 +165,41 @@ drops the error once before retrying or borrowing the socket for
 deadline. Every other error moves to `io_failure`. Both continuations
 must pass first. The destructor implementation, poll service and
 arbitrary concurrent cancellation remain external.
+
+## Receiving a browser reply
+
+The [receive handoff](../../verification/continuation/mssql.receive_browser_reply.cfg)
+samples one start time. Its [timer contract](../../verification/continuation/mssql.receive_browser_reply.timer.saw)
+checks every pair of 64-bit times against a 65-bit sum. The response
+deadline is the earlier of the opening deadline and one second after
+the send, with saturation at the largest timestamp. Every read,
+post-read check and readable retry uses that same deadline.
+
+The [packet transfer](../../verification/continuation/mssql.receive_browser_reply.datagram.saw)
+moves either the complete datagram metadata or the I/O error. Scalar
+promotion preserves the shared return slot as an aggregate so the
+pointer to an allocated error message stays intact. The
+[peer contract](../../verification/continuation/mssql.receive_browser_reply.peer.saw)
+quantifies both families, independent addresses, ports and scopes.
+It ignores padding. Other senders restart the deadline check. Only
+an exact source with matching byte counts reaches the parser.
+
+The [reservation proof](../../verification/continuation/mssql.receive_browser_reply.reserve.saw)
+tracks the returned address word, length and capacity into the driver's
+buffer. Each read [clears only the length](../../verification/continuation/mssql.receive_browser_reply.clear.saw).
+The [count comparison](../../verification/continuation/mssql.receive_browser_reply.count.saw)
+covers every 64-bit reported size and every buffer length below 2⁴⁸,
+the range on the compiled length load. The [view proof](../../verification/continuation/mssql.receive_browser_reply.view.saw)
+assumes valid backing storage for a nonempty payload. The parser borrows
+the current bytes and original instance name before release.
+
+Five exits have a separate capacity check. These cover expiry before
+a read, expiry after a read, a failed retry, a length mismatch and a
+parser return. Each [release branch](../../tools/llvm/continuation_browser_receive_release.blood)
+skips zero capacity. Otherwise it frees the original base once with
+the exact capacity and a one-byte stride. The allocation, receive and
+free operations, arbitrary retry progress and full parser semantics
+still require separate evidence.
 
 ## Release diagnostics
 

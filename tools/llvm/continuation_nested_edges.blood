@@ -13,7 +13,7 @@ priv fn require_nested_edges(block: str, kind: NestedScope) fails { Failure } {
     let pin = frame.pin.clone()
     if kind != .TransactionStatement { pin.reference.push(".reload") }
     let failure = "  call void @\"<drivererror.call>\"(ptr %arg, ptr ${frame.diagnostic})"
-    let output = if frame.query is .Some(query) { "ptr %arg, ptr $query" } else { "ptr %arg" }
+    let output = if frame.pooled is .Some(loan) { "ptr %arg, ptr ${loan.query}" } else { "ptr %arg" }
     let success = "  call void @\"<success.call>\"($output)"
     let callback = "  call void @\"<bodyerror.call>\"(ptr %arg)"
     require_pin_return(continuation_arm(block, driver)?, pin, returns[0], done, .Some(move failure))?
@@ -23,18 +23,19 @@ priv fn require_nested_edges(block: str, kind: NestedScope) fails { Failure } {
 
 priv fn nested_slots(kind: NestedScope, frame: NestedFrame) -> Vec<str> from {} {
     let expected: Vec<str> = []
-    if frame.query is .Some(query) {
-        expected.push("  ${frame.pin.reference}.loc = alloca ptr, align 8")
-        expected.push("  %i = alloca %1, align 8")
+    let returns = nested_returns(kind)
+    if frame.pooled.is_some() { expected.push("  ${frame.pin.reference}.loc = alloca ptr, align 8") }
+    // Both the argument slots and the temporaries follow driver, callback, success.
+    for i in [0u64, 2, 1] { expected.push("  ${returns[i].outgoing} = alloca %1, align 8") }
+    if frame.pooled is .Some(loan) {
+        expected.push("  ${loan.scratch} = alloca %1, align 8")
         expected.push("  ${frame.pin.current} = alloca %1, align 8")
-        expected.push("  $query = alloca %9, align 8")
+        expected.push("  ${loan.query} = alloca %9, align 8")
         expected.push("  ${frame.diagnostic} = alloca %12, align 8")
     } else {
         expected.push("  ${frame.pin.current} = alloca %1, align 8")
         expected.push("  ${frame.diagnostic} = alloca %9, align 8")
     }
-    let returns = nested_returns(kind)
-    // LLVM reserves the driver, callback and success temporaries in this order.
     for i in [0u64, 2, 1] { expected.push("  ${returns[i].temporary} = alloca %1, align 8") }
     move expected
 }
@@ -42,16 +43,15 @@ priv fn nested_slots(kind: NestedScope, frame: NestedFrame) -> Vec<str> from {} 
 priv fn nested_claim_edges(entry: str, kind: NestedScope, frame: NestedFrame) -> (str, str) from {} fails { Failure } {
     let lines = entry.split("\n")
     let expected = nested_slots(kind, frame)
-    let (layout, size) = if kind == .TransactionStatement { ("%12", 1024u64) } else { ("%15", 1032u64) }
+    let layout = if kind == .TransactionStatement { "%12" } else { "%15" }
     expected.push("  ${frame.claim} = alloca $layout, align 8")
     expected.push("  ${frame.result} = alloca %0, align 8")
-    if kind != .TransactionStatement { expected.push(row_clear("%i", 1016)) }
+    if frame.pooled is .Some(loan) { expected.push(row_clear(loan.scratch, 976)) }
     if kind != .PooledTransaction {
-        let condition = if kind == .PooledStatement { "%i15" } else { "%i13" }
+        let condition = if kind == .PooledStatement { "%i18" } else { "%i16" }
         expected.push("  $condition = icmp sgt i64 %arg4, -1")
         expected.push("  call void @llvm.assume(i1 $condition)")
     }
-    expected.push("  call void @llvm.lifetime.start.p0(i64 $size, ptr nonnull ${frame.claim})")
     let claim = "  call fastcc void @\"<${nested_claim(kind)}.effect>\""
     expected.push("$claim(ptr sret($layout) align 8 ${frame.claim}, ptr %arg1)")
     let n = require_transfer_prefix(lines, expected, 2)?
@@ -62,12 +62,11 @@ priv fn nested_claim_edges(entry: str, kind: NestedScope, frame: NestedFrame) ->
 priv fn nested_dispatch(arm: str, kind: NestedScope, frame: NestedFrame) -> (str, str, str) from {} fails { Failure } {
     let lines = arm.split("\n")
     let expected: Vec<str> = []
-    let result = if frame.query is .Some(query) {
-        expected.append_move(issued_pin_transfer(frame.pin, frame.claim, "%i"))
-        "ptr ${frame.result}, ptr $query, ptr ${frame.diagnostic}"
+    let result = if frame.pooled is .Some(loan) {
+        expected.append_move(issued_pin_transfer(frame.pin, frame.claim, loan.scratch))
+        "ptr ${frame.result}, ptr ${loan.query}, ptr ${frame.diagnostic}"
     } else {
         expected.push("  call void @\"<owner.call>\"(ptr ${frame.claim}, ptr ${frame.pin.current})")
-        expected.push("  call void @llvm.lifetime.end.p0(i64 1024, ptr nonnull ${frame.claim})")
         "ptr ${frame.result}, ptr ${frame.diagnostic}"
     }
     expected.push("  call void @llvm.lifetime.start.p0(i64 216, ptr nonnull ${frame.result})")
@@ -75,9 +74,9 @@ priv fn nested_dispatch(arm: str, kind: NestedScope, frame: NestedFrame) -> (str
     let n = require_transfer_prefix(lines, expected, 5)?
     let dispatch = release_value(lines[n], "call i16 @\"<response.call>\"($result)")?
     let (driver, value, body) = match kind {
-        .PooledTransaction => ("bb30", "bb53", "bb42"),
-        .PooledStatement => ("bb33", "bb56", "bb45"),
-        .TransactionStatement => ("bb27", "bb50", "bb39"),
+        .PooledTransaction => ("bb33", "bb56", "bb45"),
+        .PooledStatement => ("bb36", "bb59", "bb48"),
+        .TransactionStatement => ("bb30", "bb53", "bb42"),
     }
     if lines[n + 1] != "  switch i16 $dispatch, label %$body [" ||
         lines[n + 2] != "    i16 0, label %$value" || lines[n + 3] != "    i16 1, label %$driver" || lines[n + 4] != "  ]" {

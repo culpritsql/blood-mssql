@@ -26,17 +26,17 @@ priv fn StorageCode.end(mut code: StorageCode, pointer: str) fails { Failure } {
     code.expect("  call void @llvm.lifetime.end.p0(i64 -1, ptr $pointer)")?
 }
 
-priv fn StorageCode.field(mut code: StorageCode, offset: u64, kind: str) -> str from {} fails { Failure } {
-    let source = code.value("getelementptr inbounds nuw i8, ptr %arg, i64 $offset")?
-    code.value("load $kind, ptr $source, align 8")?
+priv const PACKET_RELEASE: str = "blood$$tds_tds.BulkPacket.release$$5efeb6c23018a0a4d0bbdae0a06bf1ad"
+
+priv fn argument_aliases(symbol: str, argument: u64, domain: u64) -> str {
+    let identity = "!$argument = distinct !{!$argument, !$domain, !\"$symbol: %arg_0\"}\n"
+    "$identity!$domain = distinct !{!$domain, !\"$symbol\"}\n"
 }
 
-priv fn storage_code(reviewed: str, width: u64) -> StorageCode from {} fails { Failure } {
-    let abi = "ptr noalias nonnull readonly align 8 captures(none) dereferenceable($width) %arg"
-    let entry = "define hidden fastcc noundef i8 @\"<SUBJECT>\"($abi) local_unnamed_addr #3 {\n"
-    let .Ok(source) = try std.text.split_once(reviewed, entry) else { fail .Evidence("missing release owner") }
-    let .Ok(body) = try std.text.split_once(source.after, "\n}") else { fail .Evidence("unterminated release") }
-    if source.before != "%0 = type { { ptr, i64, i64 } }\n" { fail .Evidence("wrong byte descriptor layout") }
+priv fn storage_code(reviewed: str, argument: str) -> StorageCode from {} fails { Failure } {
+    let entry = "define hidden fastcc noundef i8 @\"<SUBJECT>\"($argument %arg) local_unnamed_addr #0 {\n"
+    if !reviewed.starts_with(entry) { fail .Evidence("wrong release ABI") }
+    let .Ok(body) = try std.text.split_once(reviewed[entry.len()..], "\n}") else { fail .Evidence("unterminated release") }
     let lines: Vec<str> = []
     for line in body.before.split("\n") {
         if line.is_empty() { continue }
@@ -46,139 +46,109 @@ priv fn storage_code(reviewed: str, width: u64) -> StorageCode from {} fails { F
     StorageCode { lines: move lines }
 }
 
-priv struct StorageScratch {
-    priv released_size: str,
-    priv released_pointer: str,
-    priv barrier: str,
-    priv capacity_address: str,
-    priv buffer: str,
+priv struct ReleaseSlots {
+    priv first: str,
+    priv second: str,
+    priv third: str,
 }
 
-priv fn storage_scratch(mut code: StorageCode) -> StorageScratch from {} fails { Failure } {
-    let size = code.value("alloca i64, align 8")?
-    let address = code.value("alloca ptr, align 8")?
-    let barrier = code.value("alloca ptr, align 8")?
-    let capacity = code.value("alloca ptr, align 8")?
-    let buffer = code.value("alloca %0, align 8")?
-    let seen: Vec<str> = ["%arg"]
-    for slot in [size.clone(), address.clone(), barrier.clone(), capacity.clone(), buffer.clone()] {
-        if seen.contains(slot) { fail .Evidence("aliased release slots") }
-        seen.push(slot.clone())
+priv fn release_slots(mut code: StorageCode, plans: bool) -> ReleaseSlots from {} fails { Failure } {
+    let third = code.value(if plans { "alloca i64, align 8" } else { "alloca ptr, align 8" })?
+    let second = code.value(if plans { "alloca ptr, align 8" } else { "alloca i64, align 8" })?
+    let first = code.value("alloca i64, align 8")?
+    if first == second || first == third || second == third || first == "%arg" || second == "%arg" || third == "%arg" {
+        fail .Evidence("overlapping storage results")
     }
-    .{
-        released_size: size, released_pointer: address, barrier,
-        capacity_address: capacity, buffer,
-    }
+    code.start(first)?
+    code.start(second)?
+    code.start(third)?
+    .{ first: move first, second: move second, third: move third }
 }
 
-priv fn check_plan_release(mut code: StorageCode) fails { Failure } {
-    let capacity = code.field(48, "i64")?
-    let vacant = code.value("icmp eq i64 $capacity, 0")?
-    code.expect("  br i1 $vacant, label %codeRepl, label %bb26")?
-    code.expect("bb26:")?
-    let plans = code.field(32, "ptr")?
-    let address = code.value("ptrtoint ptr $plans to i64")?
-    let target = "tail call fastcc i8 @\"$FREE_PAYLOAD_SYMBOL\""
-    let _ = code.value("$target(i64 $address, i64 $capacity, i64 56) #8")?
+priv fn reload_release(mut code: StorageCode, slots: ReleaseSlots, plans: bool) -> ReleaseSlots from {} fails { Failure } {
+    let second_type = if plans { "ptr" } else { "i64" }
+    let third_type = if plans { "i64" } else { "ptr" }
+    let first = code.value("load i64, ptr ${slots.first}, align 8")?
+    let second = code.value("load $second_type, ptr ${slots.second}, align 8")?
+    let third = code.value("load $third_type, ptr ${slots.third}, align 8")?
+    code.end(slots.first)?
+    code.end(slots.second)?
+    code.end(slots.third)?
+    .{ first: move first, second: move second, third: move third }
+}
+
+priv fn tail_release(mut code: StorageCode, allocation: BufferAllocation, width: u64, group: u64) fails { Failure } {
+    let args = "i64 ${allocation.address}, i64 ${allocation.room}, i64 $width"
+    let _ = code.value("tail call fastcc i8 @\"$FREE_PAYLOAD_SYMBOL\"($args) #$group")?
+}
+
+// The first region returns the zero-capacity decision and the two
+// representations of the payload address. Both aliases reach their
+// unique consumers after the same size check.
+priv fn packet_storage(mut code: StorageCode, discard: bool) fails { Failure } {
+    let slots = release_slots(mut code, false)?
+    let owner = if discard { "ptr %arg" } else { "${aggregate_type(.Triple)} %arg" }
+    let outputs = "ptr ${slots.first}, ptr ${slots.second}, ptr ${slots.third}"
+    let skip = code.value("call i1 @\"<dispose.call>\"($owner, $outputs)")?
+    let fields = reload_release(mut code, slots, false)?
+    let done = if discard { "bb11" } else { "bb10" }
+    code.expect("  br i1 $skip, label %$done, label %codeRepl")?
+    code.expect("codeRepl:")?
+    code.expect("  call void @\"<wipe.call>\"(ptr ${fields.third}, i64 ${fields.first})")?
+    code.expect(release_barrier(fields.third, 1))?
+    tail_release(mut code, .{ address: fields.second.clone(), room: fields.first.clone() }, 1, 2)?
+    code.expect("  br label %$done")?
+    code.expect("$done:")?
+}
+
+priv fn encoder_storage(mut code: StorageCode) fails { Failure } {
+    let slots = release_slots(mut code, true)?
+    let outputs = "ptr ${slots.first}, ptr ${slots.second}, ptr ${slots.third}"
+    code.expect("  call void @\"<dispose.call>\"(ptr %arg, $outputs)")?
+    let fields = reload_release(mut code, slots, true)?
+    let empty = code.value("icmp eq i64 ${fields.first}, 0")?
+    code.expect("  br i1 $empty, label %codeRepl, label %bb14")?
+    code.expect("bb14:")?
+    let pointer = code.value("load ptr, ptr %arg, align 8")?
+    let plans = code.value("ptrtoint ptr $pointer to i64")?
+    tail_release(mut code, .{ address: move plans, room: fields.first.clone() }, 56, 1)?
     code.expect("  br label %codeRepl")?
     code.expect("codeRepl:")?
-}
-
-priv fn check_storage_inputs(mut code: StorageCode, plans: bool) -> str from {} fails { Failure } {
-    let load = "load ptr, ptr %arg, align 8"
-    let pointer = if plans { code.value(load)? } else { "" }
-    let used = code.field(8, "i64")?
-    let capacity = code.field(16, "i64")?
-    if plans { check_plan_release(mut code)? } else { pointer = code.value(load)? }
-    "ptr $pointer, i64 $used, i64 $capacity"
-}
-
-priv fn check_clear_edge(mut code: StorageCode, slots: StorageScratch, plans: bool) -> str from {} fails { Failure } {
-    let descriptor = check_storage_inputs(mut code, plans)?
-    code.start(slots.capacity_address)?
-    code.start(slots.barrier)?
-    code.start(slots.buffer)?
-    let inputs = "ptr ${slots.buffer}, $descriptor, ptr ${slots.capacity_address}, ptr ${slots.barrier}"
-    let bypass = code.value("call i1 @\"<wipe.call>\"($inputs)")?
-    let location = code.value("load ptr, ptr ${slots.capacity_address}, align 8")?
-    let data = code.value("load ptr, ptr ${slots.barrier}, align 8")?
-    code.end(slots.capacity_address)?
-    code.end(slots.barrier)?
-    code.expect("  br i1 $bypass, label %codeRepl1, label %cleanup.barrier")?
+    let skip = code.value("call i1 @\"<wipe.call>\"(i64 ${fields.third}, ptr ${fields.second})")?
+    code.expect("  br i1 $skip, label %bb24, label %cleanup.barrier")?
     code.expect("cleanup.barrier:")?
-    code.expect(compiler_barrier(data, if plans { 9u64 } else { 8u64 }))?
-    code.expect("  br label %codeRepl1")?
-    code.expect("codeRepl1:")?
-    move location
-}
-
-priv fn check_disposal_edge(
-    mut code: StorageCode, slots: StorageScratch, location: str, plans: bool, discard: bool,
-) fails { Failure } {
-    code.start(slots.released_pointer)?
-    code.start(slots.released_size)?
-    let outputs = "ptr ${slots.released_pointer}, ptr ${slots.released_size}"
-    let vacant = code.value("call i1 @\"<dispose.call>\"(ptr ${slots.buffer}, ptr $location, $outputs)")?
-    let bytes = code.value("load ptr, ptr ${slots.released_pointer}, align 8")?
-    let capacity = code.value("load i64, ptr ${slots.released_size}, align 8")?
-    code.end(slots.released_pointer)?
-    code.end(slots.released_size)?
-    let release = if plans { "bb62" } else { "bb53" }
-    let finish = if plans { "bb65" } else { "bb56" }
-    code.expect("  br i1 $vacant, label %$finish, label %$release")?
-    code.expect("$release:")?
-    let pointer = code.value("ptrtoint ptr $bytes to i64")?
-    let attributes = if plans { "#8" } else if discard { "#9, !noalias !5" } else { "#9" }
-    let target = "call fastcc i8 @\"$FREE_PAYLOAD_SYMBOL\""
-    let _ = code.value("$target(i64 $pointer, i64 $capacity, i64 1) $attributes")?
-    code.expect("  br label %$finish")?
-    code.expect("$finish:")?
-    code.expect("  ret i8 0")?
-    if code.at != code.lines.len() { fail .Evidence("instructions after bulk release") }
-}
-
-priv const PACKET_RELEASE: str = "blood$$tds_tds.BulkPacket.release$$5efeb6c23018a0a4d0bbdae0a06bf1ad"
-
-priv fn argument_aliases(symbol: str, argument: u64, domain: u64) -> str {
-    let identity = "!$argument = distinct !{!$argument, !$domain, !\"$symbol: %arg_0\"}\n"
-    "$identity!$domain = distinct !{!$domain, !\"$symbol\"}\n"
-}
-
-// LLVM renumbers the original !noalias scope to !0 on outlining.
-// The inlined discard also carries the packet argument's own scope.
-priv fn storage_aliases(discard: bool) -> str {
-    let labels = if discard { "!0 = !{!1, !3}\n" } else { "!0 = !{!1}\n" }
-    labels.push(argument_aliases(WIPE_BYTES_SYMBOL, 1, 2))
-    if discard {
-        labels.push(argument_aliases(PACKET_RELEASE, 3, 4))
-        labels.push("!5 = !{!3}\n")
-    }
-    move labels
+    code.expect(release_barrier(fields.second, 2))?
+    let address = code.value("ptrtoint ptr ${fields.second} to i64")?
+    tail_release(mut code, .{ address: move address, room: fields.third.clone() }, 1, 1)?
+    code.expect("  br label %bb24")?
+    code.expect("bb24:")?
 }
 
 priv fn require_storage_path(spec: CompositionProof, reviewed: str) fails { Failure } {
-    let plans = spec.boundary == .ReleaseEncoder
-    let discard = spec.subject == "tds.BulkPackets.discard"
-    let width = match (spec.boundary, spec.subject) {
-        (.ReleaseEncoder, "tds.BulkEncoder.release") => 72u64,
-        (.WipeAndDrop, "tds.BulkPackets.discard") => 40u64,
-        (.WipeAndDrop, "tds.BulkPacket.release") => 32u64,
+    let argument = "ptr noalias nonnull readonly align 8 captures(none) dereferenceable"
+    let owner = match spec.subject {
+        "tds.BulkPacket.release" => aggregate_type(.Triple),
+        "tds.BulkPackets.discard" => "$argument(32)",
+        "tds.BulkEncoder.release" => "$argument(64)",
         _ => fail .Evidence("unreviewed bulk storage owner"),
     }
-    let code = storage_code(reviewed, width)?
-    code.expect(if plans { "bb:" } else { "cleanup.read:" })?
-    let slots = storage_scratch(mut code)?
-    let location = check_clear_edge(mut code, slots, plans)?
-    check_disposal_edge(mut code, slots, location, plans, discard)?
+    if !observes_storage(spec) || (spec.boundary == .ReleaseEncoder) != (spec.subject == ENCODER_RELEASE) {
+        fail .Evidence("unreviewed release profile")
+    }
+    let code = storage_code(reviewed, owner)?
+    code.expect("cleanup.read:")?
+    if spec.boundary == .ReleaseEncoder { encoder_storage(mut code)? }
+    else { packet_storage(mut code, spec.subject == DISCARD_PACKET)? }
+    code.expect("  ret i8 0")?
+    if code.at != code.lines.len() { fail .Evidence("unexpected release instructions") }
 }
 
 priv fn require_storage_bindings(plans: bool, discard: bool, ir: str) fails { Failure } {
-    let binding = "declare hidden fastcc i8 @\"$FREE_PAYLOAD_SYMBOL\"(i64 noundef, i64 noundef, i64 noundef)"
-    let call = if plans { "attributes #8 = { noinline }\nattributes #9 = { nounwind }" }
-        else { "attributes #8 = { nounwind }\nattributes #9 = { noinline }" }
-    let clear = checked_clear(plans).split("\n")[0]
-    if !ir.contains("\n${storage_aliases(discard)}") || !ir.contains("\n$call\n") ||
-        !ir.contains("\n$binding local_unnamed_addr #5 align 64\n") ||
+    let binding = runtime_declaration(.DropBytes)?
+    let flags = if plans { "attributes #5 = { noinline }\nattributes #6 = { nounwind }" }
+        else { "attributes #5 = { nounwind }\nattributes #6 = { noinline }" }
+    let clear = volatile_clear(plans, discard)
+    if !ir.contains("\n$flags\n") || !ir.contains("\n$binding local_unnamed_addr #3\n") ||
         !ir.contains("\n$clear\n") || ir.split("call void @llvm.memset.").len() != 2 || ir.split("call void asm ").len() != 2 {
         fail .Evidence("changed volatile wipe, barrier or release ABI")
     }
