@@ -69,7 +69,7 @@ let channel_wire_error out tag = do {
 
 // An invalid size wins before an existing size or delivery pin.
 // The packet view reads the head before attempting consumption.
-let channel_settings now streaming which = do {
+let invalid_settings read now streaming which = do {
     (limit,services,unchanged) <- channel_checkpoint now false;
     size <- llvm_fresh_var "packet size" (llvm_int 16);
     pin <- llvm_fresh_var "pinned size" (llvm_int 16);
@@ -94,14 +94,19 @@ let channel_settings now streaming which = do {
             llvm_points_to_at_type (llvm_elem ch 67) (llvm_int 24) (llvm_term {{ mode # pin }});
         };
     };
-    out <- result_buffer 6;
-    channel_read out ch size limit services;
+    text <- read ch size limit services;
     unchanged;
-    text <- channel_wire_error out {{ 3 : [8] }};
     if invalid then binding_text text 33 {{ "packet size outside the TDS range" }}
     else if mismatch then binding_text text 38 {{ "packet size changed within one message" }}
     else binding_text text 38 {{ "reader mode changed within one message" }};
 };
+
+let invalid_channel_size ch size limit services = do {
+    out <- result_buffer 6;
+    channel_read out ch size limit services;
+    channel_wire_error out {{ 3 : [8] }};
+};
+let channel_settings = invalid_settings invalid_channel_size;
 
 // A packet loan holds no assembly buffer. A full-message reader either
 // starts with the null descriptor or holds a prefix from a continuation.
@@ -203,7 +208,7 @@ let packet_delivery atZero = (true,false,true,atZero);
 let message_delivery fresh = (false,false,fresh,false);
 let login_delivery fresh = (false,true,fresh,false);
 
-let buffered_response now delivery which offset next_head = do {
+let framed_response read now delivery which offset next_head = do {
     let (streaming,login,fresh,atZero) = delivery;
     (limit,services,unchanged) <- channel_checkpoint now false;
     size <- if login then return {{ 4096 : [16] }} else llvm_fresh_var "packet size" (llvm_int 16);
@@ -220,9 +225,7 @@ let buffered_response now delivery which offset next_head = do {
     let appended = {{ if (mode == 0) && (moved > 8) then moved - 8 else 0 }};
     llvm_precond {{ prior + appended <= cap }};
     state (payload prior) cursor oldPin oldMode;
-    out <- result_buffer (if login then 26 else 6);
-    if login then llvm_execute_func [out,ch,llvm_term limit,services]
-        else channel_read out ch size limit services;
+    (out, observe_rejection) <- read login ch size limit services;
     unchanged;
     retained;
     let start = {{ cursor + offset }};
@@ -231,7 +234,7 @@ let buffered_response now delivery which offset next_head = do {
     let post held = state held (next_head cursor moved) {{ if done then 0 else size }} {{ if done then 0 else mode }};
     if eval_bool {{ `which < 2 }} then do {
         post (payload prior);
-        channel_rejection out login which;
+        observe_rejection which;
     } else do {
         result_tag out {{ 0 : [8] }};
         if streaming then do {
@@ -244,6 +247,14 @@ let buffered_response now delivery which offset next_head = do {
         };
     };
 };
+
+let read_channel_frame login ch size limit services = do {
+    out <- result_buffer (if login then 26 else 6);
+    if login then llvm_execute_func [out,ch,llvm_term limit,services]
+        else channel_read out ch size limit services;
+    return (out, channel_rejection out login);
+};
+let buffered_response = framed_response read_channel_frame;
 
 // An expired login deadline must leave the provider call unreachable.
 // The config or challenge, channel and service slot stay unreadable.
