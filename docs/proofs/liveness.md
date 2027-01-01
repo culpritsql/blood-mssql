@@ -51,3 +51,41 @@ No probe retries a command or changes isolation.
 * [Source controls](../../tools/proofs/health_mutants.blood) remove the outer count check, weaken the value comparison, lose partial input, keep a broken channel, ignore cancellation or overlook a known close. Each requires a fresh failure at the intended assertion.
 
 The compiled shape proof covers a borrowed result, after TDS decoding. It does not prove that the TLS implementation, exchange, scheduler or server always produces a safe result. Those links still need independent proof.
+
+## Completion of a compiled ping
+
+The [reviewed owner](../../verification/continuation/mssql.Conn.ping.cfg)
+ties seven LLVM regions to one synchronous `simple_query` call. Twelve
+region checks and seven altered postconditions cover these decisions.
+
+* The query receives the borrowed 13-byte literal `SELECT 1 AS i`. The
+  descriptor stays live across the call. The capacity test covers every
+  64-bit pattern, including the zero capacity of that literal.
+* A failed query returns its 208-byte diagnostic immediately. A successful
+  query transfers its 80-byte result before the session phase is read.
+  Both transfers check arbitrary byte images. Separate checks preserve a
+  borrowed diagnostic pointer and three live vector pointers with
+  positive capacities below 2^48 and lengths within capacity.
+* All seven phases select either retirement or inspection. A retired
+  connection reports `EndOfStream` even after a correct response. Only
+  the other branch inspects sets. The original nonempty storage guard
+  and the optimized pointer selection are checked separately. For an
+  empty result the caller selects the shared aligned empty buffer.
+* Inspection reads singleton prefixes using the same tag and value
+  oracle as `ping_reply`, with every vector count below 2^48. A second
+  check passes the empty buffer with zero sets. Success requires exactly
+  one set, column, row and integer cell, SQL type INT and value 1.
+  The alternative reports `Shape("unexpected ping reply")`. Both local
+  errors have stage `Result`, outcome `Completed` and no server or
+  cleanup diagnostic.
+
+The [edge checks](../../tools/llvm/continuation_ping_edges.blood) require
+one release of the returned owner on each successful-query path, after
+its last use and before publishing the local result. They assume the
+query returns a valid owned result or diagnostic, the vector storage
+satisfies the emitted alignment and disjointness rules and the
+destructors honor ownership. They check release sites and arguments,
+leaving actual reclamation and network effects outside this proof.
+The query continuation, phase and shape checks are prerequisites.
+These obligations count as a continuation. The separate deadline-based
+entry refusals depend on the [external clock assumption](deadlines.md).

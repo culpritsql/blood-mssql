@@ -1,0 +1,75 @@
+// Confirm the compiler's empty-slice and separate-storage assumptions
+// before simplifycfg lowers the two storage arms to a single select.
+namespace checks
+
+@derive(Copy)
+priv enum PingEdge { Dispatch, Borrow, Phase, Closed, Inspect, Publish }
+
+priv fn ping_entry(edge: PingEdge) -> str {
+    match edge {
+        .Dispatch => "verified.ping",
+        .Borrow => "verified.borrow",
+        .Phase => "verified.phase",
+        .Closed => "verified.closed",
+        .Inspect => "verified.check",
+        .Publish => "verified.answer",
+    }
+}
+
+priv fn ping_set_view(range_id: u64, defined_id: u64) -> Vec<str> {
+    [
+        "%i57 = getelementptr inbounds nuw i8, ptr %i, i64 8",
+        "%i58 = load i64, ptr %i57, align 8, !range !$range_id, !noundef !$defined_id",
+        "%i59 = load ptr, ptr %i, align 8",
+        "%i60 = icmp eq i64 %i58, 0",
+        "%i61 = icmp ne ptr %i59, null",
+        "%i62 = or i1 %i60, %i61",
+        "call void @llvm.assume(i1 %i62)",
+    ]
+}
+
+priv const PING_SETS: str = "%i66 = phi ptr [ @__blood_buf_empty, %bb63 ], [ %i59, %bb64 ]"
+
+priv fn require_ping_storage(block: str) fails { Failure } {
+    let entry = ping_set_view(8, 2)
+    entry.push("br i1 %i60, label %bb63, label %bb64")
+    require_stream_arm(block, "bb56", entry)?
+    require_stream_arm(block, "bb63", ["br label %bb65"])?
+    require_stream_arm(block, "bb64", [separate_storage("%i59", "%i"), "br label %bb65"])?
+    require_stream_arm(block, "bb65", [
+        PING_SETS.clone(),
+        "%i67 = icmp eq i64 %i58, 1",
+        "br i1 %i67, label %bb69, label %bb68",
+    ])?
+    if block.split("\"separate_storage\"").len() != 2 { fail .Evidence("extra ping storage assumption") }
+}
+
+priv fn ping_boundaries(query: str) -> Vec<(OutlineEntry, str)> {
+    let transfer = pool_copy("memcpy", "%i", "%i41", 80)
+    let drop = query_drop("%i")
+    let decision = "  %i115 = phi i1 [ true, %bb68 ], [ %i113, %bb112 ]"
+    [
+        (.Ping(.Dispatch), "  store i64 0, ptr %i31, align 8"),
+        (.Ping(.Borrow), preparation_call(query, "ptr sret(%0) align 8 %i27, ptr %arg24, ptr %i26, ptr %arg25")),
+        (.Ping(.Phase), "$transfer\n  call void @llvm.lifetime.end.p0(i64 216, ptr nonnull %i27)"),
+        (.Ping(.Closed), "  %i52 = getelementptr inbounds nuw i8, ptr %arg, i64 160\n  $drop"),
+        (.Ping(.Inspect), "  $PING_SETS"),
+        (.Ping(.Publish), "$decision\n  $drop"),
+        (.BeforeSets, decision),
+    ]
+}
+
+priv fn split_ping_owner(dir: str, path: str, symbol: str, modules: Modules)
+    -> str from {} needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    let original = straight_owner(dir, path, before_extraction(true, .Some(symbol.clone()))?)?
+    require_isolated_owner(original, symbol)?
+    require_ping_storage(outline_body(original, symbol)?)?
+    require_ping_metadata(original, 8, 2)?
+    let query = reply_target(query_owner(.Batch), modules)?
+    let marked = original.clone()
+    for (entry, anchor) in ping_boundaries(query) {
+        marked = split_after(marked, anchor, entry)?
+    }
+    verified_outline(dir, path, marked)?
+}
