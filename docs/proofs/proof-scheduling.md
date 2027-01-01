@@ -7,6 +7,12 @@ workspace. Both reject unknown subjects, undeclared dependencies, duplicate
 registrations, invalid selectors, stale wrappers and unrelated failures.
 Each selected property and negative control runs from scratch.
 
+Both modes check the [generated drops and retains](../../tools/llvm/reference_preflight.blood)
+in every reviewed control flow against the current target's compiler output.
+Each call needs the exact name of a unique weak definition. Declarations,
+local copies, comments and quoted data cannot supply it. The selected jobs
+still check the linked calls, argument layouts and control flow.
+
 ## Selection
 
 A subject identifies a production function. An observer name resolves to
