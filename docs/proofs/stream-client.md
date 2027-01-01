@@ -101,6 +101,23 @@ cd tools
 blood run --frozen -- symbolic --jobs 1 --subject mssql.Conn.stream
 ```
 
+## Batch and raw stream receivers
+
+The [batch receiver](../../verification/continuation/mssql.Conn.simple_batch.cfg) and [raw receiver](../../verification/continuation/mssql.Conn.stream_raw.cfg) have nine regions, 28 symbolic checks and nine witnessed rejections in total. Both pass the original connection, visitor and service handle to the matching delivery body. Preparation failure bypasses delivery. The receiver forwards the entire 96-byte request on success. A driver failure preserves its diagnostic. A visitor failure changes only the tag. Neither failure runs the success projection.
+
+* Five batch regions cover constructing the borrowed SQL view, preparation, delivery status, projection and publication. The view uses inline lengths 0 to 23, a live external pointer with arbitrary length or a null empty descriptor. A nonempty view must start at a UTF-8 boundary. The checks bind mode zero, the batch decoder and its null capture. Projection identifies the destination and output vector separately and preserves all 112 bytes of a valid completion. A pointer-bearing case leaves the unused tail padding unreadable. Only the outputs go to the destructor. Publication returns the 80-byte query, clears the 104-byte moved reply and preserves the final word.
+* Four raw regions cover preparation, delivery status, completion and final publication. The caller initializes the byte count and phase to zero, passes that tracker to the raw decoder in mode one, then extracts the Drain bit before releasing the entire completion. The [shape check](../../verification/llvm/mssql.finish_raw.saw) covers all four valid phases, both Drain values and all 64-bit counts. The caller publishes the returned count or propagates the diagnostic in full.
+
+The [decoder binding](../../tools/llvm/continuation_adapter_abi.blood) checks each compiler thunk, its argument order and its exact callee. Each caller requires the corresponding [batch](../../verification/llvm/mssql.Conn.simple_batch.pull.saw) or [raw](../../verification/llvm/mssql.Conn.stream_raw.pull.saw) direct decoder proof and the matching delivery continuation. These are separate receipts. The [scheduler](../../tools/llvm/continuation_adapter_guard.blood) cannot use the decoder receipt as proof of the whole source or of the clock-dependent entry. The direct `.open` checks retain their sampled-clock assumption. On other targets the entry checks are omitted and no whole-source credit follows.
+
+These caller proofs assume valid returned statuses, unique live storage and the indicated destructive effects. The wrapper checks bind each call and release site. The region checks do not execute arbitrary visitor code, prove a destructor implementation or prove every input to the decoder.
+
+```sh
+cd tools
+blood run --frozen -- symbolic --jobs 1 --target aarch64-apple-darwin \
+  --subject mssql.Conn.simple_batch --subject mssql.Conn.stream_raw
+```
+
 ## Streaming a named procedure
 
 The [procedure stream caller](../../verification/continuation/mssql.Conn.stream_call.cfg) uses the [same two contracts](statement-counts.md#named-procedures) as `Conn.call` on its own compiled regions. The six operation checks cross inline, external and null-empty names with a live argument slice of any nonnegative signed length or a null empty slice. The wrapper must preserve both addresses and both lengths. The checked LLVM length assumption excludes counts with the top bit set. No argument element needs to be readable here.

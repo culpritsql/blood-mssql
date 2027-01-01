@@ -1,0 +1,91 @@
+// Separate request construction, transfer and publication at exact
+// returning calls. Each destructor stays in the checked caller.
+namespace checks
+
+priv const DROP_COMPLETION: str = "__blood_drop_t_34757aeb94a9f800ef75f27cdfbad074"
+
+priv struct AdapterFrame {
+    priv connection: str,
+    priv query: str,
+    priv visit: str,
+    priv services: str,
+    priv prepared: str,
+    priv payload: str,
+    priv callback: str,
+    priv completion: str,
+    priv mode: u8,
+}
+
+priv fn adapter_frame(adapter: StreamAdapter) -> AdapterFrame from {} {
+    if adapter == .Raw {
+        return .{
+            connection: "%arg2", query: "%arg3", visit: "%arg4", services: "%arg5",
+            prepared: "%i9", payload: "%i17", callback: "%i8", completion: "%i10", mode: 1,
+        }
+    }
+    .{
+        connection: "%arg11", query: "%i16", visit: "%arg13", services: "%arg14",
+        prepared: "%i18", payload: "%i61", callback: "%i17", completion: "%i19", mode: 0,
+    }
+}
+
+priv fn prepare_adapter(symbol: str, frame: AdapterFrame) -> str from {} {
+    let output = "ptr sret(%0) align 8 ${frame.prepared}"
+    "call fastcc void @\"$symbol\"($output, ptr ${frame.connection}, ptr ${frame.query})"
+}
+
+priv fn deliver_adapter(symbol: str, frame: AdapterFrame) -> str from {} {
+    let slots = "ptr sret(%0) align 8 ${frame.completion}, ptr ${frame.connection}, ptr %i"
+    let inputs = "i8 ${frame.mode}, ptr ${frame.callback}, ptr ${frame.visit}, ptr ${frame.services}"
+    "call fastcc void @\"$symbol\"($slots, $inputs)"
+}
+
+priv fn finish_adapter(symbol: str, drained: str) -> str from {} {
+    "call fastcc void @\"$symbol\"(ptr sret(%0) align 8 %i11, ptr %i6, i1 $drained)"
+}
+
+priv fn mark_fragment_finish(ir: str, lines: [str], delivered: u64, finish: str) -> str from {} fails { Failure } {
+    let release = result_site(lines, "  ${release_completion()}")?
+    let call = finish_adapter(finish, "%i28")
+    let check = result_site(lines, "  $call")?
+    if release <= delivered + 1 || check != release + 2 || lines[release - 1] != "  %i28 = trunc nuw i8 %i27 to i1" {
+        fail .Evidence("wrong raw completion order")
+    }
+    let split = split_after(ir, lines[delivered], .AfterExecution)?
+    split = split_after(split, lines[release - 1], .BeforeOutputs)?
+    split_after(split, lines[check], .AfterCallback)?
+}
+
+priv fn mark_adapter_entries(ir: str, owner: str, modules: Modules, adapter: StreamAdapter)
+    -> str from {} fails { Failure }
+{
+    let frame = adapter_frame(adapter)
+    let prepare = reply_target(PREPARE_STREAM, modules)?
+    let deliver = adapter_target(modules, STREAM_DELIVERY, adapter)?
+    let lines = outline_body(ir, owner)?.split("\n")
+    let admission = result_site(lines, "  ${prepare_adapter(prepare, frame)}")?
+    let received = result_site(lines, "  ${deliver_adapter(deliver, frame)}")?
+    let capture = if adapter == .Raw { "  store i64 0, ptr %i6, align 8" }
+        else { "  store ptr @${visitor_symbol(BATCH_PULL)?}, ptr %i17, align 8" }
+    let activate = result_site(lines, capture)?
+    if admission < 2 || activate <= admission + 2 || received <= activate {
+        fail .Evidence("misordered stream transfer")
+    }
+    let moved = command_transfer(lines, activate, 96, frame.prepared, frame.payload)?
+    let split = ir.clone()
+    if adapter == .Batch {
+        if lines[admission - 2] != "  store i64 %i28, ptr %i57, align 8" { fail .Evidence("wrong batch text") }
+        split = split_after(split, lines[admission - 2], .BeforeSubmit)?
+    }
+    split = split_after(split, lines[admission], .AfterPreparation)?
+    split = split_after(split, lines[moved], .BeforeExecution)?
+    if adapter == .Batch { return output_handoff(split, lines, received, "%i70", "%i15")? }
+    mark_fragment_finish(split, lines, received, reply_target(FINISH_RAW, modules)?)?
+}
+
+priv fn split_adapter_owner(dir: str, path: str, symbol: str, modules: Modules, adapter: StreamAdapter)
+    -> str from {} needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    let original = straight_owner(dir, path, before_extraction(true)?)?
+    verified_outline(dir, path, mark_adapter_entries(original, symbol, modules, adapter)?)?
+}

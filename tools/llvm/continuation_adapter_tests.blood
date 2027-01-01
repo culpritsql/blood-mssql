@@ -1,0 +1,110 @@
+namespace checks
+
+@tag("host")
+test "the batch completion releases only the output vector after an accepted reply" {
+    provide { std.sys.Host } {
+        reject_channel_edits(adapter_receiver(.Batch), [
+            ("ptr %arg12, ptr %i16", "ptr %arg12, ptr %i17"),
+            ("ptr %arg11, ptr %i16", "ptr %arg11, ptr %arg12"),
+            ("br i1 %targetBlock,", "br i1 true,"),
+            (visitor_symbol(BATCH_PULL)?, visitor_symbol(RAW_PULL)?),
+            ("store ptr null", "store ptr %i16"),
+            ("i8 0, ptr %i17", "i8 1, ptr %i17"),
+            ("ptr %arg13, ptr %arg14", "ptr %arg14, ptr %arg13"),
+            ("br i1 %targetBlock3,", "br i1 true,"),
+            ("ptr %i19, ptr %i15", "ptr %i19, ptr %i16"),
+            ("ptr nonnull %i70.reload", "ptr nonnull %i68.reload"),
+            ("ptr %i68.reload, ptr %i15", "ptr %i68.reload, ptr %i19"),
+        ])?
+    }
+}
+
+@tag("host")
+test "raw delivery captures the initialized tracker and tests the actual drain flag after release" {
+    provide { std.sys.Host } {
+        reject_channel_edits(adapter_receiver(.Raw), [
+            ("ptr %arg2, ptr %arg3", "ptr %arg2, ptr %i6"),
+            ("store i64 0", "store i64 1"),
+            ("store i8 0", "store i8 1"),
+            ("store ptr %i6, ptr %i12", "store ptr %i7, ptr %i12"),
+            (visitor_symbol(RAW_PULL)?, visitor_symbol(BATCH_PULL)?),
+            ("store ptr %i12", "store ptr null"),
+            ("i8 1, ptr %i8", "i8 0, ptr %i8"),
+            ("br i1 %targetBlock2,", "br i1 true,"),
+            ("ptr %i10, ptr %i7", "ptr %i10, ptr %i6"),
+            ("ptr nonnull %i7", "ptr nonnull %i10"),
+            ("ptr %i6, i1 %i28.reload", "ptr %i6, i1 false"),
+            ("<finish.call>", "<response.call>"),
+        ])?
+    }
+}
+
+priv fn decoder_declarations(adapter: StreamAdapter) -> str from {} fails { Failure } {
+    let pull = adapter_pull(adapter)
+    let thunk = visitor_symbol(pull)?
+    let result = "ptr noalias nonnull sret(%0) align 8"
+    let slot = "ptr noalias nonnull align 8 dereferenceable"
+    let capture = if adapter == .Raw { "  %i = load ptr, ptr %arg2, align 8\n" } else { "" }
+    let input = if adapter == .Raw { ", ptr nonnull align 8 %i" } else { "" }
+    let extra = if adapter == .Raw { ", $slot(16)" } else { "" }
+    let lines: Vec<str> = [
+        "", "%0 = type { i8, [16 x i64] }",
+        "define weak_odr hidden fastcc void @$thunk($result %arg, ptr %arg1, ptr %arg2) #0 {",
+        "bb:", "${capture}  tail call fastcc void @\"$pull\"($result %arg, ptr %arg1$input)",
+        "  ret void", "}",
+        "declare hidden fastcc void @\"$pull\"($result dereferenceable(136), $slot(480)$extra) #1", "",
+    ]
+    std.text.join(lines, "\n")
+}
+
+test "batch and raw thunks require their exact decoder body, cursor and capture" {
+    for adapter in [StreamAdapter.Batch, .Raw] {
+        let ir = decoder_declarations(adapter)?
+        let pull = adapter_pull(adapter)
+        require_pull_thunk(ir, adapter)?
+        for (original, changed) in [
+            (visitor_symbol(pull)?, visitor_symbol(VISITOR_PULL)?),
+            ("tail call fastcc void @\"$pull\"", "tail call fastcc void @\"other\""),
+            ("dereferenceable(136)", "dereferenceable(128)"),
+            ("dereferenceable(480)", "dereferenceable(488)"),
+            ("  ret void", "  call void @other()\n  ret void"),
+        ] {
+            let altered = replace_once(ir, original, changed)?
+            assert (try require_pull_thunk(altered, adapter)).is_err()
+        }
+    }
+    let ir = decoder_declarations(.Raw)?
+    for (original, changed) in [
+        ("load ptr, ptr %arg2", "load ptr, ptr %arg1"),
+        ("ptr nonnull align 8 %i", "ptr nonnull align 8 %arg2"),
+        ("dereferenceable(16)", "dereferenceable(8)"),
+    ] {
+        let altered = replace_once(ir, original, changed)?
+        assert (try require_pull_thunk(altered, .Raw)).is_err()
+    }
+}
+
+test "a receiver requires its own stream mode and the matching registered decoder" {
+    let pulls = [batch_adapter(), fragment_adapter()]
+    let kinds = [StreamAdapter.Batch, .Raw]
+    for i in 0..2u64 {
+        let adapter = kinds[i]
+        let spec = adapter_receiver(adapter)
+        let wanted = RequestedModules {}
+        assert (try require_adapter_instances(wanted, spec, adapter)).is_err()
+        request_contract(mut wanted, pulls[1 - i])?
+        assert (try require_adapter_instances(wanted, spec, adapter)).is_err()
+        request_contract(mut wanted, pulls[i])?
+        require_adapter_instances(wanted, spec, adapter)?
+        assert (try require_adapter_instances(wanted, spec, kinds[1 - i])).is_err()
+        check_continuation_roles(spec)?
+        spec.regions[0].goals -= 1
+        assert (try check_continuation_roles(spec)).is_err()
+        let modules = Modules { directory: "" }
+        let delivery = delivery_symbol(adapter_mode(adapter))
+        modules.primary.insert(adapter_delivery(adapter), Definition { shard: "", symbol: delivery.clone() })
+        require_adapter_target(modules, STREAM_DELIVERY, delivery, adapter)?
+        assert (try require_adapter_target(modules, STREAM_DELIVERY, delivery_symbol(.Typed), adapter)).is_err()
+        assert (try require_adapter_target(modules, STREAM_DELIVERY, delivery, kinds[1 - i])).is_err()
+    }
+}

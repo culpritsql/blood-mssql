@@ -1,0 +1,97 @@
+namespace checks
+
+test "the exact direct decoder is required even if its sibling has a clock receipt" {
+    let calls = sampled_visitor_streams()
+    let selectors = [batch_adapter(), fragment_adapter()]
+    let kinds = [StreamAdapter.Batch, .Raw]
+    for i in 0..2u64 {
+        let adapter = kinds[i]
+        let open = calls[i]
+        let pull = selectors[i]
+        require_pull_guard([open.clone(), pull.clone()], adapter)?
+        require_pull_guard([pull.clone()], adapter)?
+        assert (try require_pull_guard([open.clone()], adapter)).is_err()
+        assert (try require_pull_guard([selectors[1 - i].clone()], adapter)).is_err()
+        assert (try require_pull_guard([pull.clone(), pull.clone()], adapter)).is_err()
+        let altered = pull.clone()
+        altered.specialization = open.specialization.clone()
+        assert (try require_pull_guard([altered.clone()], adapter)).is_err()
+        altered = pull.clone()
+        altered.specialization = selectors[1 - i].specialization.clone()
+        assert (try require_pull_guard([altered.clone()], adapter)).is_err()
+        altered = pull.clone()
+        altered.host_clock = true
+        assert (try require_pull_guard([altered.clone()], adapter)).is_err()
+        altered = pull.clone()
+        altered.secondary_control = .None
+        assert (try require_pull_guard([move altered], adapter)).is_err()
+    }
+}
+
+priv fn direct_job_index(selected: ProofSelection, plan: [ProofNode], name: str) -> u64 fails { Failure } {
+    let found = plan.len()
+    for i in 0..plan.len() {
+        let .Verify(part) = plan[i].job else { continue }
+        if selected.contracts[part.contract_index].name != name { continue }
+        if found != plan.len() { fail .Evidence("duplicate direct proof for $name") }
+        found = i
+    }
+    if found == plan.len() { fail .Evidence("missing direct proof for $name") }
+    found
+}
+
+priv fn check_pull_prerequisite(selected: ProofSelection, adapter: StreamAdapter, sampled: bool)
+    needs { std.test.Asserts } fails { Failure }
+{
+    let source = adapter_source(adapter)
+    let target = adapter_receiver(adapter)
+    let plan = proof_plan(selected)?
+    let receiver = single_owner_job(selected, plan, target.subject)?
+    let pull = direct_job_index(selected, plan, "$source.pull")?
+    assert pull < receiver && plan[receiver].requires_jobs.contains(pull)
+    let ready = completed_parents(selected, plan, receiver)?
+    require_prior_continuations(target, ready.continuations)?
+    assert !ready.checked.contains(source)
+    assert !ready.checked.contains("$source.open") && !ready.checked.contains("$source.pull")
+
+    // A later region may require this continuation by its qualified
+    // label. That label must not double as a direct proof receipt.
+    record_regions(mut ready, .Continuation(target.clone()))
+    assert ready.continuations.contains("$source.open")
+    for subject in [source.clone(), "$source.pull", "$source.open"] {
+        assert (try require_loop_source(ready.checked, subject)).is_err()
+        let other = acknowledgement_loop()
+        other.subject = subject.clone()
+        other.calls.clear()
+        let assumed = clock_sources(selected.contracts, selected.omitted_clock_sources)
+        assert (try outline_parents(plan, selected, .Loop(move other), assumed)).is_err()
+    }
+
+    let stale = plan.clone()
+    stale[receiver].requires_jobs = []
+    assert (try completed_parents(selected, stale, receiver)).is_err()
+    let repeated = plan.clone()
+    repeated[receiver].requires_jobs.push(pull)
+    assert (try completed_parents(selected, repeated, receiver)).is_err()
+    let cyclic = plan.clone()
+    cyclic[receiver].requires_jobs.push(receiver)
+    assert (try completed_parents(selected, cyclic, receiver)).is_err()
+    if sampled {
+        let open = direct_job_index(selected, plan, "$source.open")?
+        assert !plan[receiver].requires_jobs.contains(open)
+        let swapped = plan.clone()
+        swapped[pull].job = plan[open].job
+        assert (try completed_parents(selected, swapped, receiver)).is_err()
+    }
+}
+
+test "batch and raw decoder receipts never confer an unconditional entry or source proof" {
+    for adapter in [StreamAdapter.Batch, .Raw] {
+        let source = adapter_source(adapter)
+        let selected = select_proofs(llvm_contracts(), outlined_proofs(), ["$source.pull"])?
+        check_pull_prerequisite(selected, adapter, true)?
+        let _ = restrict_clocks(mut selected, "x86_64-unknown-linux-gnu", ["$source.pull"])?
+        assert selected.omitted_clock_sources.contains(source)
+        check_pull_prerequisite(selected, adapter, false)?
+    }
+}
