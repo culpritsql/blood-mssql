@@ -1,0 +1,88 @@
+namespace checks
+
+test "sampled task readers bind both the host profile and the address law" {
+    let count = 0u64
+    for spec in clock_contracts() {
+        if spec.name != "mssql.time_left" && spec.name != "mssql.checkpoint" { continue }
+        count += 1
+        let owner = "blood$$mssql_${spec.name}$$f470a826653193c19cd22aa93b19e755"
+        assert scope_reader(spec, owner)? == .Some(owner.clone())
+        assert (try scope_reader(spec, "wrong_owner")).is_err()
+        assert partition_label(spec, 0) == .Some("mssql.scope_address.part-1")
+        let changed = spec.clone()
+        changed.partition_law = .None
+        assert (try scope_reader(changed, owner)).is_err()
+        assert (try require_clock_profile(changed)).is_err()
+        changed = spec.clone()
+        changed.host_clock = false
+        assert (try scope_reader(changed, owner)).is_err()
+        changed = spec.clone()
+        changed.thread = .Some(.{ runtime: 1 })
+        assert (try scope_reader(changed, owner)).is_err()
+        changed = spec.clone()
+        changed.helpers.push("additional helper")
+        assert (try scope_reader(changed, owner)).is_err()
+    }
+    assert count == 2
+    let unrelated = deadline_contract()
+    unrelated.partition_law = .Some(SCOPE_ADDRESS_LAW.clone())
+    assert (try require_clock_profile(unrelated)).is_err()
+}
+
+priv fn task_sample_fixture() -> str from {} {
+    let scan = "@\"clock_owner.bb_1.i.i.i.i\"(i64 %storemerge.reload, ptr %slot_1.i1.i.i.i, ptr %slot_2.i2.i.i.i, ptr %slot_3.i3.i.i.i)"
+    let ir = clock_fixture(std.text.join([
+        "  %tick = call i64 @clock_gettime_nsec_np(i32 8)",
+        "  call void @\"clock_owner.cold.2\"() #9",
+        "  call void @\"clock_owner.cold.1\"() #9",
+        "  %targetBlock = call i16 $scan",
+    ], "\n"))
+    ir.push("define internal i16 $scan #4 {\n  ret i16 0\n}\n")
+    for index in [1u64, 2] {
+        ir.push("define internal void @\"clock_owner.cold.$index\"() #8 {\n  unreachable\n}\n")
+    }
+    move ir
+}
+
+test "sampled task owners cannot skip or repeat the clock through their outlines" {
+    let modules = Modules { directory: "", triple: DARWIN_ARM64 }
+    let ir = task_sample_fixture()
+    check_clock_origin(ir, modules, "mssql.time_left", "clock_owner")?
+    assert (try check_clock_origin(ir, modules, "mssql.checkpoint", "clock_owner")).is_err()
+    for (old, bad) in [
+        ("entry_alloca:", "entry_alloca:\n  br label %skip"),
+        ("i32 8", "i32 7"),
+        ("ret i64 %tick", "call i64 @\"clock_owner\"(i64 3)\n  ret i64 %tick"),
+        ("call void @\"clock_owner.cold.2\"", "call void @\"clock_owner.cold.1\""),
+        ("define internal void @\"clock_owner.cold.1\"", "declare void @\"clock_owner.cold.1\""),
+        ("call i16", "call i32"),
+        ("define internal i16", "define hidden i16"),
+        ("%targetBlock =", "call void @\"clock_owner.cold.1\"() #9\n  %targetBlock ="),
+    ] {
+        let changed = replace_once(ir, old, bad)?
+        assert (try check_clock_origin(changed, modules, "mssql.time_left", "clock_owner")).is_err()
+    }
+}
+
+test "sampled task traps require the same runtime site after branch folding" {
+    let symbol = "blood$$mssql_mssql.time_left$$f470a826653193c19cd22aa93b19e755"
+    let invoke = "  call void @\"$symbol.cold.1\"() #9"
+    let body = std.text.join([
+        "", "define internal void @\"$symbol.cold.1\"() #8 {", "newFuncRoot:",
+        "  call void @__blood_trap_integer_overflow(ptr nonnull $TASK_LOAD_SITE) #10, !noalias !1",
+        "  unreachable", "}", "",
+    ], "\n")
+    require_scope_trap(body, symbol, invoke)?
+    for (before, after) in [
+        ("newFuncRoot:", "newFuncRoot:\n  br label %guard\n\nguard:"),
+        ("_integer_overflow", "_bounds"),
+        (TASK_LOAD_SITE.clone(), "@other"),
+        ("  unreachable", "  ret void"),
+        ("!noalias !1", "!range !1"),
+    ] {
+        let changed = replace_once(body, before, after)?
+        assert (try require_scope_trap(changed, symbol, invoke)).is_err()
+    }
+    let unrelated = "blood$$mssql_mssql.io_failure$$f470a826653193c19cd22aa93b19e755"
+    assert (try require_scope_trap(body.replace(symbol, unrelated), unrelated, invoke.replace(symbol, unrelated))).is_err()
+}
