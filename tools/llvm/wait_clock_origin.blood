@@ -1,0 +1,62 @@
+// An existing registration takes the success edge of set_interest.
+// There is one static time_left call in the loop. The per-path SAW
+// sample token distinguishes its first execution from a retry.
+namespace checks
+
+priv const WAIT_OUTPUT: str = "ptr sret(%E_aabedffcbbc633af455675dc0495885a) align 8"
+
+priv fn wait_dependency(ir: str, modules: Modules, name: str) -> str from {} fails { Failure } {
+    let .Ok(entry) = try modules.primary.get(name) else { fail .Evidence("missing $name in socket wait") }
+    if ir.split(entry.symbol).len() != 3 { fail .Evidence("unexpected $name references in socket wait") }
+    let symbol = "@\"${entry.symbol}\""
+    let _ = anonymous_body(ir, symbol)?
+    move symbol
+}
+
+priv fn stream_wait_body(ir: str, modules: Modules, owner: str) -> str from {} fails { Failure } {
+    let wait = wait_dependency(ir, modules, WAIT_READY)?
+    let arguments = "$WAIT_OUTPUT %__sret, ptr %arg_0, i32 %r_1.i.i.i, i8 %slot_2.sroa.0.0, i64 %arg_1"
+    let prefix = entry_prefix(owner, "  call fastcc void $wait($arguments)\n", ["entry_alloca"])?
+    let expected = "  %gep_f_0.i.i.i.i = getelementptr inbounds nuw i8, ptr %arg_0, i64 376\n"
+    expected.push("  %r_0.i.i.i.i = load i64, ptr %gep_f_0.i.i.i.i, align 8, !alias.scope !0\n")
+    expected.push("  %gep_f_2.i.i.i = getelementptr inbounds nuw i8, ptr %arg_0, i64 392\n")
+    expected.push("  %r_2.i.i.i = load i64, ptr %gep_f_2.i.i.i, align 8, !alias.scope !9\n")
+    expected.push("  %r_3.i.i.i21 = icmp ult i64 %r_2.i.i.i, %r_0.i.i.i.i\n")
+    expected.push("  %slot_2.sroa.0.0 = select i1 %r_3.i.i.i21, i8 3, i8 1\n")
+    expected.push("  %gep_f_0.i.i = getelementptr inbounds nuw i8, ptr %arg_0, i64 400\n")
+    expected.push("  %r_1.i.i.i = load i32, ptr %gep_f_0.i.i, align 4\n")
+    if prefix != expected {
+        fail .Evidence("socket wait can bypass the chosen interest or descriptor")
+    }
+    anonymous_body(ir, wait)?
+}
+
+// Skip only the predecessor comment printed on a basic block label.
+priv fn starts_wait_block(body: str, label: str, first: str) -> bool {
+    let parts = body.split("\n$label:")
+    if parts.len() != 2 { return false }
+    let .Ok(entry) = try std.text.split_once(parts[1], "\n") else { return false }
+    let note = entry.before.trim()
+    (note.is_empty() || note.starts_with("; preds = ")) && entry.after.starts_with(first)
+}
+
+priv fn require_wait_clock(ir: str, modules: Modules, owner: str, name: str) fails { Failure } {
+    let stream = name == WAIT_FOR_STREAM
+    let body = if stream { stream_wait_body(ir, modules, owner)? } else { owner.clone() }
+    let update = wait_dependency(ir, modules, "mssql.set_interest")?
+    let clock = wait_dependency(ir, modules, "mssql.time_left")?
+    let register = "$update($WAIT_OUTPUT %areg_43, ptr %arg_0, i32 %arg_1, i8 %arg_2)"
+    let _ = mandatory_dispatch(body, register)?
+    let attrs = if stream { "!range !10, !noundef !11" } else { "!range !0, !noundef !1" }
+    let profile = if stream { "!12" } else { "!2" }
+    let success = "  call fastcc void $register\n  %r_54 = load i8, ptr %areg_43, align 1, $attrs\n"
+    success.push("  %trunc = trunc nuw i8 %r_54 to i1\n  %cond = icmp eq i1 %trunc, false\n")
+    success.push("  br i1 %cond, label %bb_1, label %bb_2, !prof $profile\n\nbb_1:")
+    let resume = "  call void @llvm.lifetime.end.p0(i64 56, ptr nonnull %areg_43)\n  br label %bb_3\n"
+    let first = "  call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %areg_45)\n"
+    if !body.contains(success) || !starts_wait_block(body, "bb_1", resume) ||
+        !starts_wait_block(body, "bb_3", "${first}  call fastcc void $clock($WAIT_OUTPUT %areg_45, i64 %arg_3)\n") {
+        fail .Evidence("successful socket registration must check the caller deadline before polling")
+    }
+    require_clock_read(anonymous_body(ir, clock)?)?
+}

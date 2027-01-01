@@ -237,6 +237,24 @@ without a poll operation. The [two continuations](../../tools/llvm/continuation_
 add 14 symbolic checks in eight regions. Each region and the direct check
 also require a witnessed failure of an altered postcondition.
 
+Two [direct clock contracts](../../tools/llvm/targets/channel_clock.blood)
+start with an unchanged registration. For every descriptor and mask,
+[wait_ready](../../verification/llvm/mssql.wait_ready.saw) reaches the
+first budget check with no mutable watch fields and no readable event
+storage. [wait_for_stream](../../verification/llvm/mssql.wait_for_stream.saw)
+also computes the interest from the actual transmit cursor. Its admitted
+mask includes readable and adds writable only while sent is less than
+queued. The amounts range over all unsigned 64-bit pairs, including
+equality and defensive cursors beyond the queue.
+
+Each caller has one check at the exact deadline and one after it.
+Both must return a timeout under the [clock assumption](deadlines.md),
+preserve all masked thread slots and consume exactly one sample.
+Two independent counterexamples per caller change the return status
+and the reported cause. None of the four paths can reach the operating
+system poller. Registration changes and nonexpired waits are separate
+continuation checks below.
+
 The [registration wrapper](../../verification/continuation/mssql.set_interest.cfg)
 checks all pairs of current and requested masks. Only a difference can
 reach `Poll.modify_fd`. It receives the borrowed descriptor, token 1 and
