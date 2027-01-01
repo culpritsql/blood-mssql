@@ -72,7 +72,15 @@ runtime bytes are unchanged. The two paths that drop a diagnostic admit
 inline or static text. The [driver test](../../mssql/fault/browser_retry_tests.blood)
 uses an allocated message and checks that only `WouldBlock` enters
 the wait path, changes interest and observes an expired deadline.
-The poll service and arbitrary concurrent cancellation remain external.
+The [compiled decision regions](../../verification/continuation/mssql.retry_datagram.cfg)
+also cover `WouldBlock`. The [interruption test](../../verification/continuation/mssql.retry_datagram.interrupted.saw)
+reads a code only for `Other`. The [blocking test](../../verification/continuation/mssql.retry_datagram.blocking.saw)
+uses just the kind. Both leave the diagnostic unreadable. The wrapper
+drops the error once before retrying or borrowing the socket for
+`wait_ready`. It forwards the same watch, descriptor value, interest and
+deadline. Every other error moves to `io_failure`. Both continuations
+must pass first. The destructor implementation, poll service and
+arbitrary concurrent cancellation remain external.
 
 ## Compiled parser contracts
 
