@@ -1,0 +1,82 @@
+// A no-heap destructor can have an unchanged footprint. Require the
+// actual dispatch, guard and operand separately from the memory proof.
+namespace checks
+
+priv const DROP_CLOSE_PROGRESS: str = "__blood_drop_t_6b429b367211c9ec6514f92599a6f02c"
+priv const DROP_CONNECTION: str = "__blood_drop_t_bbd4195dd5163565c28d11133cd70a9e"
+priv const DROP_QUERY_STREAM: str = "__blood_drop_t_9ad9e36e9b29a878f3db24615ae741f8"
+
+priv fn close_drop(symbol: str, slot: str) -> str from {} {
+    "  call void @$symbol(ptr nonnull $slot)"
+}
+
+priv fn require_live_drop(body: str, slot: str, tag: u8, symbol: str) fails { Failure } {
+    let chunks = body.split("\n\n")
+    if chunks.len() != 3 { fail .Evidence("wrong number of guarded close blocks") }
+    let lines = chunks[0].split("\n")
+    if lines.len() < 5 { fail .Evidence("truncated close guard") }
+    let end = lines.len()
+    let loaded = release_value(lines[end - 3], "load i8, ptr $slot, align 1")?
+    let matched = release_value(lines[end - 2], "icmp eq i8 $loaded, $tag")?
+    let (release, empty) = status_edges(lines[end - 1], matched, false)?
+    let taken = continuation_arm(body, release)?
+    if taken != "${close_drop(symbol, slot)}\n  br label %$empty" { fail .Evidence("wrong guarded close") }
+    let _ = continuation_arm(body, empty)?
+}
+
+priv fn require_close_drop_sites(body: str, sites: [str]) fails { Failure } {
+    let next = 0u64
+    for line in body.split("\n") {
+        if !line.contains("@__blood_drop_t_") { continue }
+        if next == sites.len() || line != sites[next] { fail .Evidence("wrong owner drop") }
+        next += 1
+    }
+    if next != sites.len() { fail .Evidence("missing owner drop") }
+}
+
+priv fn require_detached_drop(body: str, stream: bool) fails { Failure } {
+    let (offset, tag, symbol) = if stream {
+        (2080u64, 2u8, DROP_CLOSE_PROGRESS.clone())
+    } else { (584u64, 1u8, DROP_ROLLBACK_ERROR.clone()) }
+    let bytes = if stream { 2392u64 } else { 1016u64 }
+    let copied = pool_copy("memcpy", "%i", "%arg1", bytes)
+    let .Ok(fields) = try std.text.split_once(body, "$copied\n") else { fail .Evidence("missing close owner") }
+    let slot = release_value(fields.after.split("\n")[0], "getelementptr inbounds nuw i8, ptr %i, i64 $offset")?
+    require_live_drop(body, slot, tag, symbol)?
+    require_close_drop_sites(body, [close_drop(symbol, slot)])?
+}
+
+priv fn require_final_drops(body: str, sites: [str]) fails { Failure } {
+    if sites.is_empty() || !body.ends_with("${sites[sites.len() - 1]}\n  ret void\n}\n") {
+        fail .Evidence("missing final owner destructor")
+    }
+    require_close_drop_sites(body, sites)?
+}
+
+priv fn require_close_region(body: str, kind: CloseOwner, name: str) fails { Failure } {
+    if name == "detach" { return require_detached_drop(body, kind == .Stream)? }
+    if name == "residue" {
+        let drop = if kind == .Stream { DROP_QUERY_STREAM.clone() } else { DROP_CONNECTION.clone() }
+        return require_final_drops(body, [close_drop(drop, "%i")])?
+    }
+    if name == "receipt" {
+        require_live_drop(body, "%i4", 1, DROP_CHANNEL_ERROR)?
+        return require_close_drop_sites(body, [close_drop(DROP_CHANNEL_ERROR, "%i4")])?
+    }
+    let session = close_drop(DROP_LOGIN_SESSION, "%i3")
+    if name == "vacant" {
+        require_live_drop(body, "%i7", 1, DROP_TAKEN_CHANNEL)?
+        return require_final_drops(body, [close_drop(DROP_TAKEN_CHANNEL, "%i7"), session])?
+    }
+    if name == "grace" { return require_final_drops(body, [session])? }
+    require_close_drop_sites(body, [])?
+}
+
+priv fn require_owner_drops(ir: str, owner: str, spec: ContinuationProof, kind: CloseOwner) fails { Failure } {
+    if kind == .Connection { require_scope_thread(ir)? }
+    let names = region_symbols(spec.subject, spec.regions, owner)?
+    for i in 0..names.len() {
+        let body = anonymous_body(ir, "@\"${names[i]}\"")?
+        require_close_region(body, kind, spec.regions[i].name)?
+    }
+}

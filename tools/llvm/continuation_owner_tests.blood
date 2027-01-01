@@ -1,0 +1,94 @@
+namespace checks
+
+test "connection close checks exactly one active diagnostic destructor before replacement" {
+    let dispatch = "  %old = load i8, ptr %i4, align 1\n  %held = icmp eq i8 %old, 1"
+    let guard = "  br i1 %held, label %full, label %next"
+    let release = close_drop(DROP_CHANNEL_ERROR, "%i4")
+    let entry = "define internal void @claim(ptr %i4) {\nnewFuncRoot:\n$dispatch\n$guard"
+    let body = "$entry\n\nfull:\n$release\n  br label %next\n\nnext:\n  ret void"
+    require_close_region(body, .Connection, "receipt")?
+    for (old, changed) in [
+        ("ptr %i4, align", "ptr %i8, align"), ("%old, 1", "%old, 0"),
+        ("br i1 %held", "br i1 false"), ("label %full, label %next", "label %next, label %full"),
+        ("br label %next", "br label %full"), (release.clone(), "  ret void"),
+        (release.clone(), "$release\n$release"),
+        (release.clone(), close_drop(DROP_ROLLBACK_ERROR, "%i4")),
+        (release.clone(), close_drop(DROP_CHANNEL_ERROR, "%i8")),
+    ] {
+        assert (try require_close_region(replace_once(body, old, changed)?, .Connection, "receipt")).is_err()
+    }
+    let drop = close_drop(DROP_QUERY_STREAM, "%i")
+    let stream = "$drop\n  ret void\n}\n"
+    require_close_region(stream, .Stream, "residue")?
+    assert (try require_close_region(stream, .Connection, "residue")).is_err()
+    assert (try require_close_region("", .Stream, "residue")).is_err()
+}
+
+test "stream detachment checks the original progress field and its failure arm" {
+    let move_owner = pool_copy("memcpy", "%i", "%arg1", 2392)
+    let offset = "  %state = getelementptr inbounds nuw i8, ptr %i, i64 2080"
+    let guard = "  %tag = load i8, ptr %state, align 1\n  %failed = icmp eq i8 %tag, 2"
+    let entry = "$move_owner\n$offset\n$guard\n  br i1 %failed, label %error, label %empty"
+    let drop = close_drop(DROP_CLOSE_PROGRESS, "%state")
+    let body = "$entry\n\nerror:\n$drop\n  br label %empty\n\nempty:\n  ret void"
+    require_close_region(body, .Stream, "detach")?
+    for (old, changed) in [
+        ("i64 2080", "i64 2088"), ("%tag, 2", "%tag, 1"),
+        ("ptr nonnull %state", "ptr nonnull %arg1"),
+        ("ptr %i, i64 2080", "ptr %arg1, i64 2080"),
+    ] {
+        assert (try require_close_region(replace_once(body, old, changed)?, .Stream, "detach")).is_err()
+    }
+}
+
+test "stream close consumes a full connection and returns the original option slot" {
+    let start = "declare hidden fastcc void @close(ptr noalias nonnull sret(%0) align 8 dereferenceable(56)"
+    let host = "ptr noalias nonnull readonly align 8 dereferenceable(8)"
+    let ir = "$start, ptr noalias nonnull align 8 dereferenceable(1016), $host) #3 align 64\n"
+    let target = "mssql.Conn.close_checked"
+    require_handoff_abi(ir, target, "@close", .OwnerClose(.Stream))?
+    for (old, changed) in [
+        ("sret(%0)", "sret(%3)"), ("(56)", "(48)"), ("(1016)", "(576)"),
+        ("readonly ", ""), ("align 64", "align 8"), ("@close(", "@close_alias("),
+    ] {
+        let changed_ir = replace_once(ir, old, changed)?
+        assert (try require_handoff_abi(changed_ir, target, "@close", .OwnerClose(.Stream))).is_err()
+    }
+}
+
+@tag("host")
+test "close shields exactly the live channel release and publishes the selected diagnostic" {
+    provide { std.sys.Host } {
+        reject_channel_edits(connection_close(), [
+            ("alloca %9, align 8", "alloca %9, align 1"),
+            ("%i6, ptr %i3, ptr %i4", "%i6, ptr %i4, ptr %i3"),
+            ("%i7, ptr %i6, ptr %i5", "%i7, ptr %i5, ptr %i6"),
+            ("label %codeRepl2, label %bb31", "label %bb31, label %codeRepl2"),
+            ("<vacant.call>\"(ptr %i7", "<vacant.call>\"(ptr %i6"),
+            ("br i1 %targetBlock", "br i1 false"),
+            ("i64 %i35, 1", "i64 %i35, 0"),
+            ("ptr %i3, ptr %i46.loc", "ptr %i, ptr %i46.loc"),
+            ("i1 %i46.reload,", "i1 true,"),
+            ("align 8 %i8, ptr %i5", "align 8 %arg, ptr %i7"),
+            ("<receipt.call>\"(ptr %i4, ptr %i8)", "<receipt.call>\"(ptr %i8, ptr %i4)"),
+            ("and i64 %i34, 4294967295\n  %i58", "and i64 %i55, 4294967295\n  %i58"),
+            ("<residue.call>\"(ptr %arg, ptr %i4", "<residue.call>\"(ptr %arg, ptr %i8"),
+        ])?
+    }
+}
+
+@tag("host")
+test "stream close moves the restored connection, closes it once and drops only the residue" {
+    provide { std.sys.Host } {
+        reject_channel_edits(stream_close(), [
+            ("i64 2392, i1 false", "i64 1016, i1 false"),
+            ("%arg1, ptr %i3, ptr %i4", "%arg1, ptr %i4, ptr %i3"),
+            ("ptr %i4, ptr %arg2, ptr %i6", "ptr %i4, ptr %arg2, ptr %i3"),
+            ("align 8 %arg, ptr %i6", "align 8 %arg, ptr %i3"),
+            ("ptr %i6, ptr %arg2", "ptr %i6, ptr %arg1"),
+            ("i64 1016, ptr nonnull %i6", "i64 576, ptr nonnull %i6"),
+            ("<residue.call>\"(ptr %i)", "<residue.call>\"(ptr %i6)"),
+            ("  ret void", "  store i8 0, ptr %arg\n  ret void"),
+        ])?
+    }
+}

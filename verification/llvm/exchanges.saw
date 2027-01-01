@@ -324,6 +324,81 @@ let channel_storage = do {
     return (data, used, layout);
 };
 
+// Five disjoint byte owners cross both public closes and the internal
+// channel handoff. No payload reads are justified by a descriptor move.
+let close_buffers = do {
+    (input,_,encrypted) <- channel_storage;
+    (output,_,plaintext) <- channel_storage;
+    (queue,_,queued) <- channel_storage;
+    (payload,_,loaded) <- channel_storage;
+    (scratch,_,received) <- channel_storage;
+    let transport at = do {
+        llvm_points_to_at_type (llvm_elem at 40) channel_buffer (encrypted input);
+        llvm_points_to_at_type (llvm_elem at 44) channel_buffer (plaintext output);
+    };
+    let buffers at = do {
+        llvm_points_to_at_type (llvm_elem at 58) channel_buffer (queued queue);
+        llvm_points_to_at_type (llvm_elem at 62) channel_buffer (loaded payload);
+        llvm_points_to_at_type (llvm_elem at 68) channel_buffer (received scratch);
+    };
+    return (transport,buffers);
+};
+
+let close_channel at = llvm_cast_pointer at (llvm_array 72 (llvm_int 64));
+let close_session = do {
+    (slot,image,phase,_) <- session_input;
+    llvm_precond (pool_droppable {{ image@2 }});
+    llvm_precond (pool_droppable {{ image@5 }});
+    return (slot,image,phase);
+};
+
+// Release success initializes only the option tag. A local detail and
+// a multi-cause release retain distinct live allocations through a move.
+let close_report present detail address = do {
+    let buffer = llvm_cast_pointer address (llvm_array 7 (llvm_int 64));
+    let flag = if present then {{ 1 : [8] }} else {{ 0 : [8] }};
+    llvm_points_to_at_type (llvm_elem buffer 0) (llvm_int 8) (llvm_term flag);
+    if present then do {
+        llvm_points_to_at_type (llvm_elem buffer 1) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+        retain_vector buffer 2 3 4 detail {{ 24 : [64] }} {{ 32 : [64] }};
+    } else return ();
+};
+
+let grouped_report = do {
+    count <- llvm_fresh_var "release count" (llvm_int 64);
+    capacity <- llvm_fresh_var "group room" (llvm_int 64);
+    llvm_precond {{ (2 <= count) && (count <= capacity) && (capacity < 2^^48) }};
+    storage <- llvm_symbolic_alloc true 8 {{ capacity * 48 + 8 }};
+    let place address = do {
+        let buffer = llvm_cast_pointer address (llvm_array 7 (llvm_int 64));
+        llvm_points_to_at_type (llvm_elem buffer 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+        llvm_points_to_at_type (llvm_elem buffer 1) (llvm_int 8) (llvm_term {{ 19 : [8] }});
+        retain_vector buffer 2 3 4 storage count capacity;
+    };
+    return place;
+};
+
+let close_reports io_case transfer = do {
+    absent <- verify_reader (do { transfer (close_report false llvm_null); });
+    owned <- verify_reader (do {
+        detail <- llvm_alloc_readonly (llvm_array 32 (llvm_int 8));
+        transfer (close_report true detail);
+    });
+    fault <- verify_reader (do {
+        cause <- io_case;
+        transfer (\address -> do {
+            let buffer = llvm_cast_pointer address (llvm_array 7 (llvm_int 64));
+            llvm_points_to_at_type (llvm_elem buffer 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+            cause (llvm_elem buffer 1);
+        });
+    });
+    grouped <- verify_reader (do {
+        place <- grouped_report;
+        transfer place;
+    });
+    return ();
+};
+
 // MessageReader starts at byte 464 in the channel. The three backing
 // pointers belong to the unread queue, partial payload and receive buffer.
 let channel_slots = do {
