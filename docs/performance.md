@@ -6,8 +6,9 @@ the two reports separate. A fast compiler run tells us little about the
 cost of decoding a large result.
 
 For a SQL Server-free comparison with five other public drivers, run the
-[client replay](../benchmarks/clients/README.md). It reports client CPU per
-validated row, query latency, throughput and peak memory separately.
+[client replay](../benchmarks/clients/README.md). The [six-client results](client-performance.md)
+include client CPU per validated row, query latency, throughput, peak memory
+and the raw samples for each run.
 
 For same-query latency, throughput and memory, see [live result delivery](row-performance.md).
 For the cost of login, reset and reuse on SQL Server, see the [live pool measurements](pool-performance.md).

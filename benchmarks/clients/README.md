@@ -5,6 +5,8 @@ A small [loopback peer](replay) serves prebuilt TDS replies. No SQL Server,
 network service, database credentials or query plan is involved.
 The driver packages still use only Blood.
 
+See the [six-client results and raw samples](../../docs/client-performance.md) for a measured run.
+
 ## Reproduce the comparison
 
 Run from the root of a clean checkout. The build downloads toolchains and
