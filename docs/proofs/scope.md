@@ -87,7 +87,16 @@ The prepared entry points preserve all four statement words, including the compl
 
 [Tx.update](../../verification/llvm/mssql.Tx.update.saw) also starts with an occupied pin. It claims the connection and calls [Conn.update](../../verification/llvm/mssql.Conn.update.saw) with only the clause tag initialized. Missing assignments, a missing predicate and an earlier builder failure all return the exact 48-byte configuration message at Bind with outcome NotSent. The SQL string, values and host services remain unreadable.
 
-Each check executes the real pin return. Separate images cover all 127 arbitrary connection words, a rollback message and the three channel buffers. The caller must restore the occupied slot, mutex and thread state. Changing the stage or leaving the slot empty must produce a counterexample.
+[Tx.column_metadata](../../verification/llvm/mssql.Tx.column_metadata.saw) follows the same claim and return for [five target rejections](../../verification/llvm/bulk_targets.saw). They cover overlong names, empty or blank names, embedded NUL, qualified temporary tables and a database without a schema. Each case checks its own message bytes and descriptor. The six [reviewed table writes](../../tools/llvm/binding_table.blood) remain opaque. Reaching one fails the check.
+
+Each check executes the real pin return. Separate images cover all 127 arbitrary connection words, a rollback message and the three channel buffers. A fourth image carries all three buffers, the rollback message and distinct database and language strings together. The six backing allocations remain unreadable. The caller must restore the occupied slot, mutex and thread state. Changing the stage or leaving the slot empty must produce a counterexample.
+
+Run both pairs from the tools directory.
+
+```sh
+blood run --frozen -- symbolic --jobs 1 --subject mssql.Conn.update --subject mssql.Tx.update \
+  --subject mssql.Conn.column_metadata --subject mssql.Tx.column_metadata
+```
 
 ### Returning commands on a borrowed connection
 
