@@ -90,3 +90,15 @@ The two controls substitute the cleanup timeout and interchange the two policy b
 ~~~text
 blood run --frozen -- symbolic --jobs 1 --subject mssql.prepare_statement
 ~~~
+
+## Deferred cancellation
+
+The [recovery contract](../../verification/llvm/mssql.recover_interruption.saw) starts with the primary error already set and an empty cleanup slot. It quantifies over all 64-bit cleanup durations, clock readings and cancellation control words. The [entry check](../../tools/llvm/recovery_clock_origin.blood) binds the saturating shield increment, deadline arithmetic, the same receiver pointers and the freshly computed deadline at the single call to `interrupt_request`. The caller must restore its saved depth on return.
+
+The compiled nested call covers the [three preflight failures](../../verification/llvm/mssql.interrupt_request.saw). An unsupported reply grammar fails immediately. Query and RPC allow either no cursor or an allocation-free cursor before EOM. A session outside Reading rejects the transition. Reading reaches packet construction with any invalid 16-bit packet size. Neither the channel nor host services have readable contents. On every covered failure the complete original diagnostic, outcome and primary cause survive. The cleanup stores the exact wire error tag, message bytes and length. The transaction pin clears, the session retires, and the calling thread's original control word is restored. The controls retain the original session or misclassify the malformed packet as a protocol error.
+
+This scope ends before a valid ATTENTION send. It excludes EOM completion, releasing heap-backed cursor fields, replacing an earlier cleanup cause, and host execution. The [separate continuation](../../verification/continuation/mssql.recover_interruption.failed.saw) starts after an arbitrary cleanup error returns and checks storage and retirement independently.
+
+~~~text
+blood run --frozen -- symbolic --jobs 1 --subject mssql.recover_interruption
+~~~

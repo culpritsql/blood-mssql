@@ -1,0 +1,56 @@
+namespace checks
+
+// A small standalone owner with deliberately different SSA names on
+// entry and restoration exercises both sides of the binding.
+priv fn recovery_clock_fixture() -> str from {} fails { Failure } {
+    let owner = "  %scratch = alloca i64, align 8\n"
+    owner.push("  %first = getelementptr i8, ptr @__blood_rt_tls, i64 0\n")
+    owner.push("  %slot = getelementptr inbounds nuw i8, ptr %first, i64 280\n")
+    owner.push("  %saved = load i64, ptr %slot, align 8\n")
+    owner.push("  %low = and i64 %saved, 4294967295\n")
+    owner.push("  %full = icmp eq i64 %low, 4294967295\n")
+    owner.push("  %more = add nuw nsw i64 %low, 1\n")
+    owner.push("  %depth = select i1 %full, i64 4294967295, i64 %more\n")
+    owner.push("  %high = and i64 %saved, -4294967296\n")
+    owner.push("  %entered = or i64 %high, %depth\n")
+    owner.push("  store i64 %entered, ptr %slot, align 8\n")
+    owner.push(recovery_dispatch("worker"))
+    owner.push("  %last = getelementptr i8, ptr @__blood_rt_tls, i64 0\n")
+    owner.push("  %target = getelementptr inbounds nuw i8, ptr %last, i64 280\n")
+    owner.push("  %current = load i64, ptr %target, align 8\n")
+    owner.push("  %upper = and i64 %current, -4294967296\n")
+    owner.push("  %before = and i64 %saved, 4294967295\n")
+    owner.push("  %restored = or disjoint i64 %upper, %before\n")
+    owner.push("  store i64 %restored, ptr %target, align 8")
+    let ir = replace_once(clock_fixture(owner), "ret i64 %tick", "ret i8 0")?
+    ir.push("define internal fastcc void @\"worker\"() {\nentry_alloca:\n  ret void\n}\n")
+    move ir
+}
+
+test "ATTENTION recovery binds the sampled deadline, nested worker and saved cancellation shield" {
+    let modules = Modules { directory: "", triple: DARWIN_ARM64 }
+    modules.primary.insert("mssql.interrupt_request", .{ shard: "", symbol: "worker" })
+    let ir = recovery_clock_fixture()?
+    check_clock_origin(ir, modules, RECOVER_INTERRUPTION, "clock_owner")?
+    let order = "  ret i8 0\n\n; uselistorder directives\n  uselistorder i64 %arg_3, { 1, 0 }"
+    check_clock_origin(replace_once(ir, "  ret i8 0", order)?, modules, RECOVER_INTERRUPTION, "clock_owner")?
+    for (old, bad) in [
+        ("  %scratch", "  br label %skip\nskip:\n  %scratch"),
+        ("ptr %first, i64 280", "ptr %first, i64 288"),
+        ("store i64 %entered", "store i64 %saved"),
+        ("%arg_3, 18446744073710", "%arg_3, 18446744073711"),
+        ("%arg_3, 1000000", "%arg_2, 1000000"),
+        ("i64 %slot_3.i8.i.0", "i64 %arg_3"),
+        ("ptr %arg_0, ptr %arg_1", "ptr %arg_1, ptr %arg_0"),
+        ("ptr %arg_4, ptr %arg_5", "ptr %arg_5, ptr %arg_4"),
+        ("%before = and i64 %saved", "%before = and i64 %current"),
+        ("or disjoint i64 %upper", "or disjoint i64 %high"),
+        ("  ret i8 0", "  ret i8 0\nlate:\n  unreachable"),
+        ("  %last =", "  ret i8 1\n  %last ="),
+        ("define internal fastcc", "declare internal fastcc"),
+        ("  %last =", "  call fastcc void @\"worker\"()\n  %last ="),
+    ] {
+        let changed = replace_once(ir, old, bad)?
+        assert (try check_clock_origin(changed, modules, RECOVER_INTERRUPTION, "clock_owner")).is_err()
+    }
+}
