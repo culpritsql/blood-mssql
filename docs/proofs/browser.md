@@ -50,7 +50,17 @@ would fail this proof. The [driver test](../../mssql/fault/browser_tests.blood)
 exercises the same precedence at an expired deadline. Valid names continue
 to address resolution outside this admission check.
 
-## Datagram retry policy
+## Datagram deadline and retry policy
+
+The [send contract](../../verification/llvm/mssql.send_browser_request.saw)
+checks every 64-bit deadline at equality and after expiry. It covers every
+representable request size and a null pointer for the empty request.
+The descriptor, poller, destination and payload are unreadable. The
+first checkpoint must return `Timeout` before using any of them. The
+Darwin ARM64 proof assumes masked cancellation and one arbitrary monotonic
+clock sample. A ghost bit rejects a missing or repeated read even though
+the retry loop can return to this checkpoint. Successful sends, retries
+and the host network implementation remain outside this expiry contract.
 
 The [compiled retry contract](../../verification/llvm/mssql.retry_datagram.saw)
 checks all 12 I/O kinds other than `WouldBlock` on a thread with an
