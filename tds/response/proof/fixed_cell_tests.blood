@@ -1,0 +1,87 @@
+/// Compare the direct fixed cell in a mixed row with the ordinary scalar
+/// reader. Both see the same payload. Fixture values are independent of both.
+namespace tds
+
+priv fn mixed_projection(field: FieldWitness) -> PendingRows needs { std.test.Asserts } fails { Error } {
+    let definitions: Vec<u8> = [2, 0, 0, 0, 0, 0, 1, 0, 0x26, 1, 0]
+    definitions.push_bytes(field.definition)
+    let decoder = ReplyDecoder { kind: .Query }
+    let metadata = std.bytes.Reader.new(definitions)
+    begin_rows(mut decoder, mut metadata)?
+    assert metadata.is_empty()
+    assert decoder.pending.wire[0].format is .Nullable && decoder.pending.wire[1].format is .Fixed
+    move decoder.pending
+}
+
+priv fn check_fixed_cell(
+    pending: PendingRows, payload: [u8], expected: Option<Value>, compressed: bool, retain: bool,
+) needs { std.test.Asserts } {
+    let direct = std.bytes.Reader.new(payload)
+    let scalar = try read_value(mut direct, pending.wire[1])
+    let bytes: Vec<u8> = []
+    if compressed { bytes.push(0) }
+    bytes.push_bytes([1, 0x59])
+    let start = bytes.len()
+    bytes.push_bytes(payload)
+    if expected.is_some() { bytes.push(0xfd) }
+    let input = std.bytes.Reader.new(bytes)
+    let assert .Some(.Row(row)) = prior_row()
+    let alias = row.clone()
+    let decoded = try read_row(pending, mut input, compressed, retain, .{}, mut row)
+    assert input.pos() == start + direct.pos()
+    assert prior_row() == .Some(.Row(move alias))
+    if expected is .Some(value) {
+        assert scalar == .Ok(value.clone()) && direct.is_empty()
+        assert decoded.is_ok() && input.peek_u8() is .Some(0xfd)
+        if retain {
+            assert row == [Value.TinyInt(0x59), value.clone()]
+        } else {
+            assert row.is_empty()
+        }
+    } else {
+        let assert .Err(.Protocol(reason)) = scalar
+        assert decoded == .Err(.Protocol(reason.clone()))
+        assert row.is_empty() && row.cap() == 0
+    }
+}
+
+test "all eleven fixed cell types replace old storage and reject every truncated prefix" {
+    let fields = fixed_witnesses()?
+    assert fields.len() == 11
+    for field in fields {
+        let pending = mixed_projection(field)?
+        for compressed in [false, true] {
+            for retain in [false, true] {
+                check_fixed_cell(pending, field.payload, .Some(field.value.clone()), compressed, retain)
+                for end in 0..field.payload.len() {
+                    check_fixed_cell(pending, field.payload[..end], .None, compressed, retain)
+                }
+            }
+        }
+        let bytes: [u8; 3] = [2, 1, 0x59]
+        let input = std.bytes.Reader.new(bytes)
+        let assert .Some(.Row(row)) = prior_row()
+        assert (try read_row(pending, mut input, true, true, .{}, mut row)) is .Err(.Protocol(_))
+        assert input.is_empty() && row.cap() == 0
+    }
+}
+
+test "fixed cells reject invalid bits, nonfinite floats and out of range timestamps after a valid prefix" {
+    for field in fixed_witnesses()? {
+        let invalid = match field.sql_type {
+            .Bit => "02",
+            .Real => "0000807f",
+            .Float => "010000000000f87f",
+            .SmallDateTime => "0000a005",
+            .DateTime => "0000000000828b01",
+            _ => continue,
+        }
+        let pending = mixed_projection(field)?
+        let payload = std.enc.hex_decode_vec(invalid)?
+        for compressed in [false, true] {
+            for retain in [false, true] {
+                check_fixed_cell(pending, payload, .None, compressed, retain)
+            }
+        }
+    }
+}

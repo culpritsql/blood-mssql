@@ -24,9 +24,6 @@ priv fn iteration_passes(spec: LoopProof) -> str from {} {
     // Demote aggregate intermediates before SROA when an inlined
     // slice result would leave a partially constructed LLVM value.
     if spec.demote_registers { prefix.push("function(reg2mem),") }
-    // Keep block labels stable. Thread inactive payload branches only
-    // after extracting each region and the retained wrapper.
-    if spec.normalization == .ScalarResultHelpers { finish.push(",$SCALAR_RESULT_PASSES") }
     if splits_cold_helpers(spec.normalization) {
         // Keep vector reservation and fallback growth available as
         // ordinary LLVM functions. Name cold blocks so the reviewed
@@ -85,14 +82,27 @@ priv fn inline_selection(spec: LoopProof, modules: Modules, symbol: str) -> Vec<
         fail .Evidence("unexpected loop helper selection")
     }
     for name in spec.inline_group {
-        let .Ok(body) = try modules.primary.get(name) else { fail .Evidence("unknown inline helper $name") }
-        let arg = "--func=${body.symbol}"
-        if source_symbol(body.symbol) != .Some(name.clone()) || selected.contains(arg) {
-            fail .Evidence("invalid inline helper $name")
-        }
+        let arg = loop_helper(modules, name)?
+        if selected.contains(arg) { fail .Evidence("duplicate inline helper $name") }
         selected.push(move arg)
     }
     move selected
+}
+
+priv fn loop_helper(modules: Modules, name: str) -> str from {} fails { Failure } {
+    let .Ok(body) = try modules.primary.get(name) else { fail .Evidence("unknown loop helper $name") }
+    if source_symbol(body.symbol) != .Some(name.clone()) { fail .Evidence("invalid loop helper $name") }
+    "--func=${body.symbol}"
+}
+
+// Inlining a tagged scalar before the row loop is outlined carries
+// inactive payload bytes across iterations. Keep the compiled reader
+// separate until the step has its own argument and result slots.
+priv fn row_scalar_selection(spec: LoopProof, modules: Modules) -> Vec<str> from {} fails { Failure } {
+    if spec.normalization != .ScalarResultHelpers || spec.subject != "tds.read_row" {
+        fail .Evidence("scalar reader requires a row step")
+    }
+    [loop_helper(modules, "tds.checked_scalar")?]
 }
 
 priv fn partition_loop(
@@ -141,7 +151,21 @@ priv fn iteration_module(
     let _ = run(dir, optimizer(helper_profile(spec.normalization), symbol, optimize, inlined, spec.helper_inlining)?)?
     let joined = "$path.joined.bc"
     let _ = run(dir, ["llvm-link", keep, inlined, "-o", joined.clone()])?
+    if spec.normalization == .ScalarResultHelpers {
+        let scalar = row_scalar_selection(spec, modules)?
+        let row = "$path.row.bc"
+        partition_loop(dir, scalar, joined, "$path.scalar.bc", row)?
+        return move row
+    }
     move joined
+}
+
+// Thread the inactive payload branches after linking the real scalar
+// definition back into the step. The final module retains both bodies.
+priv fn link_scalar_regions(dir: str, path: str) needs { std.sys.Process } fails { Failure } {
+    let source = "$path.rejoined.bc"
+    let _ = run(dir, ["llvm-link", "$path.outlined.bc", "$path.scalar.bc", "-o", source.clone()])?
+    let _ = run(dir, ["opt", "-passes=$SCALAR_RESULT_PASSES", move source, "-o", "$path.bc"])?
 }
 
 // Retain the byte-vector helper profile used in direct append proofs.

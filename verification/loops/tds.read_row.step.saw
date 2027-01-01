@@ -1,4 +1,4 @@
-// Check integer and money columns with either row encoding. Separate
+// Check all eleven fixed scalar types and their nullable encodings. Separate
 // partitions check type-preserving omissions and one-byte NULL prefixes.
 // Success and failure preserve the descriptor for the caller. A separate
 // region owns cleanup after a failed field or a rejected NULL.
@@ -21,14 +21,16 @@ let verify_column nulls empty = verify_yices (do {
     let invariant = {{ \i p -> (i <= width) && (p >= origin) && (p - origin >= bitmap) && (p <= len) }};
     llvm_precond {{ (width > 0) && (width <= 4096) && (col < width) && invariant col pos
                     && (kind < 27) && (nullable <= 1) && ((options && 0xfefe) == 0) }};
-    let size = {{ (if kind < 2 then 1 else if kind == 2 then 2 else if (kind == 3) || (kind == 15) then 4 else 8) : [8] }};
+    let size = {{ (if kind < 2 then 1 else if kind == 2 then 2 else if (kind == 3) || (kind == 5) || (kind == 15) || (kind == 17) then 4 else 8) : [8] }};
     let bytes = {{ (zero : [56]) # size }};
     let fixed = {{ prefixed == 0 }};
     let format = {{ (if fixed then 20 else 21) : [8] }};
     let tag = {{ (if fixed then (if kind == 0 then 0x32 else if kind == 1 then 0x30
                   else if kind == 2 then 0x34 else if kind == 3 then 0x38
-                  else if kind == 4 then 0x7f else if kind == 15 then 0x7a else 0x3c)
-                  else if kind == 0 then 0x68 else if kind < 5 then 0x26 else 0x6e) : [8] }};
+                  else if kind == 4 then 0x7f else if kind == 5 then 0x3b else if kind == 6 then 0x3e
+                  else if kind == 15 then 0x7a else if kind == 16 then 0x3c else if kind == 17 then 0x3a else 0x3d)
+                  else if kind == 0 then 0x68 else if kind < 5 then 0x26
+                  else if kind < 7 then 0x6d else if kind < 17 then 0x6e else 0x6f) : [8] }};
     let slot = {{ [size,0,0,0,0,0,0,0,0,0,kind,0,0,format,0,tag] }};
     let descriptors = if nulls then fields else {{ arrayRangeUpdate fields (16 * col) slot }};
     let columns = {{ arrayRangeUpdate tables (56 * col + 55) [nullable] }};
@@ -45,14 +47,25 @@ let verify_column nulls empty = verify_yices (do {
     if nulls then llvm_precond {{
         (typeBytes@0 == kind) && (omitted || (nullableScalar && ~fixed &&
         (arrayLookup descriptors (16 * col + 13) == 21) && ((pos == len) || (code == 0))))
-    }} else llvm_precond {{ (kind <= 4) || (kind == 15) || (kind == 16) }};
+    }} else llvm_precond {{ (kind <= 6) || ((kind >= 15) && (kind <= 18)) }};
     let start = {{ if seen then pos + 1 else pos }};
     let absent = {{ omitted || (seen && (code == 0)) }};
     let payload = {{ ~omitted && (fixed || (seen && (code == size))) }};
     let full = {{ payload && (len - start >= bytes) }};
-    let cursor = {{ if full then start + bytes else start }};
+    // Each legacy timestamp consumes its first component independently.
+    let partial = {{ payload && (kind >= 17) && (len - start >= bytes / 2) }};
+    let cursor = {{ if full then start + bytes else if partial then start + bytes / 2 else start }};
+    let octets = {{ arrayRangeLookup memory start : [8][8] }};
+    let word = {{ join (reverse (take `{4} octets)) }};
+    let high = {{ join (reverse (drop `{4} octets)) }};
+    let legal = {{ if kind == 0 then octets@0 < 2
+                   else if kind == 5 then (word && 0x7f800000) != 0x7f800000
+                   else if kind == 6 then (high && 0x7ff00000) != 0x7ff00000
+                   else if kind == 17 then (word >> 16) < 1440
+                   else if kind == 18 then ((word + 53690) <= 3012153) && (high < 25920000)
+                   else True }};
     let legalNull = {{ (nullable == 1) && ((nbc == 0) || omitted) }};
-    let valid = {{ if absent then legalNull else full && ((kind != 0) || (arrayLookup memory start < 2)) }};
+    let valid = {{ if absent then legalNull else full && legal }};
     let next = {{ col + 1 }};
 
     cols <- llvm_symbolic_alloc true 8 {{ width * 56 }};
@@ -83,10 +96,15 @@ let verify_column nulls empty = verify_yices (do {
     let descriptor = llvm_struct_value
         [storage, llvm_term {{ (layout room).0 }}, llvm_term {{ (layout room).1 }}];
     llvm_points_to row descriptor;
+    descriptorCopy <- llvm_alloc (llvm_array 4 (llvm_int 32));
+    descriptorView <- llvm_alloc (llvm_array 4 (llvm_int 32));
+    fixedResult <- result_buffer 4;
     scratch <- result_buffer 4;
     // The failed field forwards a full word around a one-byte error
     // tag. Check the defined byte for every possible scratch pattern.
     padding <- llvm_fresh_var "initial error word" (llvm_int 64);
+    spare <- llvm_fresh_var "initial scalar error word" (llvm_int 64);
+    llvm_points_to (llvm_elem (llvm_elem fixedResult 1) 0) (llvm_term spare);
     llvm_points_to (llvm_elem (llvm_elem scratch 1) 0) (llvm_term padding);
     prefix <- llvm_alloc (llvm_array 10 (llvm_int 8));
     suffix <- llvm_alloc (llvm_array 21 (llvm_int 8));
@@ -94,8 +112,9 @@ let verify_column nulls empty = verify_yices (do {
     saved <- llvm_alloc (llvm_int 64);
     detail <- llvm_alloc (llvm_array 3 (llvm_int 64));
     cause <- llvm_alloc (llvm_pointer (llvm_int 8));
-    llvm_execute_func [reader,llvm_term col,llvm_term origin,scratch,pending,decoding,row,prefix,suffix,
-                       value,llvm_term nbc,saved,llvm_elem detail 0,llvm_elem detail 1,llvm_elem detail 2,cause];
+    llvm_execute_func [llvm_term col,pending,descriptorCopy,descriptorView,llvm_term nbc,reader,
+                       llvm_term origin,prefix,fixedResult,scratch,decoding,row,suffix,value,saved,
+                       llvm_elem detail 0,llvm_elem detail 1,llvm_elem detail 2,cause];
     llvm_return (llvm_term {{ [~valid] }});
     llvm_points_to saved (llvm_term next);
     llvm_conditional_points_to_at_type {{ ~valid }} cause (llvm_int 8) (llvm_term {{ 0 : [8] }});
@@ -106,7 +125,6 @@ let verify_column nulls empty = verify_yices (do {
     llvm_points_to row descriptor;
     llvm_postcond {{ (layout 0 == (0,0)) && ((room < width) || (layout room == (used,room))) }};
     let data = llvm_elem value 1;
-    let octets = {{ arrayRangeLookup memory start : [8][8] }};
     llvm_conditional_points_to_at_type valid value (llvm_int 8)
         (llvm_term {{ if absent then 0 else kind + 1 }});
     llvm_conditional_points_to_at_type {{ valid && absent }} data (llvm_array 3 (llvm_int 8))
