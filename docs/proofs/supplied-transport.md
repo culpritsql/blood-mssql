@@ -45,7 +45,9 @@ The direct socket proof, [handshake reporting](../../verification/llvm/mssql.Rep
 
 ## Trust selection on an owned socket
 
-When the system trust lookup has already failed, [open_supplied](../../verification/llvm/mssql.open_supplied.saw) closes the supplied descriptor once under the same Darwin model. The only readable server-name fields are the tag for IPv4 or IPv6, or the tag and capacity for inline or static DNS. The configuration and host services remain unreadable. The [caller checks](../../tools/llvm/supplied_close.blood) follow the 208-byte diagnostic through the cancellation shield and into the result.
+When the system trust lookup has already failed, [open_supplied](../../verification/llvm/mssql.open_supplied.saw) closes the supplied descriptor once under the same Darwin model. The IP cases expose only the address family. Inline and static DNS names also expose their capacity field. The configuration and host services remain unreadable. The [caller checks](../../tools/llvm/supplied_close.blood) follow the 208-byte diagnostic through the cancellation shield and into the result.
+
+Three further cases supply an allocated DNS name. Its capacity is an eight-byte multiple from 24 up to, but excluding, 2⁴⁸ bytes. The [runtime checks](../../tools/llvm/metadata_address.blood) follow the exact data address and capacity into the generated string release on an uncached worker with an empty slab. The length stays unreadable. The runtime root and all 512 thread bytes remain unchanged on close success, on close failure and on a second cleanup failure.
 
 The returned trust error retains its nested I/O message pointer. Close success keeps any earlier cleanup error. A failed close appends the reported error after the previous cause, charging exactly one 200-byte allocation when both are present. Separate word-level checks preserve every byte outside the cleanup option. The tests with prior cleanup also exercise the caller with a diagnostic richer than the current system lookup produces.
 
