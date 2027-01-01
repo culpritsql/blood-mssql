@@ -41,6 +41,8 @@ let policy_storage stride limit = do {
     return (held,room,unchanged);
 };
 
+let idle_disposer = "__blood_dispose_t_Buf_6a88af7018861c473b7bc763b47b3a40";
+let retired_disposer = "__blood_dispose_t_Buf_904e866585971ab96932b4e2ebf36a4f";
 let retained_policy queued pool = do {
     let active = if queued then {{ 1 : [1] }} else {{ 0 : [1] }};
     (empty,state,queue) <- empty_drop_queue active;
@@ -51,12 +53,69 @@ let retained_policy queued pool = do {
     retain_vector pool 38 39 40 retired vacant retired_room;
     let pending = do {
         state {{ 2 : [64] }};
-        pending_drop queue 0 idle vacant idle_room "__blood_dispose_t_Buf_6a88af7018861c473b7bc763b47b3a40";
-        pending_drop queue 1 retired vacant retired_room "__blood_dispose_t_Buf_904e866585971ab96932b4e2ebf36a4f";
+        pending_drop queue 0 idle vacant idle_room idle_disposer;
+        pending_drop queue 1 retired vacant retired_room retired_disposer;
         idle_unchanged;
         retired_unchanged;
     };
     return (if queued then pending else empty);
+};
+
+// No entry is live in these cases. No semaphore word needs a bound.
+let empty_shutdown policy pool = do {
+    remaining <- llvm_fresh_var "trust fields and semaphore" (llvm_array 13 (llvm_int 64));
+    llvm_points_to_at_type (llvm_elem pool 58) (llvm_array 13 (llvm_int 64)) (llvm_term remaining);
+    policy pool;
+};
+
+let spent_shutdown_owner = shutdown_owner (simple_shutdown false);
+
+// Move only the connection from one idle slot. Both timestamps stay
+// in the source. An existing retirement record stays at index zero.
+let populated_shutdown pair deferred pool = do {
+    let active = if deferred then {{ 1 : [1] }} else {{ 0 : [1] }};
+    (clean,state,queue) <- empty_drop_queue active;
+    trust_fields <- llvm_fresh_var "trust fields" (llvm_array 9 (llvm_int 64));
+    llvm_points_to_at_type (llvm_elem pool 58) (llvm_array 9 (llvm_int 64)) (llvm_term trust_fields);
+    (count,_) <- pool_held_permit (pool_permits pool);
+    let prior = if pair then {{ 1 : [64] }} else {{ 0 : [64] }};
+    llvm_precond {{ count <= (~zero - prior - 1) }};
+    (owner,_) <- spent_shutdown_owner;
+    times <- llvm_fresh_var "creation and release" (llvm_array 2 (llvm_int 64));
+    idle <- llvm_alloc (llvm_array 130 (llvm_int 64));
+    let idle_owner = do {
+        owner (llvm_cast_pointer (llvm_elem idle 0) connection_layout);
+        llvm_points_to_at_type (llvm_elem idle 127) (llvm_array 2 (llvm_int 64)) (llvm_term times);
+    };
+    idle_owner;
+    let one = {{ 1 : [64] }};
+    let two = {{ 2 : [64] }};
+    retain_vector pool 35 36 37 (llvm_elem idle 0) one one;
+    retired <- llvm_alloc (llvm_array 255 (llvm_int 64));
+    prefix <- if pair then do {
+        (previous,_) <- spent_shutdown_owner;
+        let stable = previous (llvm_cast_pointer (llvm_elem retired 0) connection_layout);
+        stable;
+        return stable;
+    } else return (return ());
+    retain_vector pool 38 39 40 (llvm_elem retired 0) prior two;
+    let guards = do {
+        llvm_points_to (llvm_elem idle 129) (llvm_term {{ 0 : [64] }});
+        llvm_points_to (llvm_elem retired 254) (llvm_term {{ 0 : [64] }});
+    };
+    guards;
+    let transferred = do {
+        let none = {{ 0 : [64] }};
+        state two;
+        pending_drop queue 0 (llvm_elem idle 0) none one idle_disposer;
+        pending_drop queue 1 (llvm_elem retired 0) none two retired_disposer;
+        idle_owner;
+        prefix;
+        let index = if pair then 127 else 0;
+        owner (llvm_cast_pointer (llvm_elem retired index) connection_layout);
+        guards;
+    };
+    return (if deferred then transferred else clean);
 };
 
 let close_pool policy denied = verify_reader (do {
@@ -66,7 +125,6 @@ let close_pool policy denied = verify_reader (do {
     settings <- llvm_fresh_var "policy" (llvm_array 5 (llvm_int 64));
     identity <- llvm_fresh_var "pool ID" (llvm_int 64);
     stats <- llvm_fresh_var "counters" (llvm_array 7 (llvm_int 64));
-    remaining <- llvm_fresh_var "trust fields and semaphore" (llvm_array 13 (llvm_int 64));
     pool <- llvm_alloc_readonly (llvm_array 71 (llvm_int 64));
     let segment i n fields = llvm_points_to_at_type (llvm_elem pool i)
         (llvm_array n (llvm_int 64)) (llvm_term fields);
@@ -78,7 +136,6 @@ let close_pool policy denied = verify_reader (do {
     segment 50 2 {{ zero : [2][64] }};
     pooled_anchor pool;
     if denied then pooled_denials pool else request_empty_vector pool 55;
-    segment 58 13 remaining;
     services <- llvm_alloc_readonly (llvm_int 64);
     llvm_execute_func [pool, services];
     clean;
@@ -86,8 +143,11 @@ let close_pool policy denied = verify_reader (do {
     let z = llvm_term {{ 0 : [64] }};
     llvm_return (llvm_struct_value [z,z,z]);
 });
-deferred <- close_pool (retained_policy true) true;
-immediate <- close_pool (retained_policy false) false;
-with_denials <- close_pool unused_policy true;
-without_denials <- close_pool unused_policy false;
+deferred <- close_pool (empty_shutdown (retained_policy true)) true;
+immediate <- close_pool (empty_shutdown (retained_policy false)) false;
+with_denials <- close_pool (empty_shutdown unused_policy) true;
+without_denials <- close_pool (empty_shutdown unused_policy) false;
+single <- close_pool (populated_shutdown false true) false;
+pair <- close_pool (populated_shutdown true true) true;
+drained <- close_pool (populated_shutdown true false) false;
 growth_arithmetic;
