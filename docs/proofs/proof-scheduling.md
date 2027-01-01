@@ -103,6 +103,7 @@ The external clock includes startup and publication.
 | `42d1620` (revision `73f86c6`) | 10 | 677 | 3,562 | 1,161 | 45m09.89s | 45m21.77s |
 | `bcfc6b0` (revision `1c00e4c`) | 10 | 698 | 3,807 | 1,254 | 32m00.80s | 32m05.30s |
 | `fb2e7b7` (revision `d817f7b`) | 10 | 703 | 3,895 | 1,284 | 34m44.70s | 34m48.93s |
+| `3a1f029` (revision `0def9d1`) | 10 | 725 | 4,236 | 1,472 | 25m14.93s | 25m22.60s |
 
 The first run started 1,403 SAW processes. The second started 834.
 Running a changed expectation in an isolated scope inside the same
@@ -188,14 +189,26 @@ contracts passed focused replay. The eighth timing predates that correction.
 The ninth run included the corrected command inputs. It checked 2,917
 direct, 376 loop, 119 composition, 474 continuation, five allocation and
 four vector instruction goals, plus 68 partition laws. It retained every
-previously checked subject and added five client subjects. The [139 open
-subjects](contract-backlog.md) are all in the client.
+previously checked subject and added five client subjects. All 139 subjects
+without a direct contract at that revision were in the client.
 
 The external clock exceeded the target by 24m49s. Reported CPU time fell
 to 6,018.79 seconds. The `tds.scan_output` job took 15m54s. A separate
 timed replay of the preceding revision spent 15m27s on just one of its
 six positive cases, resuming a large object. Timings depend on the machine
 load and the solver, including work in subprocesses.
+
+The tenth run checked 2,992 direct, 388 loop, 119 composition, 725
+continuation, five allocation and seven vector instruction goals. There
+were 74 additional partition laws. Of the direct goals, 21 across 11
+functions rely on the [external clock assumption](deadlines.md#direct-caller-checks-with-the-darwin-clock-assumption).
+All 668 previously covered subjects kept a direct contract. Eight new
+TDS subjects and twelve existing client subjects gained one. That left
+[127 client subjects](contract-backlog.md) without a direct contract.
+
+Reported CPU time fell to 5,878.26 seconds. The external clock exceeded
+the target by 15m23s. Several additional processes shared the host.
+The lower elapsed time alone cannot establish a change in solver cost.
 
 ## Acceptance
 
