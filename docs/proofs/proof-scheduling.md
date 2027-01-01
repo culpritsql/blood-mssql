@@ -206,8 +206,9 @@ continuation, five allocation and seven vector instruction goals. There
 were 74 additional partition laws. Of the direct goals, 21 across 11
 functions rely on the [external clock assumption](deadlines.md#direct-caller-checks-with-the-darwin-clock-assumption).
 All 668 previously covered subjects kept a direct contract. Eight new
-TDS subjects and twelve existing client subjects gained one. That left
-[127 client subjects](contract-backlog.md) without a direct contract.
+TDS subjects and twelve existing client subjects gained one. That run left
+127 client subjects without a direct contract. The [contract backlog](contract-backlog.md)
+tracks the inventory at a later revision.
 
 Reported CPU time fell to 5,878.26 seconds. The external clock exceeded
 the target by 15m23s. Several additional processes shared the host.
