@@ -130,7 +130,7 @@ The [reentry replay](../../mssql/fault/tx_reentry_tests.blood) checks both autom
 
 [Compiler refusals](../../tests/refusals/ownership.blood) include returning the borrow, reading the private slot, replacing the parent and moving the borrow into a worker. [Fault tests](../../mssql/fault/scope_outcomes_tests.blood) exercise primary and rollback diagnostics separately. A [source mutation](../../tools/proofs/auth_mutants.blood) checks that reporting a busy owner as Closed fails the replay.
 
-Run the scope tests with Blood 0.0.28 and a private compiler database. The [solver runner](../../verification/smt/README.md) checks the ordered proof transcript.
+Run the scope tests with Blood 0.0.30 and a private compiler database. The [solver runner](../../verification/smt/README.md) checks the ordered proof transcript.
 
 ```text
 blood test mssql/fault/tx_reentry_tests.blood --engine native --guard --frozen --db "$SESSION_DB"

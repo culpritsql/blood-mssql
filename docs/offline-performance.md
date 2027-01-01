@@ -43,12 +43,12 @@ reported. No cached test verdict is accepted.
   immutable store. Each gets a fresh test listing and execution. A stale
   revision must fail. A different source tree or package graph has a
   separate writable store.
-* Blood 0.0.28 uses `BLOOD_JOBS` as a fallback for the cross-process pool.
+* Blood 0.0.30 uses `BLOOD_JOBS` as a fallback for the cross-process pool.
   The runner sets `BLOOD_JOBSERVER_SLOTS` separately. For a 14-thread pool
   and seven jobs the base allowance is two per process and 14 shared
   slots. The long native and thread sanitizer builds may use four slots
   each and overlapping builds can use three. The jobserver can always run the first worker of a new process.
-  See the [compiler's jobserver](https://github.com/anomalyco/blood/blob/v0.0.28/compiler/drive_core/jobserver.blood).
+  See the [compiler's jobserver](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/drive_core/jobserver.blood).
 * The four consumers share a tagged, read-only source repository. Each
   installation gets a private package cache, project, lockfile, compiler
   store and evidence file. Git is restricted to local file transport.
@@ -96,7 +96,7 @@ listing order with equal weights.
 
 The full run executes the entire suite once with the default native
 compiler and once with `BLOOD_DEV_BACKEND=llvm`. The latter lets the
-[compiler reuse checks of standard library definitions](https://github.com/anomalyco/blood/blob/v0.0.28/compiler/drive/test_run/exec/core.blood#L543-L568)
+[compiler reuse checks of standard library definitions](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/drive/test_run/exec/core.blood#L543-L568)
 during repeated edits. Both reports have to agree on the source tree,
 compiler, target, declarations, case counts and tape shapes. Input
 fingerprints depend on the backend, so compare those within each backend.

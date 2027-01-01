@@ -1,6 +1,6 @@
 # Optional SQL Server dialect and scoped provider
 
-Stock Blood 0.0.28 has a closed `sql.Dialect` enum. The ordinary [adapter](../docs/adapter.md) works with a borrowed `mssql.Conn`. The `sql.Db` provider here requires the additional `Mssql` case. These files stay outside the three package roots.
+Stock Blood 0.0.30 has a closed `sql.Dialect` enum. The ordinary [adapter](../docs/adapter.md) works with a borrowed `mssql.Conn`. The `sql.Db` provider here requires the additional `Mssql` case. These files stay outside the three package roots.
 
 | Component | Purpose |
 | --- | --- |
@@ -8,13 +8,13 @@ Stock Blood 0.0.28 has a closed `sql.Dialect` enum. The ordinary [adapter](../do
 | [provider](provider) | Adds `mssql.sql.Open` and its verification model to the staged adapter. |
 | [provider-peer](provider-peer) | Tests the layer through the driver's [loopback TLS peer](../mssql/peer). The staged driver gains test-only dependencies on `sql` and `mssql.sql`. |
 
-The [local patch](mssql-dialect.patch) adds a dedicated SQL Server dialect. The verification tool applies only the `pkg/sql` changes to an isolated copy of Blood 0.0.28. Stock consumers keep the unmodified package. The [Blood license](LICENSE-BLOOD.txt) covers the original source excerpts in the patch.
+The [local patch](mssql-dialect.patch) adds a dedicated SQL Server dialect. The verification tool applies only the `pkg/sql` changes to an isolated copy of Blood 0.0.30. Stock consumers keep the unmodified package. The [Blood license](LICENSE-BLOOD.txt) covers the original source excerpts in the patch.
 
 [Driver issue #1](https://github.com/culpritsql/blood-mssql/issues/1) tracks [Blood’s SQL Server dialect proposal](https://github.com/anomalyco/blood/issues/5851) and the checks required to retire the patch.
 
 ## Run the integration
 
-With Blood 0.0.28 on `PATH`, start at the repository root.
+With Blood 0.0.30 on `PATH`, start at the repository root.
 
 ```sh
 blood pkg fetch

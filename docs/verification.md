@@ -27,7 +27,7 @@ A test name or a coverage percentage alone is insufficient. Report runnable scop
 
 ## 2. Formal models in pure Blood
 
-Use [`verify` at the pinned release](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/verify/README.md) only in tests. Derive a small specification from MS-TDS and the public contract independently of production predicates. A model cannot call the production decision function to compute its expected answer. Keep wire examples independent of both encoders and decoders.
+Use [`verify` at the pinned release](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/verify/README.md) only in tests. Derive a small specification from MS-TDS and the public contract independently of production predicates. A model cannot call the production decision function to compute its expected answer. Keep wire examples independent of both encoders and decoders.
 
 | Model | Finite domain and actions | Safety obligations |
 | --- | --- | --- |
@@ -143,7 +143,7 @@ The local Apple Silicon run used x86-64 emulation for the server. Keep that evid
 
 ## 5. Release decision
 
-* Use focused checks during development and run the complete offline suite before release. Use a fresh cache or `BLOOD_NO_VERDICT_CACHE=1` for evidence. Run deterministic tests in debug and optimized native mode, pure model and property tests in the VM where supported, guard and sanitizer suites separately, and seeded fuzz campaigns with recorded budgets. The [Blood testing guide](https://github.com/anomalyco/blood/blob/v0.0.28/docs/guide/testing.md) defines the different runners.
+* Use focused checks during development and run the complete offline suite before release. Use a fresh cache or `BLOOD_NO_VERDICT_CACHE=1` for evidence. Run deterministic tests in debug and optimized native mode, pure model and property tests in the VM where supported, guard and sanitizer suites separately, and seeded fuzz campaigns with recorded budgets. The [Blood testing guide](https://github.com/anomalyco/blood/blob/v0.0.30/docs/guide/testing.md) defines the different runners.
 * Keep live tests explicitly tagged. A missing server, absent credentials, skipped required case, zero selections, stale cached verdict, crash, hang or incomplete cleanup fails the live job. Check that the selected case IDs equal the expected inventory before accepting its summary.
 * Record commit, toolchain, lock hash, server image, host architecture, command, run time, test IDs, model statistics, seeds, mutation results, live observations and redacted failure traces. Check the evidence against the inventory. Missing evidence is a release blocker for the corresponding claim.
 * Codec, driver and adapter releases are separate decisions. Require every in-scope row to pass its declared checks and a rejection test for every unsupported family. Never label the entire protocol, dependency stack, compiler or external server formally verified. Blood’s TLS warning remains in effect regardless of test results.

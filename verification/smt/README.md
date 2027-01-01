@@ -1,6 +1,6 @@
 # Supplementary arithmetic proofs
 
-With Blood 0.0.28 and Z3 on `PATH`, run `blood run --frozen -- proofs` from the [tools directory](../../tools). The checks were exercised with Z3 5.4.1. Each SMT-LIB file also runs independently, for example with `z3 -smt2 verification/smt/packet.smt2` at the repository root. The [Blood verifier](../../tools/proofs/solver.blood) compares all answers with the expected verdicts. The shipping packages have no solver dependency.
+With Blood 0.0.30 and Z3 on `PATH`, run `blood run --frozen -- proofs` from the [tools directory](../../tools). The checks were exercised with Z3 5.4.1. Each SMT-LIB file also runs independently, for example with `z3 -smt2 verification/smt/packet.smt2` at the repository root. The [Blood verifier](../../tools/proofs/solver.blood) compares all answers with the expected verdicts. The shipping packages have no solver dependency.
 
 **Scope.** These are hand-written mathematical lemmas about the formulas, limits and layouts in the linked Blood files. There is no automatic translation from Blood. The proofs do not establish correspondence to compiled code, compiler correctness or end-to-end protocol correctness. Changes to implementation guards, widths or [policy constants](../../tds/limits.blood) require reviewing the corresponding formulas and rerunning the linked Blood tests. See the [verification strategy](../../docs/verification.md) for executable models, wire fixtures, peer tests and live evidence.
 

@@ -27,7 +27,7 @@ Seven one-at-a-time changes to disposable source copies each produced an asserti
 
 This is finite replay. It assumes correct TLS, runtime, clock and simulated network services. It cannot cover arbitrary packet partitions, host root stores, all cancellation schedules, future socket data or SQL Server execution. [Wire checks](client-wire.md), [handshake faults](../../mssql/fault/handshake_tests.blood) and [post-login exchanges](exchanges.md) cover adjacent obligations.
 
-Use Blood 0.0.28 from the workspace root with `OPEN_DB` pointing to a private compiler store.
+Use Blood 0.0.30 from the workspace root with `OPEN_DB` pointing to a private compiler store.
 
 ```text
 blood test mssql/fault/open*_tests.blood --engine native --guard --db "$OPEN_DB" --frozen

@@ -40,7 +40,7 @@ In isolated source copies, the scoped test failed its assertions for each of fou
 
 This is a finite collection of fault schedules. It exercises one RPC shape and one ciphertext cut at each selected write. The [transport checks](transport.md) and [call graph](exchanges.md) cover other boundaries. No claim extends to arbitrary task interleavings, SQL execution or transaction durability on a real server.
 
-Run all three tests from the workspace root with Blood 0.0.28.
+Run all three tests from the workspace root with Blood 0.0.30.
 
 ```text
 blood test mssql/fault/scope*_tests.blood --engine native --dev --frozen

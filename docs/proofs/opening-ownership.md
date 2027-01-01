@@ -34,7 +34,7 @@ Induction gives these safety properties for every finite trace prefix. The progr
 
 ## Compiled contracts
 
-The [LLVM runner](../../verification/llvm/README.md) checks Blood 0.0.28 development IR, including the documented LLVM 21 optimization passes and [fully assembled returns](compiled-returns.md). The following contracts use the little-endian 64-bit ABI. The 19 targets below have 87 proof cases and 19 separate altered postconditions. Each altered postcondition must fail on an actual model input.
+The [LLVM runner](../../verification/llvm/README.md) checks Blood 0.0.30 development IR, including the documented LLVM 21 optimization passes and [fully assembled returns](compiled-returns.md). The following contracts use the little-endian 64-bit ABI. The 19 targets below have 87 proof cases and 19 separate altered postconditions. Each altered postcondition must fail on an actual model input.
 
 | Decision | Domain and observed fields |
 | --- | --- |

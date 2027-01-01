@@ -2,7 +2,7 @@
 
 [Features available today](features.md) · [Component ownership](feature-plan.md) · [Conformance inventory](conformance.md) · [Proof obligations](proofs/roadmap.md)
 
-An application can use the [three packages](../README.md#choose-a-package) on Blood 0.0.28. The remaining work covers both new functionality and qualification of existing paths. A release needs repeatable evidence for each behavior it advertises.
+An application can use the [three packages](../README.md#choose-a-package) on Blood 0.0.30. The remaining work covers both new functionality and qualification of existing paths. A release needs repeatable evidence for each behavior it advertises.
 
 ## Delivery order
 

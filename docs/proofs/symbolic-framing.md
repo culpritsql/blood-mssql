@@ -1,6 +1,6 @@
 # Symbolic checks for the wire boundary
 
-The [LLVM verification runner](../../verification/llvm/README.md) checks the functions emitted by Blood 0.0.28 under the input conditions below. Each contract has its own deliberately incorrect outcome. Proof success and rejection of the altered outcome must both appear in the run's evidence.
+The [LLVM verification runner](../../verification/llvm/README.md) checks the functions emitted by Blood 0.0.30 under the input conditions below. Each contract has its own deliberately incorrect outcome. Proof success and rejection of the altered outcome must both appear in the run's evidence.
 
 ## Sending packets
 

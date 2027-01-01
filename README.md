@@ -70,6 +70,6 @@ Every [tracked function and trait implementation](docs/proofs/contract-backlog.m
 
 **Preview** · TDS 8.0 · TLS 1.3 · [Tested environment](docs/testing.md)
 
-Use the driver for development and evaluation. Blood’s [TLS implementation](https://github.com/anomalyco/blood/blob/c3b7430d145ebedb7248e0b92a86780d14c8c211/pkg/tls/README.md) is pre-alpha and unaudited. The driver verifies the server certificate and hostname.
+Use the driver for development and evaluation. Blood’s [TLS implementation](https://github.com/anomalyco/blood/blob/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/pkg/tls/README.md) is pre-alpha and unaudited. The driver verifies the server certificate and hostname.
 
 [Architecture](docs/architecture.md) · [Run the checks](docs/testing.md) · [Benchmarks](docs/performance.md) · [Protocol coverage](docs/conformance.md) · [MIT license](LICENSE)

@@ -60,7 +60,7 @@ The grammar and aggregation models challenge premature completion, invented atte
 
 The [production mutation runner](../../tools/proofs/mutations.blood) operates on temporary source trees. Its [field controls](../../tools/proofs/specimens.blood) and [eight additional reply controls](../../tools/proofs/response_mutants.blood) pair each edit with an exact test and assertion location. A qualifying pair needs an uncached passing baseline, a changed source revision and test cone, and the intended assertion failure on the edited version. Timeouts, skipped tests, compiler errors and unrelated failures cannot satisfy the gate.
 
-Run the following from the workspace root under Blood 0.0.28. The VM omits the four existing `large` allocation tests. They exercise the message cap, both compressed capacity paths and the million-column aggregate. The finite partitions and exact models also run in the VM.
+Run the following from the workspace root under Blood 0.0.30. The VM omits the four existing `large` allocation tests. They exercise the message cap, both compressed capacity paths and the million-column aggregate. The finite partitions and exact models also run in the VM.
 
 ```text
 blood test tds/response --frozen --engine native --dev

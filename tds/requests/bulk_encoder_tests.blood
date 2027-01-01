@@ -1,6 +1,11 @@
-/// The one-shot path retains its exact allocation contract. Reusing the
-/// same projection and row capacity should require no further storage.
+/// Reusing the same projection and row capacity requires no further storage.
 namespace tds
+
+// Compare the allocation to a single reservation of the wire size.
+// Blood may round a reservation up to its allocator's next size class.
+priv fn byte_reservation(size: u64) -> u64 {
+    std.bytes.Bytes.with_capacity(size).cap()
+}
 
 @budget(max_heap_allocs: 2, max_buffer_copies: 0, runtime: true)
 priv fn owned_bulk_row(layout: BulkLayout, values: [Value]) -> std.bytes.Bytes from {} fails { Error } {
@@ -16,7 +21,7 @@ test "Q07 fixed-width rows transfer exact ownership or reuse both allocations" {
     let layout = BulkLayout.new([bulk_column(.Int, 0x26, 4)])?
     let owned = owned_bulk_row(layout, [.Int(0x10203040)])?
     defer owned.zeroize()
-    assert owned.cap() == 6 && std.bytes.eq(owned.view_of(), [0xd1, 4, 0x40, 0x30, 0x20, 0x10])
+    assert owned.cap() == byte_reservation(6) && std.bytes.eq(owned.view_of(), [0xd1, 4, 0x40, 0x30, 0x20, 0x10])
     let encoder = layout.encoder()
     defer encoder.release()
     let planned_capacity = encoder.cells.cap()
@@ -30,7 +35,7 @@ test "Q07 fixed-width rows transfer exact ownership or reuse both allocations" {
         encoder.clear()
         assert encoder.output.is_empty() && encoder.cells.is_empty()
     }
-    assert encoder.output.cap() == 6 && encoder.cells.cap() == planned_capacity
+    assert encoder.output.cap() == owned.cap() && encoder.cells.cap() == planned_capacity
     assert std.bytes.eq(owned.view_of(), [0xd1, 4, 0x40, 0x30, 0x20, 0x10])
 }
 
@@ -43,7 +48,15 @@ test "Q07 binary rows own their payload and reveal no retained suffix" {
     let layout = BulkLayout.new([bulk_column(.Binary, 0xa5, 8000)])?
     let encoder = layout.encoder()
     defer encoder.release()
-    for (width, capacity) in [(0u64, 3u64), (1, 6), (4, 12), (8, 12), (21, 24), (22, 48), (8000, 8003), (0, 8003)] {
+    let first = byte_reservation(3)
+    let doubled = byte_reservation(first * 2)
+    let largest = byte_reservation(8003)
+    // The marker and two-byte length count toward the capacity. Exercise
+    // both sides of the actual boundary before the large jump and reuse.
+    for (width, capacity) in [
+        (0u64, first), (first - 3, first), (first - 2, doubled),
+        (doubled - 3, doubled), (8000, largest), (0, largest),
+    ] {
         let values: Vec<Value> = [.Binary(Vec.filled<u8>(width, 0xbd))]
         let token = growing_bulk_row(mut encoder, values)?
         assert token.len() == 3 + width && token[0] == 0xd1
@@ -56,7 +69,7 @@ test "Q07 binary rows own their payload and reveal no retained suffix" {
     }
     encoder.clear()
     encoder.clear()
-    assert encoder.output.is_empty() && encoder.output.cap() == 8003
+    assert encoder.output.is_empty() && encoder.output.cap() == largest
 }
 
 test "Q07 shape and final-cell rejection leave no pending ROW and preserve the next admission" {
@@ -75,7 +88,7 @@ test "Q07 shape and final-cell rejection leave no pending ROW and preserve the n
         assert std.bytes.eq(good, [0xd1, 0, 4, 42, 0, 0, 0])
         assert (try encoder.row(row)) is .Err(.Value(_))
         assert encoder.output.is_empty() && encoder.cells.is_empty()
-        assert encoder.output.cap() == 7
+        assert encoder.output.cap() == byte_reservation(7)
     }
     assert std.bytes.eq(encoder.row([.Null(.Int), .Int(9)])?, [0xd1, 0, 4, 9, 0, 0, 0])
 }
@@ -89,7 +102,7 @@ test "Q07 a failed cell writer erases its partial token before returning" {
     defer encoder.release()
     let failed = try encoder.row([.Int(1), .Int(2)])
     assert failed is .Err(.Protocol(reason)) && reason == "incorrect encoded cell length"
-    assert encoder.output.cap() == 15 && encoder.output.is_empty() && encoder.cells.is_empty()
+    assert encoder.output.cap() == byte_reservation(15) && encoder.output.is_empty() && encoder.cells.is_empty()
     assert std.bytes.eq(encoder.row([.Int(3), .Null(.Int)])?, [0xd1, 4, 3, 0, 0, 0, 0])
 }
 

@@ -60,7 +60,7 @@ The observation records supplied and consumed offsets, cancellation and ownershi
 
 The exact result applies to the stated one-message model and its action alphabet. The remaining fixtures do not exhaust all payloads or histories. Buffered decoding shares the token grammar and value codecs, so agreement alone cannot establish that the shared semantics are correct. See [server wire checks](server-wire.md) for separate field and ordering obligations. Packet framing, connection deadlines, cancellation delivery, session reuse, operating-system I/O and interoperability with an actual server lie outside these checks.
 
-Run from the workspace root with Blood 0.0.28.
+Run from the workspace root with Blood 0.0.30.
 
 ```text
 blood test tds/response/stream --frozen --engine native --guard

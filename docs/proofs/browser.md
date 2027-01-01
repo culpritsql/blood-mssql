@@ -128,7 +128,7 @@ when retaining multiple diagnostics remain outside this handoff.
 
 ## Vector scans and parser progress
 
-[Seven arithmetic checks](../../verification/smt/browser.smt2) supplement the compiled contracts. The model was checked against the [pinned byte kernels](https://github.com/anomalyco/blood/blob/v0.0.28/std/bytes/ops.blood). Its inputs range over a prefix and an unread suffix totaling at most 1,024 bytes.
+[Seven arithmetic checks](../../verification/smt/browser.smt2) supplement the compiled contracts. The model was checked against the [pinned byte kernels](https://github.com/anomalyco/blood/blob/v0.0.30/std/bytes/ops.blood). Its inputs range over a prefix and an unread suffix totaling at most 1,024 bytes.
 
 * For every byte, the two nibble tables intersect exactly for C0 or DEL. In a pair of 32-lane blocks, a hit in either half survives the combined test.
 * Each complete step stays inside the record and decreases the unread suffix. A right-aligned load covers the final 1 through 31 bytes. After shifting past previously read lanes, every remaining bit still refers to the same byte. For a nonzero lane mask, a binary search for the first set bit agrees with isolating the lowest bit.
@@ -152,7 +152,7 @@ Nine earlier manual changes also failed their targeted tests. Six failed asserti
 
 [Live case L34](../../tests/live/browser_tests.blood) takes the validated port from a controlled loopback UDP responder through TLS and named PRELOGIN to a real SQL Server. It checks the unicast request, database, login, session identity and clean session state. The responder runs on an ephemeral port. The test maps that port to 1434 at the network interface. A Microsoft SQL Browser service, an availability group and a platform credential provider each require separate qualification.
 
-Use Blood 0.0.28 with a private compiler store in `BROWSER_DB`.
+Use Blood 0.0.30 with a private compiler store in `BROWSER_DB`.
 
 ```text
 blood test mssql/browser mssql/configuration --engine vm --db "$BROWSER_DB" --frozen

@@ -1,6 +1,6 @@
 # Adapter proof obligations
 
-These checks exercise the [stock adapter](../../mssql.sql/) in [A01 and A02](../conformance.md). They begin with a SQL string and portable arguments, driver results or driver failures. Wire-level validity belongs to the [codec](values.md) and [response](server-wire.md) checks. The [adapter contract](../adapter.md) separates stock Blood 0.0.28 from the optional provider that requires a genuine SQL Server dialect.
+These checks exercise the [stock adapter](../../mssql.sql/) in [A01 and A02](../conformance.md). They begin with a SQL string and portable arguments, driver results or driver failures. Wire-level validity belongs to the [codec](values.md) and [response](server-wire.md) checks. The [adapter contract](../adapter.md) separates stock Blood 0.0.30 from the optional provider that requires a genuine SQL Server dialect.
 
 ## Exact state exploration
 
@@ -41,7 +41,7 @@ Each count describes the specified axes. Varying one word or mantissa at a time 
 
 ## Typed conversion boundary
 
-The adapter preserves SQL FLOAT(53) in `sql.Val.Real`. Use an `f64` destination to preserve the full range and precision. The caller chooses the [row decoder](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/sql/row.blood). Blood 0.0.28's [`FromVal` implementation for `f32`](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/sql/value.blood#L191-L196) narrows with `to_f32()`. That can round a finite value or turn a very large finite value into infinity. Exact decimal, currency, UUID and temporal values remain available through the native driver.
+The adapter preserves SQL FLOAT(53) in `sql.Val.Real`. Use an `f64` destination to preserve the full range and precision. The caller chooses the [row decoder](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/sql/row.blood). Blood 0.0.30's [`FromVal` implementation for `f32`](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/sql/value.blood#L191-L196) narrows with `to_f32()`. That can round a finite value or turn a very large finite value into infinity. Exact decimal, currency, UUID and temporal values remain available through the native driver.
 
 ## Limits and mutation evidence
 

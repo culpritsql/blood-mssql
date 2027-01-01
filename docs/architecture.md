@@ -56,7 +56,7 @@ flowchart TB
 | `connection/tx.blood`, `connection/tx_scope.blood` | Transaction operation → ordinary requests and checked postconditions | Uses the same connection path as application SQL. Rollback and commit have one implementation shared by both packages. |
 | `error.blood` | Failure cause and operation context → public diagnostics | Carries failure stage, execution certainty and server fields. Formatting omits sensitive content. |
 
-Unprefixed filenames are in `mssql/`. The `tds` package owns wire values and events. The adapter may use these values but must never frame or send a request. Private fields alone cannot enforce every boundary inside one Blood namespace. Review forbids writes to session fields outside the transition functions. Dependency checks flag host service access in the protocol, references to `sql` from the driver, and references to private driver representations from the adapter. Use [Blood’s visibility rules](https://github.com/anomalyco/blood/blob/v0.0.28/docs/guide/language.md) and explicit `pub` or `priv` on all declarations.
+Unprefixed filenames are in `mssql/`. The `tds` package owns wire values and events. The adapter may use these values but must never frame or send a request. Private fields alone cannot enforce every boundary inside one Blood namespace. Review forbids writes to session fields outside the transition functions. Dependency checks flag host service access in the protocol, references to `sql` from the driver, and references to private driver representations from the adapter. Use [Blood’s visibility rules](https://github.com/anomalyco/blood/blob/v0.0.30/docs/guide/language.md) and explicit `pub` or `priv` on all declarations.
 
 ### Preventing dependency cycles
 
@@ -87,7 +87,7 @@ These operations use [the public API](../mssql/connection/conn.blood) and return
 | `conn.tx_status()`, `conn.is_closed()`, `conn.database()`, `conn.packet_size()` | Read-only observations. A live session may require rollback. |
 | `conn.close()` | Consumes the handle once, including a handle whose transport already failed. No further use is legal. `conn.close_checked()` also returns an optional shutdown error, including one observed during earlier retirement. |
 
-Connection establishment needs `std.sys.Net`, `Dns`, `Poll`, `Clock`, `Random`, `tls.Tls` and, for system roots, `std.sys.TlsRoots`. Request I/O needs `Net`, `Poll`, `Clock` and `tls.Tls`. The caller provides one [TLS provider scope](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/tls/service.blood) around connection, use and close. The pure Blood provider is `tls.Unaudited`. The library never selects it implicitly.
+Connection establishment needs `std.sys.Net`, `Dns`, `Poll`, `Clock`, `Random`, `tls.Tls` and, for system roots, `std.sys.TlsRoots`. Request I/O needs `Net`, `Poll`, `Clock` and `tls.Tls`. The caller provides one [TLS provider scope](https://github.com/anomalyco/blood/blob/v0.0.30/pkg/tls/service.blood) around connection, use and close. The pure Blood provider is `tls.Unaudited`. The library never selects it implicitly.
 
 ## Completed results
 

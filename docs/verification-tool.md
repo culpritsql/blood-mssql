@@ -1,6 +1,6 @@
 # Local verification tool
 
-The [driver design](architecture.md) isolates the three shipping packages. `tools` is a private Blood command-line project with its own manifest. No package imports it. It has no role in application connections. The tool runs through Blood 0.0.28 with only the standard library. The repository root is the parent of the tool directory.
+The [driver design](architecture.md) isolates the three shipping packages. `tools` is a private Blood command-line project with its own manifest. No package imports it. It has no role in application connections. The tool runs through Blood 0.0.30 with only the standard library. The repository root is the parent of the tool directory.
 
 | Component | Responsibility and owned data |
 | --- | --- |

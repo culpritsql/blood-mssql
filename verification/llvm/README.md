@@ -4,7 +4,7 @@ This suite checks contracts against LLVM IR emitted from the same package source
 
 ## Running the suite
 
-With Blood 0.0.28, LLVM 21 (`llvm-link`, `llvm-extract`, `opt`), [SAW 1.6](https://galoisinc.github.io/saw-script/1.6/saw-user-manual/verifying-code.html), Yices and Z3 on the executable search path, run this from the checkout.
+With Blood 0.0.30, LLVM 21 (`llvm-link`, `llvm-extract`, `opt`), [SAW 1.6](https://galoisinc.github.io/saw-script/1.6/saw-user-manual/verifying-code.html), Yices and Z3 on the executable search path, run this from the checkout.
 
 ```console
 cd tools

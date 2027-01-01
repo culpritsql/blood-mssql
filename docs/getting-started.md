@@ -4,7 +4,7 @@
 
 ## Install
 
-Use [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) and Git. From a new standalone Blood application, add the TLS dependencies first, then the driver.
+Use [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) and Git. From a new standalone Blood application, add the TLS dependencies first, then the driver.
 
 ```sh
 blood pkg add tls --caps Fs
@@ -17,7 +17,7 @@ blood pkg add \
 
 If your application already declares `tls` and `tls.io` with these capabilities, skip the first two commands. If it declares only `tls`, add `tls.io` before the driver. On shells without backslash continuation, put the driver command and its options on one line.
 
-The [Blood package manager](https://github.com/anomalyco/blood/blob/v0.0.28/docs/guide/packages.md) resolves short names against its first-party collection. The Git path selects the driver from this workspace and infers the import name `mssql`. Blood fetches the sibling `tds` package automatically. The application grants file access for TLS trust material, network access for transport, and clock and randomness access for deadlines and session setup.
+The [Blood package manager](https://github.com/anomalyco/blood/blob/v0.0.30/docs/guide/packages.md) resolves short names against its first-party collection. The Git path selects the driver from this workspace and infers the import name `mssql`. Blood fetches the sibling `tds` package automatically. The application grants file access for TLS trust material, network access for transport, and clock and randomness access for deadlines and session setup.
 
 Commit `package.lock` with your application. For an explicit revision, replace `--branch main` with `--rev` followed by the full commit hash. Use the same revision for every package from this repository. Run `blood check --frozen` to validate the lock and grants.
 

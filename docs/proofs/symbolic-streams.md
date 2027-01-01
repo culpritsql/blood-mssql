@@ -1,6 +1,6 @@
 # Compiled reply and procedure decisions
 
-The [symbolic runner](../../verification/llvm/README.md) applies 28 postcondition checks to 18 emitted functions. Each specification also changes one expected result and requires a concrete counterexample on its first partition. The contracts use the existing LLVM 21 optimizer pipelines, SAW 1.6 and Z3, with What4 for symbolic byte arrays. No callee receives an assumed behavioral contract. The checks concern the extracted, optimized Blood 0.0.28 definitions with the measured 64-bit little-endian layout. Enum tags, field offsets, alignment, vector-length bounds and read-only or writable memory are part of these specifications.
+The [symbolic runner](../../verification/llvm/README.md) applies 28 postcondition checks to 18 emitted functions. Each specification also changes one expected result and requires a concrete counterexample on its first partition. The contracts use the existing LLVM 21 optimizer pipelines, SAW 1.6 and Z3, with What4 for symbolic byte arrays. No callee receives an assumed behavioral contract. The checks concern the extracted, optimized Blood 0.0.30 definitions with the measured 64-bit little-endian layout. Enum tags, field offsets, alignment, vector-length bounds and read-only or writable memory are part of these specifications.
 
 ## Incremental state
 

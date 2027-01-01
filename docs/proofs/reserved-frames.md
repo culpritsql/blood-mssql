@@ -155,7 +155,7 @@ whole-constructor executions to other physical allocation sizes.
 ## Runtime premises
 
 This execution uses the [calling-thread profile](thread-storage.md)
-on the pinned 64-bit little-endian Blood 0.0.28 layout. Model a
+on the pinned 64-bit little-endian Blood 0.0.30 layout. Model a
 thread with allocation accounting initialized, caching disabled,
 no prior charges and other runtime bytes zero. The allocation
 deadline is one except for a stream with receipt storage, where

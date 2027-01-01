@@ -17,7 +17,7 @@ Blood's standard library already implements the [Windows-1252 index](https://enc
 
 ## Offline commands
 
-With Blood 0.0.28, run these commands from `verification/collations`. Replace `/path/to/inputs` with the directory above.
+With Blood 0.0.30, run these commands from `verification/collations`. Replace `/path/to/inputs` with the directory above.
 
 ```text
 blood test --frozen --engine native

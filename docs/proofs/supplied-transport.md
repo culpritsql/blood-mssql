@@ -9,7 +9,7 @@ Use the [supplied-socket constructors](../../mssql/connection/supplied.blood) to
 
 Each constructor consumes a linear `std.os.Fd`. Use a fresh connected TCP socket from the active `std.sys.Net` service. Complete a pending nonblocking connect, remove any previous poll registration and finish any tunnel negotiation first. The descriptor must have no other owner, pending write or unread protocol bytes. A file, listener, datagram socket or already encrypted session is outside the contract. The driver cannot verify the descriptor's provenance or discover the server identity from it.
 
-Blood 0.0.28's `std.sys.Net.connect` returns a blocking socket. A successful `connect_start` or `connect_finish` leaves a nonblocking socket. The driver accepts either initial mode and calls `set_nonblocking(fd, true)` before any TLS read or write. A mode-setting failure aborts before poll registration. Keep the same network, polling and TLS services active through the final consuming close. A successful connection retains one poller.
+Blood 0.0.30's `std.sys.Net.connect` returns a blocking socket. A successful `connect_start` or `connect_finish` leaves a nonblocking socket. The driver accepts either initial mode and calls `set_nonblocking(fd, true)` before any TLS read or write. A mode-setting failure aborts before poll registration. Keep the same network, polling and TLS services active through the final consuming close. A successful connection retains one poller.
 
 ## Policy and ownership
 

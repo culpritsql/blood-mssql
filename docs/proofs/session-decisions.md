@@ -70,7 +70,7 @@ The induction relies on [release_exchange and terminal handling](../../mssql/con
 
 In an isolated source mutation, comparing only the low 32 bits of the rollback descriptor allowed an incorrect rollback. The test `transaction changes compare all 64 descriptor bits and reject zero` failed at its refusal assertion. The [client mutation checks](../../tools/proofs/session_mutants.blood) target production decisions with isolated test witnesses.
 
-Use Blood 0.0.28 with a private compiler store in `SESSION_DB`. The two session files contain the eleven decision tests and one sequence refinement. They passed in native guard, native release and VM modes. See the [solver instructions](../../verification/smt/README.md) for the ordered proof transcripts.
+Use Blood 0.0.30 with a private compiler store in `SESSION_DB`. The two session files contain the eleven decision tests and one sequence refinement. They passed in native guard, native release and VM modes. See the [solver instructions](../../verification/smt/README.md) for the ordered proof transcripts.
 
 ```text
 blood test mssql/session --frozen --engine native --guard --db "$SESSION_DB"

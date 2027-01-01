@@ -34,7 +34,7 @@ Seven temporary source controls each triggered a native assertion failure. They 
 
 These traces assume the Blood service contracts. A failed connect start releases its own resources. A failed completion leaves the descriptor open. Close consumes the handle even if it reports an error. Cancellation is cooperative. A blocking resolver, a delayed service call or scheduler latency can exceed the requested deadline before control returns. The tests cover selected schedules and exclude operating-system event delivery, arbitrary thread interleavings, real failover and SQL Server availability.
 
-Use Blood 0.0.28 with a private compiler store in `DIAL_DB`. The two existing serial and constructor test files add six checks to the focused run.
+Use Blood 0.0.30 with a private compiler store in `DIAL_DB`. The two existing serial and constructor test files add six checks to the focused run.
 
 ```text
 blood test mssql/fault/parallel*_tests.blood mssql/fault/network_tests.blood mssql/fault/open_replay_tests.blood --engine native --guard --db "$DIAL_DB" --frozen

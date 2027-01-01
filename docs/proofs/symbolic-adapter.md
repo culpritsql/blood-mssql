@@ -1,6 +1,6 @@
 # Compiled SQL adapter contracts
 
-[Direct checks](../../tools/llvm/targets/adapter.blood) exercise the production functions on Blood 0.0.28. The [return checker](compiled-returns.md) validates any complete aggregate construction before the simulator evaluates it. These checks cover active fields. On a success that carries no value, the inactive error words can take any value.
+[Direct checks](../../tools/llvm/targets/adapter.blood) exercise the production functions on Blood 0.0.30. The [return checker](compiled-returns.md) validates any complete aggregate construction before the simulator evaluates it. These checks cover active fields. On a success that carries no value, the inactive error words can take any value.
 
 ## Slots, guards and total counts
 

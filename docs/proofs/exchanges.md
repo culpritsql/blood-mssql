@@ -45,7 +45,7 @@ Seven separate controls change one measured observation at a time. They invent r
 
 The snapshots contain observations and a cursor only. Each source state has one representative prefix. This establishes every edge for those histories and fixtures. It does not show that arbitrary histories reaching the same projection have identical hidden TLS, driver or server state. The SQL, data type, descriptor and segmentation witnesses are finite. A scripted peer does not evaluate SQL. Login, arbitrary scheduling and real SQL Server behavior remain separate [client obligations](client.md).
 
-Run the following from the workspace root with Blood 0.0.28. The VM runs the pure graph. The `fault` test uses native TLS and task scopes.
+Run the following from the workspace root with Blood 0.0.30. The VM runs the pure graph. The `fault` test uses native TLS and task scopes.
 
 ```text
 blood test mssql/fault/exchange_*tests.blood --engine native --dev --frozen
