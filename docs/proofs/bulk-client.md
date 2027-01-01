@@ -314,9 +314,9 @@ The required error is the configuration variant with the complete static
 message `order key outside bulk projection`. Both scratch vectors use
 the compiled allocator and disposal paths on the same thread. The proof
 checks two 32-byte allocations, each for a 24-byte descriptor and an
-8-byte guard. It requires a limit of two and an
-unchanged disabled cache, inert root and empty buffer sentinel. The two
-controls change the message and the aggregate charge.
+8-byte guard. It requires a limit of two, an unchanged disabled cache,
+an inert root and an empty buffer sentinel. The two controls change
+the message and substitute a 136-byte charge for the actual 64 bytes.
 
 The [reservation check](../../tools/llvm/order_storage.blood) pins
 the two requested counts and 24-byte stride, keeps both capacity bounds
@@ -404,10 +404,15 @@ retains both loops, the allocation checks and the failure return.
 LLVM inlines the compiler's string retain operation. Internalization
 keeps the original named owner and global dead-code elimination removes
 the unused helper bodies. The [extraction check](../../tools/llvm/continuation_order_cut.blood)
-refuses a remaining retain or empty-vector constructor. Nine straight-line
-cuts have to be reversible and yield identical LLVM modules after the same
-control-flow simplification. In particular, the nonnull and separate-storage
-assumptions stay in the checked owner. SAW loads its extracted regions.
+rejects a remaining retain or empty-vector constructor. Seven straight-line
+cuts must reverse exactly and yield identical LLVM modules after the same
+control-flow simplification. The caller retains the allocation, nonnull and
+string-storage checks. LLVM can discard a vector storage assumption when
+outlining a write that no longer reads its header. The
+[slot checks](../../tools/llvm/continuation_builder_slot.blood) therefore
+bind each original assumption to the selected base and its own header
+before extraction. They also check the 24-byte stride and the destination.
+The SAW contracts grant separate header and data allocations.
 
 The [region checks](../../tools/llvm/continuation_orders.blood) cover the following inputs.
 
@@ -416,9 +421,12 @@ The [region checks](../../tools/llvm/continuation_orders.blood) cover the follow
   for every tag. A separate first-column case carries a real pointer
   with the remainder of the column unreadable.
 * Check vector room at every length below `2^48` and every capacity
-  word, including the null empty owner. Parts start empty at the supplied
-  address and capacity. Given a separate, writable grant with capacity
-  below `2^58` and a free slot, either append increments the length once.
+  word, including the null empty owner. The capacity checks return the
+  actual length and capacity field addresses. A true result denotes spare
+  room for names and a need for growth for staged parts. Both paths grow
+  only when the count reaches or exceeds capacity. Parts start empty at
+  the supplied address and capacity. Given a separate writable grant with
+  capacity below `2^58` and a free slot, each append increments the length once.
   The new length is below `2^48`. The output comparison covers every
   allocated byte, including the old prefix and unused suffix. The first
   slot is also checked with an uninitialized destination and a typed pointer.
@@ -447,15 +455,24 @@ or acceptance of an order hint by a server.
 
 The [compiled statement builder](../../verification/continuation/mssql.insert_bulk.cfg)
 has a mandatory dependency on the ORDER owner above. The proof checks
-34 regions with 54 positive goals and one witnessed wrong postcondition
-per region. The [17 splits](../../tools/llvm/continuation_clause_cut.blood)
+34 regions with 55 positive goals and one witnessed wrong postcondition
+per region. The [14 splits](../../tools/llvm/continuation_clause_cut.blood)
 preserve every storage assumption and effect. LLVM verifies the modules
 and checks that simplifying the original and split paths yields the same
-body. No compiler allocation or destruction is replaced by a no-op.
+body. Before outlining, each of the five vector writes must pass the same
+storage checks as ORDER. The original grow and drop calls stay in the
+reviewed caller.
 
-The initial join receives the declaration vector at offset 24 in the
-projection and the two bytes `, `. The prefix is `INSERT BULK `, followed
-by the table SQL, ` (`, the joined declarations and `)`. Moving the 24-byte
+The [columns region](../../verification/continuation/mssql.insert_bulk.columns.saw)
+selects the declaration vector at offset 24 in the projection. Both joins
+borrow one immutable `, ` descriptor. The caller checks its two uses,
+zero ownership word, exact length and NUL-terminated bytes. The
+[joined result](../../verification/continuation/mssql.insert_bulk.joined.saw)
+moves all three words into the temporary used by the formatter. Separate
+cases cover arbitrary inline bits and a pointer with allocation identity.
+
+The prefix is `INSERT BULK `, followed by the table SQL, ` (`, the
+joined declarations and `)`. Moving the 24-byte
 statement into its owner also creates an empty clause vector. For both
 truth values of each option below, its reader has access only to the
 indicated byte of the 32-byte options object. Other option fields are
@@ -584,7 +601,7 @@ The [packet constructor](../../tds/framing/bulk.blood) has three checks.
 
 1. The [direct contract](../../verification/llvm/tds.BulkPackets.new.saw) covers every invalid 16-bit packet size. Neither the allocator nor the header writer is available to this execution.
 2. The [admission region](../../verification/composition/tds.BulkPackets.new.admit.saw) checks all 65,536 sizes. It returns code 1 and requests exactly the supplied size for 512 through 32,767. Every other size returns code 2 with a value error. The [reviewed caller](../../verification/composition/tds.BulkPackets.new.cfg) tests the return code before using the requested size. LLVM may reload the temporary on the error edge, where the value has no consumer. The compiler's zero-length allocation bypass disappears after propagating the region's result range.
-3. Given a fresh successful reservation, the [completion region](../../verification/composition/tds.BulkPackets.new.finish.saw) publishes the returned pointer, extent and capacity. The visible length is eight, the packet number is one and no packet is outstanding. The first check starts with uninitialized memory and requires the exact nonfinal bulk header. The second checks an arbitrary byte after the header against its prior contents. Neither check allows access to any capacity beyond the requested extent.
+3. Given a fresh successful reservation, the [completion region](../../verification/composition/tds.BulkPackets.new.finish.saw) publishes the returned pointer and capacity with eight initialized bytes. The packet number is one and no packet is outstanding. The first check starts with uninitialized memory and requires the exact nonfinal bulk header. The second checks an arbitrary byte after the header against its prior contents. Neither check allows access to any capacity beyond the requested extent.
 
 The [release](../../verification/composition/tds.BulkPacket.release.cfg) and [discard](../../verification/composition/tds.BulkPackets.discard.cfg) callers use the [same transfer contract](../../verification/llvm/framing.saw). For packet sizes 512 through 32,767, the initialized length ranges from eight bytes to the packet size. The allocation may have any capacity from the packet size through the signed 64-bit maximum. Release receives the descriptor by value. Discard reads it from the packetizer. Both checks require the original data pointer, initialized length and capacity in the cleanup slot. Arbitrary packetizer state, including the issued flag, cannot alter the transfer. No payload byte is available to the proof.
 
@@ -616,7 +633,7 @@ match these operands, guards and successors as well as the full reviewed
 caller, declarations and metadata.
 
 * [Statement transfer](../../verification/continuation/mssql.Conn.bulk_copy.statement.saw)
-  checks all 104 bytes of the admitted plan and separately tracks the
+  checks all 96 bytes of the admitted plan and separately tracks the
   header, type and column addresses. It covers inline lengths zero to
   23, external lengths below 2⁴⁸, and both null and retained external
   empty storage. A nonempty string has a leading byte outside the UTF-8
@@ -625,10 +642,12 @@ caller, declarations and metadata.
   address. The caller builds a batch from that selection.
 * [Checkout](../../verification/continuation/mssql.Conn.bulk_copy.checkout.saw)
   checks the request move and both channel copies for each option tag.
-  Only the presence byte of the connection changes. The absent case
-  also runs without an initialized channel payload and returns a local
+  Taking the option clears the presence byte and preserves the rest
+  of the connection outside that slot. The vacant padding and payload
+  are unspecified. The absent case also runs without an initialized
+  channel payload and returns a local
   Closed error at Send with NotSent. [Extraction](../../verification/continuation/mssql.Conn.bulk_copy.channel.saw)
-  checks the entire 576-byte channel and a separate address projection
+  checks the entire 536-byte channel and a separate address projection
   including the TLS receive and transmit buffers, ALPN, message queue,
   payload and scratch. It never grants access to the data they refer to.
 * [Cleanup](../../tools/llvm/continuation_bulk_copy_cleanup.blood)
@@ -1066,11 +1085,12 @@ outside the arithmetic argument.
 The [finish path](../../verification/continuation/mssql.finish_bulk.cfg)
 detaches a single packet and its submitted-row count. The
 [unpack proof](../../verification/continuation/mssql.finish_bulk.unpack.saw)
-tracks the real pointer, all three 64-bit buffer fields and all 64-bit
-counts. The [caller check](../../tools/llvm/continuation_bulk_tail_control.blood)
+tracks the data pointer, length, capacity and submitted count. All three
+numeric fields span 64 bits. The proof also checks that the scratch
+descriptor is empty. The [caller check](../../tools/llvm/continuation_bulk_tail_control.blood)
 passes this descriptor's view, channel and request deadline to the
-packet sender. Both send outcomes transfer exactly the same 32-byte
-descriptor to the release function before advancing or failing.
+packet sender. Both send outcomes transfer the same 24-byte descriptor
+by value to the release function before advancing or failing.
 The selected proof graph requires the earlier live
 [packet release](../../verification/composition/tds.BulkPacket.release.storage.cfg)
 and the verified send and response continuations. Test cases remove,

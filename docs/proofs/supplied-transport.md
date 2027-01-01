@@ -73,7 +73,7 @@ publishes the error tag after that destructor. No system lookup is admitted.
 
 The [standard](../../verification/continuation/mssql.connect_with_stream.channel.saw)
 and [integrated](../../verification/continuation/mssql.connect_integrated_with_stream_roots.channel.saw)
-cases each check the complete 584-byte opened endpoint. A second case tracks
+cases each check the complete 544-byte opened endpoint. A second case tracks
 the queue and scratch allocations, the port and the federated-authentication
 flag. The login helper receives that endpoint and the original deadline.
 Across the four callers, 48 checks cover 24 regions, each paired with a

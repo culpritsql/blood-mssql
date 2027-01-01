@@ -50,9 +50,9 @@ blood lint mssql/fault/scope*_tests.blood --frozen
 
 ## Compiled connection pin checks
 
-The [scope implementation](../../mssql/connection/tx_scope.blood) lends a connection to one active command at a time. Its 1,040-byte pin holds an optional 1,016-byte connection and two mutex words. The [pin contracts](../../verification/llvm/pins.saw) start with a free, unpoisoned mutex. The empty case leaves the inactive payload and tag padding uninitialized.
+The [scope implementation](../../mssql/connection/tx_scope.blood) lends a connection to one active command at a time. Its 1,000-byte pin holds an optional 976-byte connection and two mutex words. The [pin contracts](../../verification/llvm/pins.saw) start with a free, unpoisoned mutex. The empty case leaves the inactive payload and tag padding uninitialized.
 
-[Three owner representations](../../verification/llvm/exchanges.saw) cross each successful take and claim, and both forms of return. One compares all 127 arbitrary initialized words. One tracks a borrowed message in a retained rollback diagnostic. The third preserves the incoming queue, partial payload and receive buffer as three independent allocations with symbolic lengths and capacities. Their contents remain unreadable.
+[Three owner representations](../../verification/llvm/exchanges.saw) cross each successful take and claim, and both forms of return. One compares all 122 arbitrary initialized words. One tracks a borrowed message in a retained rollback diagnostic. The third preserves the incoming queue, partial payload and receive buffer as three independent allocations with symbolic lengths and capacities. Their contents remain unreadable.
 
 The [pin constructor](../../verification/llvm/mssql.pin_connection.saw) moves the original connection and leaves the parent retired with both original timeouts. Its [typed case](../../verification/llvm/statement_scopes.saw) carries all six pointers together, including the rollback message and the two session strings. The three release paths below reclaim both this image with a non-retired phase and a retired image whose absent channel payload is unreadable. The parent starts retired with no live resources. The runtime mode remains unchanged. Arbitrary initialized words are checked separately.
 
@@ -92,7 +92,7 @@ The prepared entry points preserve all four statement words, including the compl
 
 [Tx.column_metadata](../../verification/llvm/mssql.Tx.column_metadata.saw) follows the same claim and return for [five target rejections](../../verification/llvm/bulk_targets.saw). They cover overlong names, empty or blank names, embedded NUL, qualified temporary tables and a database without a schema. Each case checks its own message bytes and descriptor. The six [reviewed table writes](../../tools/llvm/binding_table.blood) remain opaque. Reaching one fails the check.
 
-Each check executes the real pin return. Separate images cover all 127 arbitrary connection words, a rollback message and the three channel buffers. A fourth image carries all three buffers, the rollback message and distinct database and language strings together. The six backing allocations remain unreadable. The caller must restore the occupied slot, mutex and thread state. Changing the stage or leaving the slot empty must produce a counterexample.
+Each check executes the real pin return. Separate images cover all 122 arbitrary connection words, a rollback message and the three channel buffers. A fourth image carries all three buffers, the rollback message and distinct database and language strings together. The six backing allocations remain unreadable. The caller must restore the occupied slot, mutex and thread state. Changing the stage or leaving the slot empty must produce a counterexample.
 
 Run both pairs from the tools directory.
 
@@ -114,7 +114,7 @@ The [procedure caller](../../verification/continuation/mssql.Tx.call.cfg) also c
 
 The claim must carry the original pin pointer and the issuer tag for that borrower. Failure bypasses SQL and restoration. On success, the wrapper clears the transfer slot and invokes the registered connection method with the claimed owner and the original arguments. The [edge checks](../../tools/llvm/continuation_borrowed_edges.blood) require exactly one return to the pin from that claim, under a cancellation shield, before either outcome reaches the caller.
 
-Each SQL call may change the connection. The [transfer checks](../../verification/llvm/exchanges.saw) start both return paths with a fresh current image. They cover all 127 words, a retained rollback message and the three channel buffers separately. Query results, count vectors and diagnostics retain their arbitrary words and, in separate checks, their allocation identities. Inactive slots and backing storage are unreadable. The SQL result and post-call connection are assumed at the returning boundary. These checks do not model server behavior or concurrent pin access.
+Each SQL call may change the connection. The [transfer checks](../../verification/llvm/exchanges.saw) start both return paths with a fresh current image. They cover all 122 words, a retained rollback message and the three channel buffers separately. Query results, count vectors and diagnostics retain their arbitrary words and, in separate checks, their allocation identities. Inactive slots and backing storage are unreadable. The SQL result and post-call connection are assumed at the returning boundary. These checks do not model server behavior or concurrent pin access.
 
 Run from the tools directory.
 

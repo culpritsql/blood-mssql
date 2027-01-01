@@ -62,7 +62,7 @@ The [contract inventory test](../../tools/llvm/transcript_tests.blood) pins the 
 
 ## Transaction budgets and command storage
 
-The five [public transaction operations](../../mssql/connection/tx.blood) select a timeout, invoke after_ms, construct a request on the stack and dispatch control. Each compiled continuation checks the [budget and command construction](../../tools/llvm/continuation_transaction.blood) in separate LLVM regions. Only the two timeout words are initialized in the 1,016-byte connection for the load. Their 64-bit values vary independently.
+The five [public transaction operations](../../mssql/connection/tx.blood) select a timeout, invoke after_ms, construct a request on the stack and dispatch control. Each compiled continuation checks the [budget and command construction](../../tools/llvm/continuation_transaction.blood) in separate LLVM regions. Only the two timeout words are initialized in the 976-byte connection for the load. Their 64-bit values vary independently.
 
 | Method | Timeout | Command bytes checked |
 | --- | --- | --- |

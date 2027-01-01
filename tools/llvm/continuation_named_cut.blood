@@ -1,0 +1,108 @@
+// Preserve the union payloads when projecting the port and moving the
+// last report. Keep each impossible enum edge in the region that must
+// prove it unreachable.
+namespace checks
+
+@derive(Copy)
+priv enum NamedSocketEdge {
+    Targets, Lookup, Orphan, Expired, CheckpointDrop, Query, Failure, ReportDrop, Invalid,
+    Retry, Timeout, BudgetDrop, Duration, Attempt, Connected, Dial, Selected, Terminal,
+}
+
+priv struct NamedSocketCalls {
+    priv reject: str,
+    priv timeout: str,
+}
+
+priv fn named_socket_edges() -> Vec<NamedSocketEdge> {
+    [
+        .Targets, .Lookup, .Orphan, .Expired, .CheckpointDrop, .Query, .Failure, .ReportDrop, .Invalid,
+        .Retry, .Timeout, .BudgetDrop, .Duration, .Attempt, .Connected, .Dial, .Selected, .Terminal,
+    ]
+}
+
+priv fn named_socket_label(edge: NamedSocketEdge) -> str {
+    match edge {
+        .Targets => "verified.targets",
+        .Lookup => "verified.lookup",
+        .Orphan => "verified.orphan",
+        .Expired => "verified.expired",
+        .CheckpointDrop => "verified.checkpointdrop",
+        .Query => "verified.query",
+        .Failure => "verified.failure",
+        .ReportDrop => "verified.reportdrop",
+        .Invalid => "verified.invalid",
+        .Retry => "verified.retry",
+        .Timeout => "verified.timeout",
+        .BudgetDrop => "verified.budgetdrop",
+        .Duration => "verified.duration",
+        .Attempt => "verified.attempt",
+        .Connected => "verified.connected",
+        .Dial => "verified.dial",
+        .Selected => "verified.selected",
+        .Terminal => "verified.terminal",
+    }
+}
+
+// Pin the replacement and old-owner drop together. The I/O classifier
+// temporary ends before the TCP branch can discard the prior report.
+priv fn named_replacement(reject: str, dial: bool) -> str {
+    let report = "  call fastcc void @\"$reject\"(ptr sret(%1) align 8"
+    let drop = drop_named_report()
+    if dial {
+        let retired = "  call void @llvm.lifetime.end.p0(i64 48, ptr nonnull %i42)"
+        return "$report %i43, i8 3, ptr %i42)\n$retired\n  $drop"
+    }
+    "$report %i38, i8 2, ptr %i27)\n  $drop"
+}
+
+priv fn named_socket_boundary(edge: NamedSocketEdge, calls: NamedSocketCalls) -> str {
+    match edge {
+        .Targets => pool_copy("memcpy", "%i18", "%i34", 24),
+        .Lookup => pool_copy("memcpy", "%i19", "%i73", 48),
+        .Orphan => "  %i74 = getelementptr inbounds nuw i8, ptr %i18, i64 16",
+        .Expired => pool_copy("memcpy", "%i25", "%i132", 48),
+        .CheckpointDrop => "  %i133 = getelementptr inbounds nuw i8, ptr %i20, i64 16",
+        .Query => "  %i166 = load i64, ptr %i16, align 8",
+        .Failure => pool_copy("memcpy", "%i52", "%i175", 208),
+        .ReportDrop => "  %i176 = getelementptr inbounds nuw i8, ptr %i20, i64 16",
+        .Invalid => "  %i199 = getelementptr inbounds nuw i8, ptr %i20, i64 16",
+        .Retry => named_replacement(calls.reject, false),
+        .Timeout => pool_copy("memcpy", "%i28", "%i233", 48),
+        .BudgetDrop => "  %i234 = getelementptr inbounds nuw i8, ptr %i20, i64 16",
+        .Duration => "  call fastcc void @\"${calls.timeout}\"(ptr sret(%5) align 8 %i53, i64 %i231)",
+        .Attempt => pool_copy("memcpy", "%i36", "%i41", 24),
+        .Connected => "  ${named_connect("%12")}",
+        .Dial => named_replacement(calls.reject, true),
+        .Selected => "  %i292 = getelementptr inbounds nuw i8, ptr %i20, i64 16",
+        .Terminal => "  %i327 = load i8, ptr %i326, align 1, !range !12, !noundef !1",
+    }
+}
+
+priv fn mark_named_socket(ir: str, owner: str, calls: NamedSocketCalls) -> str from {} fails { Failure } {
+    let lines = outline_body(ir, owner)?.split("\n")
+    let marked = ir.clone()
+    for edge in named_socket_edges() {
+        let last = named_socket_boundary(edge, calls)
+        let sequence = last.split("\n")
+        let start = result_site(lines, sequence[0])?
+        if sequence.len() > lines.len() - start { fail .Evidence("truncated named handoff") }
+        for i in 1..sequence.len() {
+            if lines[start + i] != sequence[i] { fail .Evidence("interrupted named handoff") }
+        }
+        marked = split_after(marked, last, .NamedSocket(edge))?
+    }
+    move marked
+}
+
+priv fn split_named_socket(dir: str, path: str, owner: str, modules: Modules)
+    -> str from {} needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    let options = aggregate_owner_options(.Some(owner.clone()), false)?
+    let original = straight_owner(dir, path, move options)?
+    require_isolated_owner(original, owner)?
+    let .Ok(reject) = try modules.primary.get("mssql.rejected") else { fail .Evidence("missing rejection") }
+    let .Ok(limit) = try modules.primary.get(SOCKET_TIMEOUT) else { fail .Evidence("missing socket timeout") }
+    let calls = NamedSocketCalls { reject: reject.symbol.clone(), timeout: limit.symbol.clone() }
+    verified_outline(dir, path, mark_named_socket(original, owner, calls)?)?
+}

@@ -50,6 +50,39 @@ would fail this proof. The [driver test](../../mssql/fault/browser_tests.blood)
 exercises the same precedence at an expired deadline. Valid names continue
 to address resolution outside this admission check.
 
+## Named instance retries and TCP handoff
+
+The [named socket graph](../../verification/continuation/mssql.open_named_socket.cfg)
+checks all 50 blocks around the request, resolver, Browser exchange and TCP
+effects. For a live list of fewer than 2⁴⁸ entries, each
+[address step](../../verification/continuation/mssql.open_named_socket.address.saw)
+advances the cursor once. Every [exchange](../../verification/continuation/mssql.open_named_socket.view.saw)
+borrows the original request and receives the same absolute deadline.
+The [reply](../../verification/continuation/mssql.open_named_socket.reply.saw)
+yields either an error or the port for that address. The
+[peer contract](../../verification/continuation/mssql.open_named_socket.peer.saw)
+keeps the active IPv4 or IPv6 bytes and the IPv6 scope for all 16-bit ports.
+The [connect handoff](../../verification/continuation/mssql.open_named_socket.connect.saw)
+passes that peer and a present timeout. The
+[result](../../verification/continuation/mssql.open_named_socket.publish.saw)
+publishes the accepted TCP descriptor with that same port.
+
+A [cleanup failure](../../verification/continuation/mssql.open_named_socket.cleanup.saw)
+ends the search. A retryable Browser error or TCP refusal replaces the
+previous diagnostic after its drop. If the budget expires at exhaustion,
+the [last stage](../../verification/continuation/mssql.open_named_socket.final.saw)
+survives. Each terminal path after resolution checks both allocations for
+release. Lookup failure owns just the request. The graph checks the
+capacity, base and stride at all 13 conditional releases. The
+[native cases](../../mssql/fault/browser_budget_tests.blood) reverse
+the order of refused TCP and unavailable Browser endpoints to check
+both final stages and resource counts.
+
+These 33 region contracts rely on valid owner layouts, the checked
+callee contracts within their individual domains and the runtime behavior
+of allocation, release, diagnostic destruction and TCP connect.
+They do not prove a remote Browser's authenticity or eventual progress.
+
 ## Browser target selection
 
 The [target control graph](../../verification/continuation/mssql.browser_targets.cfg)

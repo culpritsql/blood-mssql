@@ -274,8 +274,12 @@ a client-side XML parser with network or file access.
   unreachable. The END literal has no release. The continuation stops before
   transaction settlement.
 * The [transaction continuation](../../verification/continuation/mssql.Conn.receive_notification.cfg)
-  verifies settlement around returned effects. The queue receives the
-  original wait and both names. A failed validation returns
+  verifies settlement around returned effects. Its entry borrows the same
+  976-byte connection as the direct check. The
+  [budget read](../../verification/continuation/mssql.Conn.receive_notification.budget.saw)
+  selects the request timeout at byte 952. Substituting the cleanup timeout
+  at byte 960 must fail the check. The queue receives the original wait
+  and both names. A failed validation returns
   `BeforeCommit` with the original error kind at `Bind` and `NotSent`.
   On success the caller constructs BEGIN with current isolation. BEGIN,
   RECEIVE and COMMIT all reuse one deadline. BEGIN failure bypasses

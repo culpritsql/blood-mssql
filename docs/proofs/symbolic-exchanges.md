@@ -5,7 +5,7 @@ A returned host operation can change whether a result is safe to deliver. These 
 | Evidence | Targets | Positive SAW obligations | Altered postconditions with witnesses |
 | --- | ---: | ---: | ---: |
 | [Direct function contracts](../../tools/llvm/targets/exchanges.blood) | 27 | 85 | 41 |
-| [Returned effects](../../tools/llvm/continuation.blood) | 67 regions in 17 callers | 126 | 67 |
+| [Returned effects](../../tools/llvm/continuation.blood) | 69 regions in 18 callers | 130 | 69 |
 | [Direct alert refusal](../../verification/llvm/mssql.notify_peer.saw) | 1 | 1 | 1 |
 
 The first row counts every registration in `exchange_contracts`, including eight [stream adapters and visitor specializations](stream-client.md) with 33 positive checks and 16 altered postconditions. The second counts all callers in the returned-effects table below, including the [pull reader](owned-stream.md) and both checked close methods. Direct and returned-effect proofs can cover different paths through the same caller. The third row belongs to the transport registry. The [clock contract for cancellation](deadlines.md#deferred-cancellation) has its own deadline registration.
@@ -108,6 +108,7 @@ The [runner](../../tools/llvm/continuation_run.blood) shares stock LLVM block ex
 | [QueryStream.close_checked](../../verification/continuation/mssql.QueryStream.close_checked.cfg) | Transfer the channel to a retired connection before closing it. The caller's result slot goes directly to that close. The stream destructor sees only the residual state. |
 | [discard_channel](../../verification/continuation/mssql.discard_channel.cfg) | The actual shutdown result is stored in the connection. Check every assigned word of the seven-word option, a success with only its tag initialized, and identity of a separately allocated pointer in a string-bearing error. The complete 976-byte receiver is also checked with an arbitrary prior state. Only bytes 896 through 951 may change. This is the slot read by the [spent close contract](../../verification/llvm/mssql.Conn.close_checked.saw). |
 | [release_exchange](../../verification/continuation/mssql.release_exchange.cfg) | Only Ready permits replacement. Selection preserves all 122 connection words. The non-ready arm must call the [proved retire function](../../verification/llvm/mssql.retire.saw) on the session at byte 760 before discarding the original channel. The [existing Ready contract](../../verification/llvm/mssql.release_exchange.saw) checks replacement when the connection slot is empty. |
+| [send_attention](../../verification/continuation/mssql.send_attention.cfg) | A frame error becomes a wire failure without sending. On success, project the live view, send it once with the cleanup deadline and free only the owned backing when capacity is nonzero. |
 | [interrupt_request](../../verification/continuation/mssql.interrupt_request.cfg) | Five regions check admission, the held-EOM decision, the transition before sending, plan selection in the loop and the session update after each successful read. The two session update regions each cover a vacant change list and one static ENVCHANGE. |
 
 The post-effect inputs describe memory **after** the operation returns. Success and failure are distinct status tags. The wrappers tie each consumed slot to the real call that writes it. The two sides of an effect do not establish that the effect executed correctly or preserved an arbitrary pre-effect state. The owned-pointer publication check has a wider, independent post-effect domain than the static admission and late-error checks.
@@ -115,6 +116,31 @@ The post-effect inputs describe memory **after** the operation returns. Success 
 The drain is a conditional step proof. After any finite number of admissible present events the same next-read site is reached. The only other admitted outcomes are failure or the terminal path. Induction uses the wrapper backedge and the same quantified post-read premise at each step. Eventual return, the invariant supplied by an actual network read and dynamic disposal of nonempty owned vectors require additional evidence.
 
 The [release checks](../../tools/llvm/continuation_release.blood) pin the branch, retirement, discard, non-graceful shutdown and diagnostic storage at byte 896. Release requires a valid session and exclusive ownership of the vacant connection slot. The previous shutdown option is normally absent. The destructor for a previous value, cleanup implementation and absence of adverse effects on the retired state are trusted at this boundary. The [receive checks](../../tools/llvm/continuation_receive.blood) pin the input, live error and output storage. A successful host return and the later move of any active pointer each require valid, disjoint source and destination storage. A preserved raw pointer proves no property of the allocation's contents.
+
+### Sending ATTENTION
+
+The [packet checker](../../tools/llvm/continuation_attention_packet.blood)
+requires ATTENTION, the empty payload literal and the supplied packet size.
+On failure the [wire checks](../../verification/continuation/mssql.read_packet.wire.saw)
+preserve all four diagnostic words for each wire error tag. A separate
+check tracks the message pointer through the temporary.
+
+On success the [projection](../../verification/continuation/mssql.send_attention.view.saw)
+checks every visible length below 2⁴⁸. A nonempty view borrows the backing
+pointer. An empty view uses the runtime sentinel, even with retained
+storage. Neither case may read payload bytes. The wrapper forwards the
+same channel, deadline, host and result slot to `send_all`. On either send
+outcome the sole release edge uses the original pointer and capacity,
+with a stride of one byte.
+
+The [dependency checks](../../tools/llvm/continuation_attention_packet_tests.blood)
+require both the direct size rejection and the [framing loop](../../verification/loops/tds.frame.cfg).
+The interrupt path also requires the packet continuation, which waits
+for the checked sender and its checkpoint and transfer continuations.
+The returned frame must describe a valid allocation, live through the
+send and exclusively owned at release. The checks assume normal returns,
+a valid clock and allocator behavior. They establish the call and cleanup
+sequence without asserting delivery to the server.
 
 ### Releasing the established channel
 

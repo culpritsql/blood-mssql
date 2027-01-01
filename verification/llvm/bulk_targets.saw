@@ -205,7 +205,7 @@ let reject_projection kind invoke_projection = do {
 let sql_descriptor_type = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64];
 let sql_descriptor data len cap = llvm_struct_value [data, llvm_term len, llvm_term cap];
 
-let sql_vector_state invoke empty_slots expected = verify_reader (do {
+let sql_vector_fields update_length invoke empty_slots expected = verify_reader (do {
     header <- llvm_alloc_readonly sql_descriptor_type;
     data <- if empty_slots then return llvm_null else llvm_alloc (llvm_int 8);
     len <- llvm_fresh_var "items" (llvm_int 64);
@@ -218,14 +218,21 @@ let sql_vector_state invoke empty_slots expected = verify_reader (do {
     room <- llvm_alloc (llvm_int 64);
     length_field <- llvm_alloc (llvm_pointer (llvm_int 64));
     capacity_field <- llvm_alloc (llvm_pointer (llvm_int 64));
-    invoke [header, address, length_field, size, capacity_field, room];
-    llvm_points_to length_field (llvm_elem header 1);
+    if update_length then do {
+        invoke [header, address, length_field, size, capacity_field, room];
+        llvm_points_to length_field (llvm_elem header 1);
+    } else invoke [header, address, size, capacity_field, room];
     llvm_points_to capacity_field (llvm_elem header 2);
     llvm_points_to address data;
     llvm_points_to size (llvm_term len);
     llvm_points_to room (llvm_term cap);
     llvm_return (llvm_term {{ if len < cap then expected else ~expected }});
 });
+
+// Constant options advance the count in the same region as the write.
+// Move operations instead take the captured address of the length field.
+let insert_capacity = sql_vector_fields false llvm_execute_func;
+let sql_vector_state = sql_vector_fields true;
 
 let sql_vector_capacity staging = sql_vector_state (\params -> do {
     if staging then do {
@@ -360,11 +367,13 @@ let builder_room width in_place_edge invoke = verify_reader (do {
     llvm_return (llvm_term {{ if in_place then in_place_edge else ~in_place_edge : [1] }});
 });
 
+let builder_address external = if external then llvm_alloc_readonly (llvm_int 8) else do {
+    bits <- llvm_fresh_var "inline bytes" (llvm_int 64);
+    return (llvm_term bits);
+};
+
 let builder_text external = do {
-    address <- if external then llvm_alloc_readonly (llvm_int 8) else do {
-        bits <- llvm_fresh_var "inline bytes" (llvm_int 64);
-        return (llvm_term bits);
-    };
+    address <- builder_address external;
     extent <- llvm_fresh_var "byte length" (llvm_int 64);
     capacity <- llvm_fresh_var "ownership word" (llvm_int 64);
     return (sql_descriptor address extent capacity);
@@ -429,7 +438,7 @@ let sql_release_suffix release_edge = verify_reader (do {
     llvm_return (llvm_term (release_edge owned));
 });
 
-let sql_append_suffix length_after same_base = verify_reader (do {
+let sql_append_suffix scratch_first length_after same_base = verify_reader (do {
     temporary <- builder_temporary;
     used <- llvm_fresh_var "destination bytes" (llvm_int 64);
     room <- llvm_fresh_var "allocation" (llvm_int 64);
@@ -445,7 +454,8 @@ let sql_append_suffix length_after same_base = verify_reader (do {
         return (input, image);
     };
     next <- llvm_alloc (llvm_int 64);
-    llvm_execute_func [data, llvm_term used, source, llvm_term width, temporary, next];
+    let outputs = if scratch_first then [temporary, next] else [next, temporary];
+    llvm_execute_func (concat [data, llvm_term used, source, llvm_term width] outputs);
     llvm_points_to next (llvm_term (length_after used width));
     llvm_points_to_array_prefix data {{ arrayCopy prior used bytes 0 width }} room;
 });
@@ -498,7 +508,7 @@ let insert_literal width text ordinal = verify_reader (do {
     } else return ();
     llvm_points_to header (sql_descriptor slots used capacity);
     inputs <- for [0,1,2] prior;
-    llvm_execute_func [llvm_term used, slots, header];
+    llvm_execute_func [header, llvm_term used, slots];
     llvm_points_to header (sql_descriptor slots {{ used + 1 }} capacity);
     preserved <- for [0,1,2] prior;
     binding_text (llvm_elem slots ordinal) width text;

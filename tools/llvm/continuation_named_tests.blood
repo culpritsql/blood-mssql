@@ -1,0 +1,100 @@
+namespace checks
+
+test "named dialing requires the Browser exchange and both deadline checks" {
+    let owner = named_socket_handoff()
+    let files: Vec<str> = []
+    check_continuation_roles(owner)?
+    check_selectors(owner.helpers)?
+    check_selectors(owner.inline_selection)?
+    register_continuation_files(mut files, owner)?
+    assert files.len() == 34
+    check_required_handoffs(owner, [
+        BROWSER_TARGETS.clone(), "mssql.checkpoint", QUERY_BROWSER.clone(), "mssql.time_left", "mssql.io_failure",
+    ])?
+    let sources: Vec<str> = [
+        BROWSER_REQUEST.clone(), "mssql.rejected", BROWSER_UNAVAILABLE.clone(),
+        SOCKET_TIMEOUT.clone(), "mssql.io_failure",
+    ]
+    for omitted in sources {
+        let direct = Map.new<str, bool>()
+        for source in sources {
+            if source != omitted { direct.insert(source.clone(), true) }
+        }
+        assert (try require_continuation_sources(owner, direct)).is_err()
+        direct.insert(omitted.clone(), true)
+        require_continuation_sources(owner, direct)?
+    }
+}
+
+test "named dialing distinguishes text, target, request and cleanup ownership in every ABI" {
+    let step = OpeningStep.Browser(.Named)
+    let head = "declare hidden fastcc void @\"effect\"(ptr noalias nonnull sret"
+    let text = "ptr noalias nonnull readonly align 8 dereferenceable(24)"
+    let view = "ptr noalias readonly align 1, i64 noundef"
+    let address = "ptr noalias nonnull readonly align 8 dereferenceable(32)"
+    let report = "$head(%0) align 8 dereferenceable(216), $address, $text, $view, i64 noundef) #2"
+    reject_socket_signature(QUERY_BROWSER, report, [
+        ("(%0)", "(%8)"), ("(216)", "(208)"), ("(32)", "(24)"), ("(24)", "(32)"),
+        ("align 1", "align 8"), ("i64 noundef) #", "i32 noundef) #"), ("#2", "#2 align 64"),
+    ], step)?
+    let result = "$head(%8) align 8 dereferenceable(56)"
+    reject_socket_signature(BROWSER_REQUEST, "$result, $text) #2", [
+        ("(%8)", "(%0)"), ("(24)", "(32)"), ("readonly ", ""), ("#2", "#2 align 64"),
+    ], step)?
+    reject_socket_signature(BROWSER_TARGETS, "$result, $text, i64 noundef) #2 align 64", [
+        ("(56)", "(48)"), ("(24)", "(32)"), ("i64", "i32"), (" align 64", ""),
+    ], step)?
+    let borrowed = "ptr noalias nonnull readonly align 8 captures(none) dereferenceable(48)"
+    let predicate = "declare hidden fastcc noundef i1 @\"effect\"($borrowed) #2"
+    reject_socket_signature(BROWSER_UNAVAILABLE, predicate, [
+        ("i1", "i8"), ("readonly ", ""), ("captures(none) ", ""), ("(48)", "(56)"),
+    ], step)?
+}
+
+test "named dialing keeps the timeout, cancellation and diagnostic ABIs distinct" {
+    let step = OpeningStep.Browser(.Named)
+    let head = "declare hidden fastcc void @\"effect\"(ptr noalias nonnull sret"
+    let slot = "ptr noalias nonnull align 8 dereferenceable"
+    let condition = "$head(%8) align 8 dereferenceable(56), i64 noundef) #2"
+    for name in ["mssql.checkpoint", "mssql.time_left"] {
+        reject_socket_signature(name, condition, [
+            ("(%8)", "(%0)"), ("(56)", "(16)"), ("i64", "i16"),
+        ], step)?
+    }
+    assert (try require_named_abi(condition, "mssql.unreviewed", "effect")).is_err()
+    let timeout = "$head(%1) align 8 dereferenceable(16), i64 noundef) #2"
+    reject_socket_signature(SOCKET_TIMEOUT, timeout, [("(%1)", "(%8)"), ("(16)", "(56)")], step)?
+    let error = "$head(%3) align 8 dereferenceable(48), $slot(32)) #2"
+    reject_socket_signature("mssql.io_failure", error, [("(%3)", "(%6)"), ("(32)", "(48)")], step)?
+    let failure = "$head(%6) align 8 dereferenceable(208), i8 noundef, $slot(48)) #2"
+    reject_socket_signature("mssql.rejected", failure, [
+        ("(208)", "(216)"), ("i8", "i16"), ("(48)", "(32)"),
+    ], step)?
+}
+
+test "named socket cuts require one uninterrupted replacement before each prior report drop" {
+    let calls = NamedSocketCalls { reject: "reject", timeout: "limit" }
+    let ir = "define hidden fastcc void @\"owner\"() {\nbb:\n"
+    for edge in named_socket_edges() {
+        let op = named_socket_boundary(edge, calls)
+        ir.push("$op\n")
+    }
+    ir.push("  ret void\n}\n")
+    let marked = mark_named_socket(ir, "owner", calls)?
+    assert (try mark_named_socket(marked, "owner", calls)).is_err()
+    assert (try mark_named_socket(ir, "other", calls)).is_err()
+    for edge in named_socket_edges() {
+        let op = named_socket_boundary(edge, calls)
+        let missing = replace_once(ir, op, "")?
+        let duplicate = replace_once(ir, op, "$op\n$op")?
+        assert (try mark_named_socket(missing, "owner", calls)).is_err()
+        assert (try mark_named_socket(duplicate, "owner", calls)).is_err()
+    }
+    let wrong = NamedSocketCalls { reject: "reject", timeout: "other" }
+    assert (try mark_named_socket(ir, "owner", wrong)).is_err()
+    let drop = drop_named_report()
+    let wrong_owner = replace_once(ir, "ptr %i27)\n  $drop", "ptr %i27)\n  call void @other()")?
+    assert (try mark_named_socket(wrong_owner, "owner", calls)).is_err()
+    let interrupted = replace_once(ir, "ptr nonnull %i42)\n  $drop", "ptr nonnull %i42)\n  call void @other()\n  $drop")?
+    assert (try mark_named_socket(interrupted, "owner", calls)).is_err()
+}

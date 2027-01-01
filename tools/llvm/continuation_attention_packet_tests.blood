@@ -1,0 +1,103 @@
+namespace checks
+
+@tag("host")
+test "ATTENTION sends only a successful empty-payload frame with the original deadline" {
+    provide { std.sys.Host } {
+        let actual = read_text("../verification/continuation/mssql.send_attention.cfg")?
+        let changed = replace_once(actual, "[1 x i8] zeroinitializer", "[1 x i8] [i8 1]")?
+        assert (try require_continuation_edges(attention_packet(), changed)).is_err()
+        reject_channel_edits(attention_packet(), [
+            ("i8 4, ptr nonnull", "i8 3, ptr nonnull"),
+            ("i64 0, i16 %arg2", "i64 1, i16 %arg2"),
+            ("i16 %arg2)", "i16 512)"),
+            ("load i8, ptr %i5", "load i8, ptr %i"),
+            ("%i8, false", "%i8, true"),
+            ("label %codeRepl36, label %codeRepl", "label %codeRepl, label %codeRepl36"),
+            ("<wire.call>\"(ptr %i5", "<wire.call>\"(ptr %i"),
+            ("<view.call>\"(ptr %i5", "<view.call>\"(ptr %i"),
+            ("ptr %arg1, ptr %i29.ce.reload", "ptr %arg1, ptr %i11.reload"),
+            ("i64 %i13.reload, i64 %arg3", "i64 %i15.reload, i64 %arg3"),
+            ("i64 %arg3, ptr %arg4", "i64 %i15.reload, ptr %arg4"),
+            ("ptr %arg4)", "ptr %arg1)"),
+            ("sret(%0) align 8 %arg,", "sret(%0) align 8 %i,"),
+        ])?
+    }
+}
+
+@tag("host")
+test "cleanup after ATTENTION frees only the owned packet and only for nonzero capacity" {
+    provide { std.sys.Host } {
+        reject_channel_edits(attention_packet(), [
+            ("i64 -1, ptr %i11.loc)\n  call void @llvm.lifetime.end", "i64 -1, ptr %i15.loc)\n  call void @llvm.lifetime.end"),
+            ("load ptr, ptr %i11.loc", "load ptr, ptr %i29.ce.loc"),
+            ("load i64, ptr %i15.loc", "load i64, ptr %i13.loc"),
+            ("icmp eq i64 %i15.reload", "icmp eq i64 %i13.reload"),
+            ("label %common.ret, label %bb32", "label %bb32, label %common.ret"),
+            ("ptrtoint ptr %i11.reload", "ptrtoint ptr %i29.ce.reload"),
+            ("i64 %i33, i64 %i15.reload", "i64 %i33, i64 %i13.reload"),
+            ("i64 1) #4", "i64 8) #4"),
+        ])?
+    }
+}
+
+test "ATTENTION pins the frame and transport declarations and the empty byte sentinel" {
+    let caller = "declare hidden fastcc void @\"callee\"(ptr noalias nonnull sret"
+    let output = "$caller(%2) align 8 dereferenceable(40)"
+    let frame = "$output, i8 noundef, ptr noalias readonly align 1, i64 noundef, i16 noundef) #2 align 64"
+    require_effect_abi(frame, FRAME_PACKET, "callee", .SendAttention)?
+    for changed in [
+        replace_once(frame, "(40)", "(48)")?, replace_once(frame, "readonly ", "")?,
+        replace_once(frame, "i16", "i32")?, replace_once(frame, "align 64", "align 8")?,
+    ] { assert (try require_effect_abi(changed, FRAME_PACKET, "callee", .SendAttention)).is_err() }
+    let outcome = "$caller(%0) align 8 dereferenceable(56), ptr nonnull align 8 dereferenceable(536)"
+    let host = "ptr noalias nonnull readonly align 8 dereferenceable(8)"
+    let send = "$outcome, ptr noalias readonly align 1, i64 noundef, i64 noundef, $host) #1"
+    require_effect_abi(send, SEND_ALL, "callee", .SendAttention)?
+    for changed in [
+        replace_once(send, "(536)", "(576)")?, replace_once(send, "i64 noundef, i64", "i64")?,
+        replace_once(send, host, "ptr")?,
+    ] { assert (try require_effect_abi(changed, SEND_ALL, "callee", .SendAttention)).is_err() }
+    let empty = "@__blood_buf_empty = hidden global [8 x i8] zeroinitializer, align 64"
+    require_empty_buffer(empty)?
+    for invalid in ["", "$empty\n$empty", replace_once(empty, "[8 x", "[1 x")?, replace_once(empty, "64", "8")?] {
+        assert (try require_empty_buffer(invalid)).is_err()
+    }
+}
+
+test "ATTENTION requires both frame contracts and the checked send continuation exactly once" {
+    let packet = attention_packet()
+    let owner = attention_exchange()
+    require_delivery_parents(packet, [SEND_ALL.clone()])?
+    require_delivery_parents(owner, ["mssql.drain_cursor", SEND_ATTENTION.clone(), "mssql.checkpoint", "mssql.require_boundary"])?
+    let selection = select_proofs(llvm_contracts(), outlined_proofs(), [
+        owner.subject.clone(), SEND_ATTENTION.clone(), FRAME_PACKET.clone(), SEND_ATTENTION.clone(),
+    ])?
+    let plan = proof_plan(selection)?
+    let encode = single_owner_job(selection, plan, FRAME_PACKET)?
+    let send = single_owner_job(selection, plan, SEND_ALL)?
+    let dispatch = single_owner_job(selection, plan, SEND_ATTENTION)?
+    let interrupt = single_owner_job(selection, plan, owner.subject)?
+    assert dispatch < interrupt && plan[interrupt].requires_jobs.contains(dispatch)
+    assert send < dispatch && plan[dispatch].requires_jobs.contains(send)
+    assert encode < dispatch && plan[dispatch].requires_jobs.contains(encode)
+    let prior = completed_parents(selection, plan, dispatch)?
+    assert prior.loops == [FRAME_PACKET.clone()]
+    assert !prior.checked.contains(SEND_ALL)
+    require_prior_continuations(packet, prior.continuations)?
+    for name in [FRAME_PACKET, SEND_ATTENTION, "mssql.wire_error"] {
+        require_continuation_sources(packet, prior.checked)?
+        prior.checked.insert(name.clone(), false)
+        assert (try require_continuation_sources(packet, prior.checked)).is_err()
+        prior.checked.insert(name.clone(), true)
+    }
+    let dependencies = plan[dispatch].requires_jobs.clone()
+    plan[dispatch].requires_jobs = []
+    for id in dependencies { if id != encode { plan[dispatch].requires_jobs.push(id) } }
+    assert (try completed_parents(selection, plan, dispatch)).is_err()
+    plan[dispatch].requires_jobs = dependencies.clone()
+    plan[dispatch].requires_jobs.push(encode)
+    assert (try completed_parents(selection, plan, dispatch)).is_err()
+    plan[dispatch].requires_jobs = move dependencies
+    plan[dispatch].requires_jobs.reverse()
+    assert (try completed_parents(selection, plan, dispatch)).is_err()
+}
