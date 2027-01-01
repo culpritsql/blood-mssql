@@ -1,0 +1,65 @@
+// The recovery cursor supplies a concrete, capture-free callback. Check
+// all three emitted forwarders between drain_cursor and the two proofs.
+namespace checks
+
+priv const NEXT_EVENT_ENTRY: str = "blood$$mssql_mssql.next_event_2dcd070efe8979bdd35a1182c4293f70a2855c4d2$$136cf9454e3e002e989a4d07743a89ab"
+priv const NEXT_EVENT_PULL: str = "blood$$mssql_mssql.next_event_bae089d944ee001d7d632986c95fa60d736ec9e51$$25c879e97247bb0914f728270e9a6608"
+priv const PULL_REPLY: str = "mssql.pull_reply"
+
+priv fn check_event_forwarder(modules: Modules, output: str)
+    needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    let .Ok(item) = try modules.primary.get("$NEXT_ITEM.typed") else { fail .Evidence("missing typed item owner") }
+    let .Ok(pull) = try modules.primary.get(PULL_REPLY) else { fail .Evidence("missing typed decoder") }
+    if !modules.effects.contains(NEXT_EVENT_ENTRY) || !modules.effects.contains(NEXT_EVENT_PULL) ||
+        item.symbol != item_symbol(.Typed) || source_symbol(pull.symbol) != .Some(PULL_REPLY.clone())
+    { fail .Evidence("missing concrete recovery cursor binding") }
+    let thunk = visitor_symbol(NEXT_EVENT_PULL)?
+    let file = "$output/mssql.next_event"
+    let _ = run(modules.directory, [
+        "llvm-extract", "--func=$NEXT_EVENT_ENTRY", "--func=$thunk", "--func=$NEXT_EVENT_PULL",
+        LINKED_IR.clone(), "-o", "$file.bc",
+    ])?
+    let passes = "verify,function(sroa,instcombine<max-iterations=16>,dce,simplifycfg),strip,function(instnamer),verify"
+    let _ = run(modules.directory, ["opt", "-S", "-passes=$passes", "$file.bc", "-o", "$file.ll"])?
+    let ir = read_text("$file.ll")?
+    require_event_entry(ir, item.symbol, thunk)?
+    require_reply_adapter(ir, NEXT_EVENT_PULL, pull.symbol)?
+}
+
+priv fn require_event_entry(ir: str, item: str, thunk: str) fails { Failure } {
+    if !ir.contains("\n%0 = type { i8, [26 x i64] }\n") { fail .Evidence("changed event result type") }
+    let out = "ptr noalias nonnull sret(%0) align 8 dereferenceable(216)"
+    let slot = "ptr noalias nonnull align 8 dereferenceable"
+    let view = "ptr noalias nonnull readonly align 8 dereferenceable"
+    let target = "declare hidden fastcc void @\"$item\"($out, $slot(576), $slot(488), i16 noundef, i64 noundef"
+    require_declaration(ir, "$target, $view(16), $view(8)) #", " align 64")?
+    let receiver = "define hidden fastcc void @\"$NEXT_EVENT_ENTRY\"($out %arg, $slot(576) %arg1, $slot(488) %arg2"
+    let definition = "$receiver, i16 noundef %arg3, i64 noundef %arg4, $view(8) %arg5) #"
+    let call = "  call fastcc void @\"$item\"(ptr sret(%0) align 8 %arg, ptr %arg1, ptr %arg2"
+    let expected: Vec<str> = [
+        "bb:",
+        "  %i = alloca { ptr, ptr }, align 8",
+        "  store ptr @$thunk, ptr %i, align 8",
+        "  %i6 = getelementptr inbounds nuw i8, ptr %i, i64 8",
+        "  store ptr null, ptr %i6, align 8",
+        "$call, i16 %arg3, i64 %arg4, ptr %i, ptr %arg5)",
+        "  ret void", "}", "",
+    ]
+    require_thunk_body(ir, definition, std.text.join(expected, "\n"))?
+}
+
+priv fn require_reply_adapter(ir: str, adapter: str, pull: str) fails { Failure } {
+    let thunk = visitor_symbol(adapter)?
+    if !ir.contains("\n%1 = type { i8, [16 x i64] }\n") { fail .Evidence("changed decoder result type") }
+    let out = "ptr noalias nonnull sret(%1) align 8"
+    let slot = "ptr noalias nonnull align 8 dereferenceable(480)"
+    let callback = "define weak_odr hidden fastcc void @$thunk($out %arg, ptr %arg1, ptr %arg2) #"
+    require_thunk_body(ir, callback,
+        "bb:\n  tail call fastcc void @\"$adapter\"($out %arg, ptr %arg1)\n  ret void\n}\n")?
+    let result = "$out dereferenceable(136)"
+    let forward = "define hidden fastcc void @\"$adapter\"($result %arg, $slot %arg1) #"
+    require_thunk_body(ir, forward,
+        "bb:\n  call fastcc void @\"$pull\"(ptr sret(%1) align 8 %arg, ptr %arg1)\n  ret void\n}\n")?
+    require_declaration(ir, "declare hidden fastcc void @\"$pull\"($result, $slot) #", "")?
+}

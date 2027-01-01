@@ -1,0 +1,82 @@
+namespace checks
+
+test "recovery passes the typed callback, packet size, deadline and channel through next_event" {
+    let item = item_symbol(.Typed)
+    let thunk = visitor_symbol(NEXT_EVENT_PULL)?
+    let sized = "ptr noalias nonnull align 8 dereferenceable"
+    let host = "ptr noalias nonnull readonly align 8 dereferenceable"
+    let result = "ptr noalias nonnull sret(%0) align 8 dereferenceable(216)"
+    let sender = "$result %arg, $sized(576) %arg1, $sized(488) %arg2, i16 noundef %arg3, i64 noundef %arg4, $host(8) %arg5"
+    let callee = "$result, $sized(576), $sized(488), i16 noundef, i64 noundef, $host(16), $host(8)"
+    let lines: Vec<str> = [
+        "", "%0 = type { i8, [26 x i64] }",
+        "declare hidden fastcc void @\"$item\"($callee) #3 align 64",
+        "define hidden fastcc void @\"$NEXT_EVENT_ENTRY\"($sender) #3 {",
+        "bb:",
+        "  %i = alloca { ptr, ptr }, align 8",
+        "  store ptr @$thunk, ptr %i, align 8",
+        "  %i6 = getelementptr inbounds nuw i8, ptr %i, i64 8",
+        "  store ptr null, ptr %i6, align 8",
+        "  call fastcc void @\"$item\"(ptr sret(%0) align 8 %arg, ptr %arg1, ptr %arg2, i16 %arg3, i64 %arg4, ptr %i, ptr %arg5)",
+        "  ret void", "}", "",
+    ]
+    let ir = std.text.join(lines, "\n")
+    require_event_entry(ir, item, thunk)?
+    assert (try require_event_entry(ir, item_symbol(.Batch), thunk)).is_err()
+    for (before, after) in [
+        ("store ptr @$thunk", "store ptr @foreign"),
+        ("i64 8\n", "i64 0\n"),
+        ("ptr null", "ptr %arg1"),
+        ("i64 %arg4, ptr %i", "i64 0, ptr %i"),
+        ("ptr %arg1, ptr %arg2", "ptr %arg2, ptr %arg1"),
+        ("call fastcc void @\"$item\"", "call fastcc void @\"wrong\""),
+        ("$host(16)", "$host(8)"),
+        ("[26 x i64]", "[27 x i64]"),
+        ("  ret void", "  call void @other()\n  ret void"),
+    ] {
+        let changed = replace_once(ir, before, after)?
+        assert (try require_event_entry(changed, item, thunk)).is_err()
+    }
+}
+
+test "the generated recovery thunk returns only the real decoder result" {
+    let thunk = visitor_symbol(NEXT_EVENT_PULL)?
+    let status = "ptr noalias nonnull sret(%1) align 8"
+    let result = "$status dereferenceable(136)"
+    let cursor = "ptr noalias nonnull align 8 dereferenceable(480)"
+    let lines: Vec<str> = [
+        "", "%1 = type { i8, [16 x i64] }",
+        "define weak_odr hidden fastcc void @$thunk($status %arg, ptr %arg1, ptr %arg2) #5 {",
+        "bb:",
+        "  tail call fastcc void @\"$NEXT_EVENT_PULL\"($status %arg, ptr %arg1)",
+        "  ret void", "}",
+        "define hidden fastcc void @\"$NEXT_EVENT_PULL\"($result %arg, $cursor %arg1) #1 {",
+        "bb:",
+        "  call fastcc void @\"reader\"(ptr sret(%1) align 8 %arg, ptr %arg1)",
+        "  ret void", "}",
+        "declare hidden fastcc void @\"reader\"($result, $cursor) #1", "",
+    ]
+    let ir = std.text.join(lines, "\n")
+    require_reply_adapter(ir, NEXT_EVENT_PULL, "reader")?
+    for (before, after) in [
+        ("@$thunk", "@foreign"),
+        ("tail call fastcc void @\"$NEXT_EVENT_PULL\"", "tail call fastcc void @\"other\""),
+        ("$status %arg, ptr %arg1)", "$status %arg, ptr %arg2)"),
+        ("call fastcc void @\"reader\"", "call fastcc void @\"other\""),
+        ("dereferenceable(480) %arg1", "dereferenceable(488) %arg1"),
+        ("[16 x i64]", "[15 x i64]"),
+    ] {
+        let changed = replace_once(ir, before, after)?
+        assert (try require_reply_adapter(changed, NEXT_EVENT_PULL, "reader")).is_err()
+    }
+}
+
+test "recovery runs after typed cursor and decoder evidence" {
+    let selected = select_proofs(llvm_contracts(), outlined_proofs(), ["mssql.drain_cursor"])?
+    let plan = proof_plan(selected)?
+    let item = single_owner_job(selected, plan, "$NEXT_ITEM.typed")?
+    let drain = single_owner_job(selected, plan, "mssql.drain_cursor")?
+    assert plan[drain].requires_jobs.contains(item)
+    assert selected_subjects(selected).contains(PULL_REPLY)
+    assert (try require_prior_continuations(drain_event(), ["$NEXT_ITEM.batch"])).is_err()
+}
