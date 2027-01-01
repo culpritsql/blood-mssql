@@ -2,11 +2,21 @@
 // owner symbol. Only the complete quoted name denotes the target.
 namespace checks
 
-priv fn require_pool_clock(ir: str, name: str, symbol: str) fails { Failure } {
-    if name != PUBLISH_SESSION || ir.split("@\"$symbol\"").len() != 2 {
-        fail .Evidence("unexpected pool clock owner")
-    }
+priv fn require_pool_clock(ir: str, modules: Modules, name: str, symbol: str) fails { Failure } {
+    if ir.split("@\"$symbol\"").len() != 2 { fail .Evidence("unexpected pool clock owner") }
     let owner = anonymous_body(ir, "@\"$symbol\"")?
+    if name == PUBLISH_SESSION { return require_publication_clock(owner)? }
+    if name == RESERVE_CONNECTION { return require_admission_clock(owner)? }
+    let .Ok(reservation) = try modules.primary.get(RESERVE_CONNECTION) else {
+        fail .Evidence("missing connection reservation")
+    }
+    let target = "@\"${reservation.symbol}\""
+    if name != CHECKOUT || ir.split(target).len() != 3 { fail .Evidence("wrong reservation count") }
+    require_reservation_dispatch(owner, target)?
+    require_admission_clock(anonymous_body(ir, target)?)?
+}
+
+priv fn require_publication_clock(owner: str) fails { Failure } {
     let route = clock_read_route(owner)?
     if route.len() != 5 { fail .Evidence("unexpected publication clock path") }
     for i in 0..3 {
@@ -15,5 +25,93 @@ priv fn require_pool_clock(ir: str, name: str, symbol: str) fails { Failure } {
     if route[3] != pool_copy("memcpy", "%slot_3", "%slot_0", 24) ||
         route[4] != pool_copy("memcpy", "%slot_5", "%slot_3", 16) {
         fail .Evidence("unexpected ticket transfer before publication")
+    }
+}
+
+priv const RESERVED_RESULT: str = "%E_R_t_ba1d8e2aa3108e284b1c0aaf126f4a03b9433b911642ae2a2ab538df20260014"
+
+priv fn require_reservation_dispatch(owner: str, target: str) fails { Failure } {
+    let args = "ptr sret($RESERVED_RESULT) align 8 %areg_45, ptr %arg_0, ptr %arg_1"
+    let prefix = entry_prefix(owner, "  call fastcc void $target($args)\n")?
+    if row_operations(prefix)? != [row_clear("%slot_2", 1048), ""] {
+        fail .Evidence("checkout can bypass the reservation")
+    }
+}
+
+// This is the same byte offset and unsigned depth/floor comparison as
+// pool_masked. The only preceding writes initialize local stack slots.
+priv fn require_admission_mask(entry: str) fails { Failure } {
+    let operations = row_operations(entry)?
+    if operations.len() != 14 || !entry.split("\n").contains("  %r_01.i.reg2mem = alloca i1, align 1") {
+        fail .Evidence("unexpected cancellation prefix")
+    }
+    let prelude = [
+        "  %areg_16 = getelementptr inbounds nuw i8, ptr %slot_14, i64 16",
+        "  store ptr %areg_16, ptr %areg_16.reg2mem, align 8",
+        "  %areg_19 = getelementptr inbounds nuw i8, ptr %slot_14, i64 16",
+        "  store ptr %areg_19, ptr %areg_19.reg2mem, align 8",
+        row_clear("%slot_4", 1072), row_clear("%slot_14", 1040),
+    ]
+    for i in 0..prelude.len() {
+        if operations[i] != prelude[i] { fail .Evidence("unexpected admission setup") }
+    }
+    let tls = release_value(operations[6], "getelementptr i8, ptr @__blood_rt_tls, i64 0")?
+    let slot = release_value(operations[7], "getelementptr inbounds nuw i8, ptr $tls, i64 280")?
+    let word = release_value(operations[8], "load i64, ptr $slot, align 1")?
+    let depth = release_value(operations[9], "and i64 $word, 4294967295")?
+    let high = release_value(operations[10], "lshr i64 $word, 32")?
+    let floor = release_value(operations[11], "and i64 $high, 2147483647")?
+    let masked = release_value(operations[12], "icmp samesign ugt i64 $depth, $floor")?
+    if operations[13] != "  br i1 $masked, label %bb_6.i.i, label %bb_7.i.i" {
+        fail .Evidence("incorrect cancellation mask branch")
+    }
+}
+
+// Only masked callers are in the direct contract. Check their entire
+// route to the sole clock call and rule out any later edge back into it.
+priv fn require_admission_clock(owner: str) fails { Failure } {
+    let prefix = clock_read_prefix(owner)?
+    let arms = prefix.split("\n\n")
+    require_admission_mask(arms[0])?
+    let join = "\"$SCOPE_CANCELLED.exit\""
+    let masked = row_operations(continuation_arm(prefix, "bb_6.i.i")?)?
+    if masked != ["  store i1 false, ptr %r_01.i.reg2mem, align 1", "  br label %$join"] {
+        fail .Evidence("masked admission can cancel")
+    }
+    let choice = continuation_arm(prefix, join)?.split("\n")
+    if choice.len() != 2 || !continuation_arm(prefix, "bb_4")?.is_empty() {
+        fail .Evidence("unexpected cancellation fallback")
+    }
+    let cancelled = release_value(choice[0], "load i1, ptr %r_01.i.reg2mem, align 1")?
+    if choice[1] != "  br i1 $cancelled, label %bb_2, label %bb_4" {
+        fail .Evidence("admission can skip its clock")
+    }
+    let .Ok(clock) = try std.text.split_once(owner, "call i64 @$CLOCK_PRIMITIVE(") else {
+        fail .Evidence("missing admission clock")
+    }
+    require_no_admission_backedge(arms[1..], clock.after)?
+}
+
+priv fn require_no_admission_backedge(arms: [str], tail: str) fails { Failure } {
+    // llvm-dis preserves label use order after the last terminator.
+    // These directives describe existing users and add no control edge.
+    let transfers = ""
+    for line in tail.split("\n") {
+        if line.contains("label %") && !line.starts_with("  uselistorder label %") {
+            transfers.push("$line\n")
+        }
+    }
+    let targets = transfers.split("label %")
+    for arm in arms {
+        let .Ok(label) = try std.text.split_once(arm, ":") else {
+            fail .Evidence("missing admission block")
+        }
+        let name = label.before
+        if name == "common.ret" && continuation_arm(arm, name)? == "  ret void" { continue }
+        for target in targets[1..] {
+            if target.starts_with(name) && (target.len() == name.len() || !identifier_byte(target.byte(name.len()))) {
+                fail .Evidence("repeated admission clock")
+            }
+        }
     }
 }

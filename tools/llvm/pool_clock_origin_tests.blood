@@ -23,3 +23,67 @@ test "publication clock follows one complete ticket transfer and cannot be skipp
         assert (try check_clock_origin(changed, modules, PUBLISH_SESSION, "clock_owner")).is_err()
     }
 }
+
+priv fn masked_admission_path() -> str {
+    let join = "\"$SCOPE_CANCELLED.exit\""
+    let prefix = "  %r_01.i.reg2mem = alloca i1, align 1\n"
+    for slot in ["%areg_16", "%areg_19"] {
+        prefix.push("  $slot = getelementptr inbounds nuw i8, ptr %slot_14, i64 16\n")
+        prefix.push("  store ptr $slot, ptr $slot.reg2mem, align 8\n")
+    }
+    prefix.push(row_clear("%slot_4", 1072))
+    prefix.push("\n")
+    prefix.push(row_clear("%slot_14", 1040))
+    prefix.push("\n  %tls = getelementptr i8, ptr @__blood_rt_tls, i64 0\n")
+    prefix.push("  %ptr = getelementptr inbounds nuw i8, ptr %tls, i64 280\n")
+    prefix.push("  %depths = load i64, ptr %ptr, align 1\n")
+    prefix.push("  %active = and i64 %depths, 4294967295\n")
+    prefix.push("  %high = lshr i64 %depths, 32\n")
+    prefix.push("  %floor = and i64 %high, 2147483647\n")
+    prefix.push("  %masked = icmp samesign ugt i64 %active, %floor\n")
+    prefix.push("  br i1 %masked, label %bb_6.i.i, label %bb_7.i.i\n\n")
+    prefix.push("bb_6.i.i:\n  store i1 false, ptr %r_01.i.reg2mem, align 1\n  br label %$join\n\n")
+    prefix.push("bb_7.i.i:\n  ret void\n\n")
+    prefix.push("$join:\n  %stop = load i1, ptr %r_01.i.reg2mem, align 1\n")
+    prefix.push("  br i1 %stop, label %bb_2, label %bb_4\n\n")
+    prefix.push("bb_2:\n  ret void\n\nbb_4:\n  %tick = call i64 @clock_gettime_nsec_np(i32 8)")
+    move prefix
+}
+
+test "admission clock binds the calling thread mask, false edge and single sample" {
+    let modules = Modules { directory: "", triple: DARWIN_ARM64 }
+    let body = clock_fixture(masked_admission_path())
+    check_clock_origin(body, modules, RESERVE_CONNECTION, "clock_owner")?
+    let order = "  uselistorder label %\"$SCOPE_CANCELLED.exit\", { 1, 2, 0 }"
+    let ordered = replace_once(body, "ret i64 %tick", "ret i64 %tick\n$order")?
+    check_clock_origin(ordered, modules, RESERVE_CONNECTION, "clock_owner")?
+    for (before, after) in [
+        ("i64 280", "i64 288"), ("ptr @__blood_rt_tls", "ptr %caller"),
+        ("4294967295", "2147483647"), ("%high, 2147483647", "%high, 4294967295"),
+        ("ugt i64", "uge i64"), ("i1 %masked,", "i1 %stop,"),
+        ("store i1 false", "store i1 true"), ("load i1, ptr %r_01.i.reg2mem", "load i1, ptr %other"),
+        ("label %bb_2, label %bb_4", "label %bb_4, label %bb_2"),
+        ("bb_4:\n", "bb_4:\n  call void @another_effect()\n"),
+        ("ret i64 %tick", "br label %bb_4"), ("ret i64 %tick", "br label %bb_7.i.i"),
+        ("ret i64 %tick", "br label %\"$SCOPE_CANCELLED.exit\""),
+    ] {
+        let changed = replace_once(body, before, after)?
+        assert (try check_clock_origin(changed, modules, RESERVE_CONNECTION, "clock_owner")).is_err()
+    }
+    assert (try check_clock_origin(body, modules, CHECKOUT, "clock_owner")).is_err()
+}
+
+test "checkout clock requires the original pool and service pointer at the reservation" {
+    let target = "@\"reserve\""
+    let args = "ptr sret($RESERVED_RESULT) align 8 %areg_45, ptr %arg_0, ptr %arg_1"
+    let call = "  call fastcc void $target($args)"
+    let clear = row_clear("%slot_2", 1048)
+    let owner = "define void @\"owner\"() {\nentry_alloca:\n$clear\n$call\n  ret void\n}\n"
+    require_reservation_dispatch(owner, target)?
+    for (before, after) in [
+        ("%arg_0", "%arg_1"), ("%arg_1", "%other"), ("%areg_45", "%other"),
+        (clear.clone(), "  br label %skip\n$clear"), (target.clone(), "@\"other\""),
+    ] {
+        assert (try require_reservation_dispatch(replace_once(owner, before, after)?, target)).is_err()
+    }
+}
