@@ -33,6 +33,10 @@ and preserve every byte after it. The counterexample changes the source
 offset to include the length prefix. Empty, shared, undersized and
 oversized allocations fall outside this reuse claim.
 
+### Replacing short Unicode fields
+
+The [capacity rule](symbolic-utf16.md#space-for-the-following-row) applies to new allocations when replacing a cell. In the [short field proof](../../verification/llvm/tds.read_data.saw) the replacement flag is symbolic. The refusal, null, binary storage and code-page cases retain their previous domains. The rule and those cases alone do not prove a successful complete Unicode conversion from every possible prior row.
+
 ### Short UTF-8 and Western European fields
 
 The [independent reference](../../verification/llvm/utf8_fields.saw) enumerates every possible partition of zero to four bytes into Unicode scalars, using [RFC 3629 section 4](https://www.rfc-editor.org/rfc/rfc3629#section-4). The direct `decode_text` and `decode_data` contracts each check every byte sequence of these lengths. All valid sequences preserve every byte under both code-page policies. Malformed sequences in strict mode yield Protocol with a 24-byte static diagnostic. The UTF-16 policy varies independently. Each contract also covers the empty Windows-1252 field and all 256 one-byte fields with both policies.
