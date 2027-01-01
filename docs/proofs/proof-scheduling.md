@@ -91,7 +91,7 @@ After matching the complete report to the checked-out tree and target, the
 [CI job](../../.github/workflows/ci.yml) includes two tables in the final
 step of **Compiled contracts**. Expand **Compiled contract coverage by
 function** for each source, checked partition count, negative controls and
-clock assumption. A dash in the contract column identifies an open function.
+host assumption. A dash in the contract column identifies an open function.
 Expand **Compiled proof timings** to identify expensive individual checks
 and delays between dependent jobs. Compare elapsed times only on similar
 runners with the same worker count, source inventory and proof domains.
