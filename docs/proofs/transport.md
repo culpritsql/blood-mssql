@@ -16,6 +16,8 @@ Exercise the corresponding code with the [simulated encrypted pair](../../mssql/
 
 The emitted code returns a configuration error marked `NotSent` with the exact first diagnostic, including when several guards fail. For supplied roots, the trust store’s two vector descriptors are empty and both cleanup paths execute without a backing allocation to free. Service storage is unreadable. The controls change the stage or one byte of the constructor diagnostic. Successful validation, a populated trust store, dialing and TLS remain outside these paths.
 
+An [empty trust store](../../verification/llvm/mssql.open_endpoint.saw) fails at the trust stage before DNS or dialing, with no server diagnostic or cleanup error. The proof checks the full message and runs both destructors for a fresh empty store with an IPv4 or IPv6 identity, or a static or inline DNS name. The configuration, service slot and name bytes stay unreadable. Allocated DNS names and stores with retained backing storage are outside this direct case.
+
 ## Socket preparation
 
 The [compiled preparation check](../../tools/llvm/continuation_socket_setup.blood) tracks the original descriptor through two borrows. Configuration receives the caller's seed and deadline. It must return success before poll registration runs. A [configuration failure](../../verification/continuation/mssql.prepare_socket.configure.saw) becomes a handshake error with no cleanup history. A [registration failure](../../verification/continuation/mssql.prepare_socket.failed.saw) keeps all 208 bytes of the primary error, including any earlier poll cleanup failure. The typed case follows two separate I/O detail pointers.
