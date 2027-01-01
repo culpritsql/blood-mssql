@@ -25,7 +25,9 @@ The [supplied_target control check](../../tools/llvm/continuation_supplied.blood
 * On success the [returned pair](../../verification/continuation/mssql.supplied_target.ready.saw) contains the same descriptor and all 32 bytes of the server identity. An allocated DNS name retains its pointer, length and capacity. This path does not close the descriptor.
 * On refusal the [complete diagnostic](../../verification/continuation/mssql.supplied_target.failed.saw) reaches the same close path as the port-zero error. The caller passes the original descriptor exactly once to `close_failed_socket`. It returns the 208-byte diagnostic from the mutable slot **after** the close, including any cleanup details.
 
-The proofs check the compiled caller around endpoint admission and socket cleanup. They quantify over the return from admission. The [independent admission check](../../verification/llvm/mssql.prepare_endpoint.saw) covers a mismatched authentication mechanism. The proof does not establish that the descriptor denotes a connected socket or that the operating system closes it.
+The required [raw close check](../../tools/llvm/continuation_socket.blood) verifies a single call to the live network close with the original descriptor. The defer shield covers both outcomes and restores the incoming nesting depth. The [compiled outcome](../../verification/continuation/mssql.close_failed_socket.outcome.saw) bypasses cleanup recording on success. A failure moves all 32 bytes of the I/O error, including the detail pointer, under the I/O tag. The caller passes only the cleanup field of the primary error to [record_release](../../verification/llvm/mssql.record_release.saw). Its separate contracts cover retention and growth of the cause list.
+
+These proofs quantify over endpoint admission and the network close result. The [independent admission check](../../verification/llvm/mssql.prepare_endpoint.saw) covers a mismatched authentication mechanism. The proof does not establish that the descriptor denotes a connected socket or that the operating system closes it.
 
 ## Checked cases
 
