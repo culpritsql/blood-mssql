@@ -300,6 +300,33 @@ stay with their original owners until LLVM consumes them. This proof
 does not cover multiple declarations, enabled clauses, later disposal,
 server acceptance or allocation failure.
 
+### Rejecting a missing order key
+
+The [compiled order writer](../../verification/llvm/mssql.order_sql.saw)
+receives one order key and one projected column. The four combinations
+of inline names (1–23 bytes) and borrowed names (24–384 bytes) cover every
+pair of distinct lengths. A fifth case checks equal lengths from 1 to 16
+with a differing byte at any position within the name. The input bytes
+and inline padding are otherwise arbitrary. Neither the order direction
+nor the other column fields are readable.
+
+The required error is the configuration variant with the complete static
+message `order key outside bulk projection`. Both scratch vectors use
+the compiled allocator and disposal paths on the same thread. The proof
+checks two allocations charging 136 bytes, a limit of two and an
+unchanged disabled cache, inert root and empty buffer sentinel. The two
+controls change the message and the aggregate charge.
+
+The [reservation check](../../tools/llvm/order_storage.blood) pins
+the requested count and 24-byte stride, keeps the capacity bound and
+expresses the non-null hint on the same returned pointer as a comparison.
+Only the longer byte comparison is isolated in the equality routine.
+Both resulting calls are checked in the hint loop and must be unreachable.
+The allocation checks reuse the vector arithmetic identities and aligned
+release guard. The order storage law also proves that the five length
+cases partition their stated range. Equal lengths above 16, successful
+rendering, multiple keys and leak freedom remain outside these checks.
+
 ### Catalog rejection paths
 
 The [catalog reader](../../verification/llvm/mssql.read_catalog.saw)

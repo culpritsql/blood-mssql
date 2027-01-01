@@ -1,0 +1,91 @@
+enable_what4_eval;
+set_path_sat_solver "z3";
+
+// Mismatched lengths suffice to reject the hint. Inline payload and
+// padding are arbitrary. External fields borrow read-only storage.
+let order_field owner label external = do {
+    width <- llvm_fresh_var label (llvm_int 64);
+    if external then do {
+        llvm_precond {{ (width >= 24) && (width <= 384) }};
+        data <- llvm_symbolic_alloc true 1 width;
+        bytes <- llvm_fresh_cryptol_var "identifier" {| Array [64] [8] |};
+        llvm_points_to_array_prefix data bytes width;
+        llvm_points_to_at_type (llvm_elem owner 0) (llvm_pointer (llvm_int 8)) data;
+        llvm_points_to (llvm_elem owner 1) (llvm_term width);
+        llvm_points_to (llvm_elem owner 2) (llvm_term {{ 0 : [64] }});
+    } else do {
+        llvm_precond {{ (width > 0) && (width <= 23) }};
+        storage <- llvm_fresh_var "inline bytes" (llvm_array 23 (llvm_int 8));
+        let header = {{ storage # [0x80 + drop `{56} width] }};
+        llvm_points_to_at_type owner (llvm_array 24 (llvm_int 8)) (llvm_term header);
+    };
+    return width;
+};
+let different_lengths external_key external_column hints columns = do {
+    key <- order_field hints "key length" external_key;
+    name <- order_field columns "name length" external_column;
+    llvm_precond {{ key != name }};
+};
+
+// Check the byte comparison itself where the equality helper runs
+// entirely in LLVM.
+let different_bytes hints columns = do {
+    width <- llvm_fresh_var "short length" (llvm_int 8);
+    position <- llvm_fresh_cryptol_var "differing byte" {| [4] |};
+    key <- llvm_fresh_var "order key" (llvm_array 23 (llvm_int 8));
+    name <- llvm_fresh_var "column name" (llvm_array 23 (llvm_int 8));
+    llvm_precond {{ (((zero : [4]) # position) < width) && (width <= 16) && (key@position != name@position) }};
+    let inline bytes = llvm_term {{ bytes # [0x80 + width] }};
+    llvm_points_to_at_type hints (llvm_array 24 (llvm_int 8)) (inline key);
+    llvm_points_to_at_type columns (llvm_array 24 (llvm_int 8)) (inline name);
+};
+
+let missing_order_key arrange = verify_reader (do {
+    uncached_with_limit {{ 2 : [64] }};
+    unchanged <- inactive_query_root;
+    (sentinel,initial) <- runtime_empty_bytes;
+    hints <- llvm_alloc_readonly (llvm_array 4 (llvm_int 64));
+    columns <- llvm_alloc_readonly (llvm_array 7 (llvm_int 64));
+    arrange hints columns;
+    let count = llvm_term {{ 1 : [64] }};
+    out <- result_buffer 6;
+    llvm_execute_func [out,hints,count,columns,count];
+    message <- rejected_table out {{ 0 : [8] }};
+    binding_text message 33 {{ "order key outside bulk projection" }};
+    check_uncached_state {{ 2 : [64] }} {{ 2 : [64] }} {{ 136 : [64] }};
+    llvm_points_to sentinel initial;
+    unchanged;
+});
+
+// Cover the four storage combinations at distinct lengths, plus the
+// equal short-length case with a witness byte. Check both runtime word
+// identities and the alignment of the sized-release guard for all words.
+let verify_order_storage = do {
+    key <- fresh_symbolic "key length" {| [64] |};
+    name <- fresh_symbolic "column length" {| [64] |};
+    let small = {{ \(n:[64]) -> (n > 0) && (n <= 23) }};
+    let large = {{ \(n:[64]) -> (n >= 24) && (n <= 384) }};
+    let cases = {{ [small key && small name && (key != name),
+                    large key && small name, small key && large name,
+                    large key && large name && (key != name),
+                    (key > 0) && (key <= 16) && (key == name)] }};
+    let covered = {{ (key > 0) && (key <= 384) && (name > 0) && (name <= 384) &&
+                     ((key != name) || (key <= 16)) }};
+    let unique = {{ sum [if yes then 1 else 0 | yes <- cases] == (if covered then 1 else 0 : [8]) }};
+    address <- fresh_symbolic "base" {| [64] |};
+    count <- fresh_symbolic "count" {| [64] |};
+    stride <- fresh_symbolic "stride" {| [64] |};
+    start <- fresh_symbolic "slab_start" {| [64] |};
+    end <- fresh_symbolic "slab_end" {| [64] |};
+    identities <- growth_word_identities address count start end;
+    let offset = {{ (count * stride) && 0xfffffffffffffff8 }};
+    let aligned = {{ ((address + offset) && 7) == (address && 7) }};
+    prove_partition "mssql.order_storage.part-1" (abstract_symbolic {{ identities && aligned && unique }});
+};
+
+inline_fields <- missing_order_key (different_lengths false false);
+long_key <- missing_order_key (different_lengths true false);
+long_column <- missing_order_key (different_lengths false true);
+both_long <- missing_order_key (different_lengths true true);
+short <- missing_order_key different_bytes;
+verify_order_storage;
