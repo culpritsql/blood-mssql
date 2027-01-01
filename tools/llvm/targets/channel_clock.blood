@@ -5,6 +5,8 @@ priv const SEND_ALL: str = "mssql.send_all"
 priv const READ_PACKET: str = "mssql.read_packet"
 priv const READ_MESSAGE: str = "mssql.read_message"
 priv const READ_REPLY: str = "mssql.read_reply"
+priv const READ_RESET: str = "mssql.read_reset"
+priv const RECEIVE_RESPONSE: str = "mssql.receive_response"
 priv const LOGIN_MESSAGE: str = "mssql.login_message"
 priv const CHECK_LOGIN_BUDGET: str = "mssql.check_login_budget"
 priv const INTEGRATED_LOGIN: str = "mssql.integrated_login"
@@ -31,8 +33,12 @@ priv fn slice_clock_subject(subject: str) -> bool {
     subject == SEND_ALL || subject == SEND_BULK_PACKET || subject == WRITE_BULK_ROW
 }
 
+priv fn framed_dispatch(subject: str) -> bool {
+    subject == READ_REPLY || subject == RECEIVE_RESPONSE || subject == READ_RESET
+}
+
 priv fn reads_channel_queue(subject: str) -> bool {
-    subject == READ_PACKET || subject == READ_MESSAGE || subject == LOGIN_MESSAGE || subject == READ_REPLY
+    subject == READ_PACKET || subject == READ_MESSAGE || subject == LOGIN_MESSAGE || framed_dispatch(subject)
 }
 
 priv fn provider_clock_subject(subject: str) -> bool {
@@ -50,22 +56,36 @@ priv fn sampled_transport_timeout(subject: str, mode: Extraction, goals: u64) ->
     sampled_clock(on_calling_thread(.{ runtime: 1 }, move proof), "13 : [8]", "14 : [8]")
 }
 
-priv fn sampled_read(subject: str, goals: u64) -> Contract from {} {
+priv fn queue_read_helpers(subject: str) -> Vec<str> from {} {
     let helpers = sampled_budget_helpers(subject)
     helpers.append_move(message_reader_helpers())
     let method = if subject == READ_PACKET { "next_packet_view" } else { "next" }
     helpers.push("--rfunc=^blood[$$]tds_tds[.]MessageReader[.]${method}[$$]")
     helpers.push("--rfunc=^blood[$$]mssql_mssql[.]wire_error[$$]")
-    if subject == LOGIN_MESSAGE || subject == READ_REPLY {
+    if subject == LOGIN_MESSAGE || framed_dispatch(subject) {
         helpers.push("--rfunc=^blood[$$]mssql_mssql[.]read_message_")
-        helpers.push("--rfunc=^blood[$$]mssql_mssql[.]rejected[$$]")
+        if subject != READ_RESET { helpers.push("--rfunc=^blood[$$]mssql_mssql[.]rejected[$$]") }
     }
-    if subject == READ_REPLY {
-        helpers.push("--rfunc=^blood[$$]mssql_mssql[.](reply_error|uncertain)[$$]")
-        let proof = contract(subject, .Packet, goals, "kind < 3 then 9", "kind < 4 then 9", move helpers)
-        return sampled_clock(on_calling_thread(.{ runtime: 1 }, move proof), "13 : [8]", "14 : [8]")
+    move helpers
+}
+
+priv fn sampled_dispatch(subject: str) -> Contract from {} {
+    let helpers = queue_read_helpers(subject)
+    helpers.push("--rfunc=^blood[$$]mssql_mssql[.]uncertain[$$]")
+    if subject == RECEIVE_RESPONSE {
+        helpers.push("--rfunc=^blood[$$]mssql_mssql[.](read_reply_|can_interrupt[$$]|Eq_for_(Command|Phase)_)")
     }
-    let proof = contract(subject, .Packet, goals, "body_offset = {{ 8", "body_offset = {{ 7", move helpers)
+    let proof = if subject == READ_RESET {
+        contract(subject, .Packet, 7, "{{ 9 : [8] }}", "{{ 10 : [8] }}", move helpers)
+    } else {
+        helpers.push("--rfunc=^blood[$$]mssql_mssql[.]reply_error[$$]")
+        contract(subject, .Packet, 7, "{{ 3 : [8] }}", "{{ 4 : [8] }}", move helpers)
+    }
+    sampled_clock(on_calling_thread(.{ runtime: 1 }, move proof), "13 : [8]", "14 : [8]")
+}
+
+priv fn sampled_read(subject: str, goals: u64) -> Contract from {} {
+    let proof = contract(subject, .Packet, goals, "body_offset = {{ 8", "body_offset = {{ 7", queue_read_helpers(subject))
     sampled_clock(on_calling_thread(.{ runtime: 1 }, move proof), "cursor + moved", "cursor + moved - 1")
 }
 
@@ -111,7 +131,9 @@ priv fn channel_clock_contracts() -> Vec<Contract> {
         sampled_read(READ_PACKET, 11),
         sampled_read(READ_MESSAGE, 11),
         sampled_read(LOGIN_MESSAGE, 8),
-        sampled_read(READ_REPLY, 7),
+        sampled_dispatch(READ_REPLY),
+        sampled_dispatch(READ_RESET),
+        sampled_dispatch(RECEIVE_RESPONSE),
         sampled_provider(INTEGRATED_LOGIN, 23),
         sampled_provider(PROCESS_CHALLENGE, 9),
         sampled_clock(on_calling_thread(.{ runtime: 1 }, move proof), "0x0006", "0x0106"),
