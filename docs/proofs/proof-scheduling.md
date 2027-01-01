@@ -257,8 +257,8 @@ from that workflow run into a directory containing only `proof-shard-1` through
 The collector rebuilds the catalog and LLVM modules. It checks the source
 tree, lock file, compiler and solver versions, target manifest, selected
 subjects, job identities and dependency order. It also checks direct
-contracts, instruction and reservation records, and loop and continuation
-tables against the compiled symbols. Overlapping records must agree. Each
+contracts, host model witnesses, instruction and reservation records, and loop
+and continuation tables against the compiled symbols. Overlapping records must agree. Each
 job of the full plan must be present before the collector writes coverage
 and the `complete` marker.
 

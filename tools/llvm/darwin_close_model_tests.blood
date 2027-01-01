@@ -1,0 +1,102 @@
+namespace checks
+
+priv fn close_abi_fixture() -> str from {} {
+    let source = "target datalayout = \"$DARWIN_VERIFIED_LAYOUT\"\ntarget triple = \"$DARWIN_ARM64\"\n"
+    source.push("@__blood_rt_tls = hidden thread_local(initialexec) global [512 x i8] zeroinitializer, align 16\n")
+    source.push("declare i32 @close(i32) #3\ndeclare ptr @__error() #2\n")
+    source.push("define hidden fastcc i8 @\"owner\"(i32 %arg_0) {\nentry_alloca:\n")
+    source.push("  %r_3.i.i = icmp slt i32 %arg_0, 0\n")
+    source.push("  br i1 %r_3.i.i, label %\"blood$$std.os.close$$4dac8fe30b12c68d3056ee624f3bc77c.exit.i\", label %bb_4.i.i\n\n")
+    source.push("bb_4.i.i:\n  %r_14.i.i = call i32 @close(i32 %arg_0), !noalias !1\n")
+    source.push("  %cneg_4.i.i = icmp slt i32 %r_14.i.i, 0\n")
+    source.push("  br i1 %cneg_4.i.i, label %cerr_4.i.i, label %cdone_4.i.i\n\n")
+    source.push("cerr_4.i.i:\n  %ceptr_4.i.i = call ptr @__error(), !noalias !1\n")
+    source.push("  %ceval_4.i.i = load i32, ptr %ceptr_4.i.i, align 4, !noalias !1\n")
+    source.push("  %0 = zext i32 %ceval_4.i.i to i64\n  %1 = shl nuw i64 %0, 32\n")
+    source.push("  %2 = or disjoint i64 %1, 1\n  br label %cdone_4.i.i\n\n")
+    source.push("cdone_4.i.i:\n  ret i8 0\n}\nattributes #2 = { nounwind }\nattributes #3 = { nounwind }\n")
+    move source
+}
+
+test "modeled close pins the calling target and both actual provider return edges" {
+    let input = close_abi_fixture()
+    let bound = bind_close_model(input, "owner")?
+    assert anonymous_body(input, "@\"owner\"")? == anonymous_body(bound, "@\"owner\"")?
+    assert bound.contains("define i32 @close(i32 %fd) #3 {") && bound.contains("define ptr @__error() #2 {")
+    assert !bound.contains("declare ") && !bound.contains("llvm.assume")
+    assert (try bind_close_model(bound, "owner")).is_err()
+    assert (try bind_close_model(input, "another")).is_err()
+    for (before, after) in [
+        (DARWIN_VERIFIED_LAYOUT, DARWIN_ARM64_LAYOUT), (DARWIN_ARM64, "x86_64-unknown-linux-gnu"),
+        ("declare i32 @close(i32)", "declare i64 @close(i32)"), ("declare ptr", "declare noalias ptr"),
+        ("@__error() #2", "@__error() #4"), ("#3 = { nounwind }", "#3 = { nounwind nofree }"),
+        ("slt i32 %arg_0", "sle i32 %arg_0"), ("@close(i32 %arg_0)", "@close(i32 0)"),
+        ("slt i32 %r_14.i.i", "sgt i32 %r_14.i.i"),
+        ("label %cerr_4.i.i, label %cdone_4.i.i", "label %cdone_4.i.i, label %cerr_4.i.i"),
+        ("call ptr @__error()", "call ptr @__error()\n  %extra = call ptr @__error()"),
+        ("ptr %ceptr_4.i.i, align 4", "ptr %ceptr_4.i.i, align 1"),
+        ("i64 %0, 32", "i64 %0, 31"), ("ret i8 0", "call i32 @close(i32 4)\n  ret i8 0"),
+        ("@__blood_rt_tls", "@__mssql_close_trace = hidden global i32 0\n@__blood_rt_tls"),
+    ] {
+        let changed = replace_once(input, before, after)?
+        assert (try bind_close_model(changed, "owner")).is_err()
+    }
+}
+
+test "modeled close admits exactly one reviewed owner with both controls and the growth law" {
+    let original = failed_socket_contract()
+    check_close_catalog([original.clone()])?
+    check_selectors(original.helpers)?
+    assert !ordinary_sources([original.clone()], true).contains(CLOSE_FAILED_SOCKET)
+    assert (try check_close_catalog([])).is_err()
+    assert (try check_close_catalog([original.clone(), original.clone()])).is_err()
+    let changed = original.clone()
+    changed.name = HANDSHAKE_FAILURE.clone()
+    assert (try require_close_profile(changed)).is_err()
+    changed = original.clone()
+    changed.assumption = .None
+    assert (try require_close_profile(changed)).is_err()
+    changed.assumption = .Clock
+    assert (try require_close_profile(changed)).is_err()
+    changed = original.clone()
+    changed.thread = .Some(growth_thread(RECORD_RELEASE))
+    assert (try require_close_profile(changed)).is_err()
+    changed = original.clone()
+    changed.partition_law = .None
+    assert (try require_close_profile(changed)).is_err()
+    changed = original.clone()
+    changed.secondary_control = .None
+    assert (try require_close_profile(changed)).is_err()
+    changed = original.clone()
+    changed.helpers.push("--func=unreviewed")
+    assert (try require_close_profile(changed)).is_err()
+}
+
+@tag("host")
+test "shards reject missing or swapped host witnesses and host labels" {
+    provide { std.sys.MemFs } {
+        create_dir("worker")?
+        let selected = ProofSelection { contracts: [failed_socket_contract()] }
+        let modules = Modules { directory: "out" }
+        modules.primary.insert(CLOSE_FAILED_SOCKET.clone(), .{ symbol: "owner", shard: "first" })
+        let contracts = selected.contracts
+        write_direct_tables("worker", contracts, direct_evidence(contracts, modules)?)?
+        check_direct_receipts("worker", selected, modules)?
+        let path = "worker/host-models.tsv"
+        let text = read_text(path)?
+        assert text.split("\n").len() == 4
+        assert text.contains("\tclose\t1\t1\tllvm/mssql.close_failed_socket.model.close.log")
+        assert text.contains("\t__error\t1\t1\tllvm/mssql.close_failed_socket.model.__error.log")
+        for changed in [
+            model_evidence([deadline_contract()])?, text.replace("model.close", "model.__error"),
+            text.replace(CLOSE_ASSUMPTION, CLOCK_ASSUMPTION), text.replace("\t1\t1\t", "\t1\t0\t"),
+        ] {
+            write_text(path, changed)?
+            assert (try check_direct_receipts("worker", selected, modules)).is_err()
+        }
+        write_text(path, text)?
+        let summary = read_text("worker/symbolic.tsv")?
+        write_text("worker/symbolic.tsv", summary.replace(CLOSE_ASSUMPTION, "-"))?
+        assert (try check_direct_receipts("worker", selected, modules)).is_err()
+    }
+}

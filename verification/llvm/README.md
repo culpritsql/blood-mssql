@@ -63,6 +63,7 @@ The [compiled loop procedure](../../docs/proofs/compiled-loops.md) checks outlin
 Keep the complete report directory. It contains the tree identity, compiler manifest and versions, extracted bitcode, instantiated scripts, raw transcripts and the following indexes.
 
 * `symbolic.tsv` associates each verified target with its primary definition, extraction mode and verdicts. The `host_assumption` column here and in `proof-status.tsv` identifies the exact external clock or single-call close assumption for each caller. The separate `partition_laws` column counts the separate proofs of domain coverage and related arithmetic identities for that target. The `partition_law` column in `proof-jobs.tsv` names each required law and profile.
+* `host-models.tsv` records the [Darwin model checks](../../docs/proofs/supplied-transport.md#direct-socket-close-with-a-modeled-host) separately. Each row identifies the assumption, linked primitive, check, counterexample and raw transcript. None contributes to direct driver counts.
 * `loops.tsv` records each owner and outlined symbol with its proof count and the number of counterexamples. A missing file means this stage has no complete evidence.
 * `composition.tsv` records separately proved regions and their required runtime boundary.
 * `continuation.tsv` records regions that consume a returned effect, the checked boundary and the operations assumed by the proof.
