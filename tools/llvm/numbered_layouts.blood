@@ -1,11 +1,17 @@
-// LLVM can print unrelated numbered type declarations in a different
-// order after linking. Accept a permutation only when it preserves the
-// complete type graph and no moved name is used by the reviewed body.
+// LLVM may assign different numbers to types when it links modules.
+// Require a bijection over the complete type graph and check each
+// reference in the reviewed wrapper against that same bijection.
 namespace checks
 
 priv struct NumberedLayout {
     priv definition: str,
     priv shape: str,
+}
+
+priv fn layout_index(token: str) -> u64 fails { Failure } {
+    let index = try { std.num.parse_u64(token)? } catch { _ => fail .Evidence("expected a numbered type") }
+    if token != "$index" { fail .Evidence("noncanonical numbered type") }
+    index
 }
 
 // Replace only complete numeric type references. An empty map erases
@@ -16,8 +22,7 @@ priv fn rewrite_layout(definition: str, aliases: [str]) -> str from {} fails { F
     for part in parts[1..] {
         let n = 0u64
         while n < part.len() && identifier_byte(part.byte(n)) { n += 1 }
-        let index = try { std.num.parse_u64(part[..n])? } catch { _ => fail .Evidence("expected a numbered type") }
-        if part[..n] != "$index" { fail .Evidence("noncanonical numbered type") }
+        let index = layout_index(part[..n])?
         if aliases.is_empty() {
             result.push("%")
         } else {
@@ -57,10 +62,51 @@ priv fn layout_destination(before: [NumberedLayout], after: [NumberedLayout], in
     found
 }
 
+// A numeric SSA value can have the same spelling as a numbered type.
+// Rename only type operands in recognized positions. Keep all other
+// instructions, names, comments and quoted metadata byte-for-byte.
+priv fn numbered_type_operand(text: str, start: u64, end: u64) -> bool {
+    if end == text.len() { return false }
+    match text.byte(end) {
+        ')' => text[..start].ends_with(" sret("),
+        ',' => text[..start].ends_with(" alloca "),
+        _ => false,
+    }
+}
+
+priv fn same_numbered_body(text: str, expected: str, aliases: [str]) -> bool fails { Failure } {
+    let rewritten = ""
+    let copied = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let c = text.byte(at)
+        if c == '"' || c == ';' {
+            at = after_opaque_text(text, at)?
+            continue
+        }
+        if c != '%' || at + 1 == text.len() || !std.text.is_ascii_digit(text.byte(at + 1)) {
+            at += 1
+            continue
+        }
+        let end = binding_end(text, at)?
+        let index = layout_index(text[at + 1..end])?
+        if index >= aliases.len() { return false }
+        if aliases[index] != text[at..end] {
+            if !numbered_type_operand(text, at, end) { return false }
+            rewritten.push(text[copied..at])
+            rewritten.push(aliases[index])
+            copied = end
+        }
+        at = end
+    }
+    rewritten.push(text[copied..])
+    rewritten == expected
+}
+
 priv fn same_numbered_layouts(actual: str, expected: str) -> bool fails { Failure } {
     let .Ok(left) = try std.text.split_once(actual, "\ndefine ") else { return false }
     let .Ok(right) = try std.text.split_once(expected, "\ndefine ") else { return false }
-    if left.after != right.after { return false }
+    if left.before == right.before { return left.after == right.after }
     let before = numbered_layouts(left.before)?
     let after = numbered_layouts(right.before)?
     if before.len() != after.len() || before.is_empty() { return false }
@@ -69,7 +115,6 @@ priv fn same_numbered_layouts(actual: str, expected: str) -> bool fails { Failur
     for index in 0..before.len() {
         let target = layout_destination(before, after, index)?
         if destinations.contains(target) { return false }
-        if target != index && left.after.contains("%$index") { return false }
         destinations.push(target)
         aliases.push("%$target")
     }
@@ -77,5 +122,5 @@ priv fn same_numbered_layouts(actual: str, expected: str) -> bool fails { Failur
         let renamed = rewrite_layout(before[index].definition, aliases)?
         if renamed != after[destinations[index]].definition { return false }
     }
-    true
+    same_numbered_body(left.after, right.after, aliases)?
 }
