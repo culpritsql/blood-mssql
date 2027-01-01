@@ -30,25 +30,46 @@ priv fn literal_table(value: str) -> bool {
     true
 }
 
-priv fn vector_operands(operation: ByteInstruction, left: str, right: str) -> bool {
+// TBL uses the same eight low bytes twice for UTF-16 narrowing.
+// These are the only owners with a constant right operand. The leaf
+// has two calls with natural use order. Inlining preserves a separate
+// use-list directive on each of the two larger functions.
+priv const ASCII_LEAF_LOOKUPS: u64 = 2
+priv const EVEN_BYTES_TWICE: str = "<i8 0, i8 2, i8 4, i8 6, i8 8, i8 10, i8 12, i8 14, i8 0, i8 2, i8 4, i8 6, i8 8, i8 10, i8 12, i8 14>"
+
+priv fn ascii_lookups(owner: str) -> u64 {
+    match owner {
+        "tds.pack_ascii_utf16" => ASCII_LEAF_LOOKUPS,
+        "tds.write_ascii_window" => 8,
+        "tds.write_ascii_utf16" => 16,
+        _ => 0,
+    }
+}
+
+priv fn vector_operands(operation: ByteInstruction, left: str, right: str, even_bytes: bool = false) -> bool {
+    if even_bytes { return operation == .TableLookup && local_value(left) && right == EVEN_BYTES_TWICE }
     match operation {
         .PairwiseAdd => local_value(left) && (local_value(right) || right == "zeroinitializer"),
         .TableLookup => (local_value(left) || literal_table(left)) && local_value(right),
     }
 }
 
-priv fn check_vector_call(line: str, operation: ByteInstruction) fails { Failure } {
+priv fn check_vector_call(line: str, operation: ByteInstruction, even_bytes: bool) fails { Failure } {
     let op = composition_operation(line)?
     let prefix = "call $BYTE_VECTOR ${intrinsic(operation)}($BYTE_VECTOR "
     if !line.starts_with("  %") || !op.starts_with(prefix) { fail .Evidence("indirect or altered vector operation") }
     let args = strip_terminator(op[prefix.len()..], ")")?.split(", $BYTE_VECTOR ")
-    if args.len() != 2 || !vector_operands(operation, args[0], args[1]) {
+    if args.len() != 2 || !vector_operands(operation, args[0], args[1], even_bytes) {
         fail .Evidence("malformed byte vector operands")
     }
 }
 
 priv fn bind_instruction(ir: str, owner: str, binding: VectorBinding) -> str from {} fails { Failure } {
     let operation = binding.operation
+    let lookups = ascii_lookups(owner)
+    if lookups != 0 && (operation != .TableLookup || binding.calls != lookups) {
+        fail .Evidence("wrong ASCII narrowing operation")
+    }
     let original = intrinsic(operation)
     let symbol = vector_symbol(owner, operation)
     let lines = ir.split("\n")
@@ -70,12 +91,15 @@ priv fn bind_instruction(ir: str, owner: str, binding: VectorBinding) -> str fro
             if !bound || checked_use_count(line, order)? != calls { fail .Evidence("wrong vector reference count") }
             ordered = true
         } else {
-            check_vector_call(line, operation)?
+            check_vector_call(line, operation, lookups != 0)?
             calls += 1
         }
         lines[i] = replace_once(line, original, "@$symbol")?
     }
-    if !ordered || calls != binding.calls || calls == 0 { fail .Evidence("incomplete vector operation inventory") }
+    let directive_expected = lookups != ASCII_LEAF_LOOKUPS
+    if ordered != directive_expected || !bound || calls != binding.calls || calls == 0 {
+        fail .Evidence("incomplete vector operation inventory")
+    }
     std.text.join(lines, "\n")
 }
 

@@ -50,10 +50,19 @@ priv fn decode_utf16(bytes: [u8], invalid: InvalidText = .Reject) -> str from {}
     if bytes.len() > MAX_MESSAGE_BYTES { fail .Limit("UTF-16 field") }
     let count = bytes.len() / 2
     let packing = if count > INLINE_UTF8_BYTES { classify_utf16(bytes) } else { Utf16Layout.Standard }
-    if !(packing is .Standard) {
-        let dst = Vec.filled<u8>(bytes.len(), 0)
-        let used = write_narrow_utf16(bytes, mut dst, packing is .Repeated)
-        dst.truncate(used)
+    // Packed paths share one allocation. Both writers take initialized,
+    // caller-owned slices and leave validation and ownership transfer here.
+    // A single ASCII window already fits the local converter cheaply.
+    let ascii = bytes.len() > ASCII_WINDOW_BYTES && packing is .Standard && ascii_utf16(bytes)
+    if ascii || !(packing is .Standard) {
+        let capacity = if ascii { count } else { bytes.len() }
+        let dst = Vec.filled<u8>(capacity, 0)
+        if ascii {
+            write_ascii_utf16(bytes, mut dst)
+        } else {
+            let used = write_narrow_utf16(bytes, mut dst, packing is .Repeated)
+            dst.truncate(used)
+        }
         try { return dst.into_str()? } catch {
             std.Malformed { .. } => fail Error.Protocol("invalid UTF-16 conversion")
         }
@@ -98,8 +107,8 @@ priv fn stage_local_utf16(bytes: [u8], mut units: [u16]) -> u64 {
 priv enum Utf16Layout { Standard, Variable, Repeated }
 
 // The first complete block must benefit from packing. Reject any word
-// wider than two UTF-8 bytes as soon as its block arrives. Equal bits
-// 7..15 imply equal output widths in each lane. The scalar tail does
+// wider than two UTF-8 bytes as soon as its block arrives. A lane varies
+// in width if its minimum is ASCII and its maximum is not. The scalar tail does
 // not participate in the comparison.
 priv fn classify_utf16(bytes: [u8]) -> Utf16Layout {
     let first = std.simd.u16x16.load(bytes, 0)
@@ -109,16 +118,78 @@ priv fn classify_utf16(bytes: [u8]) -> Utf16Layout {
     let count = bytes.len() / 2
     let last = count - UTF16_LANES
     let at = UTF16_LANES
-    let changes = std.simd.u16x16.splat(0)
+    let low = first
+    let high = first
     while at <= last {
         let words = std.simd.u16x16.load(bytes, at * 2)
         if (words >= wide).any() { return .Standard }
-        changes = changes | (first ^ words)
+        low = std.simd.u16x16.select(words < low, words, low)
+        high = std.simd.u16x16.select(words > high, words, high)
         at += UTF16_LANES
     }
     if at < count && (std.simd.u16x16.load(bytes, last * 2) >= wide).any() { return .Standard }
-    if count < MIN_REPEATED_BLOCKS * UTF16_LANES || (changes >= upper).any() { return .Variable }
+    if count < MIN_REPEATED_BLOCKS * UTF16_LANES { return .Variable }
+    let varying = std.simd.u16x16.select(low < upper, high, std.simd.u16x16.splat(0))
+    if (varying >= upper).any() { return .Variable }
     .Repeated
+}
+
+// A window covers 64 code units. Give each block explicit bounds
+// once, then use fixed offsets for all of its loads and stores.
+priv const ASCII_WINDOW_UNITS: u64 = 4 * UTF16_LANES
+priv const ASCII_WINDOW_BYTES: u64 = 2 * ASCII_WINDOW_UNITS
+
+@inline(always)
+priv fn ascii_window(bytes: [u8]) -> bool {
+    let a = std.simd.u16x16.load(bytes, 0)
+    let b = std.simd.u16x16.load(bytes, 32)
+    let c = std.simd.u16x16.load(bytes, 64)
+    let d = std.simd.u16x16.load(bytes, 96)
+    !(((a | b) | (c | d)) >= std.simd.u16x16.splat(128)).any()
+}
+
+priv fn ascii_utf16(bytes: [u8]) -> bool {
+    // Check the final window first to reject wide or malformed tails
+    // promptly. Only an incomplete tail overlaps the preceding window.
+    if !ascii_window(bytes[bytes.len() - ASCII_WINDOW_BYTES..]) { return false }
+    let prior = (bytes.len() - 1) / ASCII_WINDOW_BYTES
+    for block in 0..prior {
+        let start = block * ASCII_WINDOW_BYTES
+        if !ascii_window(bytes[start..start + ASCII_WINDOW_BYTES]) { return false }
+    }
+    true
+}
+
+// Each lookup produces two copies of eight low bytes. Joining the
+// middle sixteen preserves the order of the input code units.
+@inline(always)
+priv fn pack_ascii_utf16(bytes: [u8], mut dst: [u8], at: u64) {
+    let order = std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, 0, 2, 4, 6, 8, 10, 12, 14])
+    let low = std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes, 2 * at), order)
+    let high = std.simd.u8x16.swizzle(std.simd.u8x16.load(bytes, 2 * at + 16), order)
+    std.simd.u8x16.store(std.simd.u8x16.alignr(low, high, 8), mut dst, at)
+}
+
+@inline(always)
+priv fn write_ascii_window(bytes: [u8], mut dst: [u8]) {
+    pack_ascii_utf16(bytes, mut dst, 0)
+    pack_ascii_utf16(bytes, mut dst, 16)
+    pack_ascii_utf16(bytes, mut dst, 32)
+    pack_ascii_utf16(bytes, mut dst, 48)
+}
+
+priv fn write_ascii_utf16(bytes: [u8], mut dst: [u8]) {
+    let full = dst.len() / ASCII_WINDOW_UNITS
+    for block in 0..full {
+        let start = block * ASCII_WINDOW_BYTES
+        let at = block * ASCII_WINDOW_UNITS
+        write_ascii_window(bytes[start..start + ASCII_WINDOW_BYTES], mut dst[at..at + ASCII_WINDOW_UNITS])
+    }
+    // Any overlap writes the same low bytes to the same offsets.
+    if dst.len() % ASCII_WINDOW_UNITS != 0 {
+        let at = dst.len() - ASCII_WINDOW_UNITS
+        write_ascii_window(bytes[bytes.len() - ASCII_WINDOW_BYTES..], mut dst[at..])
+    }
 }
 
 @inline(always)
