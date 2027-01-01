@@ -50,12 +50,16 @@ priv fn decode_utf16(bytes: [u8], invalid: InvalidText = .Reject, move prior: Ve
     if bytes.len() > MAX_MESSAGE_BYTES { fail .Limit("UTF-16 field") }
     let count = bytes.len() / 2
     let packing = if count > INLINE_UTF8_BYTES { classify_utf16(bytes) } else { Utf16Layout.Standard }
-    // Packed paths share one allocation. Both writers take initialized,
-    // caller-owned slices and leave validation and ownership transfer here.
-    // A single ASCII window already fits the local converter cheaply.
+    // A wide first window cannot be ASCII. Use its classification
+    // directly and preserve the original converter for longer text.
     let ascii = bytes.len() > ASCII_WINDOW_BYTES && packing is .Standard && ascii_utf16(bytes)
+    if packing is .Wide {
+        packing = if count <= MAX_WIDE_UTF16_UNITS { classify_wide_utf16(bytes) } else { .Standard }
+    }
+    // Packed writers borrow initialized storage. They return a byte
+    // count and leave validation and ownership transfer here.
     if ascii || !(packing is .Standard) {
-        let capacity = if ascii { count } else { bytes.len() }
+        let capacity = if ascii { count } else if packing is .Bmp { count * 3 } else { bytes.len() }
         let dst = if prior.cap() >= capacity {
             prior.resize_u8(capacity, 0)
             move prior
@@ -64,7 +68,13 @@ priv fn decode_utf16(bytes: [u8], invalid: InvalidText = .Reject, move prior: Ve
         if ascii {
             write_ascii_utf16(bytes, mut output)
         } else {
-            let used = write_narrow_utf16(bytes, mut output, packing is .Repeated)
+            let used = if packing is .Variable | .Repeated {
+                write_narrow_utf16(bytes, mut output, packing is .Repeated)
+            } else if packing is .Bmp {
+                write_bmp_utf16(bytes, mut output)
+            } else {
+                write_utf16_pairs(bytes, mut output, packing is .Supplementary)
+            }
             dst.truncate(used)
         }
         try { return dst.into_str()? } catch {
@@ -108,7 +118,7 @@ priv fn stage_local_utf16(bytes: [u8], mut units: [u16]) -> u64 {
 }
 
 @derive(Copy)
-priv enum Utf16Layout { Standard, Variable, Repeated }
+priv enum Utf16Layout { Standard, Variable, Repeated, Wide, Bmp, Paired, Supplementary }
 
 // The first complete block must benefit from packing. Reject any word
 // wider than two UTF-8 bytes as soon as its block arrives. A lane varies
@@ -118,7 +128,8 @@ priv fn classify_utf16(bytes: [u8]) -> Utf16Layout {
     let first = std.simd.u16x16.load(bytes, 0)
     let upper = std.simd.u16x16.splat(128)
     let wide = std.simd.u16x16.splat(0x0800)
-    if !(first >= upper).any() || (first >= wide).any() { return .Standard }
+    if !(first >= upper).any() { return .Standard }
+    if (first >= wide).any() { return .Wide }
     let count = bytes.len() / 2
     let last = count - UTF16_LANES
     let at = UTF16_LANES

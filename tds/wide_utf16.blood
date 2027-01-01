@@ -1,0 +1,249 @@
+/// Checked UTF-16 windows for short fields containing scalars above U+07FF.
+/// Ineligible layouts use the standard strict or replacement converter.
+namespace tds
+
+// The unit converter wins on large fields. Short mixed layouts pay for
+// vector setup only when multiple non-ASCII units occur in a block.
+priv const MAX_WIDE_UTF16_UNITS: u64 = 256
+priv const MIN_WIDE_UNITS: u64 = 2
+priv const MIN_PAIRED_BLOCKS: u64 = 4
+priv const UTF16_BLOCK_BYTES: u64 = 2 * UTF16_LANES
+
+@inline(never)
+priv fn classify_wide_utf16(bytes: [u8]) -> Utf16Layout {
+    let first = std.simd.u16x16.load(bytes, 0)
+    let mask = std.simd.u16x16.splat(0xf800)
+    let surrogate = std.simd.u16x16.splat(0xd800)
+    let group = (first & mask) == surrogate
+    let only_pairs = group.all()
+    if only_pairs {
+        if bytes.len() % 4 != 0 { return .Standard }
+    } else {
+        let mixed = group.any()
+        if mixed && bytes.len() < MIN_PAIRED_BLOCKS * UTF16_BLOCK_BYTES { return .Standard }
+        // Mixed pair windows validate a predecessor, so their first
+        // full window starts at the second code unit.
+        let start = if mixed { 2u64 } else { 0u64 }
+        if utf16_prefix_width(bytes, start, UTF16_LANES) < UTF16_LANES + MIN_WIDE_UNITS { return .Standard }
+        if mixed { return if paired_utf16(bytes) { .Paired } else { .Standard } }
+    }
+    // Reject malformed tails early. The first window was checked for
+    // BMP already. A surrogate-only first window still needs ordering.
+    let last = bytes.len() - UTF16_BLOCK_BYTES
+    if !valid_wide_window(bytes, last, only_pairs) { return .Standard }
+    let begin = if only_pairs { 0u64 } else { 1u64 }
+    let prior = (bytes.len() - 1) / UTF16_BLOCK_BYTES
+    for i in begin..prior {
+        if !valid_wide_window(bytes, i * UTF16_BLOCK_BYTES, only_pairs) { return .Standard }
+    }
+    if only_pairs { .Supplementary } else { .Bmp }
+}
+
+@inline(always)
+priv fn valid_wide_window(bytes: [u8], at: u64, pairs: bool) -> bool {
+    if pairs {
+        let code = std.simd.u32x8.load(bytes, at)
+        let classes = code & std.simd.u32x8.splat(0xfc00fc00)
+        return (classes == std.simd.u32x8.splat(0xdc00d800)).all()
+    }
+    let words = std.simd.u16x16.load(bytes, at)
+    let group = words & std.simd.u16x16.splat(0xf800)
+    !((group == std.simd.u16x16.splat(0xd800)).any())
+}
+
+// Every unit must be a short scalar or one half of a surrogate pair.
+// For each adjacent position, low iff its predecessor is high.
+@inline(always)
+priv fn adjacent_utf16(bytes: [u8], at: u64) -> bool {
+    let words = std.simd.u16x16.load(bytes, at)
+    let previous = std.simd.u16x16.load(bytes, at - 2)
+    let zero = std.simd.u16x16.splat(0)
+    let group = words & std.simd.u16x16.splat(0xf800)
+    let high = std.simd.u16x16.splat(0xd800)
+    let low = std.simd.u16x16.splat(0xdc00)
+    let mask = std.simd.u16x16.splat(0xfc00)
+    let invalid = std.simd.u16x16.select(group == high, zero, group)
+    let expected = std.simd.u16x16.select((previous & mask) == high, low, zero)
+    let actual = std.simd.u16x16.select((words & mask) == low, low, zero)
+    // The pair writer is useful when this window includes at least
+    // one low surrogate. Sparser text uses the general converter.
+    ((words & mask) == low).any() && !((invalid | (expected ^ actual)) != zero).any()
+}
+
+priv fn paired_utf16(bytes: [u8]) -> bool {
+    let first = std.bytes.load_u16_le(bytes, 0)
+    if first >= 0x800 && (first & 0xfc00) != 0xd800 { return false }
+    if (std.bytes.load_u16_le(bytes, bytes.len() - 2) & 0xfc00) == 0xd800 { return false }
+    let last = bytes.len() - UTF16_BLOCK_BYTES
+    if !adjacent_utf16(bytes, last) { return false }
+    let blocks = (bytes.len() - 3) / UTF16_BLOCK_BYTES
+    for i in 0..blocks {
+        if !adjacent_utf16(bytes, 2 + i * UTF16_BLOCK_BYTES) { return false }
+    }
+    true
+}
+
+@inline(always)
+priv fn three_byte_words(words: simd<u16, 16>) -> bool {
+    !(words < std.simd.u16x16.splat(0x800)).any()
+}
+
+@inline(never)
+priv fn write_bmp_utf16(bytes: [u8], mut dst: [u8]) -> u64 {
+    let full = bytes.len() / UTF16_BLOCK_BYTES
+    let used = 0u64
+    for block in 0..full {
+        let pos = UTF16_BLOCK_BYTES * block
+        let words = std.simd.u16x16.load(bytes, pos)
+        if three_byte_words(words) {
+            pack_utf16_triples(words, mut dst, used)
+            used += 3 * UTF16_LANES
+        } else if (words < std.simd.u16x16.splat(0x800)).all() {
+            let input = bytes[pos..pos + UTF16_BLOCK_BYTES]
+            used += pack_utf16_block(input, 0, mut dst[used..used + UTF16_BLOCK_BYTES], 0)
+        } else {
+            used += write_bmp_scalars(bytes[pos..pos + UTF16_BLOCK_BYTES], mut dst[used..])
+        }
+    }
+    let tail = full * UTF16_BLOCK_BYTES
+    if tail == bytes.len() { return used }
+    let last = std.simd.u16x16.load(bytes, bytes.len() - UTF16_BLOCK_BYTES)
+    if three_byte_words(last) {
+        used += 3 * ((bytes.len() - tail) / 2)
+        pack_utf16_triples(last, mut dst, used - 3 * UTF16_LANES)
+        return used
+    }
+    used + write_bmp_scalars(bytes[tail..], mut dst[used..])
+}
+
+// Sixteen bytes from either end of eight triples. Selectors out
+// of range read zero, and both stores agree on the middle eight.
+@inline(always)
+priv fn write_triple_half(lead: simd<u8, 16>, pairs: simd<u8, 16>, mut dst: [u8], at: u64) {
+    let left = std.simd.u8x16.swizzle(lead, std.simd.u8x16.from_array([
+         0,16,16, 2,16,16, 4,16,16, 6,16,16, 8,16,16,10,
+    ])) | std.simd.u8x16.swizzle(pairs, std.simd.u8x16.from_array([
+        16, 0, 1,16, 2, 3,16, 4, 5,16, 6, 7,16, 8, 9,16,
+    ]))
+    let right = std.simd.u8x16.swizzle(lead, std.simd.u8x16.from_array([
+        16, 6,16,16, 8,16,16,10,16,16,12,16,16,14,16,16,
+    ])) | std.simd.u8x16.swizzle(pairs, std.simd.u8x16.from_array([
+         5,16, 6, 7,16, 8, 9,16,10,11,16,12,13,16,14,15,
+    ]))
+    std.simd.u8x16.store(left, mut dst, at)
+    std.simd.u8x16.store(right, mut dst, at + 8)
+}
+
+@inline(always)
+priv fn pack_utf16_triples(words: simd<u16, 16>, mut dst: [u8], at: u64) {
+    let mask = std.simd.u16x16.splat(63)
+    let lead = std.simd.u16x16.splat(0xe0) | (words >> std.simd.u16x16.splat(12))
+    let rest = std.simd.u16x16.splat(0x8080)
+        | ((words >> std.simd.u16x16.splat(6)) & mask)
+        | ((words & mask) << std.simd.u16x16.splat(8))
+    let tmp = [0u8; 32]
+    std.simd.u16x16.store(lead, mut tmp, 0)
+    let left = std.simd.u8x16.load(tmp, 0)
+    let right = std.simd.u8x16.load(tmp, 16)
+    std.simd.u16x16.store(rest, mut tmp, 0)
+    write_triple_half(left, std.simd.u8x16.load(tmp, 0), mut dst, at)
+    write_triple_half(right, std.simd.u8x16.load(tmp, 16), mut dst, at + 24)
+}
+
+// Write one to three bytes per BMP scalar. Caller supplies a buffer of
+// three bytes per unit.
+@inline(always)
+priv fn write_bmp_scalars(bytes: [u8], mut dst: [u8]) -> u64 {
+    let used = 0u64
+    for i in 0..bytes.len() / 2 {
+        let u = std.bytes.load_u16_le(bytes, i * 2).to_u32()
+        if u < 128 {
+            dst[used] = u.to_u8()
+            used += 1
+        } else if u < 0x800 {
+            let pair = 0x80c0 | (u >> 6) | ((u & 63) << 8)
+            std.bytes.store_u16_le_slice(mut dst, used, pair.to_u16())
+            used += 2
+        } else {
+            let head = 0x80e0 | (u >> 12) | (((u >> 6) & 63) << 8)
+            std.bytes.store_u16_le_slice(mut dst, used, head.to_u16())
+            dst[used + 2] = (128 | (u & 63)).to_u8()
+            used += 3
+        }
+    }
+    used
+}
+
+// A supplementary scalar occupies two code units. Emit two bytes for
+// each. The low surrogate borrows just two bits from its predecessor.
+@inline(always)
+priv fn supplementary_pairs(
+    words: simd<u16, 16>, previous: simd<u16, 16>, wide: simd<bool, 16>,
+) -> simd<u16, 16> {
+    let pieces = words & std.simd.u16x16.splat(1023)
+    let top = pieces + std.simd.u16x16.splat(64)
+    let six = std.simd.u16x16.splat(63)
+    let eight = std.simd.u16x16.splat(8)
+    let head = std.simd.u16x16.splat(0x80f0) | (top >> eight)
+        | (((top >> std.simd.u16x16.splat(2)) & six) << eight)
+    let tail = std.simd.u16x16.splat(0x8080) | ((previous & std.simd.u16x16.splat(3)) << std.simd.u16x16.splat(4))
+        | (pieces >> std.simd.u16x16.splat(6)) | ((pieces & six) << eight)
+    let paired = std.simd.u16x16.select(words >= std.simd.u16x16.splat(0xdc00), tail, head)
+    std.simd.u16x16.select(words >= std.simd.u16x16.splat(0xd800), paired, utf8_pairs(words, wide))
+}
+
+// With eight complete pairs the result occupies the same number of
+// bytes. Mask off the prefixes and splice the 20 scalar bits directly.
+@inline(always)
+priv fn pack_surrogates(pairs: simd<u32, 8>, mut dst: [u8], at: u64) {
+    let mask = std.simd.u32x8.splat(1023)
+    let top = (pairs & mask) + std.simd.u32x8.splat(64)
+    let bottom = (pairs >> std.simd.u32x8.splat(16)) & mask
+    let cp = (top << std.simd.u32x8.splat(10)) | bottom
+    let bytes = std.simd.u32x8.splat(0x808080f0)
+        | (cp >> std.simd.u32x8.splat(18))
+        | ((cp >> std.simd.u32x8.splat(4)) & std.simd.u32x8.splat(0x3f00))
+        | ((cp << std.simd.u32x8.splat(10)) & std.simd.u32x8.splat(0x3f0000))
+        | ((cp & std.simd.u32x8.splat(63)) << std.simd.u32x8.splat(24))
+    std.simd.u32x8.store(bytes, mut dst, at)
+}
+
+@inline(always)
+priv fn write_pair_window(bytes: [u8], at: u64, mut dst: [u8], used: u64, complete: bool) -> u64 {
+    if complete {
+        pack_surrogates(std.simd.u32x8.load(bytes, at), mut dst, used)
+        return UTF16_BLOCK_BYTES
+    }
+    let words = std.simd.u16x16.load(bytes, at)
+    let previous = if at > 0 {
+        std.simd.u16x16.load(bytes, at - 2)
+    } else {
+        let start = [0u8; 34]
+        std.simd.u16x16.store(words, mut start, 2)
+        std.simd.u16x16.load(start, 0)
+    }
+    let wide = words >= std.simd.u16x16.splat(128)
+    let selected = supplementary_pairs(words, previous, wide)
+    if wide.all() {
+        std.simd.u16x16.store(selected, mut dst, used)
+        return 2 * UTF16_LANES
+    }
+    let tmp = [0u8; 32]
+    std.simd.u16x16.store(selected, mut tmp, 0)
+    pack_utf16_octets(tmp, wide, mut dst, used)
+}
+
+@inline(never)
+priv fn write_utf16_pairs(bytes: [u8], mut dst: [u8], complete: bool) -> u64 {
+    let count = bytes.len() / 2
+    let full = count / UTF16_LANES
+    let used = 0u64
+    for block in 0..full {
+        used += write_pair_window(bytes, UTF16_BLOCK_BYTES * block, mut dst, used, complete)
+    }
+    let remaining = count % UTF16_LANES
+    if remaining == 0 { return used }
+    let start = bytes.len() - UTF16_BLOCK_BYTES
+    let at = used - utf16_prefix_width(bytes, start, UTF16_LANES - remaining)
+    at + write_pair_window(bytes, start, mut dst, at, complete)
+}

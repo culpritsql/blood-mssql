@@ -9,7 +9,7 @@ priv fn packing_example(input: PackingSource) -> str from {} {
     if input != .Half {
         ir.push("  %q = getelementptr inbounds nuw i8, ptr @$PACK_TABLE, i64 %second\n")
     }
-    if input == .EncodedPairs {
+    if input is .EncodedPairs | .PairWindow {
         ir.push("  %a = shufflevector <16 x i16> %v, <16 x i16> poison, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>\n")
         ir.push("  %b = shufflevector <16 x i16> %v, <16 x i16> poison, <8 x i32> <i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>\n")
     }
@@ -22,15 +22,15 @@ priv fn packing_example(input: PackingSource) -> str from {} {
     move ir
 }
 
-test "packed lanes bind every selector and all four compiled readers" {
+test "packed lanes bind every selector and all five compiled readers" {
     let table = selection_literal()
     assert table.contains("c\"\\00\\02\\04\\06\\08\\0A\\0C\\0E\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF")
     assert table.ends_with("\\00\\01\\02\\03\\04\\05\\06\\07\\08\\09\\0A\\0B\\0C\\0D\\0E\\0F\", align 1")
-    for input in [PackingSource.Half, .Adjacent, .EncodedPairs, .Indices] {
+    for input in [PackingSource.Half, .Adjacent, .EncodedPairs, .PairWindow, .Indices] {
         let ir = packing_example(input)
         require_selection_table(ir, input)?
         assert packing_source(pack_owner(input)) == .Some(input)
-        for other in [PackingSource.Half, .Adjacent, .EncodedPairs, .Indices] {
+        for other in [PackingSource.Half, .Adjacent, .EncodedPairs, .PairWindow, .Indices] {
             if other != input { assert (try require_selection_table(ir, other)).is_err() }
         }
         let other_entry = replace_once(ir, pack_entry(input), "define i64 @other() #")?
@@ -64,7 +64,7 @@ test "packed lanes reject changed live selectors, dead lanes, ownership and extr
 }
 
 test "packed lanes require their operation inventory, selector and overlap law" {
-    for input in [PackingSource.Half, .Adjacent, .EncodedPairs, .Indices] {
+    for input in [PackingSource.Half, .Adjacent, .EncodedPairs, .PairWindow, .Indices] {
         let spec = packing_contract(input, "before", "after")
         require_pack_profile(spec, input)?
         spec.instructions[0].calls += 1
@@ -93,5 +93,32 @@ test "packed lane ordinals keep both halves in position" {
     ] {
         let changed = replace_once(ir, before, after)?
         assert (try require_selection_table(changed, .Indices)).is_err()
+    }
+}
+
+test "dynamic TBL pairs bind declaration order and both use positions" {
+    let name = "@llvm.aarch64.neon.tbl1.v16i8"
+    let bytes = "<16 x i8>"
+    let declaration = "declare $bytes ${name}($bytes, $bytes) #6\n"
+    let left = "  %p = call $bytes ${name}($bytes %first, $bytes %indices)\n"
+    let right = "  %q = call $bytes ${name}($bytes %second, $bytes %rest)\n"
+    let calls = "$left$right"
+    let order = "uselistorder ptr $name, { 1, 0 }\n"
+    let attrs = "attributes #6 = { nocallback nofree nosync nounwind willreturn memory(none) }\n"
+    let binding = VectorBinding { operation: .TableLookup, calls: 2 }
+    for input in [PackingSource.Adjacent, .EncodedPairs, .PairWindow, .Indices] {
+        let owner = pack_owner(input)
+        let before = bind_vector_operations("$declaration$calls$order$attrs", owner, [binding])?
+        let after = bind_vector_operations("$calls$declaration$attrs", owner, [binding])?
+        assert before.contains("uselistorder ptr @blood.neon.tbl1.v16i8.$owner, { 1, 0 }")
+        assert !after.contains("uselistorder")
+        for changed in [
+            "$declaration$calls", "$calls$declaration$order",
+            "$left$declaration$right", "$left$declaration$right$order",
+            "$declaration${calls}uselistorder ptr $name, { 0, 1 }\n",
+            "$declaration$left$order", "$calls$right$declaration",
+        ] {
+            assert (try bind_vector_operations("$changed$attrs", owner, [binding])).is_err()
+        }
     }
 }

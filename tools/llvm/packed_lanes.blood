@@ -7,19 +7,20 @@ priv const PACK_TABLE: str = "qconst_val_457e0b8d7a24cc523401ba484e14aa9c"
 priv const PACK_LAW: str = "tds.utf16_overlap"
 
 @derive(Copy, Eq)
-priv enum PackingSource { Half, Adjacent, EncodedPairs, Indices }
+priv enum PackingSource { Half, Adjacent, EncodedPairs, PairWindow, Indices }
 
 priv fn pack_owner(input: PackingSource) -> str from {} {
     match input {
         .Half => "tds.pack_utf16_half",
         .Adjacent => "tds.pack_utf16_octets",
         .EncodedPairs => "tds.pack_utf16_block",
+        .PairWindow => "tds.write_pair_window",
         .Indices => "tds.utf16_order",
     }
 }
 
 priv fn packing_source(name: str) -> Option<PackingSource> {
-    for input in [PackingSource.Half, .Adjacent, .EncodedPairs, .Indices] {
+    for input in [PackingSource.Half, .Adjacent, .EncodedPairs, .PairWindow, .Indices] {
         if pack_owner(input) == name { return .Some(input) }
     }
     .None
@@ -29,9 +30,13 @@ priv fn packing_contract(input: PackingSource, before: str, after: str) -> Contr
     let helpers: Vec<str> = ["--rglob=^${PACK_TABLE}$$"]
     let calls: Vec<VectorBinding> = []
     let law: Option<str> = .None
-    if input is .EncodedPairs | .Indices {
+    if input is .EncodedPairs | .PairWindow | .Indices {
         helpers.push("--rfunc=^blood[$$]tds_tds[.]pack_utf16_(half|octets)[$$]")
-        if input == .EncodedPairs { helpers.push(PAIR_SELECTOR.clone()) }
+        if input != .Indices { helpers.push(PAIR_SELECTOR.clone()) }
+        if input == .PairWindow {
+            helpers.push("--rfunc=^blood[$$]tds_tds[.](pack_surrogates|supplementary_pairs)[$$]")
+            helpers.push("--rfunc=^blood[$$]std[.]simd[.]boolx16[.]all[$$]")
+        }
         law = .Some(PACK_LAW.clone())
     } else if input == .Adjacent {
         helpers.push("--rfunc=^blood[$$]tds_tds[.]pack_utf16_half[$$]")
@@ -97,6 +102,10 @@ priv fn pack_entry(input: PackingSource) -> str from {} {
             let owner = "blood$$tds_tds.pack_utf16_block$$7f555e287a00657f14c84db6724e4b15"
             "$start @\"$owner\"($bytes, i64 noundef %arg_1, $view %arg_2, i64 noundef %arg_3) #"
         },
+        .PairWindow => {
+            let owner = "blood$$tds_tds.write_pair_window$$d98141275995cc7e7245e3db4bb27fe7"
+            "$start @\"$owner\"($bytes, i64 noundef %arg_1, $view %arg_2, i64 noundef %arg_3, i1 noundef %arg_4) #"
+        },
         .Indices => {
             let owner = "blood$$tds_tds.utf16_order$$196f8dfa3f19e79aef35e55e10a02c53"
             "$start @\"$owner\"($bytes, $view %arg_1) #"
@@ -113,15 +122,19 @@ priv fn require_ordinal_vector(ir: str, offset: u64) fails { Failure } {
 
 // In the encoded path LLVM extracts each complete eight-word half.
 // Neither shuffle selects a lane from its unused second operand.
-priv fn require_source_lanes(ir: str, input: PackingSource) fails { Failure } {
+priv fn require_split_lanes(ir: str, pairs: u64) fails { Failure } {
     let first = "<16 x i16> poison, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>"
     let last = "<16 x i16> poison, <8 x i32> <i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>"
     if ir.contains(" undef") { fail .Evidence("undefined UTF-16 source") }
-    if input == .EncodedPairs {
-        if ir.split("poison").len() != 3 || !ir.contains(first) || !ir.contains(last) {
-            fail .Evidence("wrong source split")
-        }
-    } else if ir.contains("poison") { fail .Evidence("unexpected UTF-16 poison") }
+    if ir.split("poison").len() != 2 * pairs + 1 ||
+        ir.split(first).len() != pairs + 1 || ir.split(last).len() != pairs + 1 {
+        fail .Evidence("wrong source split")
+    }
+}
+
+priv fn require_source_lanes(ir: str, input: PackingSource) fails { Failure } {
+    let split = input is .EncodedPairs | .PairWindow
+    require_split_lanes(ir, if split { 1 } else { 0 })?
     if input == .Indices {
         require_ordinal_vector(ir, 0)?
         require_ordinal_vector(ir, 16)?

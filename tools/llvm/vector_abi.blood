@@ -31,7 +31,7 @@ priv fn literal_table(value: str) -> bool {
 }
 
 // TBL uses the same eight low bytes twice for UTF-16 narrowing.
-// These are the only owners with a constant right operand. The leaf
+// These owners always select even byte positions. The leaf
 // has two calls with natural use order. Inlining preserves a separate
 // use-list directive on each of the two larger functions.
 priv const ASCII_LEAF_LOOKUPS: u64 = 2
@@ -54,12 +54,15 @@ priv fn vector_operands(operation: ByteInstruction, left: str, right: str, even_
     }
 }
 
-priv fn check_vector_call(line: str, operation: ByteInstruction, even_bytes: bool) fails { Failure } {
+priv fn check_vector_call(line: str, operation: ByteInstruction, even_bytes: bool, mut triples: TripleLookups) fails { Failure } {
     let op = composition_operation(line)?
     let prefix = "call $BYTE_VECTOR ${intrinsic(operation)}($BYTE_VECTOR "
     if !line.starts_with("  %") || !op.starts_with(prefix) { fail .Evidence("indirect or altered vector operation") }
     let args = strip_terminator(op[prefix.len()..], ")")?.split(", $BYTE_VECTOR ")
-    if args.len() != 2 || !vector_operands(operation, args[0], args[1], even_bytes) {
+    if args.len() != 2 { fail .Evidence("wrong vector arity") }
+    if triples.groups > 0 {
+        if !accept_triple_lookup(mut triples, args[0], args[1]) { fail .Evidence("wrong UTF-8 triple operands") }
+    } else if !vector_operands(operation, args[0], args[1], even_bytes) {
         fail .Evidence("malformed byte vector operands")
     }
 }
@@ -70,12 +73,21 @@ priv fn bind_instruction(ir: str, owner: str, binding: VectorBinding) -> str fro
     if lookups != 0 && (operation != .TableLookup || binding.calls != lookups) {
         fail .Evidence("wrong ASCII narrowing operation")
     }
-    let width = owner == "tds.utf16_prefix_width"
+    let triples = triple_lookups(ir, owner, binding)?
+    let width = owner == "tds.utf16_prefix_width" || owner == "tds.classify_wide_utf16"
     if width && (operation != .PairwiseAdd || binding.calls != 3) {
         fail .Evidence("wrong prefix mask reduction")
     }
     let original = intrinsic(operation)
     let symbol = vector_symbol(owner, operation)
+    // LLVM can move the intrinsic declaration across a definition
+    // when another owner gains a call. Require the exact same two
+    // dynamic uses in the emitted order, with or without a forward
+    // reference, and no interleaving declaration.
+    let packed = packing_source(owner)
+    let pair = if packed is .Some(input) { input != .Half && operation == .TableLookup } else { false }
+    if pair && binding.calls != 2 { fail .Evidence("wrong dynamic lookup count") }
+    let declared_first = false
     let lines = ir.split("\n")
     let bound = false
     let calls = 0u64
@@ -87,22 +99,25 @@ priv fn bind_instruction(ir: str, owner: str, binding: VectorBinding) -> str fro
         if ordered { fail .Evidence("late or duplicate vector reference") }
         if line.starts_with("declare ") {
             if bound { fail .Evidence("duplicate vector declaration") }
+            if pair && calls == 1 { fail .Evidence("interleaved dynamic lookup declaration") }
+            declared_first = calls == 0
             lines[i] = vector_definition(ir, line, symbol, operation)?
             bound = true
             continue
         }
         if line.starts_with(order) {
             if !bound || checked_use_count(line, order)? != calls { fail .Evidence("wrong vector reference count") }
+            if pair && line != "${order}1, 0 }" { fail .Evidence("wrong dynamic lookup order") }
             ordered = true
         } else {
-            check_vector_call(line, operation, lookups != 0)?
+            check_vector_call(line, operation, lookups != 0, mut triples)?
             calls += 1
         }
         lines[i] = replace_once(line, original, "@$symbol")?
     }
-    let directive_expected = if packing_source(owner) is .Some(input) {
-        input == .Adjacent && operation == .TableLookup
-    } else { !width && lookups != ASCII_LEAF_LOOKUPS }
+    let directive_expected = if packed.is_some() {
+        pair && declared_first
+    } else { !width && lookups != ASCII_LEAF_LOOKUPS && triples.groups != 1 }
     if ordered != directive_expected || !bound || calls != binding.calls || calls == 0 {
         fail .Evidence("incomplete vector operation inventory")
     }
