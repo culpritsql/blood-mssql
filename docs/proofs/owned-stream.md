@@ -15,6 +15,7 @@ producer task.
 | `Conn.query_stream` | One connection | Either an open `QueryStream` or the connection and the bind or send error |
 | `QueryStream.next` | An exclusive borrow | One owned `tds.ReplyEvent`, or `None` when delivery stops |
 | `QueryStream.next_into` | An exclusive borrow and a caller-owned event slot | Replaces the slot and returns true for an event. Clears it and returns false when delivery stops. |
+| `QueryStream.for_each` | One stream and a synchronous visitor | The connection and the statement result after borrowing each remaining event and finishing the stream |
 | `QueryStream.finish` | One stream | The connection and the result of draining and validating every remaining token |
 | `QueryStream.cancel` | One stream | The connection and the cancellation outcome, including any cleanup failure |
 | `QueryStream.close_checked` | One stream | A shutdown error if present. No connection is returned. |
@@ -24,7 +25,7 @@ An open stream owns exactly one exchange. A call to `next` never takes
 the owner away. It yields at most one event. Receiving `None` means that
 no more events will be delivered. Call `finish` to distinguish success
 from a transport, decoding or server error. The type checker requires
-each branch to finish, cancel or close the stream. Keeping an event
+each branch to finish, visit, cancel or close the stream. Keeping an owned event
 does not extend the borrow. It stays valid after the next step and after
 connection closure.
 
@@ -44,6 +45,35 @@ Use the returned Boolean to decide whether to inspect a new event. Keep polling 
 The client uses `poll_into` across packet reads. Only the next visible event, the end of delivery or a failure can replace the caller's slot. The public `QueryStream.next_into` clears it on every false result and keeps the first failure for `finish`.
 
 The [storage test](../../mssql/fault/query_storage_tests.blood) checks narrow and wide projections over TLS. A separate encrypted reply splits one row across packets. It checks the original spare capacity before and after the split, verifies both rows, consumes EndSet, clears the slot at message end and issues another request on the same connection. For a single packet of 128 rows, each slot read after the first must save at least one allocation compared with ordinary owned reads. The [interruption tests](../../mssql/fault/query_interrupt_tests.blood) advance the clock between decoding and delivery. A rejected row must leave no visible event, the original timeout must reach the caller, and the validated session must handle another query.
+
+## Visiting buffered events
+
+[`QueryStream.for_each`](../../mssql/connection/visit.blood) consumes
+the stream and returns the same pair as `finish`. It reuses one event slot.
+The visitor runs synchronously and cannot fail, pause or choose a disposition.
+Clone an event inside the callback only if it must outlive the borrow. Keep
+side effects provisional until the statement result confirms success.
+
+A group starts with one call to `next_into`. The decoder can deliver up to 31
+more events from buffered input. Only the outer pull reads from the socket.
+A short input or a complete group returns control to the pull path, which
+checks the clock and task cancellation again. If a timeout occurs during the
+first callback, up to 31 more callbacks may run before it is observed.
+The bound counts events. It places no time limit on a callback. For expensive
+work or per-event decisions use `next_into` or the [streaming callback](stream-client.md).
+
+A missing event after a successful pull or poll is a protocol failure. A
+decoder failure records the same server context as a failed pull. In either
+case `finish` owns the terminal decision, session updates and transport cleanup.
+
+The [fault tests](../../mssql/fault/query_visit_tests.blood) cover the group
+boundary, split input, cancellation, timeout, late failures and connection
+reuse. [Mutation tests](../../tools/proofs/visit_mutants.blood) exercise
+the failure branches. The compiled checks cover the
+[terminal observer](../../verification/llvm/mssql.QueryStream.for_each.saw)
+and [one bounded group](../../verification/llvm/mssql.visit_buffered.saw).
+They use a specific callback. They leave arbitrary callbacks, repeated
+groups and real I/O scheduling outside the [proved cases](symbolic-exchanges.md).
 
 ## Ownership and dependencies
 

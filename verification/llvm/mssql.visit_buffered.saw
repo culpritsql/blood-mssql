@@ -1,0 +1,178 @@
+set_path_sat_solver "z3";
+enable_what4_hash_consing;
+enable_what4_eval;
+
+// Use the fixture's compiled one-capture thunk. Its state is live
+// after the call even when the next token invalidates the response.
+let pull_observer calls previous last = do {
+    let code = llvm_pointer (llvm_int 8);
+    trace <- llvm_alloc (llvm_struct_type [llvm_int 64,llvm_int 64,llvm_int 8]);
+    let see n affected tag = do {
+        llvm_points_to (llvm_elem trace 0) (llvm_term n);
+        llvm_points_to (llvm_elem trace 1) (llvm_term affected);
+        llvm_points_to (llvm_elem trace 2) (llvm_term tag);
+    };
+    see calls previous last;
+    environment <- llvm_alloc_readonly code;
+    llvm_points_to environment trace;
+    visit <- llvm_alloc_readonly (llvm_struct_type [code,code]);
+    llvm_points_to (llvm_elem visit 0) (llvm_global concrete_visitor);
+    llvm_points_to (llvm_elem visit 1) environment;
+    return (visit,see,see calls previous last);
+};
+
+let capture_pull = do {
+    calls <- llvm_fresh_var "previous visits" (llvm_int 64);
+    previous <- llvm_fresh_var "previous count" (llvm_int 64);
+    last <- llvm_fresh_var "previous tag" (llvm_int 8);
+    llvm_precond {{ (calls < ~zero) && (last <= 4) }};
+    (visit,see,unchanged) <- pull_observer calls previous last;
+    return (visit,calls,previous,see,unchanged);
+};
+
+completed <- verify_reader (do {
+    (stream,reported,trailing,more,observe) <- completed_set {{ 0 : [8] }};
+    let counted = {{ reported@0 == 1 }};
+    slot <- prior_local_event;
+    out <- result_buffer 16;
+    (visit,calls,previous,see,_) <- capture_pull;
+    llvm_execute_func [out,stream,slot,visit];
+    see {{ calls + 1 }} {{ if counted then reported@1 else previous }}
+        {{ if counted then 4 else 3 : [8] }};
+    let stopped = {{ if trailing then 1 else 0 : [8] }};
+    result_tag out stopped;
+    let cause = {{ if more then 1 else 0 : [8] }};
+    llvm_conditional_points_to_at_type trailing (llvm_elem (llvm_elem out 1) 12) (llvm_int 8) (llvm_term cause);
+    result_tag slot {{ if trailing then 0 else 1 : [8] }};
+    let item = llvm_elem slot 1;
+    llvm_conditional_points_to_at_type {{ ~trailing }} (llvm_elem item 0) (llvm_int 8) (llvm_term {{ 2 : [8] }});
+    llvm_conditional_points_to_at_type {{ ~trailing }} (llvm_elem item 1) (llvm_array 2 (llvm_int 64)) (llvm_term reported);
+    observe {{ 0 : [8] }} stopped;
+});
+
+let no_visit preserve out stream rejected emit = do {
+    (slot,present,payload) <- local_event;
+    (visit,_,_,_,unchanged) <- capture_pull;
+    llvm_execute_func [out,stream,slot,visit];
+    unchanged;
+    llvm_postcond {{ ~emit }};
+    result_tag slot {{ if rejected then 0 else present }};
+    if preserve then payload {{ ~rejected && (present == 1) }} else return ();
+};
+let precedence sticky oldCode code = {{ if sticky == 1 then oldCode else code }};
+stream_cases (no_visit true) (no_visit false) {{ False }} precedence;
+
+// A complete row is the last token in this decoder window. A previous
+// owned vector can supply both cells without a new allocation.
+let buffered_row initial suppressed = verify_reader (do {
+    uncached_thread;
+    (slot,stored,retained) <- initial;
+    (stream,observe) <- row_stream_window true stored {{ 1 : [8] }} {{ False }} suppressed;
+    out <- result_buffer 16;
+    (visit,n,previous,see,unchanged) <- capture_pull;
+    llvm_execute_func [out,stream,slot,visit];
+    if suppressed then do {
+        unchanged;
+        retained;
+    } else see {{ n + 1 }} previous {{ 2 : [8] }};
+    observe out slot {{ 1 : [8] }};
+});
+let vacant_event = do {
+    slot <- empty_event_slot;
+    return (slot,retained_pair,return ());
+};
+let reusable_event = do {
+    (slot,previous,retained) <- occupied_row;
+    let stored result memory a b tag = do {
+        uncached_counters {{ 0 : [64] }} {{ 0 : [64] }};
+        retained_pair_at previous {{ 2 : [64] }} result memory a b tag;
+    };
+    return (slot,stored,retained);
+};
+fresh <- buffered_row vacant_event false;
+reused <- buffered_row reusable_event false;
+preserved <- buffered_row reusable_event true;
+
+// A ROW is one tag followed by a fixed INT. Row zero has already
+// reached the caller's slot. A complete prefix of up to 32 more rows
+// remains, with one column, no pending field and no partial token.
+let group_decoder bytes extent = do {
+    let word = llvm_int 64;
+    let vec = llvm_struct_type [llvm_pointer word,word,word];
+    (columns,wires) <- two_column_metadata {{ 0 : [8] }} {{ 0 : [8] }};
+    let one ptr = llvm_struct_value [llvm_elem ptr 0,llvm_term {{ 1 : [64] }},llvm_term {{ 1 : [64] }}];
+    received <- llvm_fresh_var "received message bytes" word;
+    llvm_precond {{ (received >= extent + 11) && (received <= 2^^30) }};
+    source <- llvm_alloc_readonly (llvm_array 256 (llvm_int 8));
+    llvm_points_to source (llvm_term bytes);
+    let queue = bytes_buffer (llvm_elem source 0) {{ 256 : [64] }} extent;
+    // The metadata selected Exact framing and the first row set phase Rows.
+    let pending = {{ (zero : [16]) # (1 : [8]) # (3 : [8]) # (5 : [32]) }};
+    stream <- llvm_alloc (llvm_struct_type [
+        llvm_array 26 word,vec,llvm_array 5 word,vec,llvm_array 4 word,llvm_array 8 (llvm_int 8),
+        llvm_array 5 word,llvm_array 5 word,bytes_buffer_type,llvm_array 4 word
+    ]);
+    let at i = llvm_elem stream i;
+    let status count = do {
+        llvm_points_to (at 0) (llvm_term {{ zero : [26][64] }});
+        llvm_points_to (at 1) (one columns);
+        llvm_points_to (at 2) (llvm_term {{ zero : [5][64] }});
+        llvm_points_to (at 3) (one wires);
+        llvm_points_to (at 4) (llvm_term {{ [pending,count,count,0] : [4][64] }});
+        llvm_points_to (at 5) (llvm_term {{ [0,0,0,0,1,0,0,0] : [8][8] }});
+        llvm_points_to (at 7) (llvm_term {{ zero : [5][64] }});
+        llvm_points_to (at 8) queue;
+        llvm_points_to (at 9) (llvm_term {{ [0,5 * count,received,0] : [4][64] }});
+    };
+    status {{ 1 : [64] }};
+    llvm_points_to (at 6) (llvm_term {{ zero : [5][64] }});
+    let observe count = do {
+        status count;
+        llvm_points_to_at_type (at 6) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+        llvm_points_to (llvm_elem (at 6) 3) (llvm_term {{ 0 : [64] }});
+        llvm_points_to (llvm_elem (at 6) 4) (llvm_term {{ 0 : [64] }});
+        llvm_points_to source (llvm_term bytes);
+    };
+    return (stream,observe);
+};
+
+// Keep a single guarded allocation throughout the entire group.
+let held_int initial = do {
+    let word = llvm_int 64;
+    slot <- llvm_alloc (llvm_array 5 word);
+    cell <- llvm_alloc (llvm_array 5 word);
+    let held x = do {
+        llvm_points_to_at_type (llvm_elem slot 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+        llvm_points_to_at_type (llvm_elem slot 1) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+        retain_vector slot 2 3 4 cell {{ 1 : [64] }} {{ 1 : [64] }};
+        llvm_points_to_at_type (llvm_elem cell 0) (llvm_int 8) (llvm_term {{ 4 : [8] }});
+        llvm_points_to_at_type (llvm_elem cell 1) (llvm_int 32) (llvm_term x);
+        llvm_points_to (llvm_elem cell 4) (llvm_term {{ 0 : [64] }});
+    };
+    held initial;
+    return (slot,held);
+};
+
+// A full group has exactly 32 calls including the first one. When all
+// 33 input rows are present the final five bytes must remain unread.
+group_limit <- verify_reader (do {
+    uncached_thread;
+    values <- llvm_fresh_var "ordered rows" (llvm_array 33 (llvm_int 32));
+    let rows = {{ join [[0xd1] # reverse (split x : [4][8]) | x <- values] }};
+    let bytes = {{ rows # zero : [256][8] }};
+    prefix <- llvm_fresh_var "buffered rows" (llvm_int 6);
+    llvm_precond {{ prefix <= 32 }};
+    let buffered = {{ (zero # prefix) : [64] }};
+    let kept = {{ if buffered > 31 then 31 else buffered }};
+    let extent = {{ 5 * (1 + buffered) }};
+    (stream,observe) <- group_decoder bytes extent;
+    (slot,held) <- held_int {{ values@0 }};
+    out <- result_buffer 16;
+    (visit,see,_) <- pull_observer {{ 1 : [64] }} {{ 0 : [64] }} {{ 2 : [8] }};
+    llvm_execute_func [out,stream,slot,visit];
+    result_tag out {{ 0 : [8] }};
+    see {{ 1 + kept }} {{ 0 : [64] }} {{ 2 : [8] }};
+    observe {{ 1 + kept }};
+    held {{ values@kept }};
+    uncached_counters {{ 0 : [64] }} {{ 0 : [64] }};
+});

@@ -1,0 +1,47 @@
+namespace mssql
+
+// Finish the current pull with at most this many complete events. Only
+// next_into reads from the socket. Partial input ends a group early.
+priv const EVENTS_PER_PULL: u64 = 32
+
+@inline(always)
+priv fn visit_buffered(
+    mut decoder: tds.ReplyStream, mut slot: Option<tds.ReplyEvent>,
+    visit: |tds.ReplyEvent| -> () from { visit },
+) fails { tds.ReplyFailure } {
+    let count = 1u64
+    while count < EVENTS_PER_PULL && decoder.poll_into(mut slot)? {
+        let .Some(event) = slot else {
+            fail tds.ReplyFailure { cause: .Protocol("missing buffered event"), server: decoder.server_error() }
+        }
+        visit(event)
+        count += 1
+    }
+}
+
+/// Consume this stream, borrowing one provisional event at a time.
+/// The callback runs synchronously. Check the returned statement result
+/// before publishing any observations. The driver checks the deadline and
+/// task cancellation between groups of at most 32 events and on each refill.
+@inline(always)
+pub fn QueryStream.for_each(
+    move s: QueryStream, visit: |tds.ReplyEvent| -> () from { visit },
+) -> (Conn, Result<tds.QueryResult, Error>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let slot: Option<tds.ReplyEvent> = .None
+    while s.next_into(mut slot) {
+        let .Some(event) = slot else {
+            s.progress = .Failed(cursor_error(s.cursor, .Wire(.Protocol("missing pulled event"))))
+            break
+        }
+        visit(event)
+        try { visit_buffered(mut s.cursor.decoder, mut slot, visit)? } catch {
+            failure => {
+                s.progress = .Failed(decoding_error(s.cursor.kind, move failure))
+                break
+            }
+        }
+    }
+    s.finish()
+}

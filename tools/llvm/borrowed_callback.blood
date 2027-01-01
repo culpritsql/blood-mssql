@@ -1,0 +1,147 @@
+namespace checks
+
+priv fn require_buffered_profile(spec: Contract) fails { Failure } {
+    let expected = buffered_pull_contract()
+    if spec.name != VISIT_BUFFERED || !(spec.callback is .Some(.BufferedPull)) ||
+        spec.extraction != expected.extraction || spec.inlining != .Standard ||
+        spec.thread != expected.thread || spec.helpers != expected.helpers ||
+        spec.assumption != .None || spec.return_shape.is_some() || spec.specialization.is_some() ||
+        spec.observes.is_some() || spec.partition_law.is_some() || !spec.instructions.is_empty() ||
+        spec.goals != expected.goals || !spec.groups.is_empty() || spec.secondary_control.is_none() {
+        fail .Evidence("unexpected buffered visitor profile")
+    }
+}
+
+priv fn require_buffered_callback(modules: Modules, spec: Contract, body: Definition)
+    needs { std.sys.Fs } fails { Failure }
+{
+    require_buffered_profile(spec)?
+    let thunk = visitor_symbol(PULL_CALLBACK)?
+    let .Ok(entry) = try modules.primary.get(FOR_EACH) else { fail .Evidence("missing borrowed caller") }
+    if body.shard != entry.shard || body.shard != visitor_shard(modules, thunk)? ||
+        body.shard != visitor_shard(modules, PULL_CALLBACK)? {
+        fail .Evidence("misplaced buffered visitor")
+    }
+    let raw = read_text("${modules.directory}/${body.shard}")?
+    require_buffered_thunk(raw, thunk)?
+    require_buffered_abi(raw, entry.symbol, body.symbol)?
+    require_buffered_capture(raw, thunk, entry.symbol)?
+    require_buffered_dispatch(raw, entry.symbol, body.symbol)?
+}
+
+priv fn require_buffered_thunk(ir: str, thunk: str) fails { Failure } {
+    let event = "ptr noalias nonnull readonly nocapture align 8 dereferenceable(32) %arg_0"
+    let trace = "ptr noalias nonnull nocapture align 8 dereferenceable(24) %arg_1"
+    require_declaration(ir, "define hidden fastcc i8 @$PULL_CALLBACK($event, $trace) #", " {")?
+    let header = "define linkonce_odr hidden fastcc i8 @$thunk(ptr %t_0, ptr %env) alwaysinline #"
+    let forward = "entry:\n  %cp_0 = getelementptr inbounds [1 x ptr], ptr %env, i64 0, i64 0\n"
+    forward.push("  %c_0 = load ptr, ptr %cp_0, align 8\n")
+    forward.push("  %r = tail call fastcc i8 @$PULL_CALLBACK(ptr %t_0, ptr nonnull align 8 %c_0)\n  ret i8 %r\n}\n")
+    require_thunk_body(ir, header, forward)?
+}
+
+// The fixture stores the address of a mutable PullTrace into a single
+// capture, then passes that closure alongside the complete moved stream.
+priv const PULL_TRACE: str = "%S_4dec1192a37bb9f13a1415a5245b09c1"
+priv const BUFFERED_RESULT: str =
+    "%E_R_t_f78ec437a8494873995db23b2bdd63d3c827ef924539b30b3a90764b373e708a"
+
+priv fn require_buffered_abi(ir: str, entry: str, buffered: str) fails { Failure } {
+    let owned = "ptr noalias nonnull align 8 dereferenceable"
+    let borrowed = "ptr noalias nonnull readonly align 8 dereferenceable"
+    let output = "ptr noalias nonnull sret"
+    let result = query_command().result
+    loan_type(ir, result)?
+    let receipt = "$output({ $CONNECTION_ELEMENT, $result }) align 8 dereferenceable(1192) %__sret"
+    let owner = "ptr nonnull align 8 dereferenceable($QUERY_STREAM_BYTES) %arg_0"
+    let arguments = "$receipt, $owner, $borrowed(16) %arg_1, $borrowed(8) %arg_2"
+    let suffix = "alwaysinline align 64 #"
+    require_declaration(ir, "define internal fastcc void @$entry($arguments) $suffix", " {")?
+    if !ir.contains("\n$BUFFERED_RESULT = type { i8, [16 x i64] }\n") {
+        fail .Evidence("wrong buffered visitor result")
+    }
+    let status = "$output($BUFFERED_RESULT) align 8 dereferenceable(136) %__sret"
+    let decoder = "$owned(472) %arg_0, $owned(40) %arg_1, $borrowed(16) %arg_2"
+    require_declaration(ir, "define internal fastcc void @$buffered($status, $decoder) $suffix", " {")?
+}
+
+priv fn require_buffered_capture(ir: str, thunk: str, target: str) fails { Failure } {
+    let owner = visitor_site(ir, thunk)?
+    let lines = owner.split("\n")
+    let at = closure_start(lines, thunk)?
+    let .Some(issuer) = primary_symbol(lines[0]) else { fail .Evidence("missing borrowed fixture") }
+    if source_symbol(issuer) != .Some("mssql.sql.exercise_pull") || at < 2 || at + 5 >= lines.len() {
+        fail .Evidence("wrong borrowed visitor issuer")
+    }
+    let storage = "%call_arg_3_6_0"
+    let slot = visitor_store(owner, lines, at, thunk, storage)?
+    let result = "{ $CONNECTION_ELEMENT, ${query_command().result} }"
+    let args = "ptr sret($result) align 8 %slot_10, ptr %call_arg_3_8_0, ptr $slot, ptr %arg_1"
+    if !ir.contains("\n$PULL_TRACE = type { i64, i64, i8 }\n") ||
+        !lines.contains("  %slot_6 = alloca $PULL_TRACE, align 8") ||
+        !lines.contains("  $storage = alloca [1 x ptr], align 8") ||
+        lines[at - 2] != "  %se_10_0 = getelementptr inbounds [1 x ptr], ptr $storage, i64 0, i64 0" ||
+        lines[at - 1] != "  store ptr %slot_6, ptr %se_10_0, align 8" ||
+        "${lines[at + 3]}\n" != raw_argument_copy("%call_arg_3_8_0", "%areg_16", QUERY_STREAM_BYTES) ||
+        "${lines[at + 4]}\n" != raw_argument_clear("%areg_16", QUERY_STREAM_BYTES) ||
+        lines[at + 5] != "  call fastcc void @$target($args)" {
+        fail .Evidence("misrouted borrowed visitor capture")
+    }
+    require_private_value(owner, "%se_10_0")?
+    require_local_count(owner, storage, 3)?
+}
+
+// The same two-word closure must reach visit_buffered after the caller
+// observes its first event. Both calls borrow the live Option payload.
+priv fn require_buffered_dispatch(ir: str, entry: str, buffered: str) fails { Failure } {
+    let outer = anonymous_body(ir, "@$entry")?
+    let inner = anonymous_body(ir, "@$buffered")?
+    let dispatch = raw_argument_copy("%areg_36", "%arg_1", 16)
+    dispatch.push("  %fcv_8 = load { ptr, ptr }, ptr %areg_36, align 8\n")
+    dispatch.push("  %fct_8 = extractvalue { ptr, ptr } %fcv_8, 0\n")
+    dispatch.push("  %fce_8 = extractvalue { ptr, ptr } %fcv_8, 1\n")
+    dispatch.push("  %lp_9 = load ptr, ptr %lptr_5, align 8\n")
+    dispatch.push("  %r_13 = call fastcc i8 %fct_8(ptr nonnull readonly align 8 %lp_9, ptr %fce_8)\n")
+    dispatch.push("  call void @llvm.lifetime.start.p0(i64 136, ptr %areg_34)\n")
+    dispatch.push("  %gep_f_10 = getelementptr inbounds i8, ptr %arg_0, i64 $PULL_CURSOR_OFFSET\n")
+    let args = "ptr sret($BUFFERED_RESULT) align 8 %areg_34, ptr %gep_f_10, ptr %slot_3, ptr %arg_1"
+    dispatch.push("  call fastcc void @$buffered($args)\n")
+    if !outer.contains(dispatch) || outer.split("@$buffered(").len() != 2 {
+        fail .Evidence("buffered pull lost the original decoder, slot or callback")
+    }
+    require_local_count(outer, "%arg_1", 3)?
+    require_local_count(outer, "%areg_36", 3)?
+    require_local_count(outer, "%fcv_8", 3)?
+    require_private_value(outer, "%fct_8")?
+    require_private_value(outer, "%fce_8")?
+    require_event_payload(outer, true)?
+    require_event_payload(inner, false)?
+    require_buffered_borrow(inner)?
+}
+
+priv fn require_buffered_borrow(body: str) fails { Failure } {
+    let call = "  %fcv_5 = load { ptr, ptr }, ptr %arg_2, align 8\n"
+    call.push("  %fct_5 = extractvalue { ptr, ptr } %fcv_5, 0\n")
+    call.push("  %fce_5 = extractvalue { ptr, ptr } %fcv_5, 1\n")
+    call.push("  %lp_6 = load ptr, ptr %lptr_5, align 8\n")
+    call.push("  %r_14 = call fastcc i8 %fct_5(ptr nonnull readonly align 8 %lp_6, ptr %fce_5)\n")
+    if !body.contains(call) { fail .Evidence("wrong buffered callback or environment") }
+    require_private_value(body, "%arg_2")?
+    require_local_count(body, "%fcv_5", 3)?
+    require_private_value(body, "%fct_5")?
+    require_private_value(body, "%fce_5")?
+}
+
+priv fn require_event_payload(body: str, first: bool) fails { Failure } {
+    let (slot, address, field) = if first { ("%slot_3", "%lp_21", "%vfield_22") }
+        else { ("%arg_1", "%lp_7", "%vfield_8") }
+    let payload = "  $address = load ptr, ptr %lptr_4, align 8\n"
+    payload.push("  $field = getelementptr inbounds i8, ptr $address, i64 8\n")
+    payload.push("  store ptr $field, ptr %lptr_5, align 8\n")
+    if !body.contains("\n  store ptr $slot, ptr %lptr_4, align 8\n") || !body.contains(payload) {
+        fail .Evidence("buffered callback detached from borrowed event")
+    }
+    require_local_count(body, "%lptr_4", 4)?
+    require_local_count(body, "%lptr_5", 3)?
+    require_private_value(body, field)?
+}

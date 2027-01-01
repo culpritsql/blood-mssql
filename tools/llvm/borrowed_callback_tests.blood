@@ -1,0 +1,140 @@
+namespace checks
+
+test "buffered pulls bind one exact observer and the checked row allocation profile" {
+    let source = buffered_pull_contract()
+    let requested = RequestedModules {}
+    request_contract(mut requested, source)?
+    assert requested.support.len() == 2 && requested.support.contains(PULL_CALLBACK)
+    assert requested.support.contains(visitor_symbol(PULL_CALLBACK)?)
+    assert (try request_contract(mut requested, source)).is_err()
+    require_reader_allocation(source)?
+    let changed = source.clone()
+    changed.callback = .None
+    assert (try require_reader_allocation(changed)).is_err()
+    changed.callback = .Some(.PinnedOperation)
+    assert (try require_reader_allocation(changed)).is_err()
+    changed = source.clone()
+    changed.thread = .Some(consumed_row_thread())
+    assert (try require_reader_allocation(changed)).is_err()
+    changed = source.clone()
+    changed.helpers = typed_pull(true).helpers
+    assert (try require_reader_allocation(changed)).is_err()
+    changed = source.clone()
+    changed.assumption = .Clock
+    assert (try require_reader_allocation(changed)).is_err()
+    changed = typed_pull(true)
+    changed.callback = .Some(.BufferedPull)
+    assert (try require_reader_allocation(changed)).is_err()
+    let other = RequestedModules {}
+    assert (try request_contract(mut other, changed)).is_err()
+}
+
+test "buffered pulls pass a borrowed event and mutable trace to a single-capture thunk" {
+    let thunk = visitor_symbol(PULL_CALLBACK)?
+    let ir = "\ndefine hidden fastcc i8 @$PULL_CALLBACK(ptr noalias nonnull readonly nocapture align 8 dereferenceable(32) %arg_0, "
+    ir.push("ptr noalias nonnull nocapture align 8 dereferenceable(24) %arg_1) #0 {\n  ret i8 0\n}\n")
+    ir.push("define linkonce_odr hidden fastcc i8 @$thunk(ptr %t_0, ptr %env) alwaysinline #1 {\nentry:\n")
+    ir.push("  %cp_0 = getelementptr inbounds [1 x ptr], ptr %env, i64 0, i64 0\n")
+    ir.push("  %c_0 = load ptr, ptr %cp_0, align 8\n")
+    ir.push("  %r = tail call fastcc i8 @$PULL_CALLBACK(ptr %t_0, ptr nonnull align 8 %c_0)\n  ret i8 %r\n}\n")
+    require_buffered_thunk(ir, thunk)?
+    for (before, after) in [
+        ("dereferenceable(32)", "dereferenceable(40)"), ("dereferenceable(24)", "dereferenceable(16)"),
+        ("readonly nocapture", "nocapture"), ("ptr %env, i64 0", "ptr %t_0, i64 0"),
+        ("ptr %cp_0, align", "ptr %env, align"), ("ptr %t_0, ptr nonnull", "ptr %env, ptr nonnull"),
+        ("tail call fastcc i8 @$PULL_CALLBACK", "tail call fastcc i8 @other"),
+    ] {
+        assert (try require_buffered_thunk(replace_once(ir, before, after)?, thunk)).is_err()
+    }
+}
+
+test "buffered pulls capture the fixture trace at the consuming stream call" {
+    let thunk = visitor_symbol(PULL_CALLBACK)?
+    let ir = "\n$PULL_TRACE = type { i64, i64, i8 }\n"
+    ir.push("define hidden fastcc i8 @blood$$mssql.sql_mssql.sql.exercise_pull$$0123456789abcdef0123456789abcdef() {\n")
+    ir.push("  %slot_6 = alloca $PULL_TRACE, align 8\n")
+    ir.push("  %visitor = alloca { ptr, ptr }, align 8\n")
+    ir.push("  %call_arg_3_6_0 = alloca [1 x ptr], align 8\n")
+    ir.push("  %se_10_0 = getelementptr inbounds [1 x ptr], ptr %call_arg_3_6_0, i64 0, i64 0\n")
+    ir.push("  store ptr %slot_6, ptr %se_10_0, align 8\n")
+    ir.push("  %code = insertvalue { ptr, ptr } poison, ptr @$thunk, 0\n")
+    ir.push("  %pair = insertvalue { ptr, ptr } %code, ptr %call_arg_3_6_0, 1\n")
+    ir.push("  store { ptr, ptr } %pair, ptr %visitor, align 8\n")
+    ir.push(raw_argument_copy("%call_arg_3_8_0", "%areg_16", QUERY_STREAM_BYTES))
+    ir.push(raw_argument_clear("%areg_16", QUERY_STREAM_BYTES))
+    let result = "{ $CONNECTION_ELEMENT, ${query_command().result} }"
+    ir.push("  call fastcc void @each(ptr sret($result) align 8 %slot_10, ptr %call_arg_3_8_0, ptr %visitor, ptr %arg_1)\n}\n")
+    require_buffered_capture(ir, thunk, "each")?
+    for (before, after) in [
+        ("i64, i64, i8", "i64, i8, i64"), ("store ptr %slot_6", "store ptr %other"),
+        ("%code, ptr %call_arg_3_6_0", "%code, ptr %slot_6"), ("void @each", "void @other"),
+        ("ptr %visitor, ptr %arg_1", "ptr null, ptr %arg_1"), ("exercise_pull", "exercise_other"),
+        ("ptr %se_10_0, align 8", "ptr %se_10_0, align 8\n  call void @escape(ptr %se_10_0)"),
+    ] {
+        assert (try require_buffered_capture(replace_once(ir, before, after)?, thunk, "each")).is_err()
+    }
+}
+
+test "buffered pulls keep the decoder and event storage disjoint" {
+    let owned = "ptr noalias nonnull align 8 dereferenceable"
+    let borrowed = "ptr noalias nonnull readonly align 8 dereferenceable"
+    let result = query_command().result
+    let ir = "\n$result = type { i8, [26 x i64] }\n$BUFFERED_RESULT = type { i8, [16 x i64] }\n"
+    ir.push("define internal fastcc void @each(ptr noalias nonnull sret({ $CONNECTION_ELEMENT, $result }) align 8 ")
+    ir.push("dereferenceable(1192) %__sret, ptr nonnull align 8 dereferenceable(2296) %arg_0, ")
+    ir.push("$borrowed(16) %arg_1, $borrowed(8) %arg_2) alwaysinline align 64 #0 {\n}\n")
+    ir.push("define internal fastcc void @buffered(ptr noalias nonnull sret($BUFFERED_RESULT) align 8 ")
+    ir.push("dereferenceable(136) %__sret, $owned(472) %arg_0, $owned(40) %arg_1, ")
+    ir.push("$borrowed(16) %arg_2) alwaysinline align 64 #0 {\n}\n")
+    require_buffered_abi(ir, "each", "buffered")?
+    for (before, after) in [
+        ("1192", "1184"), ("2296", "976"), ("136) %__sret", "216) %__sret"),
+        ("(472) %arg_0", "(480) %arg_0"), ("(40) %arg_1", "(32) %arg_1"),
+        ("(16) %arg_2", "(8) %arg_2"), ("16 x i64", "15 x i64"),
+    ] {
+        assert (try require_buffered_abi(replace_once(ir, before, after)?, "each", "buffered")).is_err()
+    }
+}
+
+priv fn borrowed_slot_fixture(first: bool) -> str {
+    let (slot, address, field) = if first { ("%slot_3", "%lp_21", "%vfield_22") }
+        else { ("%arg_1", "%lp_7", "%vfield_8") }
+    let body = "  %lptr_4 = alloca ptr, align 8\n  %lptr_5 = alloca ptr, align 8\n"
+    body.push("  store ptr $slot, ptr %lptr_4, align 8\n")
+    body.push("  %test = load ptr, ptr %lptr_4, align 8\n")
+    body.push("  $address = load ptr, ptr %lptr_4, align 8\n")
+    body.push("  $field = getelementptr inbounds i8, ptr $address, i64 8\n")
+    body.push("  store ptr $field, ptr %lptr_5, align 8\n")
+    move body
+}
+
+test "buffered pulls dispatch the same closure with only the event payload" {
+    let ir = "\ndefine internal fastcc void @each(ptr %arg_1) {\n"
+    ir.push(borrowed_slot_fixture(true))
+    ir.push("  %areg_36 = alloca { ptr, ptr }, align 8\n")
+    ir.push(raw_argument_copy("%areg_36", "%arg_1", 16))
+    ir.push("  %fcv_8 = load { ptr, ptr }, ptr %areg_36, align 8\n")
+    ir.push("  %fct_8 = extractvalue { ptr, ptr } %fcv_8, 0\n")
+    ir.push("  %fce_8 = extractvalue { ptr, ptr } %fcv_8, 1\n")
+    ir.push("  %lp_9 = load ptr, ptr %lptr_5, align 8\n")
+    ir.push("  %r_13 = call fastcc i8 %fct_8(ptr nonnull readonly align 8 %lp_9, ptr %fce_8)\n")
+    ir.push("  call void @llvm.lifetime.start.p0(i64 136, ptr %areg_34)\n")
+    ir.push("  %gep_f_10 = getelementptr inbounds i8, ptr %arg_0, i64 1512\n")
+    ir.push("  call fastcc void @buffered(ptr sret($BUFFERED_RESULT) align 8 %areg_34, ptr %gep_f_10, ptr %slot_3, ptr %arg_1)\n}\n")
+    ir.push("define internal fastcc void @buffered(ptr %arg_2) {\n")
+    ir.push(borrowed_slot_fixture(false))
+    ir.push("  %fcv_5 = load { ptr, ptr }, ptr %arg_2, align 8\n")
+    ir.push("  %fct_5 = extractvalue { ptr, ptr } %fcv_5, 0\n")
+    ir.push("  %fce_5 = extractvalue { ptr, ptr } %fcv_5, 1\n")
+    ir.push("  %lp_6 = load ptr, ptr %lptr_5, align 8\n")
+    ir.push("  %r_14 = call fastcc i8 %fct_5(ptr nonnull readonly align 8 %lp_6, ptr %fce_5)\n}\n")
+    require_buffered_dispatch(ir, "each", "buffered")?
+    for (before, after) in [
+        ("i64 1512", "i64 1504"), ("%lp_21, i64 8", "%lp_21, i64 0"), ("%lp_7, i64 8", "%lp_7, i64 0"),
+        ("ptr %slot_3, ptr %arg_1", "ptr %slot_3, ptr %areg_36"), ("ptr %arg_2, align", "ptr %arg_1, align"),
+        ("%fcv_8, 0", "%fcv_8, 1"), ("%fcv_5, 1", "%fcv_5, 0"), ("align 8 %lp_6,", "align 8 %lp_9,"),
+        ("ptr %fce_5)", "ptr %fce_5)\n  call fastcc i8 %fct_5(ptr null, ptr null)"),
+    ] {
+        assert (try require_buffered_dispatch(replace_once(ir, before, after)?, "each", "buffered")).is_err()
+    }
+}

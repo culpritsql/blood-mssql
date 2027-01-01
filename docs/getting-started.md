@@ -93,6 +93,17 @@ let (conn, result) = stream.finish()
 
 Check `result` before using the count and consume the returned connection. Use `slot.take()` inside the loop to keep an event beyond the next call. See the [complete pull reader](../tests/live/row_delivery_tests.blood) for per-field checks.
 
+If each event takes a small, predictable amount of work, let the stream call a synchronous visitor. In the same `.Opened(stream)` branch you can count rows in one call.
+
+```blood
+let rows = 0u64
+let (conn, result) = stream.for_each(|event: tds.ReplyEvent| {
+    if event is .Row(_) { rows += 1 }
+})
+```
+
+The visitor borrows each event and the driver finishes the stream for you. Check `result` before using `rows`. Consume `conn` on both success and failure. The driver checks for cancellation and expiry between groups of at most 32 events and on each refill. Use `next_into` for per-event control.
+
 A [streaming callback](proofs/stream-client.md) returns `.Continue`, `.Drain` or `.Cancel`. Rows remain provisional until the server confirms completion. [Raw streaming](proofs/raw-streaming.md) lets a consumer assemble column bytes across row boundaries before text conversion.
 
 ## Choose a data representation

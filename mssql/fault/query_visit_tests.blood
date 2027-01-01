@@ -1,0 +1,156 @@
+/// A borrowed visit reuses one event and always settles the statement.
+namespace mssql
+
+// Metadata, 64 rows and DONE fit one response packet. Multiple groups
+// let us observe both the exact limit and the final two callbacks.
+priv fn two_groups_of_rows() -> str {
+    let repeated = std.text.repeat("d12a000000", 63)
+    "$STREAM_PREFIX${repeated}fd100000004000000000000000"
+}
+
+@tag("fault")
+test "borrowed visits span groups and publish the statement result after the final count" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (c, peer, sizes) = query_peer([two_groups_of_rows()])?
+        errdefer close_peer(move peer)
+        let events: Vec<tds.ReplyEvent> = []
+        let (conn, result) = provide { ScriptedDelivery(move sizes) } {
+            let stream = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+            stream.for_each(|event: tds.ReplyEvent| { events.push(event.clone()) })
+        }
+        errdefer conn.close()
+        let assert .Ok(summary) = result
+        assert summary.sets.is_empty() && summary.counts == [64]
+        assert events.len() == 66 && events[0] is .Metadata(_)
+        for i in 1u64..65 { assert events[i] == .Row([.Int(42)]) }
+        assert events[65] == .EndSet(.Some(64))
+        expect_batch(mut peer, STREAM_BATCH, 0)?
+        drive_exchange(mut conn, mut peer, .Batch, true, 0)?
+        conn.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "a split field resumes through the next packet and earlier borrowed copies remain independent" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        errdefer close_peer(move peer)
+        let c = ready_connection(move transport)
+        let sizes = try { queue_split_row(c, mut peer, .Complete)? } catch {
+            failure => { c.close(); fail failure }
+        }
+        let rows: Vec<tds.ReplyEvent> = []
+        let (conn, result) = provide { ScriptedDelivery(move sizes) } {
+            let stream = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+            let assert .Some(.Metadata(_)) = stream.next()
+            stream.for_each(|event: tds.ReplyEvent| { rows.push(event.clone()) })
+        }
+        errdefer conn.close()
+        let assert .Ok(summary) = result
+        assert summary.counts == [2]
+        expect_batch(mut peer, STREAM_BATCH, 0)?
+        conn.close()
+        close_peer(move peer)
+        assert_no_handles()
+        assert rows == [.Row([.Int(42)]), .Row([.Int(43)]), .EndSet(.Some(2))]
+    }
+}
+
+@tag("fault")
+test "visiting a provisional end never masks a late server error or a broken trailer" {
+    for suffix in [DUPLICATE, "00"] {
+        provide { SimulatedNetwork, tls.Unaudited } {
+            let (c, peer, sizes) = query_peer(["$STREAM_PREFIX$MORE_ROWS_DONE$suffix"])?
+            errdefer close_peer(move peer)
+            let events: Vec<tds.ReplyEvent> = []
+            let (conn, result) = provide { ScriptedDelivery(move sizes) } {
+                let stream = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+                stream.for_each(|event: tds.ReplyEvent| { events.push(event.clone()) })
+            }
+            errdefer conn.close()
+            let assert .Err(error) = result
+            assert events.len() == 3 && events[2] == .EndSet(.Some(1))
+            expect_batch(mut peer, STREAM_BATCH, 0)?
+            if suffix == DUPLICATE {
+                check_exchange_failure(.Late, error)
+                drive_exchange(mut conn, mut peer, .Batch, true, 0)?
+            } else {
+                assert error.kind is .Wire(_) && error.outcome == .Unknown
+                check_retired(mut conn)
+            }
+            conn.close()
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}
+
+@derive(Copy)
+priv enum VisitInterrupt { Deadline, Cancellation }
+
+@tag("fault")
+test "a visit stops at the group boundary on deadline expiry and task cancellation" {
+    for cause in [VisitInterrupt.Deadline, .Cancellation] {
+        provide { SimulatedNetwork, tls.Unaudited, std.tasks.Tasks.Deterministic } {
+            let (c, peer, sizes) = query_peer([two_groups_of_rows()])?
+            errdefer close_peer(move peer)
+            let calls = 0u64
+            let (conn, result) = provide { ScriptedDelivery(move sizes) } {
+                let stream = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+                scope {
+                    stream.for_each(|_event: tds.ReplyEvent| {
+                        calls += 1
+                        if calls == 1 {
+                            match cause {
+                                .Deadline => std.sim.ClockCtrl.advance(10 * NS_PER_MS),
+                                .Cancellation => std.tasks.scope_token().cancel(),
+                            }
+                        }
+                    })
+                }
+            }
+            errdefer conn.close()
+            let assert .Err(error) = result
+            let expected = match cause { .Deadline => ErrorKind.Timeout, .Cancellation => ErrorKind.Cancelled }
+            assert calls == 32
+            assert error.kind == expected && error.stage == .Receive && error.outcome == .Completed
+            assert error.cleanup.is_none() && !conn.is_closed()
+            expect_batch(mut peer, STREAM_BATCH, 0)?
+            assert queued_ciphertext(peer)? == 0
+            drive_exchange(mut conn, mut peer, .Batch, true, 0)?
+            conn.close()
+            close_peer(move peer)
+            assert_no_handles()
+        }
+    }
+}
+
+@tag("fault")
+test "cancellation before visiting a buffered row runs no callback and preserves later reuse" {
+    provide { SimulatedNetwork, tls.Unaudited, std.tasks.Tasks.Deterministic } {
+        let (c, peer, sizes) = query_peer([SINGLE_ROW])?
+        errdefer close_peer(move peer)
+        let calls = 0u64
+        let (conn, result) = provide { ScriptedDelivery(move sizes) } {
+            let stream = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+            assert stream.next() is .Some(.Metadata(_))
+            scope {
+                std.tasks.scope_token().cancel()
+                stream.for_each(|_event: tds.ReplyEvent| { calls += 1 })
+            }
+        }
+        errdefer conn.close()
+        let assert .Err(error) = result
+        assert calls == 0
+        assert error.kind == .Cancelled && error.outcome == .Completed
+        assert error.cleanup.is_none() && !conn.is_closed()
+        expect_batch(mut peer, STREAM_BATCH, 0)?
+        assert queued_ciphertext(peer)? == 0
+        drive_exchange(mut conn, mut peer, .Batch, true, 0)?
+        conn.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}

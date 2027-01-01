@@ -17,19 +17,55 @@ priv fn observe_header_byte(layout: tds.BulkLayout, index: u64) -> u16 {
     observed_byte(layout.header(), index)
 }
 
+// Keep the borrowed observer live through the return value. Only use
+// observations after the stream reports a successful finish.
+priv enum PullEvent { Empty, Metadata, Row, EndSet, Counted }
+
+priv struct PullTrace {
+    priv calls: u64 = 0,
+    priv affected: u64 = 0,
+    priv last: PullEvent = .Empty,
+}
+
+priv fn pull_marker(trace: PullTrace) -> u8 {
+    if trace.calls == 0 { return 0 }
+    match trace.last {
+        .Empty => 0u8,
+        .Metadata => 1u8,
+        .Row => 2u8,
+        .EndSet => 3u8,
+        .Counted => if trace.affected == 0 { 4u8 } else { 5u8 },
+    }
+}
+
 // Root each consuming path independently so extraction checks the actual
 // public implementations, including the release after a failed handoff.
-priv fn exercise_pull(move c: mssql.Conn)
+priv fn exercise_pull(move c: mssql.Conn) -> u8
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
 {
     match move c.query_stream(.Batch("SELECT 1")) {
         .Failed { conn, .. } => conn.close(),
         .Opened(stream) => match move stream.next() {
-            .Some(.Metadata(_)) => { let (conn, _) = stream.cancel(); conn.close() },
+            .Some(.Metadata(_)) => {
+                let trace = PullTrace {}
+                let (conn, result) = stream.for_each(|event: tds.ReplyEvent| {
+                    trace.calls += 1
+                    trace.last = match event {
+                        .Metadata(_) => .Metadata,
+                        .Row(_) => .Row,
+                        .EndSet(.None) => .EndSet,
+                        .EndSet(.Some(count)) => { trace.affected = count; .Counted },
+                    }
+                })
+                conn.close()
+                if result is .Ok(_) { return pull_marker(trace) }
+            },
             .Some(.Row(_)) => { let _ = stream.close_checked() },
+            .Some(.EndSet(_)) => { let (conn, _) = stream.cancel(); conn.close() },
             _ => { let (conn, _) = stream.finish(); conn.close() },
         },
     }
+    0u8
 }
 
 // Give the generic row decoder one concrete stock schema.
@@ -244,7 +280,7 @@ pub fn main() -> u8 {
             let integrated = mssql.Config { host: "proof.invalid", auth: .Integrated }
             exercise_supplied(config, integrated)?
             let other = mssql.connect_integrated_with_roots(integrated, tls.TrustStore.new())?
-            exercise_pull(move other)
+            let observed = exercise_pull(move other)
             // Keep both system-root calls behind the empty stores. Each also
             // rejects a mismatched mechanism before any trust lookup or dial.
             let standard = mssql.connect(integrated)?
@@ -257,7 +293,7 @@ pub fn main() -> u8 {
             decoder.discard_events()
             decoder.interrupt()?
             let _ = decoder.finish()?
-            0u8
+            observed
         } catch {
             tds.Error.Protocol(_) => 1u8,
             tds.Error.Unsupported(_) => 2u8,
