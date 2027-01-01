@@ -192,6 +192,26 @@ a client-side XML parser with network or file access.
   the prefix, both headers and all unused storage. Allocation, growth,
   arbitrary-length field contents and the end-to-end success path from
   public request to packet stream remain open.
+* The [queue statement](../../verification/llvm/mssql.receive_statement.saw)
+  and [transaction owner](../../verification/llvm/mssql.Conn.receive_notification.saw)
+  reject every wait above 2,147,483,647 without inspecting either name.
+  For every shorter wait, each component is tested with external lengths
+  385 through 2^63−1, empty or single whitespace input, and three bytes
+  consisting of arbitrary ASCII, NUL and a closing bracket. An invalid
+  schema leaves the queue name unreadable. Cases rejecting the queue name
+  use a one-byte schema in 33–127. Each check preserves the exact
+  configuration diagnostic. The owner returns `BeforeCommit` with
+  `Bind` and `NotSent` under the [clock assumption](deadlines.md).
+  The checked append boundary isolates two fast writes on the valid
+  builder path. Executing either would fail these checks. This scope
+  leaves successful SQL construction and quoting to the wire tests.
+* [Broker dispatch](../../verification/llvm/mssql.broker_statement.saw)
+  and [receive and end](../../verification/llvm/mssql.receive_and_end.saw)
+  reject every busy, closed or rollback-only RPC state at every absolute
+  deadline. They cover inline, external and null-empty SQL descriptors,
+  bounded waits and, at dispatch, live or null-empty value slices.
+  Only the SQL boundary byte is supplied for nonempty external text.
+  These checks leave command execution and settlement outside their scope.
 * The [receipt model](../../verification/smt/receipt.smt2) checks shape,
   settlement, deadlines, ownership and cleanup decisions. The compiled
   [column check](../../verification/llvm/mssql.notification_columns.saw)
