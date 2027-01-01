@@ -54,6 +54,8 @@ The [scope implementation](../../mssql/connection/tx_scope.blood) lends a connec
 
 [Three owner representations](../../verification/llvm/exchanges.saw) cross each successful take and claim, and both forms of return. One compares all 127 arbitrary initialized words. One tracks a borrowed message in a retained rollback diagnostic. The third preserves the incoming queue, partial payload and receive buffer as three independent allocations with symbolic lengths and capacities. Their contents remain unreadable.
 
+The [pin constructor](../../verification/llvm/mssql.pin_connection.saw) moves the original connection and leaves the parent retired with both original timeouts. Its [typed case](../../verification/llvm/statement_scopes.saw) carries all six pointers together, including the rollback message and the two session strings. The three release paths below reclaim both this image with a non-retired phase and a retired image whose absent channel payload is unreadable. The parent starts retired with no live resources. The runtime mode remains unchanged. Arbitrary initialized words are checked separately.
+
 | Compiled operation | Checked result |
 | --- | --- |
 | [take_pinned](../../verification/llvm/mssql.take_pinned.saw) | A present connection moves intact. An empty pin returns absence. Both leave the pin empty. |
@@ -61,6 +63,7 @@ The [scope implementation](../../mssql/connection/tx_scope.blood) lends a connec
 | [claim_command](../../verification/llvm/mssql.claim_command.saw) | All three issuer tags with both slot states. A successful claim returns the original pin address and all connection words, and empties the pin. The four words of prepared-statement metadata stay unchanged. |
 | [return_pinned](../../verification/llvm/mssql.return_pinned.saw) | An empty slot accepts every incoming owner. A second set of checks displaces a spent owner with no channel, locally droppable strings and optional rollback and shutdown diagnostics. This profile excludes grouped cleanup vectors. |
 | [commit_pinned](../../verification/llvm/mssql.commit_pinned.saw) | A busy transaction rejects before COMMIT or a service access. |
+| [restore_transaction](../../verification/llvm/mssql.restore_transaction.saw) | A settled or retired owner returns intact. No automatic ROLLBACK or service call is needed in these cases. |
 | [end_session](../../verification/llvm/mssql.end_session.saw) | The [pooled wrapper](../../mssql/connection/pooled_session.blood) restores the pinned owner over a retired parent with no resources, or preserves the parent if empty. It uses the same restoration check as [release_pin](../../verification/llvm/mssql.release_pin.saw). |
 
 The transaction rejection carries the exact static text `transaction is busy` at stage `Transaction`. Both other issuers report `StatementBusy` at stage `Bind`. Both forms report `NotSent`, no server diagnostic and no cleanup failure.

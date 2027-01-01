@@ -293,26 +293,89 @@ let connection_image typed = do {
     } else return (\conn owner -> llvm_points_to conn (llvm_term owner));
 };
 
-// All six references coexist in the same live image. The channel,
-// rollback message and session strings have disjoint unreadable stores.
-let connected_session = do {
-    (channel,queue,payload,scratch,_) <- channel_slots;
+// A retained rollback diagnostic and the session strings live beside
+// the optional channel. None of their backing bytes are readable.
+let session_with_message channel = do {
     rollback <- pooled_connection true;
     text <- session_text_pointers;
-    options <- llvm_fresh_var "session and options" (llvm_array 21 (llvm_int 64));
-    return (\conn -> do {
+    return (\conn owner -> do {
+        channel conn;
+        rollback conn;
+        text conn;
+        llvm_points_to_at_type (llvm_elem conn 106) (llvm_array 21 (llvm_int 64))
+            (llvm_term {{ drop `{106} owner }});
+    });
+};
+
+// The full image has three more pointers. A retired owner instead
+// leaves the absent channel's entire inactive payload uninitialized.
+let connected_image = do {
+    (channel,queue,payload,scratch,_) <- channel_slots;
+    session_with_message (\conn -> do {
         llvm_points_to_at_type (llvm_elem conn 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
         let data = llvm_cast_pointer (llvm_elem conn 1) (llvm_array 72 (llvm_int 64));
         channel data queue payload scratch;
-        rollback conn;
-        text conn;
-        llvm_points_to_at_type (llvm_elem conn 106) (llvm_array 21 (llvm_int 64)) (llvm_term options);
     });
+};
+let retired_image = session_with_message (\conn ->
+    llvm_points_to_at_type (llvm_elem conn 0) (llvm_int 8) (llvm_term {{ 0 : [8] }}));
+
+let connected_session = do {
+    owner <- llvm_fresh_var "connection" connection_layout;
+    image <- connected_image;
+    return (\conn -> image conn owner);
 };
 
 let check_session_transfer transfer = do {
     checked_connection_move transfer;
     complete <- transfer connected_session;
+    return ();
+};
+
+// The owner consuming a quiescent pin can reclaim a connection over
+// the retired parent installed by pin_connection. Only the placeholder's
+// phase and resource discriminants are readable during disposal.
+let retired_placeholder = do {
+    c <- llvm_alloc connection_layout;
+    let at i = llvm_elem c i;
+    let byte i = llvm_cast_pointer (at i) (llvm_int 8);
+    let z = llvm_term {{ 0 : [64] }};
+    let vacant i = llvm_points_to (byte i) (llvm_term {{ 0 : [8] }});
+    vacant 0;
+    vacant 73;
+    vacant 117;
+    llvm_points_to (at 102) z;
+    llvm_points_to (at 105) z;
+    llvm_points_to (at 112) z;
+    llvm_points_to (at 115) z;
+    let raw = llvm_cast_pointer c connection_bytes;
+    llvm_points_to (llvm_elem raw 874) (llvm_term {{ 6 : [8] }});
+    return c;
+};
+let reclaim_connection image = do {
+    c <- retired_placeholder;
+    tx <- llvm_alloc pin_layout;
+    services <- llvm_alloc_readonly (llvm_int 64);
+    pin_option tx {{ 1 : [8] }};
+    image (pin_connection_at tx 1);
+    (mode,runtime) <- pin_runtime;
+    llvm_execute_func [c,tx,services];
+    llvm_points_to mode (llvm_term runtime);
+    llvm_return (llvm_term {{ 0 : [8] }});
+    return c;
+};
+let reclaim_pointers settled = do {
+    let transfer retired = verify_reader (do {
+        owner <- llvm_fresh_var "connection" connection_layout;
+        let phase = session_phase {{ owner@109 }};
+        if retired then llvm_precond {{ phase == 6 }} else llvm_precond {{ phase < 6 }};
+        if settled then no_rollback owner else return ();
+        image <- if retired then retired_image else connected_image;
+        parent <- reclaim_connection (\slot -> image slot owner);
+        image parent owner;
+    });
+    active <- transfer false;
+    retired <- transfer true;
     return ();
 };
 
