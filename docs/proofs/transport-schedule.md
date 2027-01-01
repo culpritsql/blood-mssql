@@ -4,7 +4,9 @@ The [lifetime replay](../../mssql/lifetime/probe_tests.blood) checks 186 concret
 
 The [SMT runner](../../tools/proofs/solver.blood) checks 23 obligations, 23 satisfiable domains and 22 deliberate counterexamples for the retry, ownership and parallel models, including nine groups for [login and handoff](opening-ownership.md). All three are handwritten models. Separate LLVM contracts cover individual compiled decisions, and native executions test whether actual callers follow the models on selected traces.
 
-The compiled [read interest](../../verification/llvm/mssql.has_buffered_input.saw) follows the TLS stream down to the length of the received ciphertext. Every nonzero length counts, even before a complete record arrives. The [write interest](../../verification/llvm/mssql.has_pending_output.saw) compares the cursor with the queued length over all pairs of unsigned 64-bit values. The checks supply only those fields. They establish the driver’s decision to request progress. The production of those values by the TLS engine and the behavior of the poller remain host assumptions.
+The compiled [read interest](../../verification/llvm/mssql.has_buffered_input.saw) follows the TLS stream down to the length of the received ciphertext. Every nonzero length counts, even before a complete record arrives. The [write interest](../../verification/llvm/mssql.has_pending_output.saw) compares the cursor with the queued length. The checks supply only those fields. The TLS engine supplies their values and the poller remains an external dependency.
+
+The SAW checks admit arbitrary 64-bit length and cursor words. Blood 0.0.30 emits `!range [0, 2^48)` on the LLVM load in `Bytes.len`. The production claims throughout this chapter therefore require each loaded buffer length below `2^48`. The transmit cursor still ranges over all unsigned 64-bit values, including positions beyond the queue.
 
 ## Compiled channel boundaries
 
@@ -13,14 +15,15 @@ or unread bytes must stop [response inspection](../../verification/llvm/mssql.re
 [the required boundary](../../verification/llvm/mssql.require_boundary.saw),
 [the idle probe](../../verification/llvm/mssql.inspect_idle.saw) and
 [the pre-write wait](../../verification/llvm/mssql.wait_until_idle.saw).
-The proof allows every TLS buffer length in these states. Each call returns
+The proof allows every valid TLS buffer length in these states. Each call returns
 the wire protocol error with the exact message `unrequested bytes after response`.
 With an idle reader and zero buffered input, response inspection returns
 `Clean` and the required boundary succeeds. The altered claims change the
 clean tag or substitute a different error kind.
 
 [Transfer](../../verification/llvm/mssql.transfer.saw) rejects a zero packet
-size with `NoProgress` for every data length. Empty data and any nonzero
+size with `NoProgress` for every data length through `2^63 − 1`, the maximum
+allowed by the emitted slice precondition. Empty data and any nonzero
 packet size succeed when the TLS write cursor has reached or passed the
 queue length. The negative control substitutes end of stream.
 
@@ -213,8 +216,8 @@ earlier proofs before using the next continuation.
 * [Supply](../../verification/continuation/mssql.supply_input.wait.saw)
   waits when a read makes no progress. [Backpressure](../../verification/continuation/mssql.relieve_backpressure.wait.saw)
   also requires pending output. A positive read bypasses the queue even
-  when its cursor fields are unreadable. Across all pairs of unsigned
-  64-bit cursor and queue values, [interest](../../verification/continuation/mssql.wait_for_stream.interest.saw)
+  when its cursor fields are unreadable. For every transmit cursor and
+  valid queue length, [interest](../../verification/continuation/mssql.wait_for_stream.interest.saw)
   includes read readiness and adds write readiness exactly when the cursor
   precedes the queue end. The wrapper retains the borrowed descriptor,
   watch, original deadline and result slot at the `wait_ready` call.
@@ -244,8 +247,7 @@ first budget check with no mutable watch fields and no readable event
 storage. [wait_for_stream](../../verification/llvm/mssql.wait_for_stream.saw)
 also computes the interest from the actual transmit cursor. Its admitted
 mask includes readable and adds writable only while sent is less than
-queued. The amounts range over all unsigned 64-bit pairs, including
-equality and defensive cursors beyond the queue.
+queued. The check covers equality and defensive cursors beyond the queue.
 
 Each caller has one check at the exact deadline and one after it.
 Both must return a timeout under the [clock assumption](deadlines.md),
@@ -313,7 +315,8 @@ typed pointer for the diagnostic allocation.
 
 * The [admission check](../../verification/continuation/mssql.transfer.admit.saw)
   rejects exactly zero across all unsigned 16-bit widths. For every
-  64-bit sent position, length and pair of TLS write cursors the
+  64-bit sent position, admitted plaintext length, TLS transmit cursor
+  and valid queue length, the
   [pending test](../../verification/continuation/mssql.transfer.pending.saw)
   exits if neither plaintext nor ciphertext remains. Otherwise the first
   attempt proceeds immediately and every retry requires a checkpoint.
@@ -437,8 +440,8 @@ the channel and original service arguments, and check branches
 independently of the complete reviewed control flow.
 
 * [Inspecting a completed response](../../verification/continuation/mssql.response_boundary.inspect.saw)
-  checks every ordered pair of cursor and queue length, every packet pin
-  and every buffered-input length. A nonzero pin or unread TDS data
+  checks every cursor through the valid queue length, every packet pin
+  and every valid buffered-input length. A nonzero pin or unread TDS data
   fails before reading TLS. With a drained reader, no ciphertext returns
   `Clean` directly. Otherwise the [wrapper](../../verification/continuation/mssql.response_boundary.cfg)
   clears the scratch length before one buffered-only read. The verifier

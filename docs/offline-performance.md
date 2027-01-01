@@ -63,8 +63,11 @@ reported. No cached test verdict is accepted.
   passing control with a separate run of the entire native LLVM suite.
   Running `mutations --jobs 1` uses a single writable copy throughout.
 
-A changed witness must have the same declaration, compiler, target and
-original source head as its passing control. Its fresh listing and
+Both runs select the exact test name in workspace scope. With Blood
+0.0.30, a positional file target imports the edit into the store and
+gives the test a new declaration ID. The verifier requires the original
+file, name, declaration ID, compiler, target and source head to match the
+passing control. The changed witness’s fresh listing and
 execution must agree on a different evaluated revision. The input
 fingerprint must change. Only the expected assertion in the specified
 test counts. A compilation failure, timeout, crash, wrong failure, or
