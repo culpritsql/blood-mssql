@@ -1247,6 +1247,43 @@ let checked_connection_move transfer = do {
     return ();
 };
 
+// A pinned command is a tagged borrow. The pointer must survive
+// the stored integer representation, with no specified address.
+let check_command_tag issuer = verify_reader (do {
+    owner <- llvm_alloc_readonly pin_layout;
+    slot <- llvm_alloc (llvm_array 2 (llvm_int 64));
+    llvm_execute_func [owner,slot];
+    llvm_points_to (llvm_elem slot 0) (llvm_term issuer);
+    llvm_points_to_at_type (llvm_elem slot 1) (llvm_pointer (llvm_int 8)) owner;
+});
+
+// No pin or connection may be touched before a successful claim.
+let command_claim refused ok typed = verify_reader (do {
+    reply <- result_buffer 128;
+    result_tag reply (if ok then {{ 0 : [8] }} else {{ 1 : [8] }});
+    let layout = llvm_array 26 (llvm_int 64);
+    if ok then do {
+        untouched <- llvm_alloc_readonly layout;
+        llvm_execute_func [reply,untouched];
+        llvm_return (llvm_term {{ 1 : [1] }});
+    } else do {
+        diagnostic <- llvm_alloc layout;
+        error <- command_diagnostic typed;
+        error (llvm_elem reply 1);
+        llvm_execute_func [reply,diagnostic];
+        error diagnostic;
+        llvm_return (llvm_term refused);
+    };
+});
+
+let check_command_claim refused = do {
+    let claim = command_claim refused;
+    raw <- claim false false;
+    message <- claim false true;
+    accepted <- claim true false;
+    return ();
+};
+
 // Follow the pin pointer returned by the claim. The temporary owner
 // must be cleared after its contents reach the borrowed connection.
 let issued_connection cleared = checked_connection_move (\image -> verify_reader (do {
@@ -1276,62 +1313,76 @@ let return_pin_owner observe = checked_connection_move (\image -> verify_reader 
     observe owner outgoing;
 }));
 
-// Only the driver failure can transfer a diagnostic. When the callback
-// fails, its error remains outside the tagged return value.
-let borrowed_failures setup = do {
-    let failed callback typed = verify_reader (do {
+// Forward a driver failure with an arbitrary diagnostic image or a
+// retained message pointer. No other outcome slot may be touched.
+let driver_failure setup status = do {
+    let failed typed = verify_reader (do {
         reply <- result_buffer 26;
         reject <- setup reply;
-        if callback then do {
-            result_tag reply {{ 2 : [8] }};
-            untouched <- llvm_alloc_readonly (llvm_array 26 (llvm_int 64));
-            reject untouched;
-            llvm_return (llvm_term {{ 2 : [16] }});
-        } else do {
-            result_tag reply {{ 1 : [8] }};
-            slot <- llvm_alloc (llvm_array 26 (llvm_int 64));
-            error <- command_diagnostic typed;
-            error (llvm_elem reply 1);
-            reject slot;
-            error slot;
-            llvm_return (llvm_term {{ 1 : [16] }});
-        };
+        result_tag reply {{ 1 : [8] }};
+        slot <- llvm_alloc (llvm_array 26 (llvm_int 64));
+        error <- command_diagnostic typed;
+        error (llvm_elem reply 1);
+        reject slot;
+        error slot;
+        llvm_return (llvm_term status);
     });
-    failure <- failed false false;
-    message <- failed false true;
-    visitor <- failed true false;
+    failure <- failed false;
+    message <- failed true;
     return ();
 };
 
-// Query-bearing scopes can have an intermediate transfer slot. Both
-// query slots are unreadable on failures.
-let borrowed_result staged success = do {
+// A callback error lives outside the tagged return value.
+let borrowed_failures setup = do {
+    driver_failure setup {{ 1 : [16] }};
+    visitor <- verify_reader (do {
+        reply <- result_buffer 26;
+        reject <- setup reply;
+        result_tag reply {{ 2 : [8] }};
+        untouched <- llvm_alloc_readonly (llvm_array 26 (llvm_int 64));
+        reject untouched;
+        llvm_return (llvm_term {{ 2 : [16] }});
+    });
+    return ();
+};
+
+// Some borrowers have a second transfer slot. Every active copy must
+// preserve the complete value and, separately, its allocation identities.
+let borrowed_value staged fields words success = do {
+    let layout = llvm_array words (llvm_int 64);
     let completed typed = verify_reader (do {
         reply <- result_buffer 26;
         result_tag reply {{ 0 : [8] }};
-        query <- query_descriptor typed;
-        query (llvm_elem reply 1);
-        value <- llvm_alloc (llvm_array 10 (llvm_int 64));
+        payload <- fields typed;
+        payload (llvm_elem reply 1);
+        value <- llvm_alloc layout;
         untouched <- llvm_alloc_readonly (llvm_array 26 (llvm_int 64));
         if staged then do {
-            scratch <- llvm_alloc (llvm_array 10 (llvm_int 64));
+            scratch <- llvm_alloc layout;
             llvm_execute_func [reply,scratch,value,untouched];
-            query scratch;
+            payload scratch;
         } else llvm_execute_func [reply,value,untouched];
-        query value;
+        payload value;
         llvm_return (llvm_term success);
     });
-    let inactive reply = do {
-        value <- llvm_alloc_readonly (llvm_array 10 (llvm_int 64));
-        let reject slot = if staged then do {
-            scratch <- llvm_alloc_readonly (llvm_array 10 (llvm_int 64));
-            llvm_execute_func [reply,scratch,value,slot];
-        } else llvm_execute_func [reply,value,slot];
-        return reject;
-    };
     raw <- completed false;
     owners <- completed true;
-    borrowed_failures inactive;
+    return ();
+};
+
+let inactive_value staged words reply = do {
+    let layout = llvm_array words (llvm_int 64);
+    value <- llvm_alloc_readonly layout;
+    let reject slot = if staged then do {
+        scratch <- llvm_alloc_readonly layout;
+        llvm_execute_func [reply,scratch,value,slot];
+    } else llvm_execute_func [reply,value,slot];
+    return reject;
+};
+
+let borrowed_result staged success = do {
+    borrowed_value staged query_descriptor 10 success;
+    borrowed_failures (inactive_value staged 10);
 };
 
 // Translate both forms of the public, 40-byte StreamQuery. Its fields
