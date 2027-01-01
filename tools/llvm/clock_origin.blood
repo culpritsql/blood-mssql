@@ -46,10 +46,22 @@ priv fn clock_route(prefix: str) -> Vec<str> from {} fails { Failure } {
     move route
 }
 
-priv fn entry_prefix(body: str, marker: str) -> str from {} fails { Failure } {
+// Reject any control-flow edge back into a wrapper's dispatch.
+// Use-list directives only record LLVM serialization order.
+priv fn exclude_clock_backedge(tail: str, blocks: [str]) fails { Failure } {
+    for line in tail.split("\n") {
+        if line.starts_with("  uselistorder ") { continue }
+        for block in blocks {
+            if line.contains("label %$block") { fail .Evidence("repeated clock dispatch") }
+        }
+    }
+}
+
+priv fn entry_prefix(body: str, marker: str, blocks: [str] = []) -> str from {} fails { Failure } {
     let .Ok(entry) = try std.text.split_once(body, "\nentry_alloca:\n") else { fail .Evidence("missing clock entry") }
     let .Ok(call) = try std.text.split_once(entry.after, marker) else { fail .Evidence("missing clock dispatch") }
     if entry.before.contains("\n") { fail .Evidence("clock entry displaced") }
+    if !blocks.is_empty() { exclude_clock_backedge(call.after, blocks)? }
     move call.before
 }
 
@@ -73,6 +85,16 @@ priv fn require_clock_read(body: str, suffix: str = "") fails { Failure } {
     }
 }
 
+// A one-bit discriminator has exactly two values. Both arms converge
+// on the same dispatch, including when the stream wrapper was inlined.
+priv fn stream_clock_route(join: str, suffix: str) -> Vec<str> from {} {
+    [
+        "  switch i1 %trunc, label %sw_unr_0$suffix [",
+        "    i1 false, label %$join", "    i1 true, label %bb_4$suffix", "  ]",
+        "sw_unr_0$suffix:", "  unreachable", "bb_4$suffix:", "  br label %$join", "$join:",
+    ]
+}
+
 priv fn require_statement_dispatch(body: str, preparation: str, stream: bool) fails { Failure } {
     let output = if stream { "%__sret" } else { "%areg_8" }
     let operation = if stream { "%slot_6" } else { "%arg_1" }
@@ -80,14 +102,7 @@ priv fn require_statement_dispatch(body: str, preparation: str, stream: bool) fa
     let dispatch = "  call fastcc void @\"$preparation\"($args)\n"
     let prefix = entry_prefix(body, dispatch)?
     let route = clock_route(prefix)?
-    // Both values of the one-bit discriminant converge on bb_5. The
-    // default block is unreachable for every value in this LLVM domain.
-    let expected: Vec<str> = if stream {
-        [
-            "  switch i1 %trunc, label %sw_unr_0 [", "    i1 false, label %bb_5", "    i1 true, label %bb_4", "  ]",
-            "sw_unr_0:", "  unreachable", "bb_4:", "  br label %bb_5", "bb_5:",
-        ]
-    } else { [] }
+    let expected: Vec<str> = if stream { stream_clock_route("bb_5", "") } else { [] }
     if route != expected || (stream && !body.contains("${dispatch}  ret void\n")) {
         fail .Evidence("statement can bypass or repeat its clock dispatch")
     }
@@ -113,7 +128,7 @@ priv fn check_clock_origin(ir: str, modules: Modules, name: str, symbol: str) fa
     if name == CURSOR_CHECK { return require_cursor_clock(ir, owner, symbol)? }
     if ir.split(symbol).len() != 2 { fail .Evidence("unexpected clock target") }
     if bulk_writer_clock(name) { return require_bulk_writer_clock(owner, name)? }
-    if name != "mssql.run_statement" && name != "mssql.prepare_stream" {
+    if name != "mssql.run_statement" && name != PREPARE_STREAM && name != QUERY_START {
         let suffix = if name == "mssql.checkpoint" { ", !noalias !0" } else { "" }
         return require_clock_read(owner, suffix)?
     }
@@ -121,7 +136,11 @@ priv fn check_clock_origin(ir: str, modules: Modules, name: str, symbol: str) fa
         fail .Evidence("missing statement preparation")
     }
     if ir.split(preparation.symbol).len() != 3 { fail .Evidence("wrong statement preparation count") }
-    require_statement_dispatch(owner, preparation.symbol, name == "mssql.prepare_stream")?
+    if name == QUERY_START {
+        require_stream_clock(owner, modules, preparation.symbol)?
+    } else {
+        require_statement_dispatch(owner, preparation.symbol, name == PREPARE_STREAM)?
+    }
     let helper = anonymous_body(ir, "@\"${preparation.symbol}\"")?
     require_clock_read(helper)?
 }
