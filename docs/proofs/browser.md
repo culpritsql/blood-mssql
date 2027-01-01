@@ -102,6 +102,20 @@ outcomes. The [driver test](../../mssql/browser/exchange_tests.blood)
 uses long messages to exercise allocated storage. The contract starts
 after a failed release and covers its error construction.
 
+The [browser close handoff](../../verification/continuation/mssql.close_browser.cfg)
+pins one socket close on the original descriptor. Its
+[release contract](../../verification/continuation/mssql.close_browser.release.saw)
+checks all four combinations of poll and socket outcomes, including
+independently allocated diagnostics. Only a clean release forwards the
+original port or exchange error unchanged. With both releases failing,
+the poll error is reported first. The socket fault goes to
+`record_release` at the same error's cleanup field. The checked
+[ownership cases](../../mssql/fault/browser_cleanup_tests.blood)
+exercise that path with an earlier exchange failure, verify the cause
+order and check the remaining handle count. These proofs assume that
+the close operation returns. Its implementation and allocation failure
+when retaining multiple diagnostics remain outside this handoff.
+
 ## Compiled parser contracts
 
 * The [request constructor](../../verification/llvm/mssql.browser_request.saw) rejects every nonportable instance name in each of the two supported string layouts. The contract observes the configuration tag and complete 37-byte diagnostic. The [classifier](../../verification/llvm/mssql.portable_instance.saw) checks valid names separately. Successful request allocation and construction still need their own argument.
