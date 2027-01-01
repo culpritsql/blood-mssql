@@ -1,0 +1,227 @@
+// The packet owner reaches this checkpoint before consuming buffered
+// input or consulting the transport. Leave the service slot unreadable.
+let channel_checkpoint now expired = do {
+    limit <- llvm_fresh_var "deadline" (llvm_int 64);
+    if expired then llvm_precond {{ now >= limit }} else llvm_precond {{ now < limit }};
+    mask <- pool_runtime {{ 0 : [8] }};
+    pool_masked mask;
+    services <- llvm_alloc_readonly (llvm_int 64);
+    let unchanged = llvm_points_to (llvm_global "__blood_rt_tls") (llvm_term mask);
+    return (limit,services,unchanged);
+};
+
+// Only the slice length is available. The expired path must precede
+// narrowing it to a packet size, dereferencing data or using the channel.
+let expired_channel_write now status reason = do {
+    (limit,services,unchanged) <- channel_checkpoint now true;
+    size <- llvm_fresh_var "packet length" (llvm_int 64);
+    llvm_precond {{ size <= 0x7fffffffffffffff }};
+    ch <- llvm_alloc_readonly (llvm_array 72 (llvm_int 64));
+    data <- llvm_symbolic_alloc true 1 size;
+    out <- result_buffer 6;
+    llvm_execute_func [out,ch,data,llvm_term size,llvm_term limit,services];
+    unchanged;
+    result_tag out status;
+    llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8) (llvm_term reason);
+};
+
+let channel_read out ch size deadline services =
+    llvm_execute_func [out,ch,llvm_term size,llvm_term deadline,services];
+
+// No channel bytes, including any queued response prefix, are available.
+let expired_channel_read now status reason = do {
+    (limit,services,unchanged) <- channel_checkpoint now true;
+    size <- llvm_fresh_var "packet size" (llvm_int 16);
+    ch <- llvm_alloc_readonly (llvm_array 72 (llvm_int 64));
+    out <- result_buffer 6;
+    channel_read out ch size limit services;
+    unchanged;
+    result_tag out status;
+    llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8) (llvm_term reason);
+};
+
+let channel_wire_error out tag = do {
+    result_tag out {{ 1 : [8] }};
+    let cause = llvm_elem out 1;
+    llvm_points_to_at_type (llvm_elem cause 0) (llvm_int 8) (llvm_term {{ 11 : [8] }});
+    llvm_points_to_at_type (llvm_elem cause 1) (llvm_int 8) (llvm_term tag);
+    return (llvm_elem cause 2);
+};
+
+// An invalid size wins before an existing size or delivery pin.
+// The packet view reads the head before attempting consumption.
+let channel_settings now streaming which = do {
+    (limit,services,unchanged) <- channel_checkpoint now false;
+    size <- llvm_fresh_var "packet size" (llvm_int 16);
+    pin <- llvm_fresh_var "pinned size" (llvm_int 16);
+    mode <- llvm_fresh_var "delivery" (llvm_int 8);
+    let invalid = eval_bool {{ (`which : [8]) == 0 }};
+    let mismatch = eval_bool {{ (`which : [8]) == 1 }};
+    let legal = {{ (size >= 512) && (size <= 32767) }};
+    ch <- llvm_alloc_readonly (llvm_array 72 (llvm_int 64));
+    if streaming then do {
+        cursor <- llvm_fresh_var "head" (llvm_int 64);
+        llvm_precond {{ cursor <= 17043528 }};
+        llvm_points_to (llvm_elem ch 66) (llvm_term cursor);
+    } else return ();
+    if invalid then llvm_precond {{ ~legal }} else do {
+        llvm_precond {{ legal && (pin >= 512) && (pin <= 32767) }};
+        if mismatch then do {
+            llvm_precond {{ pin != size }};
+            llvm_points_to_at_type (llvm_elem ch 67) (llvm_int 16) (llvm_term pin);
+        } else do {
+            let wrong = if streaming then {{ 0 : [8] }} else {{ 1 : [8] }};
+            llvm_precond {{ (pin == size) && (mode == wrong) }};
+            llvm_points_to_at_type (llvm_elem ch 67) (llvm_int 24) (llvm_term {{ mode # pin }});
+        };
+    };
+    out <- result_buffer 6;
+    channel_read out ch size limit services;
+    unchanged;
+    text <- channel_wire_error out {{ 3 : [8] }};
+    if invalid then binding_text text 33 {{ "packet size outside the TDS range" }}
+    else if mismatch then binding_text text 38 {{ "packet size changed within one message" }}
+    else binding_text text 38 {{ "reader mode changed within one message" }};
+};
+
+// A packet loan holds no assembly buffer. A full-message reader either
+// starts with the null descriptor or holds a prefix from a continuation.
+let cleared_channel_payload = do {
+    let empty = llvm_term {{ 0 : [64] }};
+    return (llvm_struct_value [llvm_null,empty,empty,empty]);
+};
+
+let channel_payload fresh = do {
+    if fresh then do {
+        empty <- cleared_channel_payload;
+        let zeroSize = {{ 0 : [64] }};
+        return (zeroSize,zeroSize,(\n -> empty),(\wire start extent -> return ()));
+    } else do {
+        cap <- llvm_fresh_var "payload capacity" (llvm_int 64);
+        prior <- llvm_fresh_var "payload size" (llvm_int 64);
+        llvm_precond {{ (prior > 0) && (prior <= 16777216) && (prior <= cap) && (cap < 2^^48) }};
+        prefix <- llvm_fresh_cryptol_var "prefix" {| Array [64] [8] |};
+        memory <- llvm_symbolic_alloc false 1 cap;
+        llvm_points_to_array_prefix memory prefix cap;
+        let payload n = llvm_struct_value [memory,llvm_term cap,llvm_term cap,llvm_term n];
+        let contents wire start extent = do {
+            let expected = {{ if extent == 0 then prefix else arrayCopy prefix prior wire start extent }};
+            llvm_points_to_array_prefix memory expected cap;
+        };
+        return (prior,cap,payload,contents);
+    };
+};
+
+// Keep the queue and payload distinct. Capacity is the emitted 48-bit
+// Bytes bound. Every spare byte has an independent symbolic value.
+let channel_queue = do {
+    used <- llvm_fresh_var "queue size" (llvm_int 64);
+    cursor <- llvm_fresh_var "head" (llvm_int 64);
+    room <- llvm_fresh_var "queue capacity" (llvm_int 64);
+    llvm_precond {{ (cursor <= used) && (used <= 17043528) && (used - cursor >= 8) }};
+    llvm_precond {{ (used <= room) && (room < 2^^48) }};
+    wire <- llvm_fresh_cryptol_var "wire" {| Array [64] [8] |};
+    data <- llvm_symbolic_alloc true 1 room;
+    let transport_type = llvm_array 58 (llvm_int 64);
+    let scratch_type = llvm_array 4 (llvm_int 64);
+    let reader_type = llvm_struct_type [row_buffer_type,row_buffer_type,llvm_int 64,llvm_int 16,llvm_int 8];
+    ch <- llvm_alloc (llvm_struct_type [transport_type,reader_type,scratch_type]);
+    transport <- llvm_fresh_var "transport" transport_type;
+    scratch <- llvm_fresh_var "scratch" scratch_type;
+    let retained = do {
+        llvm_points_to_array_prefix data wire room;
+        llvm_points_to (llvm_elem ch 0) (llvm_term transport);
+        llvm_points_to (llvm_elem ch 2) (llvm_term scratch);
+    };
+    retained;
+    let reader = llvm_elem ch 1;
+    let queue = llvm_struct_value [data,llvm_term room,llvm_term room,llvm_term used];
+    let state held pos pin stream = llvm_points_to reader (llvm_struct_value [
+        queue,held,llvm_term pos,llvm_term pin,llvm_term stream
+    ]);
+    return (ch,data,wire,used,cursor,state,retained);
+};
+
+let channel_loan out data wire start count final atZero = do {
+    let slot i = llvm_elem (llvm_elem out 1) i;
+    let extent = {{ count - 8 }};
+    loan <- llvm_fresh_pointer (llvm_int 8);
+    llvm_points_to_at_type (slot 0) (llvm_pointer (llvm_int 8)) loan;
+    llvm_points_to (slot 1) (llvm_term extent);
+    llvm_points_to_at_type (slot 2) (llvm_int 8) (llvm_term {{ zero # [final] : [8] }});
+    let exact = {{ arrayCopy (arrayConstant (0:[8])) 0 wire start extent }};
+    llvm_points_to_array_prefix loan exact extent;
+    if atZero then do {
+        let origin = llvm_cast_pointer data (llvm_array 9 (llvm_int 8));
+        llvm_equal loan (llvm_elem origin 8);
+    } else return ();
+};
+
+let channel_rejection out login which = do {
+    let cause = {{ if `which == 0 then 0 else 2 : [8] }};
+    text <- if login then do {
+        err <- dispatch_refusal out {{ 6 : [8] }} {{ 11 : [8] }};
+        llvm_points_to_at_type (llvm_elem err 20) (llvm_int 8) (llvm_term cause);
+        return (llvm_elem err 21);
+    } else channel_wire_error out cause;
+    if eval_bool {{ `which == 1 }} then binding_text text 16 {{ "response message" }} else return ();
+};
+
+// An invalid header and a message exceeding 16 MiB fail before the body
+// is required. Path 2 needs more input, so it has no buffered contract.
+let queued_progress wire cursor used size mode prior which = do {
+    (count,final,valid) <- packet_header_facts wire cursor size;
+    let tooLarge = {{ (mode == 0) && (prior + count > 16777224) }};
+    let atLimit = {{ (mode == 0) && (prior + count == 16777224) }};
+    let path = {{ (if ~valid then 0 else if tooLarge then 1 else if used - cursor < count then 2
+                   else if count == 8 then 3 else if ~final then 5 else if atLimit then 6 else 4) : [8] }};
+    llvm_precond {{ path == `which }};
+    let moved = {{ if `which >= 3 then count else 0 : [64] }};
+    return (moved,final);
+};
+
+let packet_delivery atZero = (true,false,true,atZero);
+let message_delivery fresh = (false,false,fresh,false);
+let login_delivery fresh = (false,true,fresh,false);
+
+let buffered_response now delivery which offset next_head = do {
+    let (streaming,login,fresh,atZero) = delivery;
+    (limit,services,unchanged) <- channel_checkpoint now false;
+    size <- if login then return {{ 4096 : [16] }} else llvm_fresh_var "packet size" (llvm_int 16);
+    let mode = if streaming then {{ 1 : [8] }} else {{ 0 : [8] }};
+    oldPin <- llvm_fresh_var "old size" (llvm_int 16);
+    oldMode <- llvm_fresh_var "old delivery" (llvm_int 8);
+    llvm_precond {{ (size >= 512) && (size <= 32767) && (oldMode <= 1)
+        && ((oldPin == 0) || ((oldPin == size) && (oldMode == mode))) }};
+    if fresh then return () else llvm_precond {{ oldPin == size }};
+    (ch,data,wire,used,cursor,state,retained) <- channel_queue;
+    if atZero then llvm_precond {{ cursor == 0 }} else return ();
+    (prior,cap,payload,contents) <- channel_payload fresh;
+    (moved,final) <- queued_progress wire cursor used size mode prior which;
+    let appended = {{ if (mode == 0) && (moved > 8) then moved - 8 else 0 }};
+    llvm_precond {{ prior + appended <= cap }};
+    state (payload prior) cursor oldPin oldMode;
+    out <- result_buffer (if login then 26 else 6);
+    if login then llvm_execute_func [out,ch,llvm_term limit,services]
+        else channel_read out ch size limit services;
+    unchanged;
+    retained;
+    let start = {{ cursor + offset }};
+    contents wire start appended;
+    let done = {{ (moved > 0) && final }};
+    let post held = state held (next_head cursor moved) {{ if done then 0 else size }} {{ if done then 0 else mode }};
+    if eval_bool {{ `which < 2 }} then do {
+        post (payload prior);
+        channel_rejection out login which;
+    } else do {
+        result_tag out {{ 0 : [8] }};
+        if streaming then do {
+            post (payload prior);
+            channel_loan out data wire start moved final atZero;
+        } else do {
+            cleared <- cleared_channel_payload;
+            post cleared;
+            llvm_points_to_at_type (llvm_elem out 1) row_buffer_type (payload {{ prior + appended }});
+        };
+    };
+};
