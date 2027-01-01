@@ -8,20 +8,25 @@ The [field reader](../../tds/codec/data.blood) uses three length formats. A SQL 
 
 | Contract | Checks | Scope | Rejected expectation |
 | --- | ---: | --- | --- |
+| [read_short_length](../../verification/llvm/tds.read_short_length.saw) | 3 | All cursors, widths, encodings and two-byte lengths. Check the nullable prefix, rowversion width, exact length, Protocol failures and cursor position before reading the body. | Increase the accepted length by one. |
 | [read_data](../../verification/llvm/tds.read_data.saw) | 18 | Short UTF-8 and Windows-1252 fields below. All short header and body truncations, width violations and non-NULL rowversion lengths other than eight. Typed NULL in all three formats, empty short binary and odd UTF-16. Every complete VECTOR body whose length disagrees with its dimension count, after the short-field checks. | Advance only one byte on a complete rejected short prefix, or copy the length prefix as payload. |
-| [read_legacy](../../verification/llvm/tds.read_legacy.saw) | 15 | Short UTF-8 and Windows-1252 fields below. Every incomplete or illegal span, complete fields with the wrong logical kind, NULL, empty IMAGE, odd NTEXT and TEXT with odd UTF-16. | Report Protocol for a length exceeding the local limit but allowed by metadata. |
-| [read_plp](../../verification/llvm/tds.read_plp.saw) | 3 | All failures before the first append or conversion, including total, capacity and first-chunk checks. Typed NULL, empty binary and empty UDT, including the fixed CLR rule. | Treat a quota failure as Protocol. |
+| [read_legacy](../../verification/llvm/tds.read_legacy.saw) | 17 | Short UTF-8 and Windows-1252 fields below. Every incomplete or illegal span, complete fields with the wrong logical kind, NULL, empty IMAGE, retained IMAGE storage, odd NTEXT and TEXT with odd UTF-16. | Report Protocol for a length exceeding the local limit but allowed by metadata, or copy the four-byte count as payload. |
+| [read_plp](../../verification/llvm/tds.read_plp.saw) | 5 | Failures before accepting the first piece, typed NULL, empty binary and empty UDT including the fixed CLR rule. Complete single-piece binary and UDT payloads that fit a retained buffer. | Treat a quota failure as Protocol or copy the chunk count as payload. |
 | [decode_data](../../verification/llvm/tds.decode_data.saw) | 12 | Short UTF-8 and Windows-1252 fields below. Empty binary and rowversion at the conversion layer. Text errors determined by byte length alone. | Return the text discriminant for binary. |
 | [decode_text](../../verification/llvm/tds.decode_text.saw) | 11 | Short UTF-8 and Windows-1252 fields below. Refuse binary as text for every length. Distinguish invalid and excessive text lengths. | Treat a quota failure as Protocol. |
 | [finish_plp_utf8](../../verification/llvm/tds.finish_plp_utf8.saw) | 5 | Empty and all valid one- to four-byte exact-fit payloads. | Reduce the transferred capacity by one. |
 
-The two-byte short prefix is consumed before checking the width. A complete permitted field is consumed before a conversion failure. An incomplete body leaves the cursor just after the prefix. A NULL consumes two bytes for short data, one for legacy and eight for PLP. A nonzero legacy pointer length requires a single span containing the pointer and timestamp. The four-byte count follows it. A metadata conflict takes precedence over the local 16 MiB limit. The [span proof](../../verification/llvm/tds.read_legacy_span.saw) independently compares borrowed bytes.
+The two-byte short prefix is consumed before checking the width. The ordinary reader and the [VECTOR replacement path](native-types.md) use the same validated length and [bounded read](../../verification/llvm/tds.read_span.saw). A complete permitted field is consumed before a conversion failure. An incomplete body leaves the cursor just after the prefix. A NULL consumes two bytes for short data, one for legacy and eight for PLP. A nonzero legacy pointer length requires a single span containing the pointer and timestamp. The four-byte count follows it. A metadata conflict takes precedence over the local 16 MiB limit. The [span proof](../../verification/llvm/tds.read_legacy_span.saw) independently compares borrowed bytes.
 
-The PLP entry contract applies the advertised capacity to bounded UDT data. A nonzero known total over that capacity can fail before reading any chunk count. A permitted total includes both zero and the unknown sentinel. An empty value needs a zero chunk count and a compatible total. The contract checks a final fixed UDT width mismatch even with a valid empty terminator. Positive appends belong to the separate [chunk contract](../../verification/llvm/tds.read_plp_chunk.saw).
+The PLP entry contract applies the advertised capacity to bounded UDT data. A nonzero known total over that capacity can fail before reading any chunk count. A permitted total includes both zero and the unknown sentinel. An empty value needs a zero chunk count and a compatible total. The contract checks a final fixed UDT width mismatch even with a valid empty terminator. The reader borrows a complete first piece when a zero count follows it. A fragmented field starts an accumulation buffer before entering the [chunk loop](#plp-loop-and-cleanup).
 
 The two conversion entry contracts use uninitialized source storage for rejected lengths from zero through 2⁶³ − 1. Odd UTF-16 lengths return Protocol even when oversized. Even UTF-16 lengths over 16 MiB and oversized custom code pages return Limit. The custom code pages exclude the standard-library CP1252 and UTF-8 paths, which have different entry points.
 
 ### Retained binary storage
+
+Three [storage selection checks](../../verification/llvm/tds.take_field_storage.saw) cover short fields up to 8,000 bytes. Text columns accept UTF-16, Windows-1252 or UTF-8. Binary columns accept ordinary bytes or rowversion. For every incompatible pairing, oversized width or absent index, the function must return empty storage without reading any cell.
+
+For compatible fields the proof starts with a single cell and requires the same row with that slot replaced by a typed NULL. A binary cell with capacity 1 through 8,000 and any valid old length transfers the same address, length and capacity. Separate controls exchange the length and capacity or change the address to null. Every inline text marker for lengths 0 through 23 returns empty storage, regardless of the payload bytes. A static text descriptor with zero capacity and length below 24 or above 8,000 does the same for any nonnegative signed 64-bit length, without reading its payload. Moving previous heap text and detaching shared allocations remain outside these checks.
 
 Two compiled checks exercise the inline and bulk copy paths of a complete
 short binary value. They cover every length from 1 through 8,000 and the
@@ -32,6 +37,58 @@ same address and capacity, set the exact new length, copy only the body
 and preserve every byte after it. The counterexample changes the source
 offset to include the length prefix. Empty, shared, undersized and
 oversized allocations fall outside this reuse claim.
+
+Two [legacy IMAGE checks](../../verification/llvm/tds.read_legacy.saw)
+cover complete fields with a nonzero pointer length. Two
+[PLP checks](../../verification/llvm/tds.read_plp.saw) cover single-piece
+binary and UDT fields with an exact or unknown total. The UDT size must
+fit its advertised capacity and match any fixed width. The cursor advances
+past the IMAGE payload or the PLP terminator.
+
+The [reused allocation](../../verification/llvm/incoming.saw) is private and
+independent of the wire. For a nonempty payload of `n` bytes its capacity
+ranges from `n` through the smaller of `3n` and 32,767. The old length
+can be anything from zero through capacity. Each reader must return the
+same address and capacity, set the length to `n`, and preserve every byte
+beyond the new payload. Through 16 bytes the proof checks an arbitrary
+index in the allocation. For longer copies it compares the entire
+allocation. Each reader has a negative control that starts the copy at
+the count. The other direct checks for these readers supply an empty
+vector, including the empty binary, IMAGE and UDT cases that return a
+null pointer and zero length and capacity.
+
+The PLP proof uses Yices to select feasible paths and Z3 for the long-copy
+obligations. An earlier run using Z3 for both reported an array-prefix
+failure after simulation with side conditions. The reported UDT had 233
+bytes, an old length of 529 and a capacity of 530. A focused Z3 replay
+with those sizes and arbitrary payload contents passed. An independent
+proof checked an arbitrary byte over the full long-copy domain. A native
+replay of the emitted reader also preserved all 297 spare bytes across
+binary and UDT values, both total modes and two payload patterns. The
+reason for the earlier result remains open.
+
+### Large values and retained storage
+
+The [reader](../../tds/codec/data.blood) can reuse storage from the same
+column when replacing an event. It limits retained backing to 32,767 bytes.
+For a contiguous payload it discards a buffer larger than three times the
+observed input. A declared MAX width never determines the allocation size.
+
+| Contract | Checks | Scope |
+| --- | ---: | --- |
+| [take_lob_storage](../../verification/llvm/tds.take_lob_storage.saw) | 2 | For binary, IMAGE and UDT values, transfer the same address, length and capacity through 32,767 bytes. Leave a typed NULL in the vacated slot. An absent index cannot read any row contents. |
+| [lob_text_buffer](../../verification/llvm/tds.lob_text_buffer.saw) | 2 | Reject all inline lengths and external static text of at most 23 or over 32,767 bytes through 16 MiB without reading the payload. |
+| [first_plp_chunk](../../verification/llvm/tds.first_plp_chunk.saw) | 5 | Check first-piece failures, empty values, a complete span followed by a zero count, and a mismatched known total. Check both copy paths into sufficient empty storage when the next count is incomplete or nonzero. |
+| [owned_payload](../../verification/llvm/tds.owned_payload.saw) | 2 | With private backing through 32,767 bytes, copy any nonempty body that fits. Check an arbitrary index across the new value and the untouched tail. |
+| [decode_lob_span](../../verification/llvm/tds.decode_lob_span.saw) | 3 | Empty binary and UDT values, fixed-width rejection and odd Unicode lengths before the first code unit is read. |
+| [plp_binary](../../verification/llvm/tds.plp_binary.saw) | 2 | Transfer the descriptor of a binary or compatible UDT value through 16 MiB. Reject an empty fixed UDT with nonzero width. |
+| [decode_owned_utf8](../../verification/llvm/tds.decode_owned_utf8.saw) | 6 | Check both decoding policies on empty input, valid text of one through four bytes, and 24-byte ASCII with capacity through 32,767 bytes. |
+
+The [codec tests](../../tds/codec/lob_storage_tests.blood) cover storage
+eligibility, malformed lengths and text policy. The [stream tests](../../tds/response/stream/max_storage_tests.blood)
+check replacement across pulls, retained aliases and allocation counts.
+These checks leave allocation failure, arbitrary shared backing and
+all possible fragmentation schedules open.
 
 ### Replacing short Unicode fields
 
@@ -77,11 +134,11 @@ The [compiled budget](../../verification/loops/tds.single_byte_size.budget.saw) 
 
 The [outlined step](../../verification/loops/tds.read_plp.step.saw) executes the actual [chunk reader](../../verification/llvm/tds.read_plp_chunk.saw) inside the PLP loop. The [shared reference](../../verification/llvm/chunk.saw) covers every 64-bit total and declared capacity. The current payload is either empty with no storage or has a private initialized allocation of at most 32 MiB. Its length can range from zero to the full allocation. All failures and terminators are admitted independently of spare capacity. Successful appends require sufficient capacity without growth.
 
-The step has four exits. A valid append consumes four count bytes and at least one payload byte. The remaining input length therefore decreases by at least five. A valid terminator consumes only its four count bytes. Each failure checks the cursor, error class, stored data and retained capacity. One error exit skips release for a zero-capacity vector. The other supplies the actual positive capacity for release. The [reviewed caller](../../verification/loops/tds.read_plp.cfg) passes the original pointer, capacity and byte width one to the deallocator on that edge. The checks do not prove the allocator or deallocator implementations. In particular a fresh buffer needs growth on its first nonempty append.
+The step has four exits. A valid append consumes four count bytes and at least one payload byte. The remaining input length therefore decreases by at least five. A valid terminator consumes only its four count bytes. Each failure checks the cursor, error class, stored data and retained capacity. One error exit skips release for a zero-capacity vector. The other supplies the actual positive capacity for release. The [reviewed caller](../../verification/loops/tds.read_plp.cfg) passes the original pointer, capacity and byte width one to the deallocator on that edge. Both failure edges then test the caller's prior vector independently and release it if the capacity is positive. The reviewed caller records this cleanup. The step proof ends before these calls and leaves allocation and deallocation outside its scope. A fragmented field may need growth when appending the first piece before the loop.
 
 Three checks split copies at sixteen bytes and include the empty vector. For an allocated buffer the reference chooses an arbitrary in-bounds index. A successful append copies the source byte at precisely that index within the new segment. Every other byte is preserved. The pointer, capacity, two declared bounds and resulting payload length are also checked. The loop controls reject skipping release with positive capacity and increasing the minimum decrease to six. An additional scratch control altered only the last appended byte and produced a counterexample. These three region checks and two permanent controls are additional to the counts for direct and single-byte contracts.
 
-The [normalization](../../tools/llvm/loop_normalization.blood) outlines the owner before linking its helpers. The helper-side byte copy uses the same standard LLVM passes as direct chunk verification. An earlier experimental order applied additional control-flow simplification to the helpers. SAW then reported a one-byte mismatch after 8,388,606 existing bytes and another at byte eight of a ten-byte append after 16,378 existing bytes. Temporary tests replayed the two witnesses and an unknown-total version in development, release and AddressSanitizer builds. All three builds copied the expected bytes. The separately linked proof also checked the complete domain above. The cause of the earlier discrepancies remains unresolved.
+The [normalization](../../tools/llvm/loop_normalization.blood) expands the registered mandatory cleanup functions with the owner before outlining. This exposes the retained capacity on each failure edge. The outlined step is then linked with its chunk helpers. The helper-side byte copy uses the same standard LLVM passes as direct chunk verification. An earlier experimental order applied additional control-flow simplification to the helpers. SAW then reported a one-byte mismatch after 8,388,606 existing bytes and another at byte eight of a ten-byte append after 16,378 existing bytes. Temporary tests replayed the two witnesses and an unknown-total version in development, release and AddressSanitizer builds. All three builds copied the expected bytes. The separately linked proof also checked the complete domain above. The cause of the earlier discrepancies remains unresolved.
 
 ## Compiled character conversion
 

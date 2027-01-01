@@ -1,0 +1,125 @@
+/// The VECTOR(2) fields include nonzero reserved bytes, negative zero
+/// and a subnormal whose exact bits must survive a slot replacement.
+namespace tds
+
+priv const VECTOR_SLOT_HEADER: str = "810100ff0000000100f5100000017600"
+priv const VECTOR_SLOT_FIRST: str = "d11000a9010200000000000000803f000000c0"
+priv const VECTOR_SLOT_SECOND: str = "d11000a901020000aabbcc0100000000000080"
+
+priv fn vector_slot_stream(parts: [str]) -> ReplyStream
+    needs { std.test.Asserts } fails { ReplyFailure, std.Malformed }
+{
+    let stream = ReplyStream.new(.Query, .{}, NativeTypes { vector: true }.incoming(true))?
+    stream.push(reply_bytes(parts)?)?
+    assert stream.next()? is .Some(.Metadata(_))
+    move stream
+}
+
+priv fn check_vector_bits(slot: Option<ReplyEvent>) needs { std.test.Asserts } {
+    let assert .Some(.Row(row)) = slot
+    let assert .Vector(elements) = row[0]
+    assert elements.len() == 2 && elements[0].to_bits() == 1
+    assert elements[1].to_bits() == 0x80000000
+}
+
+test "vector replacement preserves aliases, moved values, and all finite bit patterns" {
+    let stream = vector_slot_stream([
+        VECTOR_SLOT_HEADER, VECTOR_SLOT_FIRST, VECTOR_SLOT_SECOND, VECTOR_SLOT_FIRST,
+        "d1ffff", "d201", VECTOR_SLOT_SECOND, FIXTURE_FINAL,
+    ])?
+    let slot = stream.next()?
+    let kept = slot.clone()
+    assert stream.next_into(mut slot)?
+    check_vector_bits(slot)
+    let moved = slot.take()
+    assert stream.next_into(mut slot)?
+    assert slot == .Some(.Row([.Vector([1.0, -2.0])]))
+    for _ in 0..2 {
+        assert stream.next_into(mut slot)?
+        assert slot == .Some(.Row([.Null(SqlType.vector(2)?)]))
+    }
+    assert stream.next_into(mut slot)?
+    check_vector_bits(slot)
+    assert stream.next_into(mut slot)? && slot == .Some(.EndSet(.None))
+    assert !stream.finish()?.failed
+    assert kept == .Some(.Row([.Vector([1.0, -2.0])]))
+    check_vector_bits(moved)
+}
+
+test "a partial or malformed vector cannot expose a partially replaced row" {
+    for invalid in [
+        "d11100a9010200000000000000803f000000c000", "d10000", "d11000aa010200000000000000803f000000c0",
+        "d11000a9010100000000000000803f000000c0",
+        "d11000a9010200000000000000807f000000c0",
+        "d11000a9010200000000000000803f010080ff",
+    ] {
+        let stream = vector_slot_stream([VECTOR_SLOT_HEADER, VECTOR_SLOT_FIRST, invalid.clone(), FIXTURE_FINAL])?
+        let slot = stream.next()?
+        let kept = slot.clone()
+        let assert .Err(problem) = try stream.next_into(mut slot)
+        assert problem.cause is .Protocol(_) && slot.is_none()
+        assert (try stream.next_into(mut slot)) == .Err(problem.clone())
+        let assert .Err(terminal) = try stream.finish()
+        assert terminal == problem
+        assert kept == .Some(.Row([.Vector([1.0, -2.0])]))
+    }
+}
+
+test "vector field framing leaves a prior slot untouched on every incomplete prefix" {
+    let source = reply_bytes([VECTOR_SLOT_SECOND])?
+    let prior = Value.Vector([1.0, -2.0])
+    let cells: Vec<Value> = [prior.clone()]
+    let wire = vector_wire(VectorDimensions.new(2)?)
+    for end in 1..source.len() {
+        let r = std.bytes.Reader.new(source[1..end])
+        assert (try read_field(mut r, wire, .{}, mut cells, 0)) is .Err(.Protocol(_))
+        assert r.pos() == (if end >= 3 { 2u64 } else { 0u64 })
+        assert cells[0] == prior
+    }
+}
+
+@tag("host")
+test "vector replacement keeps only a bounded fitting allocation" {
+    let fresh = Vec.with_capacity<f32>(2).cap()
+    for capacity in [0u64, 2, 7, 1998, 1999] {
+        let stream = vector_slot_stream([VECTOR_SLOT_HEADER, VECTOR_SLOT_SECOND, FIXTURE_FINAL])?
+        let storage = Vec.with_capacity<f32>(capacity)
+        if capacity != 0 { storage.push(0.125) }
+        let room = storage.cap()
+        let slot = Option.Some(ReplyEvent.Row([.Vector(move storage)]))
+        let before = std.perf.heap_allocs()
+        let delivered = stream.next_into(mut slot)?
+        let after = std.perf.heap_allocs()
+        assert delivered
+        check_vector_bits(slot)
+        let assert .Some(.Row(row)) = slot
+        let assert .Vector(elements) = row[0]
+        if capacity != 0 && capacity <= 1998 {
+            assert before == after && elements.cap() == room
+        } else {
+            assert after == before + 1
+            assert elements.cap() == fresh
+        }
+        assert stream.next_into(mut slot)? && slot == .Some(.EndSet(.None))
+        assert !stream.finish()?.failed
+    }
+}
+
+@tag("host")
+test "a vector larger than a prior allocation reserves its full size once" {
+    let dimensions = VectorDimensions.new(1998)?
+    let payload: Vec<u8> = [0xa9, 1, 0xce, 7, 0, 0, 0, 0]
+    for _ in 0..1998 { payload.push_u32_le(0x3f800000) }
+    let previous = Vec.with_capacity<f32>(2)
+    previous.push(-5.0)
+    assert previous.cap() < 1998
+    let cells: Vec<Value> = [.Vector(move previous)]
+    let before = std.perf.heap_allocs()
+    let decoded = decode_vector(payload, dimensions, mut cells, 0)?
+    let after = std.perf.heap_allocs()
+    assert after == before + 1
+    assert cells[0] == .Null(.Vector(dimensions))
+    let assert .Vector(elements) = move decoded
+    assert elements.len() == 1998 && elements.cap() == 1998
+    for element in elements { assert element == 1.0 }
+}

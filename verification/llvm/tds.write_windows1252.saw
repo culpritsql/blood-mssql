@@ -1,0 +1,66 @@
+set_path_sat_solver "yices";
+enable_what4_eval;
+single_store <- verify_yices (do {
+    byte <- llvm_fresh_var "octet" (llvm_int 8);
+    (word,size) <- western_word byte;
+    let encoded = {{ reverse (split (drop `{40} word) : [3][8]) }};
+    src <- llvm_alloc_readonly (llvm_int 8);
+    llvm_points_to src (llvm_term byte);
+    prior <- llvm_fresh_var "prior" (llvm_array 3 (llvm_int 8));
+    dest <- llvm_alloc (llvm_array 3 (llvm_int 8));
+    llvm_points_to dest (llvm_term prior);
+    view <- llvm_alloc_readonly (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64]);
+    let desc = llvm_struct_value [llvm_elem dest 0,llvm_term size];
+    llvm_points_to view desc;
+    llvm_execute_func [src,llvm_term {{ 1 : [64] }},view];
+    llvm_return (llvm_term {{ 0 : [8] }});
+    llvm_points_to dest (llvm_term {{ [ if i < size then encoded @ i else prior @ i | i <- [0..2] ] }});
+    llvm_points_to view desc;
+    llvm_points_to src (llvm_term byte);
+});
+
+// The output slice has the exact UTF-8 width. The rest of the backing
+// allocation is an independently checked guard. Each position is checked
+// separately at its scalar offset, including all ASCII-copy paths.
+let write_group count minimum = verify_yices (do {
+    let n = {{ `count : [64] }};
+    input <- llvm_fresh_cryptol_var "input" {| Array [64] [8] |};
+    let bytes = {{ arrayRangeLookup input 0 : [count][8] }};
+    llvm_precond {{ and [ b >= minimum | b <- bytes ] }};
+    let c1 = {{ take `{32} windows1252 }};
+    let widths = {{ [ if b < 128 then 1 else if (b < 160) && (c1 @ (drop `{3} b) >= 2048) then 3 else 2
+                    | b <- bytes ] : [count][64] }};
+    let size = {{ sum widths }};
+    let starts = {{ scanl (+) (0 : [64]) widths }};
+    src <- llvm_symbolic_alloc true 1 n;
+    llvm_points_to_array_prefix src input n;
+    capacity <- llvm_fresh_var "capacity" (llvm_int 64);
+    watched <- llvm_fresh_var "watched" (llvm_int 64);
+    llvm_precond {{ (size <= capacity) && (capacity <= 16777216) }};
+    dest <- llvm_symbolic_alloc false 1 capacity;
+    prior <- llvm_fresh_cryptol_var "prior" {| Array [64] [8] |};
+    llvm_points_to_array_prefix dest prior capacity;
+    view <- llvm_alloc_readonly (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64]);
+    let desc = llvm_struct_value [dest,llvm_term size];
+    llvm_points_to view desc;
+    llvm_execute_func [src,llvm_term n,view];
+    llvm_return (llvm_term {{ 0 : [8] }});
+    llvm_points_to_array_prefix src input n;
+    llvm_points_to view desc;
+    actual <- llvm_fresh_cryptol_var "encoded" {| Array [64] [8] |};
+    llvm_points_to_array_prefix dest actual capacity;
+    positions <- for (eval_list {{ [0..(count - 1)] : [count][64] }}) (\index -> do {
+        let start = {{ starts @ index }};
+        (_,code,width) <- converted_byte {{ 3 : [8] }} {{ bytes @ index }} {{ 0 : [8] }};
+        expected <- utf8_bmp code;
+        llvm_postcond {{ arrayLookup actual start == expected @ 0 }};
+        llvm_postcond {{ (width < 2) || (arrayLookup actual (start + 1) == expected @ 1) }};
+        llvm_postcond {{ (width < 3) || (arrayLookup actual (start + 2) == expected @ 2) }};
+    });
+    llvm_postcond {{ (watched >= capacity) || (watched < size) ||
+                     (arrayLookup actual watched == arrayLookup prior watched) }};
+});
+first_group <- write_group 7 {{ 0 : [8] }};
+heap_boundary <- write_group 8 {{ 0 : [8] }};
+// Independent high octets force two consecutive groups of packed stores.
+dense_groups <- write_group 11 {{ 128 : [8] }};

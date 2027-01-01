@@ -5,25 +5,41 @@ namespace tds
 priv const PLP_NULL: u64 = 0xffff_ffff_ffff_ffff
 priv const PLP_UNKNOWN: u64 = 0xffff_ffff_ffff_fffe
 
+// Short binary and text fields share one width check. Only the NULL
+// marker omits the body. An empty non-NULL field still has a length.
+@inline(always)
+priv fn read_short_length(mut r: std.bytes.Reader, wire: WireType, encoding: DataEncoding)
+    -> Option<u64> fails { Error } {
+    let length = read_u16(mut r)?
+    if length == 0xffff { return .None }
+    if encoding is .RowVersion && length != 8 { fail .Protocol("invalid rowversion length") }
+    if length > wire.width { fail .Protocol("data exceeds column width") }
+    .Some(length.to_u64())
+}
+
 priv fn read_data(
     mut r: std.bytes.Reader, wire: WireType, encoding: DataEncoding, decoding: TextDecoding = .{}, move storage: Vec<u8> = [],
     replacing: bool = false,
 ) -> Value from {} fails { Error } {
-    if uses_plp(wire) { return read_plp(mut r, wire, encoding, decoding)? }
-    if wire.sql_type is .Image | .LegacyText | .NText { return read_legacy(mut r, wire, encoding, decoding)? }
-    let length = read_u16(mut r)?
-    if length == 0xffff { return .Null(wire.sql_type) }
-    if encoding is .RowVersion && length != 8 { fail .Protocol("invalid rowversion length") }
-    if length > wire.width { fail .Protocol("data exceeds column width") }
-    let bytes = read_span(mut r, length.to_u64())?
-    if wire.sql_type is .Vector(dimensions) { return decode_vector(bytes, dimensions)? }
+    if uses_plp(wire) { return read_plp(mut r, wire, encoding, decoding, move storage)? }
+    if wire.sql_type is .Image | .LegacyText | .NText { return read_legacy(mut r, wire, encoding, decoding, move storage)? }
+    let .Some(length) = read_short_length(mut r, wire, encoding)? else { return .Null(wire.sql_type) }
+    let bytes = read_span(mut r, length)?
+    if wire.sql_type is .Vector(dimensions) {
+        let empty: Vec<Value> = []
+        return decode_vector(bytes, dimensions, mut empty, 0)?
+    }
+    let room = if replacing { wire.width.to_u64() } else { 0u64 }
+    if encoding is .Windows1252 {
+        return .Text(decode_windows1252(bytes, move storage, room)?)
+    }
     if encoding is .Utf16 {
-        let room = if replacing { wire.width.to_u64() } else { 0u64 }
         return .Text(decode_utf16(bytes, decoding.utf16, move storage, room)?)
     }
-    if (encoding is .Binary | .RowVersion) && !bytes.is_empty() && storage.cap() >= bytes.len() {
+    if (encoding is .Binary | .RowVersion | .Utf8) && !bytes.is_empty() && storage.cap() >= bytes.len() {
         storage.clear()
         storage.push_bytes(bytes)
+        if encoding is .Utf8 { return decode_owned_utf8(move storage, decoding.code_page)? }
         return .Binary(move storage)
     }
     decode_data(bytes, encoding, decoding)?
@@ -38,7 +54,7 @@ priv fn decode_text(bytes: [u8], encoding: DataEncoding, decoding: TextDecoding 
     match encoding {
         .Binary | .RowVersion => fail .Protocol("binary text encoding"),
         .Utf16 => decode_utf16(bytes, decoding.utf16)?,
-        .Windows1252 => std.text.from_windows_1252(bytes),
+        .Windows1252 => decode_windows1252(bytes)?,
         .Utf8 if decoding.code_page == .Replace => std.text.from_utf8_lossy(bytes),
         .Utf8 => {
             try { std.text.from_utf8_slice(bytes)? } catch {
@@ -70,14 +86,11 @@ priv fn read_legacy_span(mut r: std.bytes.Reader, width: u32) -> Option<[u8]> fr
 
 priv fn read_legacy(
     mut r: std.bytes.Reader, wire: WireType, encoding: DataEncoding, decoding: TextDecoding = .{},
+    move prior: Vec<u8> = [],
 ) -> Value from {} fails { Error } {
     let .Some(bytes) = read_legacy_span(mut r, wire.width)? else { return .Null(wire.sql_type) }
-    match wire.sql_type {
-        .Image => .Image(bytes.to_vec()),
-        .LegacyText => .LegacyText(decode_text(bytes, encoding, decoding)?),
-        .NText => .NText(decode_utf16(bytes, decoding.utf16)?),
-        _ => fail .Protocol("unexpected legacy LOB type"),
-    }
+    if !(wire.sql_type is .Image | .LegacyText | .NText) { fail .Protocol("unexpected legacy LOB type") }
+    decode_lob_span(bytes, wire, encoding, decoding, move prior)?
 }
 
 @derive(Eq)
@@ -89,35 +102,121 @@ priv struct Plp {
 
 priv fn read_plp(
     mut r: std.bytes.Reader, wire: WireType, encoding: DataEncoding, decoding: TextDecoding = .{},
+    move prior: Vec<u8> = [],
 ) -> Value from {} fails { Error } {
     let .Some(stream) = start_plp(mut r)? else { return .Null(wire.sql_type) }
     if wire.sql_type == .Udt && wire.width != MAX_DATA_MARKER {
         stream.capacity = wire.width.to_u64()
         if stream.total != PLP_UNKNOWN && stream.total > stream.capacity { fail .Protocol("UDT exceeds capacity") }
     }
-    while read_plp_chunk(mut r, mut stream)? {}
-    match wire.sql_type {
-        .Binary => .Binary(stream.payload),
-        .Udt => {
-            if wire.fixed_clr && stream.payload.len() != wire.width { fail .Protocol("invalid fixed UDT length") }
-            .Udt(stream.payload)
-        },
-        .Xml => .Xml(decode_utf16(stream.payload)?),
-        .Json if encoding == .Utf16 => .Json(decode_utf16(stream.payload)?),
-        .Json => .Json(decode_json(stream.payload)?),
-        _ if encoding == .Utf8 && decoding.code_page == .Reject => {
-            let Plp { payload, .. } = move stream
-            finish_plp_utf8(move payload)?
-        },
-        _ => decode_data(stream.payload, encoding, decoding)?,
+    if first_plp_chunk(mut r, mut stream)? is .Some(bytes) {
+        return decode_lob_span(bytes, wire, encoding, decoding, move prior)?
     }
+    while read_plp_chunk(mut r, mut stream)? {}
+    let Plp { payload, .. } = move stream
+    if wire.sql_type is .Binary | .Udt { return plp_binary(wire, move payload)? }
+    if wire.sql_type is .Text && encoding == .Utf8 && decoding.code_page == .Reject {
+        return finish_plp_utf8(move payload)?
+    }
+    decode_lob_span(payload, wire, encoding, decoding, move prior)?
+}
+
+// A single piece can borrow the input through decoding. The lookahead
+// recognizes the terminator. read_plp_piece validates both lengths,
+// including the declared total, before either can become a value.
+priv fn first_plp_chunk(mut r: std.bytes.Reader, mut stream: Plp) -> Option<[u8]> from { r } fails { Error } {
+    let first = read_plp_piece(mut r, stream.total, stream.capacity, 0)?
+    let size = first.len()
+    if size == 0 { return .Some(first) }
+    let end = r.pos()
+    if r.remaining() >= 4 && std.bytes.load_u32_le(r.view_of(), end) == 0 {
+        let _ = read_plp_piece(mut r, stream.total, stream.capacity, size)?
+        return .Some(r.view_of()[end - size..end])
+    }
+    stream.payload.push_bytes(first)
+    .None
+}
+
+// A caller can lend an old value only through its own result column.
+// Retain at most one packet of backing. The observed input permits at
+// most three UTF-8 bytes per source byte. Ignore size hints for allocation.
+priv fn take_lob_storage(mut cells: Vec<Value>, i: u64, kind: SqlType) -> Vec<u8> from {} {
+    let prior = take_previous_field(mut cells, i, kind)
+    let buffer = match move prior {
+        .Binary(b) if kind is .Binary => move b,
+        .Image(b) if kind is .Image => move b,
+        .Udt(b) if kind is .Udt => move b,
+        .Text(s) if kind is .Text => lob_text_buffer(move s),
+        .LegacyText(s) if kind is .LegacyText => lob_text_buffer(move s),
+        .NText(s) if kind is .NText => lob_text_buffer(move s),
+        .Xml(s) if kind is .Xml => lob_text_buffer(move s),
+        .Json(s) if kind is .Json => lob_text_buffer(move s),
+        _ => return [],
+    }
+    if buffer.cap() > MAX_PACKET_SIZE { return [] }
+    move buffer
+}
+
+priv fn lob_text_buffer(move s: str) -> Vec<u8> from {} {
+    if s.len() <= INLINE_UTF8_BYTES || s.len() > MAX_PACKET_SIZE { return [] }
+    std.text.into_bytes(move s).into_vec()
+}
+
+priv fn owned_payload(bytes: [u8], move prior: Vec<u8>) -> Vec<u8> from {} {
+    if prior.cap() < bytes.len() || bytes.is_empty() { return bytes.to_vec() }
+    prior.clear()
+    prior.push_bytes(bytes)
+    move prior
+}
+
+// One source byte expands to at most three UTF-8 bytes. Bound reused
+// capacity by the observed payload even if metadata advertises MAX.
+priv const MAX_LOB_EXPANSION: u64 = 3
+
+priv fn decode_lob_span(
+    bytes: [u8], wire: WireType, encoding: DataEncoding, decoding: TextDecoding, move prior: Vec<u8>,
+) -> Value from {} fails { Error } {
+    if prior.cap() > bytes.len() * MAX_LOB_EXPANSION { prior = [] }
+    match wire.sql_type {
+        .Binary | .Udt => plp_binary(wire, owned_payload(bytes, move prior))?,
+        .Image => .Image(owned_payload(bytes, move prior)),
+        .Xml => .Xml(decode_utf16(bytes, .Reject, move prior)?),
+        .Json if encoding == .Utf16 => .Json(decode_utf16(bytes, .Reject, move prior)?),
+        .Json if bytes.len() > INLINE_UTF8_BYTES && prior.cap() >= bytes.len() => {
+            let buffer = owned_payload(bytes, move prior)
+            try { .Json(buffer.into_str()?) } catch {
+                std.Malformed { .. } => fail Error.Protocol("invalid UTF-8 in JSON")
+            }
+        },
+        .Json => .Json(decode_json(bytes)?),
+        .NText => .NText(decode_utf16(bytes, decoding.utf16, move prior)?),
+        .LegacyText if encoding == .Windows1252 => .LegacyText(decode_windows1252(bytes, move prior)?),
+        .LegacyText => .LegacyText(decode_text(bytes, encoding, decoding)?),
+        .Text if encoding == .Utf16 => .Text(decode_utf16(bytes, decoding.utf16, move prior)?),
+        .Text if encoding == .Windows1252 => .Text(decode_windows1252(bytes, move prior)?),
+        .Text if encoding == .Utf8 && !bytes.is_empty() && prior.cap() >= bytes.len() => {
+            decode_owned_utf8(owned_payload(bytes, move prior), decoding.code_page)?
+        },
+        _ => decode_data(bytes, encoding, decoding)?,
+    }
+}
+
+priv fn plp_binary(wire: WireType, move bytes: Vec<u8>) -> Value from {} fails { Error } {
+    if wire.sql_type is .Binary { return .Binary(move bytes) }
+    if wire.fixed_clr && bytes.len() != wire.width { fail .Protocol("invalid fixed UDT length") }
+    .Udt(move bytes)
 }
 
 // A full buffer can become a string without copying. A fragmented
 // value may have spare capacity that the returned string would retain.
 priv fn finish_plp_utf8(move payload: Vec<u8>) -> Value from {} fails { Error } {
     if payload.cap() != payload.len() { return decode_data(payload, .Utf8)? }
-    try { .Text(std.bytes.Bytes.from_vec(move payload).into_str()?) } catch {
+    decode_owned_utf8(move payload, .Reject)?
+}
+
+priv fn decode_owned_utf8(move payload: Vec<u8>, invalid: InvalidText) -> Value from {} fails { Error } {
+    if invalid == .Replace { return .Text(payload.into_str_lossy()) }
+    try { .Text(payload.into_str()?) } catch {
         std.Malformed { .. } => fail .Protocol("invalid UTF-8 in VARCHAR")
     }
 }
@@ -158,9 +257,14 @@ priv fn read_plp_chunk(mut r: std.bytes.Reader, mut stream: Plp) -> bool fails {
 // detach shared buffers before writing. Bound any retained capacity by
 // the maximum short-field size, even if a caller supplied the previous row.
 priv fn take_field_storage(mut cells: Vec<Value>, i: u64, wire: WireType, encoding: DataEncoding) -> Vec<u8> from {} {
-    if i >= cells.len() || wire.width > SHORT_DATA_BYTES || !(wire.sql_type is .Text | .Binary) ||
-        !(encoding is .Utf16 | .Binary | .RowVersion) { return [] }
-    let prior = std.mem.replace(mut cells[i], .Null(wire.sql_type))
+    if i >= cells.len() || wire.width > SHORT_DATA_BYTES { return [] }
+    let compatible = match wire.sql_type {
+        .Text => encoding is .Utf16 | .Windows1252 | .Utf8,
+        .Binary => encoding is .Binary | .RowVersion,
+        _ => false,
+    }
+    if !compatible { return [] }
+    let prior = take_previous_field(mut cells, i, wire.sql_type)
     let buffer = match move prior {
         .Text(s) => {
             if s.len() <= INLINE_UTF8_BYTES || s.len() > SHORT_DATA_BYTES { return [] }

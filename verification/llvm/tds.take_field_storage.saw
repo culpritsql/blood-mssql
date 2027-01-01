@@ -1,16 +1,19 @@
 set_path_sat_solver "z3";
 enable_what4_eval;
 
-// Moving out a bounded, owned binary cell returns the same descriptor.
-// The slot keeps the declared SQL type, never a second owner. The payload
-// is deliberately unreadable, as only the descriptor may be transferred.
-transferred <- verify_reader (do {
+// Short text admits UTF-16, Windows-1252 or UTF-8. Short binary admits
+// ordinary bytes or rowversion. Every other pairing leaves the slot alone.
+let reusable_field = {{ \(width:[32]) (kind:[8]) (encoding:[8]) ->
+    (width <= 8000) && (((kind == 7) && (2 <= encoding) && (encoding <= 4)) ||
+                        ((kind == 8) && (encoding <= 1))) }};
+
+let empty_storage = llvm_struct_value [
+    llvm_term {{ 0 : [64] }},llvm_term {{ 0 : [64] }},llvm_term {{ 0 : [64] }}];
+
+// A selected slot becomes a typed NULL without replacing its row.
+let select_storage assign = do {
     (wire,width,sql,_,encoding,_,_,_,_) <- incoming_field;
-    llvm_precond {{ (width <= 8000) && ((sql@0 == 7) || (sql@0 == 8)) && (encoding <= 2) }};
-    capacity <- llvm_fresh_var "capacity" (llvm_int 64);
-    used <- llvm_fresh_var "used" (llvm_int 64);
-    llvm_precond {{ (0 < capacity) && (capacity <= 8000) && (used <= capacity) }};
-    data <- llvm_symbolic_alloc true 1 capacity;
+    llvm_precond {{ reusable_field width (sql@0) encoding }};
     let word = llvm_int 64;
     let ptr = llvm_pointer (llvm_int 8);
     let one = llvm_term {{ 1 : [64] }};
@@ -18,14 +21,39 @@ transferred <- verify_reader (do {
     cell <- llvm_alloc (llvm_struct_type [word,ptr,word,word]);
     let descriptor = llvm_struct_value [cell,one,one];
     llvm_points_to row descriptor;
-    llvm_points_to cell (llvm_struct_value [llvm_term {{ 9 : [64] }},data,llvm_term used,llvm_term capacity]);
+    assign cell;
     llvm_execute_func [row,llvm_term {{ 0 : [64] }},wire,llvm_term encoding];
     llvm_points_to row descriptor;
     llvm_points_to_at_type cell (llvm_int 8) (llvm_term {{ 0 : [8] }});
     llvm_points_to_at_type (llvm_elem cell 1) (llvm_array 3 (llvm_int 8)) (llvm_term sql);
+};
+
+// Moving a bounded binary buffer transfers its exact descriptor.
+// The payload is unreadable, as only the descriptor may be transferred.
+transferred <- verify_reader (do {
+    capacity <- llvm_fresh_var "capacity" (llvm_int 64);
+    used <- llvm_fresh_var "used" (llvm_int 64);
+    llvm_precond {{ (0 < capacity) && (capacity <= 8000) && (used <= capacity) }};
+    data <- llvm_symbolic_alloc true 1 capacity;
+    let prior = llvm_struct_value [llvm_term {{ 9 : [64] }},data,llvm_term used,llvm_term capacity];
+    select_storage (\cell -> llvm_points_to cell prior);
     returned <- llvm_fresh_pointer (llvm_int 8);
     llvm_return (llvm_struct_value [returned,llvm_term used,llvm_term capacity]);
     llvm_equal returned data;
+});
+
+// Include every inline length and both size refusals for static text.
+// Payload bytes and inactive address bits require no referenced storage.
+nonreusable_text <- verify_reader (do {
+    words <- llvm_fresh_var "text descriptor" (llvm_array 3 (llvm_int 64));
+    let marker = {{ take `{8} (words @ 2) }};
+    let inline = {{ (0x80 <= marker) && (marker <= 0x97) }};
+    let textSize = {{ words @ 1 }};
+    let outside = {{ (textSize <= 23) || (textSize > 8000) }};
+    llvm_precond {{ inline || ((words @ 2 == 0) && (textSize < 0x8000000000000000) && outside) }};
+    let prior = llvm_term {{ [8 : [64]] # words }};
+    select_storage (\cell -> llvm_points_to_at_type cell (llvm_array 4 (llvm_int 64)) prior);
+    llvm_return empty_storage;
 });
 
 // Incompatible columns and absent cells never inspect the old buffer.
@@ -35,11 +63,8 @@ refused <- verify_reader (do {
     row <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
     used <- llvm_fresh_var "used" (llvm_int 64);
     index <- llvm_fresh_var "index" (llvm_int 64);
-    let kind = {{ sql@0 }};
-    llvm_precond {{ (index >= used) || (width > 8000) ||
-                    ((kind != 7) && (kind != 8)) || (encoding > 2) }};
+    llvm_precond {{ (index >= used) || ~(reusable_field width (sql@0) encoding) }};
     llvm_points_to (llvm_elem row 1) (llvm_term used);
     llvm_execute_func [row,llvm_term index,wire,llvm_term encoding];
-    llvm_return (llvm_struct_value [
-        llvm_term {{ 0 : [64] }},llvm_term {{ 0 : [64] }},llvm_term {{ 0 : [64] }}]);
+    llvm_return empty_storage;
 });

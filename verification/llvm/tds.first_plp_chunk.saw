@@ -1,0 +1,74 @@
+set_path_sat_solver "z3";
+enable_what4_eval;
+
+// For a nonempty piece followed by a zero count, the second count is
+// consumed even when a longer total was promised. No bytes are appended.
+let unfragmented success = verify_reader (do {
+    (r,src,len,pos,memory) <- new_reader;
+    total <- llvm_fresh_var "total" (llvm_int 64);
+    capacity <- llvm_fresh_var "capacity" (llvm_int 64);
+    let size = {{ (zero : [32]) # join (reverse (arrayRangeLookup memory pos : [4][8])) }};
+    let start = {{ pos + 4 }};
+    let stop = {{ start + size }};
+    llvm_precond {{ (size > 0) && (size <= 16777216) && (size <= total) && (size <= capacity) }};
+    llvm_precond {{ (stop + 4 <= len) && ((arrayRangeLookup memory stop : [4][8]) == zero) }};
+    let exact = {{ (total == 0xfffffffffffffffe) || (total == size) }};
+    llvm_precond (if success then exact else {{ ~exact }});
+    stream <- llvm_alloc (llvm_array 5 (llvm_int 64));
+    let state = llvm_term {{ [0,0,0,total,capacity] : [5][64] }};
+    llvm_points_to stream state;
+    out <- result_buffer 4;
+    llvm_execute_func [out, r, stream];
+    reader_progress r src len {{ stop + 4 }};
+    llvm_points_to stream state;
+    result_tag out {{ (if exact then 0 else 1) : [8] }};
+    let fields = llvm_elem out 1;
+    if success then do {
+        span <- llvm_fresh_pointer (llvm_int 8);
+        llvm_points_to_at_type (llvm_elem fields 0) (llvm_pointer (llvm_int 8)) span;
+        llvm_points_to (llvm_elem fields 1) (llvm_term size);
+        let expected = {{ arrayCopy (arrayConstant (0:[8])) 0 memory start size }};
+        llvm_points_to_array_prefix span expected size;
+    } else llvm_points_to_at_type (llvm_elem fields 0) (llvm_int 8) (llvm_term {{0 : [8]}});
+});
+borrowed <- unfragmented true;
+short <- unfragmented false;
+
+// No valid positive-sized append is possible with zero room in
+// chunk_input. This covers the empty terminator, truncation and every
+// first-piece refusal independently of the following bytes.
+initial <- verify_reader (do {
+    ((r,src,len,_,end), (stream,_,_,state), (_,_,_,_,_), (ok,_,code)) <- chunk_input true {{ False }};
+    out <- result_buffer 4;
+    llvm_execute_func [out, r, stream];
+    reader_progress r src len end;
+    result_tag out {{ (if ok then 0 else 1) : [8] }};
+    let fields = llvm_elem out 1;
+    llvm_conditional_points_to_at_type {{ ~ok }} (llvm_elem fields 0) (llvm_int 8) (llvm_term code);
+    llvm_conditional_points_to ok (llvm_elem fields 1) (llvm_term {{ 0 : [64] }});
+    llvm_points_to stream state;
+});
+
+// An absent or nonzero following count switches to assembly. The prior
+// buffer is empty, exclusively owned and already has enough room.
+// Quantify one watched byte over its entire capacity, including the tail.
+let fragmented bulk = verify_reader (do {
+    ((r,src,len,_,end), (stream,data,room,state), (before,used,memory,start,size),
+        (_,append,_)) <- chunk_input false bulk;
+    llvm_precond {{ append && (used == 0) }};
+    llvm_precond {{ (end + 4 > len) || ((arrayRangeLookup memory end : [4][8]) != zero) }};
+    position <- llvm_fresh_var "position" (llvm_int 64);
+    llvm_precond {{ position < room }};
+    let expected = {{ if position < size then arrayLookup memory (start + position)
+                      else arrayLookup before position }};
+    out <- result_buffer 4;
+    llvm_execute_func [out,r,stream];
+    reader_progress r src len end;
+    result_tag out {{ 0 : [8] }};
+    let fields = llvm_elem out 1;
+    llvm_points_to (llvm_elem fields 0) (llvm_term {{ 0 : [64] }});
+    llvm_points_to (llvm_elem fields 1) (llvm_term {{ 0xffffffffffffffff : [64] }});
+    chunk_storage false stream state data room position expected;
+});
+bulk <- fragmented {{ True }};
+small <- fragmented {{ False }};

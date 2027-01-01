@@ -1,0 +1,106 @@
+/// Nullable SQL_VARIANT with one independently encoded base per row.
+namespace tds
+
+priv const VARIANT_SLOT_HEADER: str = "81010000000000010062491f0000017600"
+priv const VARIANT_INT_ROW: str = "d10600000038002a000000"
+priv const VARIANT_TEXT_ROW: str = "d10b000000e7070904d000340600bb03"
+
+test "a reused variant replaces the entire descriptor and preserves retained and moved bases" {
+    let stream = field_stream(reply_bytes([
+        VARIANT_SLOT_HEADER, VARIANT_INT_ROW, VARIANT_TEXT_ROW,
+        "d107000000a5020800ff0007", "d100000000", "d201", VARIANT_INT_ROW,
+    ])?)?
+    let slot = stream.next()?
+    let kept = slot.clone()
+    assert stream.next_into(mut slot)?
+    let text = text_variant("λ", 0xe7, 6, [9, 4, 0xd0, 0, 52])
+    assert slot == .Some(.Row([text.clone()]))
+    let saved = slot.clone()
+    assert stream.next_into(mut slot)?
+    let assert .Some(.Row(row)) = slot.take()
+    let binary = Value.Variant {
+        base: std.Box.new(Value.Binary([255, 0, 7])), tag: 0xa5, max_bytes: 8, collation: .None,
+    }
+    assert row == [binary.clone()]
+    for _ in 0..2 {
+        assert stream.next_into(mut slot)?
+        assert slot == .Some(.Row([.Null(.Variant)]))
+    }
+    assert stream.next_into(mut slot)?
+    assert slot == .Some(.Row([scalar_variant(0x38, .Int(42))]))
+    assert stream.next_into(mut slot)? && slot == .Some(.EndSet(.None))
+    assert !stream.finish()?.failed
+    assert kept == .Some(.Row([scalar_variant(0x38, .Int(42))]))
+    assert saved == .Some(.Row([move text]))
+    assert row == [move binary]
+}
+
+test "a caller may lend a variant whose box has been taken" {
+    let stream = field_stream(reply_bytes([VARIANT_SLOT_HEADER, VARIANT_INT_ROW])?)?
+    let base = std.Box.new(Value.Text("retained outside the replaced cell"))
+    let prior = base.take()
+    assert base.is_empty()
+    let slot = Option.Some(ReplyEvent.Row([.Variant { base: move base, tag: 0xa7, max_bytes: 40, collation: .None }]))
+    assert stream.next_into(mut slot)?
+    assert slot == .Some(.Row([scalar_variant(0x38, .Int(42))]))
+    assert stream.next_into(mut slot)? && slot == .Some(.EndSet(.None))
+    assert !stream.finish()?.failed
+    assert prior == Value.Text("retained outside the replaced cell")
+}
+
+test "invalid variant fields clear the event and leave retained aliases intact" {
+    for invalid in [
+        "d1020000006200", "d10600000038012a000000", "d1050000003800aabbcc",
+        "d1060000003b000000807f", "d10b000000e7070904d00034020000d8",
+    ] {
+        let stream = field_stream(reply_bytes([VARIANT_SLOT_HEADER, VARIANT_INT_ROW, invalid.clone()])?)?
+        let slot = stream.next()?
+        let kept = slot.clone()
+        let assert .Err(problem) = try stream.next_into(mut slot)
+        assert problem.cause is .Protocol(_) && slot.is_none()
+        assert (try stream.next_into(mut slot)) == .Err(problem.clone())
+        let assert .Err(terminal) = try stream.finish()
+        assert terminal == problem
+        assert kept == .Some(.Row([scalar_variant(0x38, .Int(42))]))
+    }
+}
+
+@tag("host")
+test "an owned variant accepts a different scalar base without allocating another box" {
+    let stream = field_stream(reply_bytes([VARIANT_SLOT_HEADER, VARIANT_INT_ROW, "d1040000003400feff"])?)?
+    let slot = stream.next()?
+    let before = std.perf.heap_allocs()
+    let delivered = stream.next_into(mut slot)?
+    let after = std.perf.heap_allocs()
+    assert delivered && before == after
+    assert slot == .Some(.Row([scalar_variant(0x34, .SmallInt(-2))]))
+    assert stream.next_into(mut slot)? && slot == .Some(.EndSet(.None))
+    assert !stream.finish()?.failed
+}
+
+test "a partial variant never takes the previous value" {
+    let source = reply_bytes([VARIANT_INT_ROW])?
+    let prior = scalar_variant(0x7f, .BigInt(-9))
+    let cells: Vec<Value> = [prior.clone()]
+    for end in 1..source.len() {
+        let r = std.bytes.Reader.new(source[1..end])
+        assert (try read_variant(mut r, 8009, mut cells, 0)) is .Err(.Protocol(_))
+        assert r.pos() == (if end >= 5 { 4u64 } else { 0u64 })
+        assert cells[0] == prior
+    }
+}
+
+test "variant storage moves from the requested slot only after successful decoding" {
+    let source = reply_bytes([VARIANT_INT_ROW, "0600000038002a000000"])?
+    let r = std.bytes.Reader.new(source[1..])
+    let previous = scalar_variant(0x7f, .BigInt(-9))
+    let cells: Vec<Value> = [.Int(1), previous.clone(), .Int(3)]
+    let value = read_variant(mut r, 8009, mut cells, 1)?
+    assert value == scalar_variant(0x38, .Int(42))
+    assert cells == [Value.Int(1), .Null(.Variant), .Int(3)]
+    let end = cells.len()
+    let fresh = read_variant(mut r, 8009, mut cells, end)?
+    assert fresh == value && r.is_empty()
+    assert cells == [Value.Int(1), .Null(.Variant), .Int(3)]
+    assert previous == scalar_variant(0x7f, .BigInt(-9))
+}

@@ -1,9 +1,9 @@
-set_path_sat_solver "z3";
+set_path_sat_solver "yices";
 enable_what4_eval;
 
 // Before the first append the payload has neither heap storage nor
 // data. A UDT can further restrict its total and chunk capacities.
-let first_chunk null_case = verify_reader (do {
+let first_chunk null_case = verify_yices (do {
     (reader, source, len, pos, memory) <- new_reader;
     (wire, width, sql, fixed, encoding, options, _, _, _) <- incoming_field;
     let total = {{ join (reverse (arrayRangeLookup memory pos : [8][8])) }};
@@ -27,11 +27,35 @@ let first_chunk null_case = verify_reader (do {
     llvm_precond {{ ~append && (~empty || mismatch) }};
     llvm_precond (if null_case then absent else {{~absent}});
     out <- result_buffer 4;
-    llvm_execute_func [out, reader, wire, llvm_term encoding, options];
+    read_field_payload true out reader wire encoding options;
     reader_progress reader source len end;
     incoming_header out sql absent {{(if quota then 2 else 0) : [8]}} null_case;
 });
+
+// One complete piece with a terminator. UDT capacity applies to both
+// declared and unknown totals. A fixed UDT additionally needs an exact fit.
+let retained_plp short payload_offset = do {
+    (reader, source, len, pos, memory) <- new_reader;
+    (wire, width, sql, fixed, encoding, options, _, _, _) <- incoming_field;
+    let total = {{ join (reverse (arrayRangeLookup memory pos : [8][8])) }};
+    let size = {{ (zero : [32]) # join (reverse (arrayRangeLookup memory (pos + 8) : [4][8])) }};
+    let terminal = {{ pos + 12 + size }};
+    let finish = {{ terminal + 4 }};
+    llvm_precond {{ (finish <= len) && ((total == size) || (total == 0xfffffffffffffffe)) }};
+    llvm_precond {{ (arrayRangeLookup memory terminal : [4][8]) == zero }};
+    let declared = {{ (zero : [32]) # width }};
+    let valid_udt = {{ ((width == 65535) || (size <= declared)) && ((fixed == 0) || (size == declared)) }};
+    llvm_precond {{ (sql@0 == 8) || ((sql@0 == 23) && valid_udt) }};
+    (descriptor, check) <- incoming_lob short size;
+    out <- result_buffer 4;
+    llvm_execute_func [out, reader, wire, llvm_term encoding, options, descriptor];
+    reader_progress reader source len finish;
+    check out {{ (sql@0) + 1 }} memory {{ pos + payload_offset }};
+};
+
 refused <- first_chunk false;
+small_piece <- verify_yices (retained_plp true {{ 12 : [64] }});
+large_piece <- verify_reader (retained_plp false {{ 12 : [64] }});
 absent <- first_chunk true;
 
 // A terminator alone completes a known-zero or unknown-length value.
@@ -44,7 +68,7 @@ empty_body <- verify_reader (do {
     llvm_precond {{ (pos + 12 <= len) && (size == 0) && ((total == 0) || (total == 0xfffffffffffffffe)) }};
     llvm_precond {{ (sql@0 == 8) || ((sql@0 == 23) && ((fixed == 0) || (width == 0))) }};
     out <- result_buffer 4;
-    llvm_execute_func [out, reader, wire, llvm_term encoding, options];
+    read_field_payload true out reader wire encoding options;
     reader_progress reader source len {{pos + 12}};
     incoming_empty_vector out {{(sql@0) + 1}};
 });

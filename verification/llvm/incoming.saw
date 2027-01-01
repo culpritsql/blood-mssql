@@ -38,14 +38,44 @@ let incoming_header out sql absent error null_case = do {
     if null_case then incoming_null out sql else return ();
 };
 
-// NULL pointers and zero capacity distinguish an empty vector from
-// retaining a nonempty allocation. The discriminant must still be active.
-let incoming_empty_vector out tag = do {
+// A returned byte vector owns exactly this address, length and capacity.
+let incoming_vector out tag data size capacity = do {
     incoming_result out {{ True }} tag {{0 : [8]}};
     let fields = llvm_elem out 1;
-    llvm_points_to_at_type (llvm_elem fields 1) (llvm_pointer (llvm_int 8)) llvm_null;
-    llvm_points_to (llvm_elem fields 2) (llvm_term {{0 : [64]}});
-    llvm_points_to (llvm_elem fields 3) (llvm_term {{0 : [64]}});
+    llvm_points_to_at_type (llvm_elem fields 1) (llvm_pointer (llvm_int 8)) data;
+    llvm_points_to (llvm_elem fields 2) (llvm_term size);
+    llvm_points_to (llvm_elem fields 3) (llvm_term capacity);
+};
+
+// A null pointer and zero capacity exclude retained storage.
+let incoming_empty_vector out tag =
+    incoming_vector out tag llvm_null {{0 : [64]}} {{0 : [64]}};
+
+// A complete nonempty LOB can reuse an initialized per-column buffer.
+// Keep the descriptor and its postcondition together so the caller can
+// choose the wire format independently of the allocation and contents.
+let incoming_lob short size = do {
+    llvm_precond (if short then {{ (size > 0) && (size <= 16) }} else {{ size > 16 }});
+    capacity <- llvm_fresh_var "capacity" (llvm_int 64);
+    used <- llvm_fresh_var "used" (llvm_int 64);
+    llvm_precond {{ (used <= capacity) && (size <= capacity) &&
+                    (capacity <= 3 * size) && (capacity <= 32767) }};
+    data <- llvm_symbolic_alloc false 1 capacity;
+    prior <- llvm_fresh_cryptol_var "old bytes" {| Array [64] [8] |};
+    llvm_points_to_array_prefix data prior capacity;
+    i <- llvm_fresh_var "index" (llvm_int 64);
+    llvm_precond {{ i < capacity }};
+    let check out tag memory start = do {
+        incoming_vector out tag data size capacity;
+        if short then do {
+            let byte = {{ if i < size then arrayLookup memory (start + i) else arrayLookup prior i }};
+            check_buffer_byte data capacity i byte;
+        } else do {
+            let after = {{ arrayCopy prior 0 memory start size }};
+            llvm_points_to_array_prefix data after capacity;
+        };
+    };
+    return (bytes_buffer data capacity used, check);
 };
 
 // Decoding refuses odd UTF-16 lengths before the work guard. This guard

@@ -20,6 +20,22 @@ priv fn dbcs_table_helpers(move extra: Vec<str> = []) -> Vec<str> {
     move helpers
 }
 
+priv const LOB_BUFFER_CAP: str = "--rfunc=^blood[$$]std[.]Vec[.]cap_041e696b"
+
+// Both LOB framings decode borrowed spans and can move a previous byte
+// allocation to the result. Text conversion also uses the capacity check.
+priv fn lob_payload_helpers(move extra: Vec<str>) -> Vec<str> {
+    let helpers: Vec<str> = [
+        "--rfunc=^blood[$$]tds_tds[.](decode_lob_span|owned_payload)[$$]",
+        ENCODING_EQUALITY.clone(),
+        "--rfunc=^blood[$$]std[.](slice[.](to_vec_667d0085|is_empty_)|Vec[.](clear_82c60793|push_bytes[$$])|short_copy[$$])",
+        "--rfunc=^__blood_drop_t_Buf_u8_",
+        EMPTY_BUFFER.clone(),
+    ]
+    helpers.append_move(move extra)
+    move helpers
+}
+
 // Select UTF-8 validation and the inline-string constructor together.
 // Callers covering Windows-1252 also need the standard copy and lookup paths.
 priv fn text_decode_helpers(move extra: Vec<str>, western: bool = false) -> Vec<str> {
@@ -30,7 +46,9 @@ priv fn text_decode_helpers(move extra: Vec<str>, western: bool = false) -> Vec<
     ]
     if western {
         helpers.append_move([
-            "--rfunc=^blood[$$]std[.](text[.]from_windows_1252|win1252_utf8_extra|win1252_decode_into|copy_bytes_range)[$$]",
+            WINDOWS1252_DECODER.clone(), WINDOWS1252_CONVERSION.clone(),
+            LOB_BUFFER_CAP.clone(),
+            "--rfunc=^blood[$$]std[.](win1252_utf8_extra|win1252_decode_into|copy_bytes_range)[$$]",
             CONSTANT_VALUES.clone(),
         ])
     }
@@ -38,11 +56,42 @@ priv fn text_decode_helpers(move extra: Vec<str>, western: bool = false) -> Vec<
     move helpers
 }
 
+priv fn read_legacy_contract() -> Contract {
+    let proof = contract("tds.read_legacy", .ShortFieldReader, 17, "if limit then 2 else 0", "if limit then 0 else 0", text_decode_helpers(lob_payload_helpers([
+        "--rfunc=^blood[$$](tds_tds[.](read_(u8|u32|span|legacy_span)|check_legacy_length)|std[.]bytes[.]Reader[.](take|u8|u32_le|remaining))[$$]",
+        "--rfunc=^blood[$$]tds_tds[.](decode_text|decode_utf16|double_byte)[$$]",
+    ]), true), .Expanded)
+    let prefix = "counted <- header false {{ True }};"
+    let small = "small <- verify_yices (retain_image true"
+    proof.secondary_control = .Some(.{
+        expected: "$prefix\n$small {{ 4 : [64] }});",
+        incorrect: "$small {{ 0 : [64] }});\n$prefix",
+    })
+    move proof
+}
+
+priv fn read_plp_contract() -> Contract {
+    let proof = contract("tds.read_plp", .SimplifiedReader, 5, "if quota then 2 else 0", "if quota then 0 else 0", lob_payload_helpers([
+        LOB_BUFFER_CAP.clone(),
+        "--rfunc=^blood[$$](tds_tds[.]((start_plp|first_plp_chunk|plp_binary|read_plp_(chunk|piece)|read_(u32|u64|span))[$$]|Eq_for_SqlType_)|std[.]bytes[.]Reader[.](u32_le|u64_le|remaining|take|pos|view_of)[$$])",
+        "--rfunc=^__blood_drop_t_(443af307|05b3878b|c7cad68a)",
+    ]))
+    // Exercise the altered copy first so a different failing proof cannot mask it.
+    let prefix = "refused <- first_chunk false;"
+    let small = "small_piece <- verify_yices (retained_plp true"
+    proof.secondary_control = .Some(.{
+        expected: "$prefix\n$small {{ 12 : [64] }});",
+        incorrect: "$small {{ 8 : [64] }});\n$prefix",
+    })
+    move proof
+}
+
 priv fn read_data_contract() -> Contract {
-    let proof = contract("tds.read_data", .SimplifiedReader, 18, "if present then start else pos", "if present then start - 1 else pos", text_decode_helpers([
-        "--rfunc=^blood[$$](tds_tds[.]((decode_data|decode_text|decode_utf16|double_byte|uses_plp|read_(legacy|legacy_span|plp|plp_chunk|plp_piece|u8|u16|u32|u64|span)|start_plp|check_legacy_length)[$$]|Eq_for_SqlType_)|std[.](slice[.](is_empty_|to_vec_667d0085)|bytes[.](load_u16_le|Reader[.](u8|u16_le|u32_le|u64_le|remaining|take))[$$]))",
+    let proof = contract("tds.read_data", .ShortFieldReader, 18, "if present then start else pos", "if present then start - 1 else pos", text_decode_helpers([
+        "--rfunc=^blood[$$](tds_tds[.]((decode_data|decode_text|decode_utf16|double_byte|uses_plp|read_(short_length|legacy|legacy_span|plp|plp_chunk|plp_piece|u8|u16|u32|u64|span)|start_plp|check_legacy_length)[$$]|Eq_for_SqlType_)|std[.](slice[.](is_empty_|to_vec_667d0085)|bytes[.](load_u16_le|Reader[.](u8|u16_le|u32_le|u64_le|remaining|take))[$$]))",
         "--rfunc=^__blood_drop_t_(443af307|05b3878b|c7cad68a|Buf_u8_)",
         VECTOR_METADATA.clone(), "--rfunc=^blood[$$]tds_tds[.](decode_vector|check_vector_header)[$$]",
+        DROP_ROW_BUFFER.clone(),
         "--rfunc=^blood[$$]std[.]Vec[.](cap_041e696b|clear_82c60793|push_bytes[$$])",
         "--rfunc=^blood[$$]std[.]short_copy[$$]",
         EMPTY_BUFFER.clone(),
@@ -132,20 +181,12 @@ priv fn text_contracts() -> Vec<Contract> {
             EMPTY_BUFFER.clone(),
             "--rfunc=^blood[$$](tds_tds[.]decode_text[$$]|std[.]slice[.]to_vec_667d0085)",
         ], true), .Expanded),
-        contract("tds.finish_plp_utf8", .SimplifiedReader, 5, "(llvm_elem fields 3) (llvm_term size)", "(llvm_elem fields 3) (llvm_term {{size - 1}})", [
-            "--rfunc=^blood[$$]std[.](Vec[.]cap_041e696b|(bytes[.](Bytes[.](from_vec|into_str)|validate_utf8)|is_ascii_short|validate_utf8_(slow|nonascii)|utf8_step_non_ascii|utf8_second_bounds|check_utf8_byte|read_utf8_byte|ascii_prefix_end|find_non_ascii_near|bytes[.](find_non_ascii|utf8_rewind_incomplete))[$$])",
-            EMPTY_BUFFER.clone(),
-        ]),
         read_data_contract(),
-        contract("tds.read_legacy", .SimplifiedReader, 15, "if limit then 2 else 0", "if limit then 0 else 0", text_decode_helpers([
-            "--rfunc=^blood[$$](tds_tds[.](read_(u8|u32|span|legacy_span)|check_legacy_length)|std[.]bytes[.]Reader[.](take|u8|u32_le|remaining))[$$]",
-            "--rfunc=^blood[$$](tds_tds[.](decode_data|decode_text|decode_utf16|double_byte)[$$]|std[.]slice[.]to_vec_667d0085)",
-            EMPTY_BUFFER.clone(),
-        ], true), .Expanded),
-        contract("tds.read_plp", .SimplifiedReader, 3, "if quota then 2 else 0", "if quota then 0 else 0", [
-            "--rfunc=^blood[$$](tds_tds[.]((start_plp|read_plp_(chunk|piece)|read_(u32|u64|span))[$$]|Eq_for_SqlType_)|std[.](slice[.]is_empty_|bytes[.]Reader[.](u32_le|u64_le|remaining|take)[$$]))",
-            "--rfunc=^__blood_drop_t_(443af307|05b3878b|c7cad68a|Buf_u8_)",
-            EMPTY_BUFFER.clone(),
+        read_legacy_contract(),
+        read_plp_contract(),
+        contract("tds.read_short_length", .Reader, 3, "(zero : [48]) # n", "((zero : [48]) # n) + 1", [
+            LOAD_U16.clone(),
+            "--rfunc=^blood[$$](tds_tds[.]read_u16|std[.]bytes[.]Reader[.](u16_le|remaining))[$$]",
         ]),
         contract("tds.read_legacy_span", .Reader, 3, "0 memory start size", "0 memory (start - 1) size", [
             "--rfunc=^blood[$$](tds_tds[.](read_(u8|u32|span)|check_legacy_length)|std[.]bytes[.]Reader[.](take|u8|u32_le|remaining))[$$]",

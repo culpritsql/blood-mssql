@@ -1,0 +1,88 @@
+/// Exercise ownership across bounded PLP and legacy payloads.
+namespace tds
+
+test "large fields borrow only matching cells within the retained capacity limit" {
+    let long = MAX_PACKET_SIZE.to_u64() + 1
+    let row: Vec<Value> = [
+        .Binary(Vec.filled<u8>(long, 0x17)),
+        .Text(std.text.repeat("x", long)),
+        .LegacyText("inline"),
+        .Image([0x87]),
+        .Udt([0x93, 0x12]),
+    ]
+    assert take_lob_storage(mut row, 0, .Binary).cap() == 0
+    assert take_lob_storage(mut row, 1, .Text).cap() == 0
+    assert take_lob_storage(mut row, 2, .LegacyText).cap() == 0
+    assert take_lob_storage(mut row, 3, .Binary).cap() == 0
+    assert take_lob_storage(mut row, 4, .Udt) == [0x93, 0x12]
+    assert take_lob_storage(mut row, 5, .Image).cap() == 0
+    assert row == [.Null(.Binary), .Null(.Text), .Null(.LegacyText), .Null(.Binary), .Null(.Udt)]
+}
+
+test "a small MAX payload releases excessive backing and preserves a retained copy" {
+    let wire = binary_plp_wire()
+    let row: Vec<Value> = [.Binary(Vec.filled<u8>(1024, 0xaa))]
+    let held = row.clone()
+    let payload = Vec.filled<u8>(32, 0x54)
+    let input = plp_frame(payload, false, false)
+    let r = std.bytes.Reader.new(input.view_of())
+    let value = read_field(mut r, wire, .{}, mut row, 0)?
+    let assert .Binary(data) = move value
+    assert r.is_empty() && data == payload
+    assert data.cap() <= 3 * data.len()
+    assert held == [.Binary(Vec.filled<u8>(1024, 0xaa))]
+}
+
+test "a one piece PLP must validate the declared total and consume its terminator" {
+    let input = std.enc.hex_decode_vec("080000000000000003000000aabbcc00000000fe")?
+    let r = std.bytes.Reader.new(input)
+    let row: Vec<Value> = [.Binary([1, 2, 3])]
+    let held = row.clone()
+    let decoded = try read_field(mut r, binary_plp_wire(), .{}, mut row, 0)
+    assert decoded == .Err(.Protocol("short PLP data"))
+    assert r.peek_u8() == .Some(0xfe)
+    assert row == [.Null(.Binary)] && held == [.Binary([1, 2, 3])]
+}
+
+test "a fragmented PLP keeps its first piece and leaves the next token untouched" {
+    let input = std.enc.hex_decode_vec("feffffffffffffff03000000aabbcc02000000112200000000fd")?
+    let r = std.bytes.Reader.new(input)
+    let row: Vec<Value> = [.Binary([1, 2, 3, 4, 5])]
+    let decoded = read_field(mut r, binary_plp_wire(), .{}, mut row, 0)?
+    assert decoded == .Binary([0xaa, 0xbb, 0xcc, 0x11, 0x22])
+    assert r.peek_u8() == .Some(0xfd)
+}
+
+test "a reused UTF8 cell preserves the caller alias and the configured invalid text policy" {
+    let wire = WireType { width: 256, ..varchar_plp_wire(.Utf8) }
+    let bytes = Vec.filled<u8>(31, 65)
+    bytes.push(0xff)
+    let input: Vec<u8> = [32, 0]
+    input.push_bytes(bytes)
+    let prefix = std.text.repeat("A", 31)
+    let expected = "${prefix}�"
+    for policy in [InvalidText.Reject, InvalidText.Replace] {
+        let row: Vec<Value> = [.Text(std.text.repeat("!", 64))]
+        let alias = row.clone()
+        let r = std.bytes.Reader.new(input)
+        let actual = try read_field(mut r, wire, .{ code_page: policy }, mut row, 0)
+        if policy == .Reject {
+            assert actual == .Err(.Protocol("invalid UTF-8 in VARCHAR"))
+        } else {
+            assert actual == .Ok(.Text(expected.clone()))
+        }
+        assert r.is_empty() && row == [.Null(.Text)]
+        assert alias == [.Text(std.text.repeat("!", 64))]
+    }
+}
+
+test "reusing a JSON field keeps UTF8 validation strict under replacement settings" {
+    let payload = Vec.filled<u8>(32, 65)
+    payload.push(0x80)
+    let input = plp_frame(payload, false, false)
+    let row: Vec<Value> = [.Json(std.text.repeat(" ", 64))]
+    let r = std.bytes.Reader.new(input.view_of())
+    let decoded = try read_field(mut r, json_wire(), .{ code_page: .Replace }, mut row, 0)
+    assert decoded == .Err(.Protocol("invalid UTF-8 in JSON"))
+    assert r.is_empty() && row == [.Null(.Json)]
+}

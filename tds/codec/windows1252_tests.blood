@@ -1,0 +1,149 @@
+namespace tds
+
+// Keep the index and UTF-8 oracle independent of the packed lookup table.
+priv fn check_windows1252_bytes(bytes: [u8]) needs { std.test.Asserts } fails { Error } {
+    let expected = Vec.with_capacity<u8>(3 * bytes.len())
+    for b in bytes { append_reference_utf8(mut expected, windows_code_point(b.to_u64())) }
+    assert windows1252_size(bytes) == expected.len()
+    let framed = Vec.filled<u8>(expected.len() + 2, 0xfd)
+    write_windows1252(bytes, mut framed[1..expected.len() + 1])
+    assert framed[0] == 0xfd && framed[expected.len() + 1] == 0xfd
+    assert framed[1..expected.len() + 1] == expected.view_of()
+    for policy in [InvalidText.Reject, .Replace] {
+        let text = decode_text(bytes, .Windows1252, .{ code_page: policy })?
+        let actual: [u8] = text
+        assert actual == expected.view_of()
+    }
+}
+
+test "CP1252 covers all 256 octets in every vector lane and the scalar tail" {
+    let source = Vec.filled<u8>(258, 0xfd)
+    for lane in 0u64..16 {
+        for i in 0u64..256 { source[i + 1] = ((i + lane) % 256).to_u8() }
+        check_windows1252_bytes(source[1..257])?
+    }
+    for last in 0u64..256 {
+        source[31] = last.to_u8()
+        check_windows1252_bytes(source[1..32])?
+    }
+}
+
+@budget(max_heap_allocs: 0, runtime: true)
+priv fn reused_windows1252(bytes: [u8], move prior: Vec<u8>) -> str from {} fails { Error } {
+    decode_windows1252(bytes, move prior, SHORT_DATA_BYTES.to_u64())?
+}
+
+test "CP1252 keeps inline text inline and reuses exact or stale capacity across output widths" {
+    let bytes = Vec.filled<u8>(129, 0x80)
+    for width in [0u64, 1, 7, 8, 15, 16, 17, 22, 23, 24, 25, 30, 31, 32, 33, 63, 64, 65, 127, 128, 129] {
+        for byte in [0u8, 65, 0x81, 0xff, 0x80] {
+            for i in 0..width { bytes[i] = byte }
+            let expected = std.text.from_windows_1252(bytes[..width])
+            let exact = Vec.filled<u8>(expected.len(), 0xc0)
+            exact.clear()
+            assert reused_windows1252(bytes[..width], move exact)? == expected
+            let stale = Vec.filled<u8>(512, 0xff)
+            assert reused_windows1252(bytes[..width], move stale)? == expected
+            let fresh = if expected.len() <= INLINE_UTF8_BYTES {
+                inline_page_text(bytes[..width], .Windows1252)?
+            } else {
+                owned_page_text(bytes[..width], .Windows1252)?
+            }
+            if width > 0 { bytes[0] = 0xfd }
+            assert fresh == expected
+        }
+    }
+}
+
+test "CP1252 preserves long ASCII runs around isolated high bytes and at the final store" {
+    let source = Vec.filled<u8>(257, 65)
+    for position in [0u64, 1, 3, 4, 15, 16, 17, 127, 128, 129, 250, 251, 252, 253, 254, 255, 256] {
+        source[position] = 0x80
+        check_windows1252_bytes(source)?
+        let prior = Vec.filled<u8>(259, 0xff)
+        assert reused_windows1252(source, move prior)? == std.text.from_windows_1252(source)
+        source[position] = 65
+    }
+}
+
+test "CP1252 detaches shared prior text and replaces insufficient or excessive storage" {
+    let expected = std.text.repeat("€", 32)
+    let bytes = Vec.filled<u8>(32, 0x80)
+    let prior = std.text.repeat("x", 128)
+    let retained = prior.clone()
+    let storage = std.text.into_bytes(move prior).into_vec()
+    assert decode_windows1252(bytes, move storage)? == expected
+    assert retained == std.text.repeat("x", 128)
+    for capacity in [95u64, SHORT_DATA_BYTES.to_u64() + 1] {
+        let stale = Vec.filled<u8>(capacity, 0xff)
+        let actual = decode_windows1252(bytes, move stale, 128)?
+        assert actual == expected
+        let result = std.text.into_bytes(move actual).into_vec()
+        assert result.cap() >= expected.len() && result.cap() <= 128
+    }
+}
+
+priv fn check_windows1252_frame(frame: [u8], wire: WireType, expected: Value)
+    needs { std.test.Asserts } fails { Error }
+{
+    for policy in [InvalidText.Reject, .Replace] {
+        let decoding = TextDecoding { code_page: policy }
+        for cut in 0..frame.len() - 1 {
+            let r = std.bytes.Reader.new(frame[..cut])
+            assert (try read_data(mut r, wire, .Windows1252, decoding)) is .Err(.Protocol(_))
+        }
+        let r = std.bytes.Reader.new(frame)
+        assert read_data(mut r, wire, .Windows1252, decoding)? == expected
+        assert r.remaining() == 1 && r.peek_u8() == .Some(0xfd)
+    }
+}
+
+test "CP1252 rejects every truncation before publishing short, PLP or legacy text" {
+    let bytes = Vec.filled<u8>(33, 0x80)
+    let text = std.text.repeat("€", 33)
+    let short = WireType { sql_type: .Text, tag: 0xa7, width: 33, format: .Data(.Windows1252) }
+    let field: Vec<u8> = [33, 0]
+    field.push_bytes(bytes)
+    field.push(0xfd)
+    let expected = Value.Text(text.clone())
+    check_windows1252_frame(field, short, expected)?
+    let legacy = WireType { sql_type: .LegacyText, tag: 0x23, width: 33, format: .Data(.Windows1252) }
+    let lob = legacy_frame(16, 33, bytes)
+    check_windows1252_frame(lob.view_of()[FRAME_PREFIX.len()..], legacy, .LegacyText(text))?
+    for unknown in [false, true] {
+        let plp = plp_frame(bytes, false, unknown)
+        plp.push_byte(0xfd)
+        check_windows1252_frame(plp.view_of(), varchar_plp_wire(.Windows1252), expected)?
+    }
+}
+
+@tag("host")
+test "CP1252 row replacement reuses owned text across output widths and preserves aliases" {
+    // One nullable VARCHAR(1024) column using the Windows-1252 sort ID.
+    let body = reply_bytes(["810100", "000000000100a700040904d00034017600"])?
+    for (count, byte) in [(64u16, 0x80u8), (84u16, 0xe9u8), (120u16, 65u8), (48u16, 0x80u8), (31u16, 0xf6u8)] {
+        body.push(0xd1)
+        body.push_u16_le(count)
+        for _ in 0u64..count.to_u64() { body.push(byte) }
+    }
+    let stream = field_stream(move body)?
+    let slot = stream.next()?
+    assert slot == .Some(.Row([.Text(std.text.repeat("€", 64))]))
+
+    // The UTF-8 output shrinks, then grows within the original capacity.
+    for expected in [std.text.repeat("é", 84), std.text.repeat("A", 120), std.text.repeat("€", 48)] {
+        let before = std.perf.heap_allocs()
+        let delivered = stream.next_into(mut slot)?
+        let after = std.perf.heap_allocs()
+        assert delivered && before == after
+        let assert .Some(.Row(values)) = slot
+        let assert .Text(text) = values[0]
+        assert text == expected
+    }
+    let held = slot.clone()
+    assert stream.next_into(mut slot)?
+    assert slot == .Some(.Row([.Text(std.text.repeat("ö", 31))]))
+    assert stream.next_into(mut slot)? && slot == .Some(.EndSet(.None))
+    assert !stream.finish()?.failed
+    assert held == .Some(.Row([.Text(std.text.repeat("€", 48))]))
+}
