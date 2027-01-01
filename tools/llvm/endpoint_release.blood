@@ -1,0 +1,62 @@
+// Empty roots and a failed dial both return the primary error after
+// consuming the store and, for DNS only, the server-name allocation.
+namespace checks
+
+priv fn endpoint_signature(symbol: str) -> str {
+    let layout = "%E_R_t_2709e947734451db7b69d3bf828cb6b0b4f79ea485b83f3926e2dfcd3732825c"
+    let output = "ptr noalias nonnull sret($layout) align 8 dereferenceable(592) %__sret"
+    let borrowed = "ptr noalias nonnull readonly align 8"
+    let slot = "ptr noalias nonnull align 8 dereferenceable"
+    let inputs = "$borrowed %arg_0, $slot(32) %arg_1, $slot(120) %arg_2, i64 noundef %arg_3"
+    "define hidden fastcc void @\"$symbol\"($output, $inputs, $borrowed dereferenceable(8) %arg_4)"
+}
+
+priv fn dns_branches(lines: [str], name: str) -> (str, str) from {} fails { Failure } {
+    if lines.len() != 3 { fail .Evidence("wrong server name guard") }
+    let tag = release_value(lines[0], "load i8, ptr $name, align 1")?
+    let dns = release_value(lines[1], "icmp eq i8 $tag, 0")?
+    status_edges(lines[2], dns, false)?
+}
+
+priv fn require_server_name_drop(body: str) fails { Failure } {
+    let (dns, done) = dns_branches(storage_arm(body, "entry", 3)?, "%p")?
+    let (capacity, borrowed, owned) = guarded_capacity(storage_arm(body, dns, 4)?, "%p", "slt", 1, true, 24)?
+    if borrowed != done { fail .Evidence("unexpected borrowed name cleanup") }
+    let lines = storage_arm(body, owned, 5)?
+    let name = storage_field(lines[0], "%p", 8)?
+    require_storage_free(lines[1..], .StringCapacity, capacity, done, name)?
+    require_stream_arm(body, done, ["ret void"])?
+}
+
+priv fn require_endpoint_failure(body: str, result: str, destination: str) -> str from {} fails { Failure } {
+    let decision = growth_sequence(body, "load i8, ptr $result, align 1, !range !20, !noundef !10", 4)?
+    let branch = std.text.join(decision, "\n")
+    let (_, failed) = status_arms("\n$branch", result, 20, 10)?
+    let lines = storage_arm(body, failed, 7)?
+    let source = storage_field(lines[0], result, 8)?
+    let _ = replace_once(body, "  $destination = getelementptr inbounds nuw i8, ptr %__sret, i64 8\n", "<output>")?
+    if lines[1] != pool_copy("memcpy", destination, source, 208) ||
+        lines[2] != "  call void @llvm.lifetime.end.p0(i64 216, ptr nonnull $result)" ||
+        lines[3] != "  call void @$DROP_TRUST_STORE(ptr nonnull %arg_2)" {
+        fail .Evidence("wrong opening error or trust store release")
+    }
+    let (dns, done) = dns_branches(lines[4..], "%arg_1")?
+    require_stream_arm(body, dns, [
+        "call void @$DROP_SERVER_NAME(ptr nonnull %arg_1)", "br label %$done",
+    ])?
+    require_stream_arm(body, done, ["store i8 1, ptr %__sret, align 1", "br label %common.ret"])?
+    move dns
+}
+
+priv fn require_endpoint_release(ir: str, symbol: str) fails { Failure } {
+    if ir.contains("blockaddress(") || ir.split("@\"$STRING_FREE\"").len() != 3 {
+        fail .Evidence("ambiguous server name release")
+    }
+    let body = storage_definition(ir, endpoint_signature(symbol))?
+    let rejected = require_endpoint_failure(body, "%areg_17", "%areg_2")?
+    let undialed = require_endpoint_failure(body, "%areg_18", "%areg_6")?
+    if rejected == undialed { fail .Evidence("overlapping server name releases") }
+    require_stream_arm(body, "common.ret", ["ret void"])?
+    let _ = storage_destructor(ir, DROP_TRUST_STORE, 2)?
+    require_server_name_drop(storage_destructor(ir, DROP_SERVER_NAME, 2)?)?
+}

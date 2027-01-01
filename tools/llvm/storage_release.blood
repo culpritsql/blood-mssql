@@ -1,0 +1,68 @@
+// Bind a destructor and its capacity guard to the actual storage
+// operand passed to the sized buffer or string release routine.
+namespace checks
+
+priv fn storage_definition(ir: str, signature: str, aligned: bool = false) -> str from {} fails { Failure } {
+    let start = "\n$signature #"
+    let .Ok(mark) = try std.text.split_once(ir, start) else { fail .Evidence("missing storage owner") }
+    let suffix = if aligned { " align 64 {\n" } else { " {\n" }
+    let .Ok(code) = try std.text.split_once(mark.after, suffix) else { fail .Evidence("missing storage owner body") }
+    if !thread_attribute(code.before) || mark.after.contains(start) { fail .Evidence("ambiguous storage owner") }
+    let .Ok(end) = try std.text.split_once(code.after, "\n}") else { fail .Evidence("incomplete storage owner") }
+    move end.before
+}
+
+priv fn storage_destructor(ir: str, symbol: str, calls: u64 = 1) -> str from {} fails { Failure } {
+    let signature = "define internal void @$symbol(ptr nonnull captures(none) %p)"
+    let body = storage_definition(ir, signature)?
+    // One definition and the exact number of uses for this module.
+    if ir.split("@$symbol").len() != calls + 2 || ir.contains("@\"$symbol\"") {
+        fail .Evidence("wrong storage destructor count")
+    }
+    if !body.starts_with("entry:\n") { fail .Evidence("wrong storage destructor entry") }
+    move body
+}
+
+priv fn storage_arm(body: str, label: str, size: u64) -> Vec<str> from {} fails { Failure } {
+    let lines = continuation_arm(body, label)?.split("\n")
+    if lines.len() != size { fail .Evidence("unexpected storage release operations") }
+    move lines
+}
+
+priv fn storage_field(line: str, slot: str, offset: u64) -> str from {} fails { Failure } {
+    release_value(line, "getelementptr inbounds nuw i8, ptr $slot, i64 $offset")?
+}
+
+priv fn guarded_capacity(
+    lines: [str], slot: str, predicate: str, limit: i64, profiled: bool, offset: u64 = 16,
+) -> (str, str, str) from {} fails { Failure } {
+    if lines.len() != 4 { fail .Evidence("wrong capacity guard length") }
+    let address = storage_field(lines[0], slot, offset)?
+    let cap = release_value(lines[1], "load i64, ptr $address, align 8")?
+    let decision = release_value(lines[2], "icmp $predicate i64 $cap, $limit")?
+    let (yes, no) = status_edges(lines[3], decision, profiled)?
+    (move cap, move yes, move no)
+}
+
+priv fn require_release_arm(
+    body: str, label: str, extent: ReleaseExtent, capacity: str, done: str, slot: str = "%p",
+) fails { Failure } {
+    require_storage_free(storage_arm(body, label, 4)?, extent, capacity, done, slot)?
+}
+
+priv fn require_storage_free(
+    lines: [str], extent: ReleaseExtent, capacity: str, done: str, slot: str,
+) fails { Failure } {
+    if lines.len() != 4 { fail .Evidence("wrong storage release length") }
+    let data = release_value(lines[0], "load ptr, ptr $slot, align 8")?
+    let bits = release_value(lines[1], "ptrtoint ptr $data to i64")?
+    let (symbol, stride) = match extent {
+        .SizedBuffer => (FREE_PAYLOAD_SYMBOL, ", i64 1"),
+        .StringCapacity => (STRING_FREE, ""),
+    }
+    let expected = "call fastcc i8 @\"$symbol\"(i64 $bits, i64 $capacity$stride) #"
+    let call = composition_operation(lines[2])?
+    if !call.starts_with(expected) || !thread_attribute(call[expected.len()..]) || lines[3] != "  br label %$done" {
+        fail .Evidence("wrong storage release")
+    }
+}

@@ -14,39 +14,8 @@ priv fn notice_owner_signature(symbol: str) -> str {
     "define hidden fastcc void @\"$symbol\"($output, $inputs)"
 }
 
-priv fn notice_definition(ir: str, signature: str, aligned: bool = false) -> str from {} fails { Failure } {
-    let start = "\n$signature #"
-    let .Ok(mark) = try std.text.split_once(ir, start) else { fail .Evidence("missing notification owner") }
-    let suffix = if aligned { " align 64 {\n" } else { " {\n" }
-    let .Ok(code) = try std.text.split_once(mark.after, suffix) else { fail .Evidence("missing notification body") }
-    if !thread_attribute(code.before) || mark.after.contains(start) { fail .Evidence("ambiguous notification owner") }
-    let .Ok(end) = try std.text.split_once(code.after, "\n}") else { fail .Evidence("incomplete notification owner") }
-    move end.before
-}
-
-priv fn notice_destructor(ir: str, symbol: str, calls: u64 = 1) -> str from {} fails { Failure } {
-    let signature = "define internal void @$symbol(ptr nonnull captures(none) %p)"
-    let body = notice_definition(ir, signature)?
-    // One definition and the exact number of uses for this module.
-    if ir.split("@$symbol").len() != calls + 2 || ir.contains("@\"$symbol\"") {
-        fail .Evidence("wrong notification destructor count")
-    }
-    if !body.starts_with("entry:\n") { fail .Evidence("wrong notification destructor entry") }
-    move body
-}
-
-priv fn notice_arm(body: str, label: str, size: u64) -> Vec<str> from {} fails { Failure } {
-    let lines = continuation_arm(body, label)?.split("\n")
-    if lines.len() != size { fail .Evidence("unexpected notification release operations") }
-    move lines
-}
-
-priv fn notice_field(line: str, slot: str, offset: u64) -> str from {} fails { Failure } {
-    release_value(line, "getelementptr inbounds nuw i8, ptr $slot, i64 $offset")?
-}
-
 priv fn some_message(body: str, label: str, slot: str) -> (str, str) from {} fails { Failure } {
-    let lines = notice_arm(body, label, 3)?
+    let lines = storage_arm(body, label, 3)?
     let tag = release_value(lines[0], "load i8, ptr $slot, align 1")?
     let live = release_value(lines[1], "icmp eq i8 $tag, 1")?
     status_edges(lines[2], live, false)?
@@ -54,8 +23,8 @@ priv fn some_message(body: str, label: str, slot: str) -> (str, str) from {} fai
 
 priv fn require_abandoned_notice(body: str) fails { Failure } {
     if !body.starts_with("entry_alloca:\n") { fail .Evidence("unexpected notification classifier entry") }
-    let lines = notice_arm(body, "entry_alloca", 4)?
-    let field = notice_field(lines[0], "%arg_0", 201)?
+    let lines = storage_arm(body, "entry_alloca", 4)?
+    let field = storage_field(lines[0], "%arg_0", 201)?
     let outcome = release_value(lines[1], "load i8, ptr $field, align 1, !range !1, !noundef !2")?
     let unsent = release_value(lines[2], "icmp eq i8 $outcome, 0")?
     let (release, _) = status_edges(lines[3], unsent, false)?
@@ -68,8 +37,8 @@ priv fn require_abandoned_notice(body: str) fails { Failure } {
 
 priv fn require_notice_option(body: str) fails { Failure } {
     let (present, done) = some_message(body, "entry", "%p")?
-    let lines = notice_arm(body, present, 3)?
-    let message = notice_field(lines[0], "%p", 8)?
+    let lines = storage_arm(body, present, 3)?
+    let message = storage_field(lines[0], "%p", 8)?
     if lines[1] != "  call void @$NOTICE_DROP(ptr nonnull $message)" || lines[2] != "  br label %$done" {
         fail .Evidence("wrong message destructor operand")
     }
@@ -81,42 +50,14 @@ priv fn require_notice_option(body: str) fails { Failure } {
 priv fn notice_capacity(body: str, label: str, predicate: str, limit: i64, profiled: bool = false)
     -> (str, str, str) from {} fails { Failure }
 {
-    guarded_capacity(notice_arm(body, label, 4)?, "%p", predicate, limit, profiled)?
-}
-
-priv fn guarded_capacity(lines: [str], slot: str, predicate: str, limit: i64, profiled: bool)
-    -> (str, str, str) from {} fails { Failure }
-{
-    if lines.len() != 4 { fail .Evidence("wrong notification capacity guard length") }
-    let address = notice_field(lines[0], slot, 16)?
-    let cap = release_value(lines[1], "load i64, ptr $address, align 8")?
-    let decision = release_value(lines[2], "icmp $predicate i64 $cap, $limit")?
-    let (yes, no) = status_edges(lines[3], decision, profiled)?
-    (move cap, move yes, move no)
-}
-
-priv fn require_notice_free(
-    body: str, label: str, extent: ReleaseExtent, capacity: str, done: str, slot: str = "%p",
-) fails { Failure } {
-    let lines = notice_arm(body, label, 4)?
-    let data = release_value(lines[0], "load ptr, ptr $slot, align 8")?
-    let bits = release_value(lines[1], "ptrtoint ptr $data to i64")?
-    let (symbol, stride) = match extent {
-        .SizedBuffer => (FREE_PAYLOAD_SYMBOL, ", i64 1"),
-        .StringCapacity => (STRING_FREE, ""),
-    }
-    let expected = "call fastcc i8 @\"$symbol\"(i64 $bits, i64 $capacity$stride) #"
-    let call = composition_operation(lines[2])?
-    if !call.starts_with(expected) || !thread_attribute(call[expected.len()..]) || lines[3] != "  br label %$done" {
-        fail .Evidence("wrong notification storage release")
-    }
+    guarded_capacity(storage_arm(body, label, 4)?, "%p", predicate, limit, profiled)?
 }
 
 priv fn require_notice_message(body: str) fails { Failure } {
     let (cap, payload, text) = notice_capacity(body, "entry", "slt", 1, true)?
-    require_notice_free(body, text, .StringCapacity, cap, payload)?
-    let lines = notice_arm(body, payload, 3)?
-    let bytes = notice_field(lines[0], "%p", 24)?
+    require_release_arm(body, text, .StringCapacity, cap, payload)?
+    let lines = storage_arm(body, payload, 3)?
+    let bytes = storage_field(lines[0], "%p", 24)?
     if lines[1] != "  call void @$NOTICE_BODY_DROP(ptr nonnull $bytes)" || lines[2] != "  ret void" {
         fail .Evidence("wrong notification body operand")
     }
@@ -127,15 +68,15 @@ priv fn require_notice_bytes(body: str) fails { Failure } {
     let (capacity, zero, allocated) = notice_capacity(body, present, "eq", 0)?
     if absent != zero { fail .Evidence("split empty notification exit") }
     require_stream_arm(body, absent, ["ret void"])?
-    require_notice_free(body, allocated, .SizedBuffer, capacity, absent)?
+    require_release_arm(body, allocated, .SizedBuffer, capacity, absent)?
 }
 
 priv fn require_notice_release(ir: str, symbol: str) fails { Failure } {
     if ir.contains("blockaddress(") || ir.split("@\"$FREE_PAYLOAD_SYMBOL\"").len() != 3 {
         fail .Evidence("ambiguous notification release")
     }
-    require_abandoned_notice(notice_definition(ir, notice_owner_signature(symbol), true)?)?
-    require_notice_option(notice_destructor(ir, NOTICE_OPTION_DROP)?)?
-    require_notice_message(notice_destructor(ir, NOTICE_DROP)?)?
-    require_notice_bytes(notice_destructor(ir, NOTICE_BODY_DROP)?)?
+    require_abandoned_notice(storage_definition(ir, notice_owner_signature(symbol), true)?)?
+    require_notice_option(storage_destructor(ir, NOTICE_OPTION_DROP)?)?
+    require_notice_message(storage_destructor(ir, NOTICE_DROP)?)?
+    require_notice_bytes(storage_destructor(ir, NOTICE_BODY_DROP)?)?
 }
