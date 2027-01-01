@@ -51,8 +51,14 @@ quantifies over every field value. Each literal is preserved and
 overwrites its lane independently of the seed. Each intermediate occurs exactly
 twice in the owner, once as a definition and once at that checked use.
 The only permitted intervening instructions prepare other fields by
-loading, computing addresses or zero extension. The unique return must
-immediately consume the final local. The [rejection tests](../../tools/llvm/return_shape_tests.blood)
+loading, computing addresses or zero extension. The unique return
+consumes the final local immediately after assembly, with one exception.
+For [Pool.close](pool.md#consuming-the-pool) the runner requires the exact
+pool destructor on the original stack slot between the completed triple
+and its return. No register from the chain can be passed to that call.
+The call remains executable. The [shutdown tests](../../tools/llvm/pool_shutdown_tests.blood)
+reject a changed receiver, reordered or duplicated drop and a reference
+to any lane before return. The [rejection tests](../../tools/llvm/return_shape_tests.blood)
 exercise early reads, extra references, control flow, wrong input,
 incomplete or overlapping writes, a second return and a wrong owner.
 

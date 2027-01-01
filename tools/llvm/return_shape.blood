@@ -68,7 +68,7 @@ priv fn field_preparation(line: str) -> bool {
 }
 
 @derive(Copy)
-priv enum AggregateUse { Return, Transfer }
+priv enum AggregateUse { Return, Transfer, PoolShutdown }
 
 // The chain must remain private through the last insertion. Even a
 // transfer into another block may only consume the completed aggregate.
@@ -79,10 +79,20 @@ priv fn require_complete_aggregate(
     let fields = if shape is .Triple | .StringDescriptor { 3u64 } else { 2u64 }
     let previous = "poison"
     let count = 0u64
+    let drop_pending = use is .PoolShutdown
     for line in tail {
         if count == fields {
+            // The final pool owner is destroyed after the entire result
+            // has been assembled. The destructor cannot see any lane.
+            if drop_pending {
+                if shape != .Triple || line != "  call void @$DROP_POOL(ptr nonnull %slot_2)" {
+                    fail .Evidence("unexpected final pool drop")
+                }
+                drop_pending = false
+                continue
+            }
             match use {
-                .Return => if line != "  ret $kind $previous" { fail .Evidence("aggregate return does not match the final field") },
+                .Return | .PoolShutdown => if line != "  ret $kind $previous" { fail .Evidence("aggregate return does not match the final field") },
                 .Transfer => if !line.starts_with("  br label %") { fail .Evidence("unexpected aggregate transfer") },
             }
             return
@@ -100,22 +110,24 @@ priv fn require_complete_return(body: str, tail: [str], shape: ReturnShape) fail
     require_complete_aggregate(body, tail, shape, .Return)?
 }
 
-priv fn checked_return_seeds(body: str, shape: ReturnShape, expected: u64) -> Vec<str> from {} fails { Failure } {
+priv fn checked_return_seeds(
+    body: str, shape: ReturnShape, expected: u64, use: AggregateUse = .Return,
+) -> Vec<str> from {} fails { Failure } {
     let marker = " = insertvalue ${aggregate_type(shape)} poison, "
     let lines = body.split("\n")
     let seeds: Vec<str> = []
     for i in 0..lines.len() {
         if !lines[i].contains(marker) { continue }
-        require_complete_return(body, lines[i..], shape)?
+        require_complete_aggregate(body, lines[i..], shape, use)?
         seeds.push(lines[i].clone())
     }
     if seeds.len() != expected { fail .Evidence("unexpected number of aggregate seeds") }
     move seeds
 }
 
-priv fn return_seed(body: str, shape: ReturnShape) -> str from {} fails { Failure } {
+priv fn return_seed(body: str, shape: ReturnShape, use: AggregateUse = .Return) -> str from {} fails { Failure } {
     if body.split("\n  ret ").len() != 2 { fail .Evidence("expected one aggregate return") }
-    let seeds = checked_return_seeds(body, shape, 1)?
+    let seeds = checked_return_seeds(body, shape, 1, use)?
     seeds[0].clone()
 }
 
@@ -132,7 +144,8 @@ priv fn normalize_return(
     let .Ok(owner) = try std.text.split_once(ir, signature) else { fail .Evidence("unexpected aggregate signature") }
     let .Ok(body) = try std.text.split_once(owner.after, "\n}") else { fail .Evidence("missing aggregate function end") }
     if owner.after.contains(signature) { fail .Evidence("ambiguous aggregate owner") }
-    let seed = return_seed(body.before, shape)?
+    let shutdown = !internal && source_symbol(symbol) is .Some(name) && name == POOL_CLOSE
+    let seed = return_seed(body.before, shape, if shutdown { .PoolShutdown } else { .Return })?
     let checked = complete_seed(body.before, seed)?
     "${owner.before}$signature$checked\n}${body.after}"
 }
