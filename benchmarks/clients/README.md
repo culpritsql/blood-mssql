@@ -75,6 +75,41 @@ round moves the first selected client to the end and then measures that
 order and its reverse. With all six clients, six rounds give each client
 every starting position once in each direction.
 
+### Profiling Blood
+
+From `tools`, run the same loopback workloads through Blood alone.
+
+```sh
+blood run --frozen -- profile --types --reports ../.blood/evidence
+```
+
+Use `--shape VarChar` to profile one workload. Omitting both selectors runs
+the original four. The detailed trace uses a private, temporary copy of the
+TLS peer’s exact reply. The peer removes that copy before reporting success.
+
+`profile-summary.tsv` gives 25 timed queries per layer. The client runs
+`mssql.QueryStream` over TLS. The decoder reads the same TDS packets from
+memory. The consumer validates events retained in a separate untimed pass.
+These layers overlap, so subtracting their times cannot isolate TLS cost.
+
+`profile-allocations.tsv` follows the third warm-up of each client and
+decoder run. Read one workload and scope at a time. Each operation reports
+its call count and the combined Blood heap allocations, allocated bytes
+and buffer copy count. `total` is an independent reading across that
+warm-up. Both the benchmark and report reader check that all charges add
+up to it. TLS reads can split differently on the next query, so the client
+trace can differ from the timed averages.
+
+The first row has its own entry. Further rows use the row number modulo
+the value cycle. For example, `row-mod-8-1` starts with row nine.
+`completion` is the final empty poll, `finish` checks the result summary,
+and `validation` covers the consumer of every event. Only the decoder
+separates packet framing, input and polls that need more input. The client
+charges that work to the stream call that performed it.
+
+The `profile-*.json` files retain individual readings and both traces.
+`profile-controls.tsv` records the responses rejected by the client.
+
 ## What each client reads
 
 Each process establishes one TLS-first TDS 8.0 connection. The peer checks

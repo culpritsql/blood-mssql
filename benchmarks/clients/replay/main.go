@@ -100,6 +100,10 @@ func tlsFixture() (string, *tls.Config, error) {
 func run(parent context.Context, id string, control rowControl) (any, error) {
 	ctx, cancel := context.WithTimeout(parent, runLimit)
 	defer cancel()
+	profiling := id == "profile"
+	if profiling {
+		id = "blood"
+	}
 	cmd, err := driverCommand(ctx, id)
 	if err != nil {
 		return nil, err
@@ -108,6 +112,16 @@ func run(parent context.Context, id string, control rowControl) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	measure := func(fixture string) (any, error) {
+		return script.measure(ctx, cmd, id, control, fixture)
+	}
+	if profiling && control == "" {
+		return withProfileFixture(script.rows, measure)
+	}
+	return measure("")
+}
+
+func (script exchange) measure(ctx context.Context, cmd *exec.Cmd, id string, control rowControl, fixture string) (any, error) {
 	certDir, config, err := tlsFixture()
 	if err != nil {
 		return nil, err
@@ -124,6 +138,9 @@ func run(parent context.Context, id string, control rowControl) (any, error) {
 		return nil, errors.New("listener deadline")
 	}
 	cmd.Env = clientEnvironment(certDir, listener.Addr().(*net.TCPAddr).Port)
+	if fixture != "" {
+		cmd.Env = append(cmd.Env, "BLOOD_TEST_FIXTURE="+fixture)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	cmd.WaitDelay = time.Second
@@ -139,7 +156,7 @@ func run(parent context.Context, id string, control rowControl) (any, error) {
 	listener.Close()
 	result := <-exit
 
-	if parent.Err() != nil {
+	if errors.Is(ctx.Err(), context.Canceled) {
 		return nil, errors.New("comparison cancelled")
 	}
 	if ctx.Err() != nil {

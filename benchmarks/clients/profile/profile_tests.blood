@@ -1,0 +1,110 @@
+namespace rowbench
+
+test "profile rejects incomplete, wrong-sized and nonterminal packets" {
+    let job = row_workload("Numeric.Pull", "")?
+    let capture = capture_for(job)
+    let header: Vec<u8> = [4, 1, 0, 9, 0, 51, 1, 0, 0xd1]
+    for size in 0u64..=header.len() {
+        assert (try decode_fixture(job, header[..size], mut capture, .Measure)) is .Err(.Measurement)
+    }
+    header[1] = 0
+    assert (try decode_fixture(job, header, mut capture, .Measure)) is .Err(.Measurement)
+    header[1] = 1
+    header[3] = 8
+    assert (try decode_fixture(job, header, mut capture, .Trace)) is .Err(.Measurement)
+    assert capture.events.is_empty()
+}
+
+test "profile validates every captured value and terminal marker" {
+    let job = row_workload("MixedText.Pull", "")?
+    job.count = 1
+    let events: Vec<tds.ReplyEvent> = []
+    assert (try observe_capture(job, events)) is .Err(.Measurement)
+    let columns: Vec<tds.Column> = [
+        tds.Column { name: "n", sql_type: .Int, nullable: false },
+        tds.Column { name: "v", sql_type: .Text, nullable: true },
+    ]
+    events.push(.Metadata(move columns))
+    events.push(.Row([.Int(1), .Text("")]))
+    assert (try observe_capture(job, events)) is .Err(.Measurement)
+    events.push(.EndSet(.Some(1)))
+    let observed = observe_capture(job, events)?
+    assert observed.rows == 1 && observed.digest == 1
+    events[1] = .Row([.Int(1), .Text("unexpected")])
+    assert (try observe_capture(job, events)) is .Err(.Measurement)
+    events[1] = .Row([.Int(1), .Null(.Text)])
+    assert (try observe_capture(job, events)) is .Err(.Measurement)
+}
+
+test "profile charges only the first row to cold storage" {
+    let job = row_workload("MixedText.Pull", "")?
+    let capture = capture_for(job)
+    for i in 0u64..17 {
+        let event = tds.ReplyEvent.Row([.Int((i + 1).to_i32())])
+        record_event(mut capture.trace, event, i, heap_snapshot())
+    }
+    assert capture.trace.first.calls == 1
+    assert capture.trace.recurring.len() == 8
+    for group in capture.trace.recurring {
+        assert group.calls == 2 && group.heap == HeapCost {}
+    }
+    assert capture.events.is_empty()
+}
+
+// One complete Numeric response makes the cold row and a zero-call
+// recurring phase observable without a running peer.
+priv fn numeric_reply_packet() -> Vec<u8> {
+    [
+        4, 1, 0, 57, 0, 51, 1, 0,
+        0x81, 2, 0,
+        0, 0, 0, 0, 0, 0, 0x38, 1, 110, 0,
+        0, 0, 0, 0, 0, 0, 0x7f, 1, 118, 0,
+        0xd1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+        0xfd, 0x10, 0, 0xc1, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+    ]
+}
+
+test "profile traces exactly one response without retaining or charging event copies" {
+    let job = row_workload("Numeric.Pull", "")?
+    job.count = 1
+    let packet = numeric_reply_packet()
+    let capture = capture_for(job)
+    let before = heap_snapshot()
+    let row = decode_fixture(job, packet, mut capture, .Trace)?
+    complete_trace(job, mut capture.trace, .Decoder { bytes: packet.len() }, 3, row, before)?
+    assert row.rows == 1 && row.digest == 2 && capture.events.is_empty()
+    assert capture.trace.incomplete.calls == 0 && capture.trace.completion.calls == 1
+    assert capture.trace.first.calls == 1 && capture.trace.recurring[0].calls == 0
+    assert capture.trace.validation.calls == 3
+    let total = capture.trace.total
+    let retained = decode_fixture(job, packet, mut capture, .Retain)?
+    let consumer = observe_capture(job, capture.events)?
+    assert retained.digest == row.digest && consumer.digest == row.digest && capture.events.len() == 3
+    assert capture.trace.total == total
+}
+
+test "profile rejects corrupt traces, wrong row values and incorrect done counts" {
+    let job = row_workload("Numeric.Pull", "")?
+    job.count = 1
+    let packet = numeric_reply_packet()
+    let capture = capture_for(job)
+    let before = heap_snapshot()
+    let row = decode_fixture(job, packet, mut capture, .Trace)?
+    let scope = TraceScope.Decoder { bytes: packet.len() }
+    assert (try complete_trace(job, mut capture.trace, .Client, 3, row, before)) is .Err(.Measurement)
+    assert (try complete_trace(job, mut capture.trace, scope, 2, row, before)) is .Err(.Measurement)
+    capture.trace.validation.calls -= 1
+    assert (try complete_trace(job, mut capture.trace, scope, 3, row, before)) is .Err(.Measurement)
+    capture.trace.validation.calls += 1
+    capture.trace.finish.heap.bytes += 1
+    assert (try complete_trace(job, mut capture.trace, scope, 3, row, before)) is .Err(.Measurement)
+    let value_offset = 36
+    let count_offset = 49
+    packet[value_offset] = 2
+    let wrong = capture_for(job)
+    assert (try decode_fixture(job, packet, mut wrong, .Trace)) is .Err(.Measurement)
+    packet[value_offset] = 1
+    packet[count_offset] = 2
+    let bad_count = capture_for(job)
+    assert (try decode_fixture(job, packet, mut bad_count, .Trace)) is .Err(.Measurement)
+}

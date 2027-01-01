@@ -1,0 +1,99 @@
+/// The network run uses the production pull path. After it returns, run
+/// the same consumer on the packet stream in memory, then on its events.
+/// Every interval must independently validate the complete result.
+namespace rowbench
+
+priv fn profile_connection(move c: mssql.Conn, job: RowWorkload, hw: std.perf.HwCounters, mut trace: AllocationTrace)
+    -> (mssql.Conn, Result<ProfileSeries, Stage>) from {}
+    needs { std.sys.HostTelemetry, std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let series = new_series()
+    for i in 0u64..(WARMUPS + TRIALS) {
+        if i + 1 == TRACE_WARMUP {
+            let start = heap_snapshot()
+            let (returned, result) = trace_pull(move c, job, mut trace)
+            c = move returned
+            let .Ok(row) = result else { return (move c, .Err(.Measurement)) }
+            if (try complete_trace(job, mut trace, .Client, i + 1, row, start)).is_err() {
+                return (move c, .Err(.Measurement))
+            }
+            continue
+        }
+        if i == WARMUPS { start_batch(mut series) }
+        let before = begin(hw)
+        let (returned, result) = read_delivery(move c, job)
+        c = move returned
+        let .Ok(row) = result else { return (move c, .Err(.Measurement)) }
+        if i >= WARMUPS && (try record_sample(mut series, hw, before, row)).is_err() {
+            return (move c, .Err(.Clock))
+        }
+    }
+    if (try finish_batch(mut series)).is_err() { return (move c, .Err(.Clock)) }
+    (move c, .Ok(move series))
+}
+
+priv fn profile_decoder(job: RowWorkload, wire: [u8], hw: std.perf.HwCounters, mut capture: Capture)
+    -> ProfileSeries from {}
+    needs { std.sys.HostTelemetry, std.sys.Clock } fails { Stage }
+{
+    let series = new_series()
+    for i in 0u64..(WARMUPS + TRIALS) {
+        if i + 1 == TRACE_WARMUP {
+            let start = heap_snapshot()
+            let row = decode_fixture(job, wire, mut capture, .Trace)?
+            complete_trace(job, mut capture.trace, .Decoder { bytes: wire.len() }, i + 1, row, start)?
+            continue
+        }
+        if i == WARMUPS { start_batch(mut series) }
+        let before = begin(hw)
+        let row = decode_fixture(job, wire, mut capture, .Measure)?
+        if i >= WARMUPS { record_sample(mut series, hw, before, row)? }
+    }
+    finish_batch(mut series)?
+    move series
+}
+
+priv fn profile_consumer(job: RowWorkload, events: [tds.ReplyEvent], hw: std.perf.HwCounters) -> ProfileSeries from {}
+    needs { std.sys.HostTelemetry, std.sys.Clock } fails { Stage }
+{
+    let series = new_series()
+    for i in 0u64..(WARMUPS + TRIALS) {
+        if i == WARMUPS { start_batch(mut series) }
+        let before = begin(hw)
+        let row = observe_capture(job, events)?
+        if i >= WARMUPS { record_sample(mut series, hw, before, row)? }
+    }
+    finish_batch(mut series)?
+    move series
+}
+
+priv fn profile_layers(
+    job: RowWorkload, session: Session, hw: std.perf.HwCounters, move client: ProfileSeries, move client_trace: AllocationTrace,
+) -> DriverProfile from {} needs { std.sys.HostTelemetry, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { Stage } {
+    let path = setting("FIXTURE")?
+    let .Ok(wire) = try std.sys.Fs.read(path) else { fail .Configuration }
+    let capture = capture_for(job)
+    let decoder = profile_decoder(job, wire.view_of(), hw, mut capture)?
+    let checked = decode_fixture(job, wire.view_of(), mut capture, .Retain)?
+    if checked.digest != client.samples[0].digest || checked.rows != client.samples[0].rows { fail .Measurement }
+    if checked.digest != client_trace.digest || checked.digest != capture.trace.digest { fail .Measurement }
+    let consumer = profile_consumer(job, capture.events, hw)?
+    DriverProfile {
+        session: session.id, protocol: session.protocol, packet: session.packet, client: move client,
+        decoder: move decoder, consumer: move consumer, client_trace: move client_trace, decoder_trace: move capture.trace,
+    }
+}
+
+priv fn measure(move c: mssql.Conn, job: RowWorkload, session: Session)
+    -> (mssql.Conn, Result<DriverProfile, Stage>) from {}
+    needs { std.sys.HostTelemetry, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, tls.Tls }
+{
+    let hw = std.perf.HwCounters.open()
+    defer hw.close()
+    let trace = trace_for(job)
+    let (returned, result) = profile_connection(move c, job, hw, mut trace)
+    match move result {
+        .Err(stage) => (move returned, .Err(stage)),
+        .Ok(client) => (move returned, try profile_layers(job, session, hw, move client, move trace)),
+    }
+}

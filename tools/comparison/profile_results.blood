@@ -1,0 +1,108 @@
+/// The three intervals overlap. Their per-row costs are observations,
+/// never a subtraction attributed to the network or TLS.
+namespace checks
+
+@derive(Copy)
+priv struct CounterTotal {
+    priv sum: u64 = 0,
+    priv present: u64 = 0,
+}
+
+priv fn include_counter(mut total: CounterTotal, reading: Option<u64>) fails { Failure } {
+    if reading is .Some(value) {
+        total.sum = counter_sum(total.sum, value)?
+        total.present += 1
+    }
+}
+
+priv fn per_row(total: CounterTotal, rows: u64) -> str from {} {
+    if total.present != BENCHMARK_SAMPLES { return "-" }
+    "${total.sum.to_f64() / rows.to_f64()}"
+}
+
+priv fn profile_summary(mut table: str, job: ReplayWorkload, layer: str, series: ProfileSeries) fails { Failure } {
+    let times: Vec<u64> = []
+    let heap = HeapCost {}
+    let instructions = CounterTotal {}
+    let cycles = CounterTotal {}
+    for sample in series.samples {
+        times.push(sample.duration_ns)
+        add_cost(mut heap, sample.heap)?
+        include_counter(mut instructions, sample.instructions)?
+        include_counter(mut cycles, sample.cycles)?
+    }
+    let stats = checked_batches(times, 1)?
+    let count = stats.samples.to_f64()
+    let rows = stats.samples * job.result.rows
+    let cpu = series.cpu_ns.to_f64() / rows.to_f64()
+    let rate = job.result.rows.to_f64() * 1_000_000_000.0 / stats.mean_ns_per_iter
+    append_cells(mut table, [
+        job.shape.clone(), layer.clone(), "${stats.samples}", "$rows", "$cpu", "$rate",
+        "${stats.median_ns_per_iter}", "${stats.p95_ns_per_iter}",
+        "${heap.allocations.to_f64() / count}", "${heap.bytes.to_f64() / count}", "${heap.copies.to_f64() / count}",
+        per_row(instructions, rows), per_row(cycles, rows),
+    ])?
+}
+
+priv struct TraceLabel {
+    priv shape: str,
+    priv scope: str,
+    priv warmup: u64,
+}
+
+priv fn allocation_group(mut table: str, label: TraceLabel, operation: str, group: AllocationGroup) fails { Failure } {
+    append_cells(mut table, [
+        label.shape.clone(), label.scope.clone(), "${label.warmup}", operation.clone(), "${group.calls}",
+        "${group.heap.allocations}", "${group.heap.bytes}", "${group.heap.copies}",
+    ])?
+}
+
+priv fn allocation_summary(mut table: str, shape: str, scope: TraceScope, trace: AllocationTrace) fails { Failure } {
+    let owner = if scope == .Client { "client" } else { "decoder" }
+    let label = TraceLabel { shape: shape.clone(), scope: owner, warmup: trace.warmup }
+    allocation_group(mut table, label, "startup", trace.startup)?
+    if scope != .Client {
+        allocation_group(mut table, label, "framing", trace.frames)?
+        allocation_group(mut table, label, "input", trace.input)?
+        allocation_group(mut table, label, "need-input", trace.incomplete)?
+    }
+    allocation_group(mut table, label, "metadata", trace.metadata)?
+    allocation_group(mut table, label, "first-row", trace.first)?
+    for i in 0..trace.recurring.len() {
+        allocation_group(mut table, label, "row-mod-${trace.recurring.len()}-$i", trace.recurring[i])?
+    }
+    allocation_group(mut table, label, "end-set", trace.terminal)?
+    allocation_group(mut table, label, "completion", trace.completion)?
+    allocation_group(mut table, label, "finish", trace.finish)?
+    allocation_group(mut table, label, "validation", trace.validation)?
+    allocation_group(mut table, label, "total", .{ calls: 1, heap: trace.total })?
+}
+
+priv fn profile_client(reports: str, dst: str, selection: ReplaySelection)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Failure }
+{
+    let plan = comparison_plan(["profile"], selection)?
+    let controls = validate_rejections(dst, plan.groups)?
+    let table = "shape\tlayer\tsamples\trows\tcpu_ns_per_row\trows_per_s\tp50_ns\tp95_ns"
+    table.push("\tallocations_per_query\tbytes_per_query\tbuffer_copies_per_query\tinstructions_per_row\tcycles_per_row\n")
+    let allocations = "shape\tscope\twarmup\toperation\tcalls\tallocations\tbytes\tbuffer_copies\n"
+    for group in plan.groups {
+        let job = group.job
+        let shape = job.shape
+        let raw = replay_once(dst, job, "profile")?
+        let report = checked_profile(raw, job)?
+        let profile = report.client
+        profile_summary(mut table, job, "client", profile.client)?
+        profile_summary(mut table, job, "decoder", profile.decoder)?
+        profile_summary(mut table, job, "consumer", profile.consumer)?
+        allocation_summary(mut allocations, shape, .Client, profile.client_trace)?
+        allocation_summary(mut allocations, shape, .Decoder { bytes: job.bytes }, profile.decoder_trace)?
+        require_measurement_scope()?
+        write_text("$reports/profile-$shape.json", raw)?
+        say("$shape passed $BENCHMARK_SAMPLES samples at each layer")?
+    }
+    require_measurement_scope()?
+    write_text("$reports/profile-controls.tsv", controls)?
+    write_text("$reports/profile-allocations.tsv", allocations)?
+    write_text("$reports/profile-summary.tsv", table)?
+}

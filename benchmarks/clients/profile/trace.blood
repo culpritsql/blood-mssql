@@ -1,0 +1,88 @@
+/// Attribute a single warmup. The timed client still calls read_delivery
+/// unchanged. Both traces charge each event before its consumer runs.
+namespace rowbench
+
+priv fn value_period(job: RowWorkload) -> u64 {
+    match job.values {
+        .Mixed(values) => values.len(),
+        .NullableSquares => 5,
+        .Typed(_) => 2,
+        _ => 1,
+    }
+}
+
+priv fn trace_for(job: RowWorkload) -> AllocationTrace {
+    .{ recurring: Vec.filled<AllocationGroup>(value_period(job), .{}) }
+}
+
+priv fn charge(mut group: AllocationGroup, before: HeapCost) {
+    let cost = heap_delta(before)
+    group.calls += 1
+    group.heap.allocations += cost.allocations
+    group.heap.bytes += cost.bytes
+    group.heap.copies += cost.copies
+}
+
+priv fn record_event(mut trace: AllocationTrace, event: tds.ReplyEvent, previous: u64, before: HeapCost) {
+    match event {
+        .Metadata(_) => charge(mut trace.metadata, before),
+        .EndSet(_) => charge(mut trace.terminal, before),
+        .Row(_) => {
+            if previous == 0 { charge(mut trace.first, before) }
+            else {
+                let position = (previous + 1) % trace.recurring.len()
+                charge(mut trace.recurring[position], before)
+            }
+        },
+    }
+}
+
+priv fn trace_event(
+    job: RowWorkload, mut trace: AllocationTrace, mut seen: RowObservation, event: tds.ReplyEvent, before: HeapCost,
+) {
+    record_event(mut trace, event, seen.rows, before)
+    let validation = heap_snapshot()
+    observe_event(job, mut seen, event)
+    charge(mut trace.validation, validation)
+}
+
+priv fn complete_trace(
+    job: RowWorkload, mut trace: AllocationTrace, scope: TraceScope, warmup: u64, row: RowObservation, before: HeapCost,
+) fails { Stage } {
+    trace.total = heap_delta(before)
+    trace.warmup = warmup
+    trace.rows = row.rows
+    trace.digest = row.digest
+    if (try check_trace(trace, scope, job.count, value_period(job))).is_err() { fail .Measurement }
+}
+
+// Match the pull consumer's ownership rules. Even a failed next_into
+// must return the connection through finish before the error is reported.
+priv fn trace_pull(move c: mssql.Conn, job: RowWorkload, mut trace: AllocationTrace)
+    -> (mssql.Conn, Result<RowObservation, RowTimingFailure>) from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let startup = heap_snapshot()
+    let stream = match move c.query_stream(.Batch(job.query)) {
+        .Opened(stream) => move stream,
+        .Failed { conn, .. } => return (move conn, .Err(.Query)),
+    }
+    charge(mut trace.startup, startup)
+    let seen = RowObservation {}
+    let slot: Option<tds.ReplyEvent> = .None
+    loop {
+        let before = heap_snapshot()
+        if !stream.next_into(mut slot) {
+            charge(mut trace.completion, before)
+            break
+        }
+        let .Some(event) = slot else { seen.stage = .Rejected; break }
+        trace_event(job, mut trace, mut seen, event, before)
+    }
+    if slot.is_some() { seen.stage = .Rejected }
+    let finish = heap_snapshot()
+    let (returned, summary) = stream.finish()
+    let result = stream_observation(seen, summary)
+    charge(mut trace.finish, finish)
+    (move returned, result)
+}

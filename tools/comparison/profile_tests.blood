@@ -1,0 +1,146 @@
+namespace checks
+
+// MixedText has eight phases. Ordinal one has already been charged
+// separately, so only 1,023 further rows belong to phase one.
+priv fn mixed_profile_trace(job: ReplayWorkload, decoder: bool) -> AllocationTrace {
+    let phases = Vec.filled<AllocationGroup>(8, .{ calls: 1024 })
+    phases[1].calls = 1023
+    let trace = AllocationTrace {
+        warmup: 3, rows: 8192, digest: job.result.digest, recurring: move phases,
+        startup: .{ calls: 1, heap: .{ allocations: 1, bytes: 64 } },
+        metadata: .{ calls: 1 }, first: .{ calls: 1, heap: .{ allocations: 1, bytes: 32, copies: 1 } },
+        terminal: .{ calls: 1 }, completion: .{ calls: 1 }, validation: .{ calls: 8194 },
+        finish: .{ calls: 1, heap: .{ allocations: 1, bytes: 16, copies: 2 } },
+        total: .{ allocations: 3, bytes: 112, copies: 3 },
+    }
+    if decoder {
+        trace.frames.calls = 192
+        trace.input.calls = 192
+        trace.incomplete.calls = 191
+    }
+    move trace
+}
+
+priv fn profile_series_fixture(job: ReplayWorkload, cost: HeapCost) -> ProfileSeries {
+    let samples: Vec<ProfileSample> = []
+    for i in 1u64..=25 {
+        samples.push(.{
+            duration_ns: i * 1000, rows: job.result.rows, digest: job.result.digest, heap: cost,
+            instructions: .None, cycles: .None,
+        })
+    }
+    ProfileSeries { cpu_ns: 25_000, samples: move samples }
+}
+
+priv fn mixed_profile_fixture(job: ReplayWorkload) -> PeerReport<DriverProfile> from {} {
+    let decoder_trace = mixed_profile_trace(job, true)
+    let decoder = profile_series_fixture(job, decoder_trace.total)
+    let client = profile_series_fixture(job, .{ allocations: 4, bytes: 144, copies: 4 })
+    client.samples[1].heap.bytes += 512
+    PeerReport<DriverProfile> {
+        peak_rss_bytes: 4096, stream_bytes: job.bytes, stream_sha256: job.digest.clone(), tls_version: 772, cipher_suite: 4865,
+        client: DriverProfile {
+            session: 51, protocol: 134217728, packet: 8000, client: move client, decoder: move decoder,
+            consumer: profile_series_fixture(job, .{}), client_trace: mixed_profile_trace(job, false),
+            decoder_trace: move decoder_trace,
+        },
+    }
+}
+
+test "each layer reconciles its own warmup even when live TLS costs change" {
+    let job = replay_workload("MixedText")?
+    let receipt = mixed_profile_fixture(job)
+    let checked = checked_profile("${std.json.encode(receipt)}\n", job)?
+    let table = ""
+    allocation_summary(mut table, job.shape, .Client, checked.client.client_trace)?
+    allocation_summary(mut table, job.shape, .Decoder { bytes: job.bytes }, checked.client.decoder_trace)?
+    assert table.contains("MixedText\tclient\t3\trow-mod-8-1\t1023\t0\t0\t0\n")
+    assert table.contains("MixedText\tdecoder\t3\tneed-input\t191\t0\t0\t0\n")
+    assert table.contains("MixedText\tclient\t3\ttotal\t1\t3\t112\t3\n")
+    assert !table.contains("client\t3\tframing")
+    receipt.client.decoder.samples[24].heap.bytes += 1
+    assert (try checked_profile("${std.json.encode(receipt)}\n", job)) is .Err(.Evidence(_))
+    receipt.client.decoder.samples[24].heap.bytes -= 1
+    receipt.client.client_trace.total.bytes += 1
+    assert (try checked_profile("${std.json.encode(receipt)}\n", job)) is .Err(.Evidence(_))
+    receipt.client.client_trace.total.bytes -= 1
+    receipt.client.decoder_trace.total.copies -= 1
+    assert (try checked_profile("${std.json.encode(receipt)}\n", job)) is .Err(.Evidence(_))
+}
+
+test "wrong phase counts, missing calls or hidden charges invalidate a profile" {
+    let job = replay_workload("MixedText")?
+    let trace = mixed_profile_trace(job, false)
+    trace.recurring[1].calls += 1
+    trace.recurring[0].calls -= 1
+    assert (try check_trace(trace, .Client, 8192, 8)) == .Err(.Calls)
+    trace = mixed_profile_trace(job, false)
+    trace.completion.calls = 0
+    assert (try check_trace(trace, .Client, 8192, 8)) == .Err(.Calls)
+    trace = mixed_profile_trace(job, false)
+    trace.frames.heap = trace.startup.heap
+    trace.startup.heap = .{}
+    assert (try check_trace(trace, .Client, 8192, 8)) == .Err(.Cost)
+    trace = mixed_profile_trace(job, false)
+    trace.finish.heap.allocations = std.u64.MAX
+    assert (try check_trace(trace, .Client, 8192, 8)) == .Err(.Cost)
+    trace = mixed_profile_trace(job, false)
+    trace.digest += 1
+    assert (try check_profile_trace(job, trace, .Client)) is .Err(.Evidence(_))
+    trace = mixed_profile_trace(job, true)
+    assert (try check_trace(trace, .Client, 8192, 8)) == .Err(.Calls)
+    assert (try check_trace(trace, .Decoder { bytes: 0 }, 8192, 8)) == .Err(.Shape)
+    assert (try check_trace(trace, .Decoder { bytes: job.bytes }, 8192, 0)) == .Err(.Shape)
+    trace.warmup = 4
+    assert (try check_profile_trace(job, trace, .Decoder { bytes: job.bytes })) is .Err(.Evidence(_))
+}
+
+test "profiling accepts one workload selection and no external clients or repeated rounds" {
+    let full = parse_options(["profile", "--types"])?
+    assert full.task == .Profile && full.replay is .Types
+    let one = parse_options(["profile", "--shape", "Decimal38"])?
+    assert one.task == .Profile && one.replay is .Only(shape) && shape == "Decimal38"
+    let invalid: Vec<Vec<str>> = [
+        ["profile", "--client", "blood"], ["profile", "--rounds", "1"],
+        ["profile", "--types", "--shape", "Numeric"], ["profile", "--shape", "Decimal", "--types"],
+        ["profile", "--shape", "Numeric", "--shape", "Bit"], ["profile", "--shape"],
+    ]
+    for args in invalid { assert (try parse_options(args)) is .Err(.Usage(_)) }
+}
+
+test "partial counters remain unavailable and arithmetic overflow always rejects the profile" {
+    let job = replay_workload("MixedText")?
+    let series = profile_series_fixture(job, .{})
+    for i in 0..series.samples.len() {
+        series.samples[i].cycles = .Some(job.result.rows * 4)
+    }
+    series.samples[0].instructions = .Some(1)
+    let table = ""
+    profile_summary(mut table, job, "client", series)?
+    assert table.ends_with("\t-\t4.0\n")
+    series.samples[1].instructions = .Some(std.u64.MAX)
+    assert (try profile_summary(mut table, job, "client", series)) is .Err(.Evidence(_))
+    series.samples[1].instructions = .None
+    series.samples[0].heap.allocations = std.u64.MAX
+    series.samples[1].heap.allocations = 1
+    assert (try profile_summary(mut table, job, "client", series)) is .Err(.Evidence(_))
+}
+
+test "all profile samples need nonzero timing and the exact result" {
+    let job = replay_workload("MixedText")?
+    let series = profile_series_fixture(job, .{})
+    series.samples[24].duration_ns = 0
+    assert (try check_series(job, series)).is_err()
+    series.samples[24].duration_ns = 1
+    series.samples[4].rows -= 1
+    assert (try check_series(job, series)).is_err()
+    series.samples[4].rows += 1
+    series.samples[8].digest += 1
+    assert (try check_series(job, series)).is_err()
+    series.samples[8].digest -= 1
+    series.cpu_ns = 0
+    assert (try check_series(job, series)).is_err()
+    series.cpu_ns = 1
+    series.samples.truncate(24)
+    assert (try check_series(job, series)).is_err()
+}

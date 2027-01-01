@@ -1,0 +1,95 @@
+/// Replay complete packets through the public TDS decoder. Retain
+/// events only in the later untimed pass for the consumer measurement.
+namespace rowbench
+
+priv const HEADER_BYTES: u64 = 8
+
+@derive(Copy, Eq)
+priv enum DecoderPass { Measure, Trace, Retain }
+
+priv struct Capture {
+    trace: AllocationTrace,
+    events: Vec<tds.ReplyEvent> = [],
+}
+
+priv fn capture_for(job: RowWorkload) -> Capture {
+    .{ trace: trace_for(job) }
+}
+
+priv struct Decoding {
+    stream: tds.ReplyStream,
+    slot: Option<tds.ReplyEvent> = .None,
+    seen: RowObservation = .{},
+}
+
+@inline
+priv fn deliver_packet(
+    mut state: Decoding, job: RowWorkload, payload: [u8], mut capture: Capture, pass: DecoderPass, final_packet: bool,
+) fails { Stage } {
+    let tracing = pass == .Trace
+    let before = if tracing { heap_snapshot() } else { HeapCost {} }
+    if (try state.stream.push(payload)).is_err() { fail .Measurement }
+    if tracing { charge(mut capture.trace.input, before) }
+    loop {
+        if tracing { before = heap_snapshot() }
+        let .Ok(ready) = try state.stream.poll_into(mut state.slot) else { fail .Measurement }
+        if !ready {
+            if tracing {
+                if final_packet { charge(mut capture.trace.completion, before) }
+                else { charge(mut capture.trace.incomplete, before) }
+            }
+            break
+        }
+        let .Some(event) = state.slot else { fail .Measurement }
+        if tracing {
+            trace_event(job, mut capture.trace, mut state.seen, event, before)
+        } else {
+            if pass == .Retain { capture.events.push(event.clone()) }
+            observe_event(job, mut state.seen, event)
+        }
+    }
+}
+
+priv fn finish_decoding(move state: Decoding) -> RowObservation fails { Stage } {
+    let .Ok(reply) = try state.stream.finish() else { fail .Measurement }
+    if reply.failed || reply.fatal || reply.attention_ack || reply.server_error.is_some() || !reply.result.sets.is_empty() {
+        fail .Measurement
+    }
+    let .Ok(row) = completed_rows(state.seen) else { fail .Measurement }
+    row
+}
+
+@inline
+priv fn decode_fixture(job: RowWorkload, wire: [u8], mut capture: Capture, pass: DecoderPass)
+    -> RowObservation fails { Stage }
+{
+    let tracing = pass == .Trace
+    let startup = if tracing { heap_snapshot() } else { HeapCost {} }
+    let reader = tds.MessageReader.new()
+    let .Ok(stream) = try tds.ReplyStream.new(.Query, .{}, native_types(job).incoming(true)) else { fail .Measurement }
+    let state = Decoding { stream: move stream }
+    if tracing { charge(mut capture.trace.startup, startup) }
+    let offset = 0u64
+    while offset < wire.len() {
+        let before = if tracing { heap_snapshot() } else { HeapCost {} }
+        let size = std.num.min(PROFILE_FRAME_BYTES, wire.len() - offset)
+        let end = offset + size
+        if (try reader.push(wire[offset..end])).is_err() { fail .Measurement }
+        let .Ok(.Some(packet)) = try reader.next_packet_view(PROFILE_FRAME_BYTES.to_u16()) else { fail .Measurement }
+        if packet.eom != (end == wire.len()) || packet.payload.len() + HEADER_BYTES != size { fail .Measurement }
+        if tracing { charge(mut capture.trace.frames, before) }
+        deliver_packet(mut state, job, packet.payload, mut capture, pass, packet.eom)?
+        offset = end
+    }
+    let before = if tracing { heap_snapshot() } else { HeapCost {} }
+    let result = finish_decoding(move state)?
+    if tracing { charge(mut capture.trace.finish, before) }
+    result
+}
+
+priv fn observe_capture(job: RowWorkload, events: [tds.ReplyEvent]) -> RowObservation fails { Stage } {
+    let seen = RowObservation {}
+    for event in events { observe_event(job, mut seen, event) }
+    let .Ok(row) = completed_rows(seen) else { fail .Measurement }
+    row
+}
