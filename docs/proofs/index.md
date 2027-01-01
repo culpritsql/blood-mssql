@@ -4,10 +4,10 @@
 
 **Full formal verification is open.** Three kinds of evidence answer different questions. Symbolic contracts apply to the emitted functions under specific input assumptions. Exhaustive model checks apply to reachable states of stated abstractions. Executions show the behavior of particular builds, inputs and hosts. A real SQL Server exchange can detect a mistake in both a model and a parser.
 
-At `5893245` the [compiled proof run](https://github.com/culpritsql/blood-mssql/actions/runs/53147858116/job/164580087518) passed for
-all **445 tracked TDS functions and trait implementations**, 301 of 374
-native client subjects and **all 27 adapter subjects**. Of these 773 subjects,
-48 rely on an [external clock assumption](deadlines.md#direct-caller-checks-with-the-darwin-clock-assumption).
+At `7c9783b` the [compiled proof run](https://github.com/culpritsql/blood-mssql/actions/runs/53156996377/job/164608751808) passed for
+all **445 tracked TDS functions and trait implementations**, 306 of 374
+native client subjects and **all 27 adapter subjects**. Of these 778 subjects,
+53 rely on an [external clock assumption](deadlines.md#direct-caller-checks-with-the-darwin-clock-assumption).
 The other 725 have a direct contract without that assumption. The
 [typed batch contract](symbolic-adapter.md#checking-a-complete-typed-batch)
 covers one concrete row type and bounded batches. The [inventory](contract-backlog.md)
