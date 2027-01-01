@@ -599,6 +599,25 @@ zero mistaken for exhaustion, and a missing row drop on interruption.
 
 ## Entering bulk mode
 
+The [request sender](../../verification/llvm/mssql.send_request.saw)
+and [bulk setup](../../verification/llvm/mssql.enter_bulk.saw) run the
+first checkpoint directly under the
+[Darwin clock assumption](deadlines.md#direct-caller-checks-with-the-darwin-clock-assumption).
+For every deadline at or before the sample, with cancellation masked,
+each reports `Timeout` at `Send` with outcome `NotSent` and neither
+optional diagnostic. Only the deadline at byte 80 of the request needs
+initialization. The channel, session and services remain inaccessible
+and the calling thread's mask is unchanged. The setup case admits every
+64-bit cleanup budget.
+
+The [dispatch check](../../tools/llvm/request_clock_origin.blood)
+requires the original channel, session, request and services through the
+setup call. It binds the first deadline load to the mandatory call of
+`time_left` and checks both uses of that compiled helper. The transcript
+requires one host sample. Successful admission and the later checkpoint
+fall outside these expiry cases. Controls replace the outcome with
+`Unknown` and the cause with `Cancelled`.
+
 The [setup path](../../verification/continuation/mssql.enter_bulk.cfg)
 uses a SQL batch before sending a bulk token. Its
 [control checks](../../tools/llvm/continuation_bulk_setup_control.blood)
