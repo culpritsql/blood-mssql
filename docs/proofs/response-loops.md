@@ -130,11 +130,12 @@ initial state checks that an owner reaches the queue even though an
 immediate release leaves the queue empty. It does not assert that a
 particular application enters the decoder recursively.
 
-A ninth goal repeats the retained success case with a [previous row](../../verification/llvm/reservations.saw) of one or two arbitrary INT values in a two-slot allocation. Both input lengths must yield the correct two fields at the supplied address with an intact guard word and zero new worker charges. Three further goals exercise suppression, replacement and rejection with caller-owned storage.
+A ninth goal repeats the retained success case with a [previous row](../../verification/llvm/reservations.saw) of one or two arbitrary INT values in a two-slot allocation. Both input lengths must yield the correct two fields at the supplied address with an intact guard word and zero new worker charges. Four further goals exercise suppression, replacement and rejection with caller-owned storage.
 
 * Suppression sets the previous length of one or two to zero while retaining the same allocation. The check covers the guard and zero new charges. It makes no claim about bytes outside the new length.
 * A previous row of one INT with capacity one must reach the active disposer with the original pointer, payload and guard. The caller receives a fresh two-slot allocation with both validated fields and the expected 72-byte charge.
 * An incomplete NBC bitmap at any tested width and either retention setting must transfer the occupied two-slot allocation to the disposer unchanged. The caller receives an empty descriptor. No column data needs to be read.
+* Every rejection in the second column of an occupied two-field row must enqueue the original two-slot allocation with the newly decoded first field, the previous second INT, and its guard intact. This includes all truncated INTN payloads. The caller keeps no partial row and incurs no additional allocation.
 
 The [reader profile](../../tools/llvm/allocated_reader.blood) names
 both internal allocator functions and checks their full argument lists.

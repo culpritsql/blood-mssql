@@ -75,14 +75,19 @@ let supplied_row retain = do {
     return (vector, stored);
 };
 
+let prior_int cells index value = do {
+    llvm_points_to_at_type (llvm_elem cells index) (llvm_int 8) (llvm_term {{ 4 : [8] }});
+    let at = llvm_elem cells (eval_int {{ `index + 1 : [64] }});
+    llvm_points_to_at_type at (llvm_int 32) (llvm_term value);
+};
+
 // Replacing a one-slot vector transfers its exact descriptor and
 // unchanged Int to the active disposer. The new vector belongs to the caller.
 let short_row _ = do {
     previous <- llvm_alloc (llvm_array 5 (llvm_int 64));
     prior <- llvm_fresh_var "previous" (llvm_int 32);
     let unchanged = do {
-        llvm_points_to_at_type (llvm_elem previous 0) (llvm_int 8) (llvm_term {{ 4 : [8] }});
-        llvm_points_to_at_type (llvm_elem previous 1) (llvm_int 32) (llvm_term prior);
+        prior_int previous 0 prior;
         llvm_points_to (llvm_elem previous 4) (llvm_term {{ 0 : [64] }});
     };
     unchanged;
@@ -98,11 +103,47 @@ let short_row _ = do {
     return (vector, stored);
 };
 
-let reading_from supply queued retain outcome expected = verify_reader (do {
+// A fresh vector is reserved only after the bitmap fits.
+let rejected_fresh queued retain charge = do {
+    let absent memory a = return ();
+    observe <- if retain then rejected_row queued else return absent;
+    spare <- empty_row;
+    let check result memory a b tag = do {
+        if retain then uncached_counters charge {{ charge * 72 }} else return ();
+        observe memory a;
+    };
+    return (spare,check);
+};
+
+// A complete old row is overwritten in place. If the second field
+// fails, the disposer must receive the newly written first cell and
+// the untouched second cell. The caller must see neither.
+let rejected_replacement _ = do {
+    (_,pending) <- row_disposal {{ 1 : [1] }};
+    let two = {{ 2 : [64] }};
+    previous <- llvm_alloc (llvm_array 9 (llvm_int 64));
+    prior <- llvm_fresh_var "previous values" (llvm_array 2 (llvm_int 32));
+    let remaining = do {
+        prior_int previous 4 {{ prior@1 }};
+        llvm_points_to (llvm_elem previous 8) (llvm_term {{ 0 : [64] }});
+    };
+    prior_int previous 0 {{ prior@0 }};
+    remaining;
+    spare <- llvm_alloc (llvm_array 3 (llvm_int 64));
+    retain_vector spare 0 1 2 previous two two;
+    let check result memory a b tag = do {
+        uncached_counters {{ 0 : [64] }} {{ 0 : [64] }};
+        pending previous two two;
+        let (present,start) = a;
+        checked_int_cell previous 0 present memory start tag;
+        remaining;
+    };
+    return (spare,check);
+};
+
+let reading_from supply retain outcome expected = verify_reader (do {
     if retain then uncached_thread else return ();
     let success = eval_bool {{ (`outcome : [8]) == 0 }};
-    let unchanged memory a = return ();
-    observe <- if success then return unchanged else if retain then rejected_row queued else return unchanged;
     let keep = if retain then {{ 1 : [1] }} else {{ 0 : [1] }};
     (reader, source, len, pos, memory) <- new_reader;
     compressed <- llvm_fresh_var "compressed" (llvm_int 1);
@@ -114,35 +155,37 @@ let reading_from supply queued retain outcome expected = verify_reader (do {
     (cols,wires) <- two_column_metadata first second;
     (decoder, original, updated) <- row_owner cols wires;
     out <- result_buffer 4;
-    (spare,stored) <- supply retain;
+    let charge = {{ (if (compressed == 1) && (pos == len) then 0 else 1) : [64] }};
+    (spare,stored) <- supply charge;
     llvm_execute_func [out,decoder,reader,llvm_term compressed,llvm_term keep,spare];
     if success then do {
         reader_progress reader source len end;
         result_tag out {{ 0 : [8] }};
-        stored spare memory a b expected;
     } else do {
         reader_outcome reader source len end out {{ False }};
         request_empty_vector spare 0;
-        // A truncated bitmap fails before the row reserve.
-        let charge = {{ (if (compressed == 1) && (pos == len) then 0 else 1) : [64] }};
-        if retain then uncached_counters charge {{ charge * 72 }} else return ();
     };
-    observe memory a;
+    stored spare memory a b expected;
     llvm_points_to decoder (if success then updated else original);
     llvm_points_to_array_prefix source memory len;
 });
-let reading = reading_from fresh_row;
+let accepted supply retain = reading_from (\_ -> supply retain) retain 0;
+let reading queued retain outcome =
+    if eval_bool {{ (`outcome : [8]) == 0 }}
+    then accepted fresh_row retain
+    else reading_from (rejected_fresh queued retain) retain outcome;
 let consumed = reading false;
 committed <- consumed false 0 {{ 4 : [8] }};
 retained <- consumed true 0 {{ 4 : [8] }};
-reused <- reading_from supplied_row false true 0 {{ 4 : [8] }};
-cleared <- reading_from supplied_row false false 0 {{ 4 : [8] }};
-grown <- reading_from short_row false true 0 {{ 4 : [8] }};
+reused <- accepted supplied_row true {{ 4 : [8] }};
+cleared <- accepted supplied_row false {{ 4 : [8] }};
+grown <- accepted short_row true {{ 4 : [8] }};
 late <- consumed false 1 {{ 4 : [8] }};
 early <- consumed false 2 {{ 4 : [8] }};
 retainedLate <- consumed true 1 {{ 4 : [8] }};
 retainedEarly <- consumed true 2 {{ 4 : [8] }};
 queuedLate <- reading true true 1 {{ 4 : [8] }};
+replacedLate <- reading_from rejected_replacement true 1 {{ 4 : [8] }};
 
 // A short bitmap leaves the decoder and cursor intact and relinquishes any prior row.
 // No row metadata or bitmap contents need to be readable here.
