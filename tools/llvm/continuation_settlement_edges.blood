@@ -1,0 +1,103 @@
+// Check the direction of both reuse tests and all three retirement
+// causes independently of the exact wrapper comparison.
+namespace checks
+
+priv fn settlement_frame() -> Vec<str> {
+    [
+        "  %i = alloca %1, align 8",
+        "  %i124 = alloca %2, align 8",
+        "  %i125 = alloca %2, align 8",
+        "  %i126 = alloca [215 x i8], align 1",
+        "  %i127 = alloca %1, align 8",
+        "  %i128 = alloca %6, align 8",
+        "  %i129 = alloca %7, align 8",
+        "  %i130 = alloca %1, align 8",
+        "  %i131 = alloca %1, align 8",
+        "  %i132 = alloca %7, align 8",
+        "  %i133 = alloca %6, align 8",
+        "  %i134 = alloca %7, align 8",
+        "  %i135 = alloca %7, align 8",
+        "  %i136 = alloca %1, align 8",
+    ]
+}
+
+@derive(Copy)
+priv enum ReusePoint { Initial, Recheck }
+
+priv fn reuse_fork(lines: [str], point: ReusePoint) -> (str, str) from {} fails { Failure } {
+    let samples = settlement_samples()
+    let (sample,role,policy,reason) = match point {
+        .Initial => (samples[0].clone(), "initial", "%i128", "%i"),
+        .Recheck => (samples[1].clone(), "recheck", "%i133", "%i127"),
+    }
+    if lines.len() != 5 { fail .Evidence("wrong session reuse path") }
+    let cancellation = release_value(lines[0], "call fastcc i1 @\"$sample\"()")?
+    if lines[1] != "  call void @llvm.lifetime.start.p0(i64 -1, ptr $policy)" {
+        fail .Evidence("wrong session reuse storage")
+    }
+    let inputs = "ptr %arg122, i1 $cancellation, ptr $policy, ptr $reason"
+    let status = release_value(lines[2], "call i16 @\"<$role.call>\"($inputs)")?
+    let usable = release_value(lines[3], "icmp eq i16 $status, 1")?
+    status_edges(lines[4], usable, false)?
+}
+
+priv fn reset_fork(arm: str) -> (str, str) from {} fails { Failure } {
+    let lines = arm.split("\n")
+    let inputs = "ptr sret(%1) align 8 %i136, ptr %arg122, ptr %arg123"
+    let head: Vec<str> = [
+        "  call void @llvm.lifetime.start.p0(i64 216, ptr nonnull %i136)",
+        "  call fastcc void @\"<$RESET_SESSION.effect>\"($inputs)",
+        "  call void @llvm.lifetime.start.p0(i64 -1, ptr %i130)",
+    ]
+    let n = require_transfer_prefix(lines, head, 2)?
+    let reply = "ptr %i136, ptr %i124, ptr %i126, ptr %i130, ptr %i125"
+    let ok = release_value(lines[n], "call i1 @\"<reply.call>\"($reply)")?
+    status_edges(lines[n + 1], ok, false)?
+}
+
+priv fn settlement_exit(item: SettlementMove) -> Vec<str> from {} {
+    let slot = item.slot
+    let role = settlement_role(item.path)
+    let steps: Vec<str> = [
+        "call void @llvm.lifetime.start.p0(i64 1016, ptr nonnull $slot)",
+        "call void @\"<$role.call>\"(ptr $slot, ptr %arg122)",
+    ]
+    if item.path == .Failed {
+        steps.push("call void @llvm.lifetime.start.p0(i64 -1, ptr %i131)")
+        steps.push("call void @\"<reason.call>\"(ptr %i131, ptr %i125)")
+    }
+    let retire = retirement_sites()
+    let (site,reason) = match item.path {
+        .Refused => (retire[0].clone(), ", ptr %i"),
+        .Failed => (retire[1].clone(), ", ptr %i131"),
+        .Unusable => (retire[2].clone(), ", ptr %i127"),
+        .Ready => ("<$PUBLISH_SESSION.effect>", ""),
+    }
+    let inputs = "ptr sret(%0) align 8 %arg, $ROW_TUPLE %arg121, ptr $slot$reason, ptr %arg123"
+    steps.push("call fastcc void @\"$site\"($inputs)")
+    if item.path == .Failed { steps.push("call void @llvm.lifetime.end.p0(i64 216, ptr nonnull %i131)") }
+    steps.push("call void @llvm.lifetime.end.p0(i64 1016, ptr nonnull $slot)")
+    steps.push("br label %UnifiedReturnBlock")
+    move steps
+}
+
+priv fn require_settlement_edges(block: str) fails { Failure } {
+    let arms = block.split("\n\n")
+    if arms.len() != 8 { fail .Evidence("wrong session settlement arm count") }
+    let start = arms[0].split("\n")
+    let n = require_transfer_prefix(start, settlement_frame(), 5)?
+    let (reset, refused) = reuse_fork(start[n..], .Initial)?
+    let (recheck, failed) = reset_fork(continuation_arm(block, reset)?)?
+    let current = continuation_arm(block, recheck)?.split("\n")
+    let (ready, unusable) = reuse_fork(current, .Recheck)?
+    for item in settlement_moves() {
+        let path = match item.path {
+            .Refused => refused,
+            .Failed => failed,
+            .Unusable => unusable,
+            .Ready => ready,
+        }
+        require_stream_arm(block, path, settlement_exit(item))?
+    }
+    require_stream_arm(block, "UnifiedReturnBlock", ["ret void"])?
+}
