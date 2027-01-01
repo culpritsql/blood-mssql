@@ -203,8 +203,27 @@ a client-side XML parser with network or file access.
   configuration diagnostic. The owner returns `BeforeCommit` with
   `Bind` and `NotSent` under the [clock assumption](deadlines.md).
   The checked append boundary isolates two fast writes on the valid
-  builder path. Executing either would fail these checks. This scope
-  leaves successful SQL construction and quoting to the wire tests.
+  builder path. Reaching either would fail these checks.
+* The [RECEIVE builder](../../verification/continuation/mssql.receive_statement.cfg)
+  continues through both validation results. It requires the direct
+  identifier and quoting checks. The [caller](../../tools/llvm/continuation_queue_control.blood)
+  validates the schema before the name and quotes each only after both
+  checks succeed. Either failure preserves the six-word error, including
+  separate pointer cases. For every wait the high bit selects exactly
+  the values above 2,147,483,647.
+  The successful path constructs the qualified name with a single period,
+  moves its descriptor, sets the 83-byte WAITFOR prefix and appends the
+  14-byte `), TIMEOUT @P1` suffix. The [append checks](../../tools/llvm/continuation_queue_append.blood)
+  cover the fast writes, the ownership and room decisions, and the same
+  literal arguments on both growth paths. The suffix size check uses
+  a 65-bit sum and excludes unsigned overflow on the owned path in
+  accordance with the emitted addition. All three release decisions
+  use the full signed capacity. Publication preserves both a live
+  pointer and a raw first word in separate checks. The continuation
+  assumes successful quoting, formatting and growth satisfy the string
+  ownership and capacity contracts, and assumes correct destruction.
+  It does not execute the allocator or verify arbitrary-length contents
+  produced inside those calls.
 * [Broker dispatch](../../verification/llvm/mssql.broker_statement.saw)
   and [receive and end](../../verification/llvm/mssql.receive_and_end.saw)
   reject every busy, closed or rollback-only RPC state at every absolute
