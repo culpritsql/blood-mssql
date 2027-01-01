@@ -64,7 +64,7 @@ it supplies remain external inputs.
   [flush failure](../../verification/continuation/mssql.try_send.failed.saw)
   forwards all 40 error bytes, as do the read and write failure paths.
 
-The three stream transfers each run once with all 144 bytes symbolic
+The three stream transfers each run once with all 128 bytes symbolic
 and once tracking the receive, send and ALPN storage as three distinct
 opaque pointers with arbitrary other words. Both checks preserve all 320
 watch bytes. The pointer checks preserve allocation identities without
@@ -188,7 +188,7 @@ destructor call on each replacement path and none on the retained path.
 ## Channel input and backpressure
 
 Five [channel owners](../../tools/llvm/continuation_channel.blood) contribute
-19 checks and 12 counterexamples in 12 LLVM regions. The checked wrappers
+21 checks and 13 counterexamples in 13 LLVM regions. The checked wrappers
 pin each status branch, source and destination, and require the appropriate
 earlier proofs before using the next continuation.
 
@@ -196,15 +196,16 @@ earlier proofs before using the next continuation.
   clears only the scratch length before calling `try_receive` with the
   socket source. The [progress region](../../verification/continuation/mssql.receive_available.status.saw)
   returns true for bytes and false for waiting. A closed stream reports
-  end of stream. The generated wrapper supplies the clearing store and
-  call arguments. The symbolic region checks all three progress tags.
+  end of stream. The [clear region](../../verification/continuation/mssql.receive_available.clear.saw)
+  checks all 67 channel words. Only the scratch length changes, even when
+  the following read fails.
 * [Frame collection](../../verification/continuation/mssql.collect_bytes.cfg)
   calls the reader exactly once after progress. Its
   [scratch view](../../verification/continuation/mssql.collect_bytes.view.saw)
-  accepts any logical length through a nonzero backing length below 2⁴⁸.
-  A second check covers a null pointer and zero backing length. The
-  former forwards the original pointer and logical length. The latter
-  returns the empty-buffer sentinel. The pointer proof never reads data.
+  forwards the original pointer and every positive length through the
+  capacity, which is below 2⁴⁸. Two additional checks require the empty
+  sentinel at zero length, both for a retained buffer and for a null
+  pointer with zero capacity. No payload bytes are read.
   [Push](../../verification/llvm/tds.MessageReader.push.saw) is a separate
   direct prerequisite with its own disjoint storage and capacity conditions.
   The channel publishes true on success and preserves all four wire-error
@@ -220,9 +221,8 @@ earlier proofs before using the next continuation.
 
 All four fallible transfers preserve the earlier failure's 48 bytes.
 A separate obligation in each tracks the original I/O detail allocation.
-The altered postconditions cover flags, error tags, the logical length
-versus the backing length, inverted readiness and equality at the output
-cursor. [Control tests](../../tools/llvm/continuation_channel_tests.blood)
+The altered postconditions cover flags, error tags, scratch length,
+inverted readiness and equality at the output cursor. [Control tests](../../tools/llvm/continuation_channel_tests.blood)
 alter the wrappers and declarations. The checks assume valid descriptors,
 storage for the claimed data, distinct live owners, and valid return tags.
 Poll results and allocator growth remain outside these regions.
@@ -351,7 +351,7 @@ the [wrapper checks](../../tools/llvm/continuation_request_control.blood)
 follow both successors of every effect. A request must pass the first
 checkpoint, a quiet-channel wait, a second checkpoint and the session's
 `Start` transition before exposing its frame. All three deadline checks
-and the transfer use byte 80 of the original request. A successful
+and the transfer use byte 72 of the original request. A successful
 transfer alone permits `Flushed`. Its success is the sole ordinary
 return. The schedule requires both the wait and transfer continuations
 and the compiled session decisions.
@@ -363,12 +363,12 @@ and the compiled session decisions.
   descriptor, and preserves every other bit. The first checkpoint has no session argument
   in its [refusal region](../../verification/continuation/mssql.send_request.early.saw).
 * The [frame view](../../verification/continuation/mssql.send_request.view.saw)
-  checks the embedded descriptor at byte 48. For all logical lengths
-  through a positive visible extent below 2⁴⁸, transfer receives the
-  original pointer and logical length. An empty extent with null storage
-  selects the runtime's empty buffer. Payloads, physical capacity and
-  the remaining request fields are unreadable to the region. The caller
-  supplies the session's packet size and the same channel and host.
+  checks the embedded descriptor at byte 48. Every positive length
+  below 2⁴⁸ forwards the original pointer and length. A length of zero
+  selects the runtime's empty buffer regardless of the stored pointer.
+  The proof leaves payload bytes, capacity and the remaining request
+  fields unreadable. The caller supplies the session's packet size and
+  the same channel and host.
 * Errors in transfer or `Flushed` become
   [`Unknown` at `Send`](../../verification/continuation/mssql.send_request.uncertain.saw).
   The [cause checks](../../verification/llvm/exchanges.saw)
@@ -409,10 +409,11 @@ metadata describing the status tags.
   byte on packets and untouched bytes outside the result. A typed check
   follows the address and length of a packet view and all three words
   of an owned message descriptor. A third check supplies only the
-  absent tag, leaving the inactive payload unreadable. The packet
-  wrapper rejects any drop of borrowed storage. The owned wrapper
-  retains its unresolved destructor only on the dispatch branch.
-  Neither valid tag can invoke that destructor.
+  absence indicator, leaving all inactive payload fields unreadable.
+  Packet views use a zero tag. Owned messages use an all-ones capacity,
+  so zero capacity still denotes a present empty message. The packet
+  wrapper rejects any drop of borrowed storage. Neither valid outer
+  result tag reaches the owned message's unresolved destructor.
 * Only an absent payload can reach input supply, using the same channel,
   deadline and service argument. A supply failure returns its cause,
   including an independent check on the address of an I/O diagnostic.
@@ -428,8 +429,8 @@ success nor eventual progress from polling, TLS or the server.
 
 ## Idle and completed responses
 
-Twelve [continuation regions](../../tools/llvm/continuation_idle.blood)
-supply twenty-one positive checks and twelve witnessed changes to the
+Thirteen [continuation regions](../../tools/llvm/continuation_idle.blood)
+supply twenty-two positive checks and thirteen witnessed changes to the
 postconditions. The wrappers require the earlier receive and wait
 continuations. They bind every status to its own call site, preserve
 the channel and original service arguments, and check branches
@@ -440,7 +441,9 @@ independently of the complete reviewed control flow.
   and every buffered-input length. A nonzero pin or unread TDS data
   fails before reading TLS. With a drained reader, no ciphertext returns
   `Clean` directly. Otherwise the [wrapper](../../verification/continuation/mssql.response_boundary.cfg)
-  clears the scratch length and makes one buffered-only read.
+  clears the scratch length before one buffered-only read. The verifier
+  applies the [same clearing contract](../../verification/continuation/mssql.receive_available.clear.saw)
+  to the independently compiled region in each caller.
   [Waiting stays clean](../../verification/continuation/mssql.response_boundary.outcome.saw).
   Closure becomes `PeerClosed`. Unrequested plaintext fails.
 * [Requiring another usable request](../../verification/continuation/mssql.require_boundary.outcome.saw)
