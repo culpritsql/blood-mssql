@@ -16,6 +16,12 @@ Exercise the corresponding code with the [simulated encrypted pair](../../mssql/
 
 The emitted code returns a configuration error marked `NotSent` with the exact first diagnostic, including when several guards fail. For supplied roots, the trust store’s two vector descriptors are empty and both cleanup paths execute without a backing allocation to free. Service storage is unreadable. The controls change the stage or one byte of the constructor diagnostic. Successful validation, a populated trust store, dialing and TLS remain outside these paths.
 
+## Socket preparation
+
+The [compiled preparation check](../../tools/llvm/continuation_socket_setup.blood) tracks the original descriptor through two borrows. Configuration receives the caller's seed and deadline. It must return success before poll registration runs. A [configuration failure](../../verification/continuation/mssql.prepare_socket.configure.saw) becomes a handshake error with no cleanup history. A [registration failure](../../verification/continuation/mssql.prepare_socket.failed.saw) keeps all 208 bytes of the primary error, including any earlier poll cleanup failure. The typed case follows two separate I/O detail pointers.
+
+Both failures pass the descriptor once to the [checked raw close](supplied-transport.md#compiled-descriptor-handoff). Only after close does preparation publish the updated diagnostic. [Success](../../verification/continuation/mssql.prepare_socket.ready.saw) transfers the original descriptor with the full 320-byte watch, including a pointer in the poller. These proofs quantify over configuration and registration results. The separate deadline check below covers refusal before configuration performs I/O.
+
 ## Direct channel and login checks
 
 On ARM64 Darwin, the [channel contracts](../../tools/llvm/targets/channel_clock.blood) execute the emitted wrappers with [one arbitrary clock sample](deadlines.md) and masked cancellation. The [origin check](../../tools/llvm/channel_clock_origin.blood) follows the initial deadline into `time_left` and checks the login reader's 4,096-byte packet size. The transport service slot stays unreadable. A read that needs additional input reaches an unresolved call and cannot pass this proof.
