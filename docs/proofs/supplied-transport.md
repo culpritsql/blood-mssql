@@ -24,18 +24,18 @@ The [direct admission proof](../../verification/llvm/mssql.supplied_target.saw) 
 
 With cancellation masked and the host sample strictly before the deadline, admission returns the original descriptor and the IPv4 address selected for certificate verification. The calling thread’s state stays unchanged. The [clock check](../../tools/llvm/supplied_clock_origin.blood) follows the successful validator result to the single sample and rules out a successful return through any earlier refusal. This direct case ends before trust lookup. The failure path and effects of closing the socket are checked separately.
 
-The [supplied_target control check](../../tools/llvm/continuation_supplied.blood) follows the original 32-bit descriptor on every arm. Port zero builds the [discovery rejection](../../verification/continuation/mssql.supplied_target.invalid.saw) without calling endpoint admission. A positive port passes the original configuration, deadline and integrated flag to `prepare_endpoint`.
+The [supplied_target control check](../../tools/llvm/continuation_supplied.blood) follows the original 32-bit descriptor on every arm. An [all-port check](../../verification/continuation/mssql.supplied_target.port.saw) reads only the 16-bit TCP port. Port zero builds the [discovery rejection](../../verification/continuation/mssql.supplied_target.invalid.saw) without calling endpoint admission. A positive port passes the original configuration, deadline and integrated flag to `prepare_endpoint`.
 
 * On success the [returned pair](../../verification/continuation/mssql.supplied_target.ready.saw) contains the same descriptor and all 32 bytes of the server identity. An allocated DNS name retains its pointer, length and capacity. This path does not close the descriptor.
-* On refusal the [complete diagnostic](../../verification/continuation/mssql.supplied_target.failed.saw) reaches the same close path as the port-zero error. The caller passes the original descriptor exactly once to `close_failed_socket`. It returns the 208-byte diagnostic from the mutable slot **after** the close, including any cleanup details.
+* On refusal the [complete diagnostic](../../verification/continuation/mssql.supplied_target.failed.saw) reaches the same close path as the port-zero error. The caller passes the original descriptor exactly once to `close_failed_socket`. The [compiled return](../../verification/continuation/mssql.supplied_target.returned.saw) publishes the 208-byte diagnostic from the mutable slot **after** close. The active-field check retains both the configuration message and the new cleanup detail pointer.
 
 The required [raw close check](../../tools/llvm/continuation_socket.blood) verifies a single call to the live network close with the original descriptor. The defer shield covers both outcomes and restores the incoming nesting depth. The [compiled outcome](../../verification/continuation/mssql.close_failed_socket.outcome.saw) bypasses cleanup recording on success. A failure moves all 32 bytes of the I/O error, including the detail pointer, under the I/O tag. The caller passes only the cleanup field of the primary error to [record_release](../../verification/llvm/mssql.record_release.saw). Its separate contracts cover retention and growth of the cause list.
 
-These proofs quantify over endpoint admission and the network close result. The [independent admission check](../../verification/llvm/mssql.prepare_endpoint.saw) covers a mismatched authentication mechanism. The proof does not establish that the descriptor denotes a connected socket or that the operating system closes it.
+The [socket preparation return](../../verification/continuation/mssql.prepare_socket.returned.saw) covers the same post-close copy for a failed handshake with two distinct I/O details. These continuations quantify over endpoint admission and the network close result. The [independent admission check](../../verification/llvm/mssql.prepare_endpoint.saw) covers a mismatched authentication mechanism. The proof does not establish that the descriptor denotes a connected socket or that the operating system closes it.
 
 ## Trust selection on an owned socket
 
-The three compiled continuations of `mssql.open_supplied` check seven cases.
+The four compiled continuations of `mssql.open_supplied` check nine cases.
 They move the complete 208-byte lookup error, the full 120-byte admitted
 store, or either refusal into the mutable cause passed to the socket closer.
 Separate cases retain the nested lookup diagnostic, both independent trust
@@ -43,8 +43,8 @@ vectors and their policy, and the empty-store configuration error.
 
 The wrapper checks the lookup tag, the result of `require_roots` and both
 DNS-only name drops. A rejected store reaches its destructor once. Each
-failure closes the original descriptor and copies the diagnostic **after**
-that call. Success hands the descriptor, configured port, name, accepted
+failure closes the original descriptor. The [returned error](../../verification/continuation/mssql.open_supplied.returned.saw)
+retains both a nested trust lookup error and an independent close error when present. Success hands the descriptor, configured port, name, accepted
 store and deadline to `secure_endpoint`. The checks require prior proofs for
 both continuations and the root validator. They check destructor calls and
 ownership transfer without assuming the implementation of host trust lookup

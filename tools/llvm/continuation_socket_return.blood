@@ -1,0 +1,69 @@
+// Isolate publication after close_failed_socket has mutated the
+// primary diagnostic. All three owners use the same Error layout.
+namespace checks
+
+priv struct SocketReturn {
+    status: str,
+    fd: str,
+    slot: str,
+    payload: str,
+}
+
+priv fn socket_return_site(step: OpeningStep) -> SocketReturn from {} fails { Failure } {
+    match step {
+        .Supplied => .{ status: "%i32", fd: "%arg2", slot: "%i5", payload: "%i31" },
+        .Prepare => .{ status: "%i34", fd: "%i33", slot: "%i7", payload: "%i32" },
+        .Trust => .{ status: "%i43", fd: "%arg4", slot: "%i11", payload: "%i42" },
+        _ => fail .Evidence("unexpected failed socket owner"),
+    }
+}
+
+priv fn failure_close(site: SocketReturn, symbol: str) -> str {
+    "${site.status} = call fastcc i8 @\"$symbol\"(i32 ${site.fd}, ptr ${site.slot})"
+}
+
+priv fn socket_return_region() -> LoopRegion {
+    .{
+        name: "returned", blocks: "verified.closed", goals: 2,
+        transition: .{ expected: "(opening_image 26) {{ 1", incorrect: "(opening_image 26) {{ 0" },
+    }
+}
+
+priv fn mark_socket_return(ir: str, owner: str, symbol: str, step: OpeningStep) -> str from {} fails { Failure } {
+    let site = socket_return_site(step)?
+    let lines = outline_body(ir, owner)?.split("\n")
+    let closed = "  ${failure_close(site, symbol)}"
+    let next = result_site(lines, closed)? + 1
+    if next >= lines.len() || lines[next] != pool_copy("memcpy", site.payload, site.slot, 208) {
+        fail .Evidence("wrong diagnostic after closing a failed socket")
+    }
+    split_after(ir, closed, .AfterSocketClose)?
+}
+
+priv fn split_socket_return(
+    dir: str, path: str, owner: str, modules: Modules, step: OpeningStep,
+) -> str from {} needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let .Ok(close) = try modules.primary.get(CLOSE_FAILED_SOCKET) else { fail .Evidence("missing socket closer") }
+    let original = straight_owner(dir, path, before_extraction()?)?
+    verified_outline(dir, path, mark_socket_return(original, owner, close.symbol, step)?)?
+}
+
+// Trust and the earlier admission gates have different inputs but
+// publish from the same mutable slot passed to the socket closer.
+priv fn require_failed_socket_arm(block: str, step: OpeningStep) fails { Failure } {
+    let site = socket_return_site(step)?
+    let (label, stage) = match step {
+        .Supplied => ("bb29", dial_copy(site.slot, "%i", 208)),
+        .Prepare => ("bb30", dial_copy(site.slot, "%i6", 208)),
+        .Trust => ("codeRepl2", "call void @\"<refusal.call>\"(ptr %i11, ptr %i10)"),
+        _ => fail .Evidence("unexpected socket close caller"),
+    }
+    let ops: Vec<str> = [move stage, "${site.payload} = getelementptr inbounds nuw i8, ptr %arg, i64 8"]
+    if step == .Prepare { ops.push("${site.fd} = load i32, ptr %i, align 4") }
+    ops.append_move([
+        failure_close(site, "<$CLOSE_FAILED_SOCKET.effect>"),
+        "call void @\"<returned.call>\"(ptr ${site.payload}, ptr ${site.slot}, ptr %arg)", "br label %common.ret",
+    ])
+    require_stream_arm(block, label, ops)?
+    require_stream_arm(block, "common.ret", ["ret void"])?
+}
