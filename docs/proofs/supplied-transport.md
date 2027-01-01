@@ -18,6 +18,15 @@ Blood 0.0.28's `std.sys.Net.connect` returns a blocking socket. A successful `co
 * The common opening deadline begins when the constructor is entered. It covers configuration validation, trust lookup, TLS, PRELOGIN and authentication. The caller budgets its own earlier dial. Timeouts and task cancellation are cooperative. Driver checks cannot interrupt a host service that has yet to return.
 * The driver owns the socket on entry, including every rejection before TLS. A shielded raw close retains a separate failure in `Error.cleanup` unless an earlier release already failed. The [common TLS and login path](../../mssql/connection/connect.blood) takes over both ownership and failure handling once setup succeeds. The TLS provider owns subsequent descriptor release. Errors observable through that provider are limited by its API. A returned connection still requires `close` or `close_checked`.
 
+## Compiled descriptor handoff
+
+The [supplied_target control check](../../tools/llvm/continuation_supplied.blood) follows the original 32-bit descriptor on every arm. Port zero builds the [discovery rejection](../../verification/continuation/mssql.supplied_target.invalid.saw) without calling endpoint admission. A positive port passes the original configuration, deadline and integrated flag to `prepare_endpoint`.
+
+* On success the [returned pair](../../verification/continuation/mssql.supplied_target.ready.saw) contains the same descriptor and all 32 bytes of the server identity. An allocated DNS name retains its pointer, length and capacity. This path does not close the descriptor.
+* On refusal the [complete diagnostic](../../verification/continuation/mssql.supplied_target.failed.saw) reaches the same close path as the port-zero error. The caller passes the original descriptor exactly once to `close_failed_socket`. It returns the 208-byte diagnostic from the mutable slot **after** the close, including any cleanup details.
+
+The proofs check the compiled caller around endpoint admission and socket cleanup. They quantify over the return from admission. The [independent admission check](../../verification/llvm/mssql.prepare_endpoint.saw) covers a mismatched authentication mechanism. The proof does not establish that the descriptor denotes a connected socket or that the operating system closes it.
+
 ## Checked cases
 
 Six native tests exercise 23 distinct handoffs.
