@@ -42,7 +42,8 @@ The [single-instance grammar](https://learn.microsoft.com/en-us/openspecs/window
 ## Datagram retry policy
 
 The [compiled retry contract](../../verification/llvm/mssql.retry_datagram.saw)
-checks all 12 I/O kinds other than `WouldBlock` under an interrupt mask.
+checks all 12 I/O kinds other than `WouldBlock` on a thread with an
+[empty task scope or masked interrupts](transport-schedule.md#cancellation-and-io-error-routing).
 It covers every signed error code. Only `Other(EINTR)` returns to the
 datagram loop. A timeout becomes `Timeout` and every other failure keeps
 the full diagnostic and its original pointer. The poller, descriptor and

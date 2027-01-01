@@ -1,0 +1,87 @@
+// SAW keeps the runtime slot address as a pointer across ptrtoint.
+// The checked address law permits the exact sum and carry expansion.
+// Leave the overflow branches and both atomic loads in the owner.
+namespace checks
+
+priv const SCOPE_ADDRESS_LAW: str = "mssql.scope_address"
+priv const SCOPE_LOCALS: str = "%blood.scope."
+priv const TASK_TOKEN_CELL: u64 = 72
+priv const TASK_TOKEN_PARENT: u64 = 80
+
+priv fn select_idle_scope(mut helpers: Vec<str>) {
+    select_mask_check(mut helpers)
+    helpers.push("--rfunc=^blood[$$]std[.]rt[.](exchange_scope|task_tls_read)[$$]")
+    helpers.push("--rfunc=^blood[$$]std[.]tasks[.](make_cancel_token|det_is_cancelled(_at)?|cancel_token_cell)[$$]")
+}
+
+priv fn idle_scope_contract(move proof: Contract) -> Contract {
+    proof.partition_law = .Some(SCOPE_ADDRESS_LAW.clone())
+    on_calling_thread(.{ runtime: 3 }, move proof)
+}
+
+priv fn scope_reader(spec: Contract, symbol: str) -> Option<str> from {} fails { Failure } {
+    let checked = spec.partition_law == .Some(SCOPE_ADDRESS_LAW)
+    let selected = spec.name == "mssql.io_failure" || spec.name == RETRY_DATAGRAM
+    if !selected && !checked { return .None }
+    if !selected || !checked || !contract_body(spec, symbol) || spec.host_clock ||
+        !allocation_scope(spec, .LoopReader, .{ runtime: 3 }) || spec.inlining != .Standard ||
+        spec.secondary_control.is_none() || spec.specialization.is_some() {
+        fail .Evidence("unreviewed task scope reader")
+    }
+    .Some(symbol.clone())
+}
+
+priv fn require_scope_load(body: str, lines: [str], at: u64, pair: str) fails { Failure } {
+    let saved = "$pair.reg2mem"
+    if lines[at + 1] != "  store { i64, i1 } $pair, ptr $saved, align 8" ||
+        lines[at + 7] != "  unreachable" {
+        fail .Evidence("changed task scope overflow guard")
+    }
+    let flag = release_value(lines[at + 2], "extractvalue { i64, i1 } $pair, 1")?
+    if !lines[at + 3].starts_with("  br i1 $flag, label %") { fail .Evidence("missing task scope branch") }
+    let sum = release_value(lines[at + 10], "load i64, ptr $saved, align 8")?
+    let address = release_value(lines[at + 11], "inttoptr i64 $sum to ptr")?
+    let load = " = load atomic i64, ptr $address monotonic, align 8, !noalias !"
+    let .Ok(read) = try std.text.split_once(lines[at + 12], load) else { fail .Evidence("missing atomic task scope read") }
+    if !thread_attribute(read.after) { fail .Evidence("unexpected task scope read attribute") }
+    require_local_count(body, saved, 3)?
+    for value in [flag, sum, address] { require_private_value(body, value)? }
+}
+
+priv fn expand_scope_offset(body: str, lines: [str], at: u64, offset: u64) -> str from {} fails { Failure } {
+    if at < 2 || at + 12 >= lines.len() { fail .Evidence("incomplete task scope read") }
+    let slot = release_value(lines[at - 2], "getelementptr i8, ptr @__blood_rt_tls, i64 0")?
+    let base = release_value(lines[at - 1], "ptrtoint ptr $slot to i64")?
+    let pair = release_value(lines[at], "call { i64, i1 } $UNSIGNED_ADD(i64 $base, i64 $offset)")?
+    require_private_value(body, slot)?
+    require_private_value(body, base)?
+    require_local_count(body, pair, 3)?
+    require_scope_load(body, lines, at, pair)?
+    expanded_address_sum(body, .{ pair, base, offset: "$offset" }, "$SCOPE_LOCALS$offset.")?
+}
+
+priv fn scope_offsets(body: str) -> str from {} fails { Failure } {
+    if body.contains("blood.scope.") { fail .Evidence("task scope local collision") }
+    let lines = body.split("\n")
+    let offsets = [TASK_TOKEN_CELL, TASK_TOKEN_PARENT]
+    let next = 0u64
+    let expanded = body.clone()
+    for i in 0..lines.len() {
+        if !lines[i].contains(UNSIGNED_ADD) { continue }
+        if next == offsets.len() { fail .Evidence("additional task scope addition") }
+        expanded = expand_scope_offset(expanded, lines, i, offsets[next])?
+        next += 1
+    }
+    if next != offsets.len() { fail .Evidence("missing task scope addition") }
+    move expanded
+}
+
+priv fn checked_scope_addresses(ir: str, symbol: str) -> str from {} fails { Failure } {
+    require_declaration(ir, "declare { i64, i1 } $UNSIGNED_ADD(i64, i64) #", "")?
+    if ir.split(UNSIGNED_ADD).len() != 4 { fail .Evidence("unexpected task address uses") }
+    let signature = "\ndefine hidden fastcc void @\"$symbol\"("
+    let .Ok(entry) = try std.text.split_once(ir, signature) else { fail .Evidence("missing task scope reader") }
+    let .Ok(body) = try std.text.split_once(entry.after, "\n}") else { fail .Evidence("missing task scope exit") }
+    if entry.after.contains(signature) { fail .Evidence("duplicate task scope reader") }
+    replace_once(ir, body.before, scope_offsets(body.before)?)?
+}
