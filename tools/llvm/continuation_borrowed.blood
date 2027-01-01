@@ -1,0 +1,115 @@
+// SQL commands on both borrowers issue a tagged claim, call the
+// connection and return its current owner before publishing an outcome.
+namespace checks
+
+@derive(Copy, Eq, Show)
+priv enum CommandBorrower { Session, Transaction }
+
+@derive(Copy, Eq, Show)
+priv enum BorrowedRequest { Batch, Query, Exec }
+
+@derive(Copy, Eq, Show)
+priv struct BorrowedCommand {
+    priv borrower: CommandBorrower,
+    priv request: BorrowedRequest,
+}
+
+priv fn command_borrower(command: BorrowedCommand) -> str from {} {
+    let owner = if command.borrower == .Session { "PooledSession" } else { "Tx" }
+    let method = match command.request {
+        .Batch => "simple_query",
+        .Query => "query",
+        .Exec => "exec",
+    }
+    "mssql.$owner.$method"
+}
+
+priv fn command_receiver(request: BorrowedRequest) -> str {
+    match request {
+        .Batch => query_owner(.Batch),
+        .Query => query_owner(.Rpc),
+        .Exec => EXEC_WRAPPER.clone(),
+    }
+}
+
+priv fn borrowed_command_effects(command: BorrowedCommand, report: bool = false) -> Vec<str> {
+    let calls: Vec<str> = [CLAIM_COMMAND.clone(), command_receiver(command.request)]
+    if report { calls.push("thread control") }
+    calls.push(RETURN_PINNED.clone())
+    move calls
+}
+
+priv struct CommandFrame {
+    priv pin: BorrowedPin,
+    priv scratch: str,
+    priv claim: str,
+    priv reply: str,
+    priv stage: str,
+    priv value: str,
+    priv diagnostic: str,
+    priv publish_error: str,
+    priv publish_value: str,
+}
+
+priv fn command_frame(request: BorrowedRequest) -> CommandFrame {
+    if request == .Batch {
+        .{
+            pin: .{ current: "%i6", reference: "%i28", services: "%arg4" },
+            scratch: "%i5", claim: "%i14", reply: "%i15", stage: "%i9", value: "%i11",
+            diagnostic: "%i8", publish_error: "%i10", publish_value: "%i7",
+        }
+    } else {
+        .{
+            pin: .{ current: "%i8", reference: "%i31", services: "%arg6" },
+            scratch: "%i7", claim: "%i16", reply: "%i17", stage: "%i11", value: "%i13",
+            diagnostic: "%i10", publish_error: "%i12", publish_value: "%i9",
+        }
+    }
+}
+
+priv fn command_returns(request: BorrowedRequest) -> Vec<PinReturn> {
+    if request == .Batch { outcome_returns("%i12", "%i13") }
+    else { outcome_returns("%i14", "%i15") }
+}
+
+priv fn claim_regions(borrower: CommandBorrower, issue: str, busy: str, owner: str) -> Vec<LoopRegion> from {} {
+    [
+        .{
+            name: "command", blocks: issue.clone(), goals: 1,
+            transition: .{ expected: if borrower == .Session { "2 : [64]" } else { "0 : [64]" }, incorrect: "1 : [64]" },
+        },
+        .{
+            name: "claim", blocks: "verified.claimed;$busy", goals: 3,
+            transition: .{ expected: "0 : [1]", incorrect: "1 : [1]" },
+        },
+        .{
+            name: "owner", blocks: owner.clone(), goals: 3,
+            transition: .{ expected: "zero : [127][64]", incorrect: "~zero : [127][64]" },
+        },
+    ]
+}
+
+priv fn borrowed_command(command: BorrowedCommand) -> ContinuationProof from {} {
+    let batch = command.request == .Batch
+    let regions = if batch { claim_regions(command.borrower, "bb16", "bb30", "bb26;bb32") }
+        else { claim_regions(command.borrower, "bb19", "bb33", "bb29;bb35") }
+    let response = if batch { "bb79;bb33;bb81;bb34" } else { "bb82;bb36;bb84;bb37" }
+    regions.push(.{
+        name: "response", blocks: "verified.visited;$response", goals: 4,
+        transition: .{ expected: "1 : [1]", incorrect: "0 : [1]" },
+    })
+    add_pin_returns(mut regions, command_returns(command.request))
+    regions.push(tx_publication("drivererror", if batch { "bb75;bb21" } else { "bb78;bb24" }, true))
+    regions.push(tx_publication("success", if batch { "bb56;bb19" } else { "bb59;bb22" }, false))
+    .{ subject: command_borrower(command), boundary: .BorrowedCommand(command), regions: move regions, helpers: [] }
+}
+
+priv fn borrowed_commands() -> Vec<ContinuationProof> {
+    let proofs: Vec<ContinuationProof> = []
+    for borrower in [CommandBorrower.Session, .Transaction] {
+        for request in [BorrowedRequest.Batch, .Query, .Exec] {
+            proofs.push(borrowed_command(.{ borrower: borrower, request: request }))
+        }
+    }
+    move proofs
+}

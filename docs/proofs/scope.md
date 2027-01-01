@@ -83,6 +83,27 @@ The [argument checks](../../verification/llvm/pins.saw) give each slice a symbol
 
 The prepared entry points preserve all four statement words, including the complete signature vector descriptor. The [release check](../../verification/llvm/mssql.release_statement.saw) covers both an empty pin and a retired owner in a quiescent pin. It uses a zero-length, zero-capacity signature and an arbitrary statement handle. A present owner must replace the retired parent exactly. Otherwise the parent remains intact. Both paths must report success before reaching the clock or an UNPREPARE operation. Server-side release of an active statement and heap disposal require separate evidence.
 
+### Returning commands on a borrowed connection
+
+Each wrapper below has eight [returning regions](../../tools/llvm/continuation_borrowed.blood), 21 checks and eight altered postconditions. Each depends on its direct busy guard, the claim and return contracts and the matching connection continuation.
+
+| Borrower | SQL batch | Parameterized query | Update counts |
+| --- | --- | --- | --- |
+| Pooled session | [simple_query](../../verification/continuation/mssql.PooledSession.simple_query.cfg) | [query](../../verification/continuation/mssql.PooledSession.query.cfg) | [exec](../../verification/continuation/mssql.PooledSession.exec.cfg) |
+| Transaction | [simple_query](../../verification/continuation/mssql.Tx.simple_query.cfg) | [query](../../verification/continuation/mssql.Tx.query.cfg) | [exec](../../verification/continuation/mssql.Tx.exec.cfg) |
+
+The claim must carry the original pin pointer and the issuer tag for that borrower. Failure bypasses SQL and restoration. On success, the wrapper clears the transfer slot and invokes the registered connection method with the claimed owner and the original arguments. The [edge checks](../../tools/llvm/continuation_borrowed_edges.blood) require exactly one return to the pin from that claim, under a cancellation shield, before either outcome reaches the caller.
+
+Each SQL call may change the connection. The [transfer checks](../../verification/llvm/exchanges.saw) start both return paths with a fresh current image. They cover all 127 words, a retained rollback message and the three channel buffers separately. Query results, count vectors and diagnostics retain their arbitrary words and, in separate checks, their allocation identities. Inactive slots and backing storage are unreadable. The SQL result and post-call connection are assumed at the returning boundary. These checks do not model server behavior or concurrent pin access.
+
+Run from the tools directory.
+
+```sh
+blood run --frozen -- symbolic --jobs 1 \
+  --subject mssql.PooledSession.simple_query --subject mssql.PooledSession.query --subject mssql.PooledSession.exec \
+  --subject mssql.Tx.simple_query --subject mssql.Tx.query --subject mssql.Tx.exec
+```
+
 ### Streaming and bulk callbacks
 
 Seven methods each emit two definitions under the same source name. The [visitor inventory](../../tools/llvm/targets/visitors.blood) names both exact symbols. The `entry` contracts check the same busy refusal as above, including the absent slice and every representable count for `Tx.stream_call` and `Prepared.stream`. The `visit` contracts execute the compiled callback adapter with a specific function pointer and a null fixture environment.
