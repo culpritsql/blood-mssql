@@ -46,6 +46,31 @@ both continuations and the root validator. They check destructor calls and
 ownership transfer without assuming the implementation of host trust lookup
 or proving allocator reclamation.
 
+## Public stream constructors
+
+The two login methods and both sources of roots give four compiled callers.
+Each requires the existing `after_ms` clock handoff. The checked wrapper
+loads the connect budget once and sends the resulting deadline unchanged
+through target selection, opening and the matching login helper.
+
+For system roots, five regions per caller check the selected descriptor and
+name, early rejection, the successful trust store, the failed lookup and
+the opening error. Both trust outcomes reach `open_supplied` so that the
+socket still has an owner when lookup fails. Host lookup stays opaque.
+
+For explicit roots, two regions per caller check the descriptor and name
+and the opening error. The wrapper checks the move of all 120 store bytes
+on acceptance. On early rejection it checks the returned error and one
+store destructor call. No system lookup is admitted.
+
+The 28 region checks include arbitrary complete images and separate cases
+with allocated owners. They cover the name, its cleared staging copy, the
+two trust vectors and distinct primary and cleanup diagnostics. Each of the
+14 regions must reject a changed descriptor or result tag. The success
+wrapper checks the 584-byte opened endpoint and its destination before the
+already checked login handoff. Host clock, destructor and TLS effects
+retain their existing boundaries.
+
 ## Checked cases
 
 Six native tests exercise 23 distinct handoffs.

@@ -498,8 +498,16 @@ let returned_session typed = do {
     } else return (\slot -> llvm_points_to_at_type slot image (llvm_term raw));
 };
 
-let pass_login_session typed expected = verify_reader (do {
-    state <- returned_session typed;
+// Success and failure use different output slots. A failure moves
+// through a full Error scratch allocation before setting its payload.
+let opening_image words = do {
+    let image = llvm_array words (llvm_int 64);
+    raw <- llvm_fresh_var "opening payload" image;
+    return (\item -> llvm_points_to_at_type item image (llvm_term raw));
+};
+
+let pass_opening_value owner expected = verify_reader (do {
+    state <- owner;
     result <- result_buffer 26;
     result_tag result {{ 0 : [8] }};
     state (llvm_elem result 1);
@@ -509,11 +517,8 @@ let pass_login_session typed expected = verify_reader (do {
     state (llvm_elem saved 1);
 });
 
-let pass_login_failure typed expected = verify_reader (do {
-    state <- if typed then login_diagnostic_owner else do {
-        raw <- llvm_fresh_var "diagnostic" (llvm_array 26 (llvm_int 64));
-        return (\item -> llvm_points_to item (llvm_term raw));
-    };
+let pass_opening_error owner expected = verify_reader (do {
+    state <- owner;
     result <- result_buffer 26;
     result_tag result {{ 1 : [8] }};
     state (llvm_elem result 1);
@@ -523,6 +528,9 @@ let pass_login_failure typed expected = verify_reader (do {
     result_tag saved expected;
     state (llvm_elem saved 1);
 });
+
+let pass_login_session typed = pass_opening_value (returned_session typed);
+let pass_login_failure typed = pass_opening_error (if typed then login_diagnostic_owner else opening_image 26);
 
 // TrustStore holds two independent vectors and 72 bytes of policy.
 // Their payloads are deliberately unreadable during a move.
@@ -558,3 +566,66 @@ let trust_failure = do {
         error_stage item {{ 1 : [8] }} {{ 0 : [8] }};
     });
 };
+
+// Supplying a stream transfers the descriptor and its DNS/IP identity.
+// Both the producer and consumer use this 32-byte server-name layout.
+let opening_name typed = do {
+    if typed then do {
+        name <- llvm_alloc (llvm_array 32 (llvm_int 8));
+        return (\pointer -> do {
+            let slot = llvm_cast_pointer pointer (llvm_array 4 (llvm_int 64));
+            llvm_points_to_at_type (llvm_elem slot 0) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+            retain_vector slot 1 2 3 name {{ 24 : [64] }} {{ 32 : [64] }};
+        });
+    } else do {
+        raw <- llvm_fresh_var "server name" (llvm_array 4 (llvm_int 64));
+        return (\pointer -> llvm_points_to_at_type pointer (llvm_array 4 (llvm_int 64)) (llvm_term raw));
+    };
+};
+
+let stream_constructor_identity typed = do {
+    fd <- llvm_fresh_var "descriptor" (llvm_int 32);
+    identity <- opening_name typed;
+    result <- result_buffer 26;
+    result_tag result {{ 0 : [8] }};
+    let pair = llvm_elem result 1;
+    llvm_points_to_at_type (llvm_elem pair 0) (llvm_int 32) (llvm_term fd);
+    identity (llvm_elem pair 1);
+    temporary <- llvm_alloc (llvm_array 9 (llvm_int 32));
+    name <- llvm_alloc (llvm_array 4 (llvm_int 64));
+    selected <- llvm_alloc (llvm_int 32);
+    llvm_execute_func [result,temporary,name,selected];
+    identity name;
+    llvm_points_to_at_type (llvm_elem temporary 1) (llvm_array 8 (llvm_int 32)) (llvm_term {{ zero : [8][32] }});
+    return (selected,fd);
+};
+
+// A rejected target can already carry a cleanup fault from closing
+// the descriptor. The primary error retains its static message.
+let failed_stream_target = do {
+    message <- llvm_alloc_readonly (llvm_array 37 (llvm_int 8));
+    fault <- llvm_alloc_readonly (llvm_array 32 (llvm_int 8));
+    fields <- llvm_fresh_var "socket close" (llvm_array 3 (llvm_int 64));
+    return (\item -> do {
+        llvm_points_to_at_type (llvm_elem item 0) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+        llvm_points_to_at_type (llvm_elem item 12) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+        forwarded_fault (llvm_cast_pointer (llvm_elem item 13) (llvm_array 6 (llvm_int 64))) fault fields;
+        llvm_points_to_at_type (llvm_elem item 19) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+        retain_vector item 20 21 22 message {{ 37 : [64] }} {{ 0 : [64] }};
+        llvm_points_to_at_type (llvm_elem item 25) (llvm_int 16) (llvm_term {{ 0 : [16] }});
+    });
+};
+
+let stream_constructor_failure words owned typed expected = verify_reader (do {
+    state <- if typed then owned else opening_image 26;
+    result <- result_buffer words;
+    result_tag result {{ 1 : [8] }};
+    state (llvm_elem result 1);
+    out <- result_buffer 127;
+    llvm_execute_func [out,result];
+    result_tag out expected;
+    state (llvm_elem out 1);
+});
+
+let stream_constructor_roots typed = pass_opening_value (if typed then retained_trust else opening_image 15);
+let stream_constructor_lookup typed = pass_opening_error (if typed then trust_failure else opening_image 26);

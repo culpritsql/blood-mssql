@@ -1,0 +1,100 @@
+// Public caller-supplied socket constructors differ in two independent
+// choices. Both must keep the original deadline through establishment.
+namespace checks
+
+@derive(Copy, Eq, Show)
+priv enum StreamTrust { System, Explicit }
+
+@derive(Copy, Eq, Show)
+priv struct StreamConstructor {
+    method: LoginMethod,
+    trust: StreamTrust,
+}
+
+priv const SYSTEM_ROOTS: str = "mssql.system_roots"
+
+priv fn stream_caller(profile: StreamConstructor) -> str {
+    let name = match profile.method {
+        .Standard => "mssql.connect_with_stream",
+        .Integrated => "mssql.connect_integrated_with_stream",
+    }
+    if profile.trust == .System { move name } else { "${name}_roots" }
+}
+
+priv fn stream_constructor_roles(profile: StreamConstructor) -> (str, Vec<str>) {
+    let roles: Vec<str> = match profile.trust {
+        .System => ["identity", "early", "anchors", "trust", "failed"],
+        .Explicit => ["identity", "failed"],
+    }
+    (stream_caller(profile), move roles)
+}
+
+priv fn stream_dependencies(profile: StreamConstructor) -> Vec<str> {
+    ["mssql.after_ms", SUPPLIED_TARGET.clone(), OPEN_SUPPLIED.clone(), login_caller(profile.method)]
+}
+
+priv fn stream_effects(profile: StreamConstructor) -> Vec<str> {
+    let calls = stream_dependencies(profile)
+    if profile.trust == .System { calls.push(SYSTEM_ROOTS.clone()) }
+    move calls
+}
+
+priv fn stream_identity(blocks: str) -> LoopRegion from {} {
+    .{
+        name: "identity", blocks: blocks.clone(), goals: 2,
+        transition: .{ expected: "llvm_term fd", incorrect: "llvm_term {{ fd + 1 }}" },
+    }
+}
+
+priv fn stream_result(role: str, blocks: str, accepted: bool = false) -> LoopRegion from {} {
+    let success = "false {{ 0 : [8] }}"
+    let failure = "false {{ 1 : [8] }}"
+    let (expected, incorrect) = if accepted { (success, failure) } else { (failure, success) }
+    .{
+        name: role.clone(), blocks: blocks.clone(), goals: 2,
+        transition: .{ expected: move expected, incorrect: move incorrect },
+    }
+}
+
+priv fn stream_constructor(method: LoginMethod, trust: StreamTrust) -> ContinuationProof {
+    let profile = StreamConstructor { method, trust }
+    let regions: Vec<LoopRegion> = match trust {
+        .System => [
+            stream_identity("bb24"), stream_result("early", "bb30"), stream_result("anchors", "bb36", true),
+            stream_result("trust", "bb38;bb40"), stream_result("failed", "bb47"),
+        ],
+        .Explicit => [stream_identity("bb20"), stream_result("failed", "bb35")],
+    }
+    .{
+        subject: stream_caller(profile), boundary: .Opening(.Stream(profile)), helpers: [],
+        regions: move regions,
+    }
+}
+
+priv fn require_stream_constructor_abi(
+    ir: str, name: str, target: str, profile: StreamConstructor,
+) fails { Failure } {
+    if name == "mssql.after_ms" { return require_after_ms_abi(ir, target)? }
+    let (pair, endpoint) = match profile.trust {
+        .System => ("%25", "%26"),
+        .Explicit => ("%21", "%22"),
+    }
+    let head = "declare hidden fastcc void $target(ptr noalias nonnull sret"
+    let slot = "ptr noalias nonnull align 8 dereferenceable"
+    let config = "ptr noalias nonnull readonly align 8"
+    let host = "$config dereferenceable(8)"
+    let small = "$head($pair) align 8 dereferenceable(216)"
+    if name == SUPPLIED_TARGET {
+        return require_declaration(ir, "$small, $config, i32 noundef, i64 noundef, i1 noundef) #", " align 64")?
+    }
+    if name == SYSTEM_ROOTS && profile.trust == .System {
+        return require_declaration(ir, "$small) #", "")?
+    }
+    if name == OPEN_SUPPLIED {
+        let inputs = "$config, i32 noundef, $slot(32), $slot(216), i64 noundef, $host"
+        return require_declaration(ir, "$head($endpoint) align 8 dereferenceable(592), $inputs) #", "")?
+    }
+    if name != login_caller(profile.method) { fail .Evidence("unexpected stream opening effect") }
+    let inputs = "$config, $slot(584), i64 noundef, $host"
+    require_declaration(ir, "$head(%0) align 8 dereferenceable(1024), $inputs) #", "")?
+}
