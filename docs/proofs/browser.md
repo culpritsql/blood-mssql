@@ -39,6 +39,19 @@ The [single-instance grammar](https://learn.microsoft.com/en-us/openspecs/window
 
 [Transport dispatch](../../mssql/browser/transports.blood) owns one local bit mask. It rejects a repeated tag even if the spelling changes case or another block intervenes. The server name and field storage stay inside the parser. Only the TCP port crosses into connection setup. [Release measurements](../performance.md#sql-browser-reply-parsing) cover four packet shapes including rejection.
 
+## Datagram retry policy
+
+The [compiled retry contract](../../verification/llvm/mssql.retry_datagram.saw)
+checks all 12 I/O kinds other than `WouldBlock` under an interrupt mask.
+It covers every signed error code. Only `Other(EINTR)` returns to the
+datagram loop. A timeout becomes `Timeout` and every other failure keeps
+the full diagnostic and its original pointer. The poller, descriptor and
+runtime bytes are unchanged. The two paths that drop a diagnostic admit
+inline or static text. The [driver test](../../mssql/fault/browser_retry_tests.blood)
+uses an allocated message and checks that only `WouldBlock` enters
+the wait path, changes interest and observes an expired deadline.
+The poll service and arbitrary concurrent cancellation remain external.
+
 ## Compiled parser contracts
 
 * The [request constructor](../../verification/llvm/mssql.browser_request.saw) rejects every nonportable instance name in each of the two supported string layouts. The contract observes the configuration tag and complete 37-byte diagnostic. The [classifier](../../verification/llvm/mssql.portable_instance.saw) checks valid names separately. Successful request allocation and construction still need their own argument.
