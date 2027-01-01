@@ -23,6 +23,12 @@ The verification callback copies the cleanup timeout into the request timeout be
 
 These checks assume a quiescent slot, the normal untracked lock profile and one concrete callback. They cover normal and fallible return. They leave exceptions, arbitrary callbacks, concurrent use and validity of nested opaque data open.
 
+## Probing a pinned transaction
+
+The [Tx.check_idle contract](../../verification/llvm/mssql.Tx.check_idle.saw) follows a production caller with the pin helper inlined. An empty pin still rejects the probe as busy. With an owner, a non-ready phase or a Ready transaction requiring rollback must return at Bind with outcome NotSent. These refusals restore all 1,016 connection bytes. Separate cases preserve the three channel buffer pointers with unreadable backing storage and check the active diagnostic text.
+
+A Ready connection with an admissible transaction, masked cancellation and no channel instead returns Closed at Receive. The channel stays absent and the remaining fields survive. Its inactive payload is unspecified after the take. Every case checks the pin mutex and the thread state. The controls change the transaction cause or remove the returned owner. No probe reaches a transport service.
+
 ## Compiled owner restoration
 
 The [pinning and rollback checks](opening-ownership.md) describe the retired placeholder and the branch that skips rollback. [restore_transaction](../../verification/llvm/mssql.restore_transaction.saw) starts from that placeholder and a quiescent, unlocked mutex holding a 1,016-byte connection. The stored session is either Retired with arbitrary transaction bits or idle in any of the seven valid phases. The placeholder has no channel or error, its four string capacities are zero and its phase is Retired. Other placeholder fields are uninitialized. The services are unreadable. The runtime lock tracking word is arbitrary, and the mutex has no registered tracking ID.
