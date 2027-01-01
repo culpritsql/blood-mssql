@@ -1,11 +1,10 @@
 # Streaming reads across six SQL Server clients
 
-Blood led five other clients in **40 of 40 passes** across five Linux
-x86-64 runs. Its throughput lead ranged from **10.7%** on mixed text
-to **72.0%** on Unicode. It also used the least client CPU per row
-and had the lowest p95 query time in each pass.
-These results cover four streaming reads on a local replay server.
-Earlier revisions lost individual passes to Rust mssql-rs.
+Blood 0.0.30 led on **32 of 37 workloads in all three Linux x86-64 runs**
+of the [all-type baseline](../benchmarks/clients/results/0.0.30/README.md).
+Blood beat the fastest supported Rust client in 197 of 222 individual
+passes. Vector maintained a 2× lead in every order. The largest shortfalls
+were Windows-1252 `VARCHAR` and legacy `TEXT`.
 
 [Run the comparison](../benchmarks/clients/README.md#reproduce-the-comparison) · [Workloads](../benchmarks/clients/README.md#what-each-client-reads) · [Recorded results](../benchmarks/clients/results)
 
@@ -15,7 +14,7 @@ execution, connection setup and warm-up are outside the timed interval.
 Elapsed time includes TLS, scheduling, the application checks and any
 waiting for the peer.
 
-## Hosted Linux x86-64
+## Earlier four-workload results on Linux x86-64
 
 ### Six clients on [`15a8f1e`](https://github.com/culpritsql/blood-mssql/commit/15a8f1eca482fc90f4f33b43763f70354644650b)
 
