@@ -41,6 +41,16 @@ Three other checks cover defensive branches. Ordinary admission already rejects 
 
 Each proof leaves the channel and service slot unreadable. The controls change a stage, error tag or diagnostic byte. The proved paths stop before reserving a successful message or acquiring a buffer to wipe. They establish no encryption or erasure property.
 
+## Publishing a connection or closing the opening channel
+
+The [finish_open control check](../../tools/llvm/continuation_opening_control.blood) follows both incoming login tags. An existing failure bypasses the clock and carries the [entire error](../../verification/continuation/mssql.finish_open.failed.saw), including a possible owned server message, to the close owner. A successful login calls `check_login_budget` with the original deadline. A failed budget drops the candidate session once, then sends its diagnostic and the same channel to that close owner.
+
+Only the successful budget arm reaches [publication](../../verification/continuation/mssql.finish_open.publish.saw). It moves all 576 channel bytes, installs the 80-byte session, snapshots its database, language and collation, transfers both timeouts and the decoding policy, and initializes both retirement diagnostics to absent. A separate case follows distinct queue and scratch allocations through the move, with a consumed queue, an empty payload and cleared reader pins. The session strings are inline or static, so cloning requires no heap allocation.
+
+[close_opening](../../verification/continuation/mssql.close_opening.cfg) calls `release_channel` with graceful shutdown disabled. It drops a previous cleanup if one exists, then [installs the reported outcome](../../verification/continuation/mssql.close_opening.record.saw) without changing the other 152 bytes of the primary error. The checks include an absent report with no initialized payload and a report owning a diagnostic buffer.
+
+These continuation proofs quantify over the budget and release results. The [clock-conditioned budget check](../../verification/llvm/mssql.check_login_budget.saw) separately establishes the deadline comparison under its stated assumptions. Destructor calls are checked at their exact compiled sites. The host close, heap deallocation and an allocating login snapshot remain outside the verified regions.
+
 ## Session and provider identity
 
 SQL transaction descriptors and `sql.Db` transaction IDs occupy separate domains. The server issues the descriptor and only a matching ENVCHANGE may release the pin. An ordinary SQL error can require rollback while retaining the same descriptor. The provider reserves a distinct runtime ID for each admitted BEGIN, including a failed attempt. After loss of the server session there is no pin to publish. A clean close can preserve an already confirmed operation if its caller needs no active transaction.
