@@ -59,8 +59,17 @@ The descriptor, poller, destination and payload are unreadable. The
 first checkpoint must return `Timeout` before using any of them. The
 Darwin ARM64 proof assumes masked cancellation and one arbitrary monotonic
 clock sample. A ghost bit rejects a missing or repeated read even though
-the retry loop can return to this checkpoint. Successful sends, retries
-and the host network implementation remain outside this expiry contract.
+the retry loop can return to this checkpoint.
+
+A [separate send proof](../../verification/continuation/mssql.send_browser_request.cfg)
+checks the continuation after each deadline check, datagram send and retry.
+[Every returned byte count](../../verification/continuation/mssql.send_browser_request.transfer.saw)
+must exactly match the request length for success. Short and excessive
+counts produce `NoProgress`. A send failure moves its diagnostic to the
+retry owner with writable interest. Every successful retry goes back
+through the original deadline. The [driver test](../../mssql/fault/browser_budget_tests.blood)
+expires the budget at entry, after interruption and after backpressure.
+The network service and the number of retries remain external.
 
 The [compiled retry contract](../../verification/llvm/mssql.retry_datagram.saw)
 checks all 12 I/O kinds other than `WouldBlock` on a thread with an
