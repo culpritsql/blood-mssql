@@ -35,11 +35,9 @@ The [socket preparation return](../../verification/continuation/mssql.prepare_so
 
 ## Trust selection on an owned socket
 
-The four compiled continuations of `mssql.open_supplied` check nine cases.
-They move the complete 208-byte lookup error, the full 120-byte admitted
-store, or either refusal into the mutable cause passed to the socket closer.
-Separate cases retain the nested lookup diagnostic, both independent trust
-vectors and their policy, and the empty-store configuration error.
+The [compiled trust match](../../verification/continuation/mssql.open_supplied.trust.saw) separates a one-byte result tag from 215 bytes of storage. The active payload starts seven bytes into that storage. An error moves the complete 208-byte diagnostic, including the case with an allocated detail inside a nested TLS error. A successful lookup moves [all 120 bytes](../../verification/continuation/mssql.open_supplied.store.saw) to the validator, including independent anchor and digest vectors and their policy.
+
+The [empty-store error](../../verification/continuation/mssql.open_supplied.failure.saw) moves to the refusal path before the unaccepted trust store is dropped. A valid store moves to TLS. The [port check](../../verification/continuation/mssql.open_supplied.port.saw) covers every positive configured port with all other configuration fields unreadable.
 
 The wrapper checks the lookup tag, the result of `require_roots` and both
 DNS-only name drops. A rejected store reaches its destructor once. Each
