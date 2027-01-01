@@ -1,0 +1,79 @@
+namespace checks
+
+test "transaction insert waits for the materialized entry and its actual row producer" {
+    let source = transaction_insert()
+    let entry = materialized_rows()
+    let chosen = select_proofs(llvm_contracts(), outlined_proofs(), [TX_INSERT.clone()])?
+    let plan = proof_plan(chosen)?
+    let run = single_owner_job(chosen, plan, entry.subject)?
+    let wrapper = single_owner_job(chosen, plan, source.subject)?
+    assert run < wrapper
+    assert completed_parents(chosen, plan, run)?.checked.contains(INSERT_SOURCE)
+    let ready = completed_parents(chosen, plan, wrapper)?
+    require_prior_continuations(source, ready.continuations)?
+    require_continuation_sources(source, ready.checked)?
+    assert ready.continuations.contains(entry.subject)
+    assert (try require_prior_continuations(source, [INSERT_SOURCE.clone()])).is_err()
+    for name in [TX_INSERT, INSERT_SOURCE, CLAIM_COMMAND, RETURN_PINNED] {
+        let missing = ready.checked.clone()
+        let _ = missing.remove(name)
+        assert (try require_continuation_sources(source, missing)).is_err()
+    }
+    let modules = Modules { directory: "" }
+    modules.primary.insert(entry.subject.clone(), .{ shard: "producer", symbol: INSERT_NEXT.clone() })
+    assert (try insert_pin_target(INSERT_SOURCE, modules)).is_err()
+    let _ = modules.primary.remove(entry.subject)
+    modules.primary.insert(entry.subject.clone(), .{ shard: "entry", symbol: INSERT_ENTRY.clone() })
+    assert insert_pin_target(INSERT_SOURCE, modules)? == INSERT_ENTRY
+}
+
+test "transaction insert passes its row owner by value and borrows only target, options and host" {
+    let output = "ptr noalias nonnull sret(%0) align 8 dereferenceable(216)"
+    let conn = "ptr noalias nonnull align 8 dereferenceable(1016)"
+    let view = "ptr noalias nonnull readonly align 8"
+    let inputs = "$view, $ROW_TUPLE, $view dereferenceable(32), $view dereferenceable(8)"
+    let abi = "declare hidden fastcc void @insert($output, $conn, $inputs) #3\n"
+    require_insert_pin_abi(abi, INSERT_SOURCE, "@insert")?
+    for (before,after) in [
+        ("(1016)", "(1040)"), ("(216)", "(208)"), (ROW_TUPLE, "{ i64, i32, i64 }"),
+        ("(32)", "(24)"), ("$view, ", "ptr, "), ("(8)", "(16)"),
+    ] {
+        let changed = replace_once(abi, before, after)?
+        assert (try require_insert_pin_abi(changed, INSERT_SOURCE, "@insert")).is_err()
+    }
+    assert (try require_insert_pin_abi(abi, CLAIM_COMMAND, "@insert")).is_err()
+}
+
+@tag("host")
+test "transaction insert drops only the refused rows and transfers the original tuple on success" {
+    provide { std.sys.Host } {
+        reject_channel_edits(transaction_insert(), [
+            ("$ROW_TUPLE %arg4, ptr %i", "$ROW_TUPLE zeroinitializer, ptr %i"),
+            ("<command.call>\"(ptr %arg2, ptr %i7)", "<command.call>\"(ptr %arg3, ptr %i7)"),
+            ("label %codeRepl3, label %verified.busy", "label %verified.busy, label %codeRepl3"),
+            ("@$DROP_INSERT_ROWS(ptr nonnull %i)", "@$DROP_INSERT_ROWS(ptr nonnull %i9)"),
+            ("<submission.call>\"(ptr %i, ptr %i85.loc,", "<submission.call>\"(ptr %i12, ptr %i85.loc,"),
+            ("%i87.reload = load i64, ptr %i87.loc", "%i87.reload = load i64, ptr %i89.loc"),
+            ("poison, i64 %i85.reload, 0", "poison, i64 %i85.reload, 2"),
+            ("%i90, i64 %i87.reload, 1", "%i90, i64 %i89.reload, 1"),
+            ("%i91, i64 %i89.reload, 2", "%i90, i64 %i89.reload, 2"),
+            ("$ROW_TUPLE %i92, ptr %arg5", "$ROW_TUPLE %arg4, ptr %arg5"),
+            ("ptr %i9, ptr %arg3, $ROW_TUPLE", "ptr %i8, ptr %arg3, $ROW_TUPLE"),
+        ])?
+    }
+}
+
+@tag("host")
+test "transaction insert restores the current owner before publishing a value or diagnostic" {
+    provide { std.sys.Host } {
+        reject_channel_edits(transaction_insert(), [
+            ("ptr %i18, ptr %i12, ptr %i14", "ptr %i18, ptr %i14, ptr %i12"),
+            ("label %bb54, label %bb43", "label %bb43, label %bb54"),
+            ("ptr %i36.reload, ptr %i15", "ptr %arg2, ptr %i15"),
+            ("ptr %i36.reload, ptr %i16", "ptr %i36.reload, ptr %i15"),
+            ("or disjoint i64 %i80, %i81", "or disjoint i64 %i80, 0"),
+            ("ptr %i13, ptr %i11, ptr %arg", "ptr %i13, ptr %i14, ptr %arg"),
+            ("ptr %i10, ptr %i14, ptr %arg", "ptr %i10, ptr %i12, ptr %arg"),
+        ])?
+    }
+}

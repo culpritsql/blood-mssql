@@ -694,6 +694,29 @@ copy-on-write storage and arbitrary callback behavior are outside these
 checks. Interpreting a returned descriptor as a row requires a legal
 inner vector capacity distinct from the exhaustion and failure tags.
 
+### Materialized rows in a transaction
+
+Run `blood run --frozen -- symbolic --jobs 1 --subject mssql.Tx.bulk_insert`
+in `tools`. This [caller](../../tools/llvm/continuation_insert_pin.blood)
+requires both materialized entry and producer evidence. The checked
+[control flow](../../tools/llvm/continuation_insert_pin_edges.blood)
+binds the connection call to the entry symbol and its full ABI.
+
+[Capture](../../verification/continuation/mssql.Tx.bulk_insert.rows.saw)
+and [submission](../../verification/continuation/mssql.Tx.bulk_insert.submission.saw)
+use all four descriptor cases above. The busy path calls the row
+destructor once and publishes the local error without issuing the
+insert. The successful claim clears the local descriptor and sends
+the original rows, target, options and services to the claimed
+connection. Both returning paths restore the current connection to
+the borrowed pin under the cancellation shield. They publish all 88
+bytes of the success payload or all 208 bytes of the error, with
+separate checks for their owned pointers. Each of the ten regions
+must reject a changed postcondition.
+
+The control-flow checks validate destructor dispatch. They assume the
+call returns and leave the behavior of recursive disposal open.
+
 ### Row order and disposal
 
 The four insert obligations in [bulk.smt2](../../verification/smt/bulk.smt2)
