@@ -1,0 +1,169 @@
+namespace checks
+
+test "replay rotation gives every selected driver each starting position before repeating" {
+    let clients = client_catalog()
+    assert replay_directions() == ["Forward", "Reverse"]
+    assert round_order(clients, 0) == clients
+    assert round_order(clients, 1) == ["sqlclient", "go", "tiberius", "mssql-rs", "tedious", "blood"]
+    assert round_order(clients, 5) == ["tedious", "blood", "sqlclient", "go", "tiberius", "mssql-rs"]
+    assert round_order(clients, 6) == clients
+    let subset = selected_clients(["go", "tedious"])
+    assert round_order(subset, 4) == ["go", "tedious", "blood"]
+    assert round_order(["blood"], 15) == ["blood"]
+}
+
+// A fresh layer enforces a single leading control phase. A missing process
+// receipt is represented by an empty reply from a successful child.
+priv layer ReplayPeer(controls: u64, receipts: u64): std.sys.Process needs { std.sys.Process } {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let call = std.sync.Shared.with_mutex<u64, u64>(calls, |mut value: u64| { value += 1; value })
+        let .Some(env) = cmd.env else { fail std.sys.io(.Invalid, "") }
+        if call <= controls {
+            if cmd.args.len() != 2 { fail std.sys.io(.Invalid, "") }
+            let rejection = "{\"rejected\":\"${cmd.args[1]}\"}\n"
+            return std.sys.Output { status: .Code(0), stdout: move rejection, stderr: "" }
+        }
+        if cmd.args.len() != 1 { fail std.sys.io(.Invalid, "") }
+        if call > controls + receipts { return std.sys.Output { status: .Code(0), stdout: "", stderr: "" } }
+        for shape in replay_shapes() {
+            if !env.contains("BLOOD_TEST_ROW_CASE=$shape") { continue }
+            let .Ok(job) = try replay_workload(shape) else { fail std.sys.io(.Invalid, "") }
+            let receipt = client_fixture(job)
+            // Preserve a distinct process identifier in each raw receipt.
+            receipt.peak_rss_bytes = call
+            return std.sys.Output { status: .Code(0), stdout: "${std.json.encode(receipt)}\n", stderr: "" }
+        }
+        fail std.sys.io(.Invalid, "")
+    }
+    ..
+}
+
+priv fn fixture_pair(clients: [str]) -> Vec<Vec<ClientPass>> from {}
+    needs { std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Failure }
+{
+    provide { ReplayPeer(0, 16 * clients.len()) } {
+        [measure_round("peer", clients, 0)?.runs, measure_round("peer", clients, 1)?.runs]
+    }
+}
+
+@tag("host")
+test "comparison summary pools all query times and counts one process CPU total per direction" {
+    let clients: Vec<str> = ["blood", "go"]
+    let rounds = provide { std.sys.Process.Test, std.sys.Env.Empty, std.sys.Stdio.Null } {
+        fixture_pair(clients)?
+    }
+    // Give only Blood Numeric four unequal processes in descending order.
+    // Replace the slowest query with a large outlier to distinguish p99 from max.
+    let process = 4u64
+    for i in 0..rounds.len() {
+        for j in 0..rounds[i].len() {
+            if rounds[i][j].shape != "Numeric" || rounds[i][j].driver != "blood" { continue }
+            rounds[i][j].receipt.client.cpu_ns = process * 25 * 65_536
+            process -= 1
+            for k in 0u64..25 {
+                rounds[i][j].receipt.client.samples[k].duration_ns += process * 25_000
+            }
+        }
+    }
+    rounds[0][0].receipt.client.samples[24].duration_ns = 10_000_000
+    let summary = comparison_summary(clients, 2, rounds)?
+    let lines = summary.trim().split("\n")
+    assert lines.len() == 9
+    let columns = lines[0].split("\t")
+    assert columns == ["shape", "driver", "rounds", "processes", "queries", "rows", "elapsed_ns", "cpu_ns",
+        "cpu_ns_per_row", "rows_per_s", "p50_ns", "p95_ns", "p99_ns", "max_ns"]
+    let rate = 6_553_600.0f64 * 1_000_000_000.0 / 14_950_000.0
+    assert lines[1].split("\t") == ["Numeric", "blood", "2", "4", "100", "6553600", "14950000", "16384000",
+        "${2.5f64}", "$rate", "50000", "95000", "99000", "10000000"]
+    assert lines[2].starts_with("Numeric\tgo\t2\t4\t100\t6553600\t1300000\t26214400\t")
+    assert lines[8].starts_with("MixedText\tgo\t2\t4\t100\t819200\t1300000\t3276800\t")
+    assert lines[8].ends_with("\t13000\t24000\t25000\t25000")
+    assert rounds[0][0].receipt.client.samples[24].duration_ns == 10_000_000
+}
+
+@tag("host")
+test "comparison summary refuses lost processes, repeated directions and overflowing totals" {
+    let clients: Vec<str> = ["blood"]
+    let rounds = provide { std.sys.Process.Test, std.sys.Env.Empty, std.sys.Stdio.Null } {
+        fixture_pair(clients)?
+    }
+    assert (try comparison_summary(clients, 3, rounds)) is .Err(.Evidence(_))
+    assert (try comparison_summary(clients, 1, rounds[..1])) is .Err(.Evidence(_))
+    rounds[1][0].direction = "Reverse"
+    assert (try comparison_summary(clients, 2, rounds)) is .Err(.Evidence(_))
+    rounds[1][0].direction = "Forward"
+    rounds[1][0].driver = "go"
+    assert (try comparison_summary(clients, 2, rounds)) is .Err(.Evidence(_))
+    rounds[1][0].driver = "blood"
+    rounds[1][0].receipt.client.cpu_ns = std.u64.MAX
+    assert (try comparison_summary(clients, 2, rounds)) is .Err(.Evidence(_))
+    rounds[1][0].receipt.client.cpu_ns = 1
+    rounds[1][0].receipt.client.samples[24].duration_ns = std.u64.MAX - 400_000
+    assert (try comparison_summary(clients, 2, rounds)) is .Err(.Evidence(_))
+    let _ = rounds[1][0].receipt.client.samples.try_pop()
+    assert (try comparison_summary(clients, 2, rounds)) is .Err(.Evidence(_))
+    let _ = rounds[1].try_pop()
+    assert (try comparison_summary(clients, 2, rounds)) is .Err(.Evidence(_))
+}
+
+@tag("host")
+test "replay publishes one leading control phase and complete receipts in each rotated order" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Null } {
+        create_dir("one")?
+        provide { ReplayPeer(8, 8) } { measure_clients("one", "peer", ["blood"], 1)? }
+        assert read_text("one/client-summary.tsv")?.trim().split("\n").len() == 9
+        assert std.json.decode<Vec<ClientPass>>(read_text("one/client-samples.json")?)?.len() == 8
+        assert !std.sys.Fs.exists("one/round-1")? && !std.sys.Fs.exists("one/client-aggregate.tsv")?
+
+        create_dir("two")?
+        provide { ReplayPeer(48, 96) } { measure_clients("two", "peer", client_catalog(), 2)? }
+        assert read_text("two/client-controls.tsv")?.trim().split("\n").len() == 49
+        assert read_text("two/client-aggregate.tsv")?.trim().split("\n").len() == 25
+        assert !std.sys.Fs.exists("two/client-samples.json")?
+        for index in 0u64..2 {
+            let path = "two/round-${index + 1}"
+            let runs = std.json.decode<Vec<ClientPass>>(read_text("$path/client-samples.json")?)?
+            assert runs.len() == 48
+            let order = round_order(client_catalog(), index)
+            let table = client_table()
+            for i in 0..runs.len() {
+                let pass = runs[i]
+                assert pass.receipt.peak_rss_bytes == 48 + index * 48 + i + 1
+                let position = i % 6
+                assert pass.driver == order[if i < 24 { position } else { 5 - position }]
+                assert pass.direction == (if i < 24 { "Forward" } else { "Reverse" })
+                let job = replay_workload(pass.shape)?
+                let _ = add_client_pass(mut table, pass, job)?
+            }
+            assert read_text("$path/client-summary.tsv")? == table
+        }
+    }
+}
+
+@tag("host")
+test "replay failure and cancellation keep partial evidence out of the aggregate and release the workspace" {
+    provide { std.sys.Process.Test, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("blood-replay")?
+        let root = dir.path()
+        try {
+            let result = provide { ReplayPeer(8, 15) } { try measure_clients(root, "peer", ["blood"], 2) }
+            assert result == .Err(.Evidence("malformed replay receipt"))
+            assert std.sys.Fs.exists("$root/round-1/client-samples.json")?
+            assert !std.sys.Fs.exists("$root/round-2")? && !std.sys.Fs.exists("$root/client-aggregate.tsv")?
+            scope {
+                std.tasks.scope_token().cancel()
+                let cancelled = try measure_clients(root, "peer", ["blood"], 2)
+                assert cancelled == .Err(.Action("benchmark cancelled"))
+                let empty = ClientRound { table: client_table(), runs: [] }
+                assert (try save_round(root, 2, 1, empty)) == .Err(.Action("benchmark cancelled"))
+            }
+            assert !std.sys.Fs.exists("$root/round-2")?
+        } catch { failure => {
+            dir.close_quiet()
+            fail failure
+        } }
+        dir.close()?
+        assert !std.sys.Fs.exists(root)?
+    }
+}

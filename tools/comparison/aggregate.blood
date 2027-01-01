@@ -1,0 +1,77 @@
+/// Pool the individual observations. Neither rates nor percentiles can
+/// be recovered by averaging the per-process summaries.
+namespace checks
+
+priv struct QueryTimes {
+    priv cpu_ns: u64 = 0,
+    priv elapsed_ns: u64 = 0,
+    priv durations: Vec<u64> = [],
+}
+
+priv fn add_measurement(total: u64, ns: u64) -> u64 fails { Failure } {
+    if ns == 0 || ns > std.u64.MAX - total { fail .Evidence("invalid comparison timing total") }
+    total + ns
+}
+
+priv fn collect_pair(mut times: QueryTimes, runs: [ClientPass], shape: str, driver: str) fails { Failure } {
+    let directions = replay_directions()
+    let next = 0u64
+    for pass in runs {
+        if pass.shape != shape || pass.driver != driver { continue }
+        if next == directions.len() || pass.direction != directions[next] {
+            fail .Evidence("unexpected comparison order for $driver $shape")
+        }
+        let client = pass.receipt.client
+        if client.samples.len() != BENCHMARK_SAMPLES { fail .Evidence("incomplete comparison process") }
+        times.cpu_ns = add_measurement(times.cpu_ns, client.cpu_ns)?
+        for query in client.samples {
+            times.elapsed_ns = add_measurement(times.elapsed_ns, query.duration_ns)?
+            times.durations.push(query.duration_ns)
+        }
+        next += 1
+    }
+    if next != directions.len() { fail .Evidence("incomplete comparison round for $driver $shape") }
+}
+
+// The nearest rank is one-based. At most 16 rounds x 2 orders x 25 queries.
+priv fn query_percentile(sorted: [u64], percent: u64) -> u64
+    requires sorted.len() > 0 && percent > 0 && percent <= 100
+{
+    sorted[(sorted.len() * percent - 1) / 100]
+}
+
+priv fn summarize_queries(mut table: str, job: ReplayWorkload, driver: str, rounds: [Vec<ClientPass>]) fails { Failure } {
+    let times = QueryTimes {}
+    for runs in rounds { collect_pair(mut times, runs, job.shape, driver)? }
+    let samples = times.durations.len()
+    let rows = samples * job.result.rows
+    let rate = rows.to_f64() * 1_000_000_000.0 / times.elapsed_ns.to_f64()
+    let cpu = times.cpu_ns.to_f64() / rows.to_f64()
+    require_counter(cpu)?
+    require_counter(rate)?
+    times.durations.sort()
+    let sorted = times.durations
+    append_cells(mut table, [
+        job.shape.clone(), driver.clone(), "${rounds.len()}", "${samples / BENCHMARK_SAMPLES}", "$samples", "$rows",
+        "${times.elapsed_ns}", "${times.cpu_ns}", "$cpu", "$rate", "${query_percentile(sorted, 50)}",
+        "${query_percentile(sorted, 95)}", "${query_percentile(sorted, 99)}", "${sorted[samples - 1]}",
+    ])?
+}
+
+priv fn comparison_summary(clients: [str], count: u64, rounds: [Vec<ClientPass>]) -> str from {} fails { Failure } {
+    if clients.is_empty() || count < 2 || count > MAX_COMPARISON_ROUNDS || rounds.len() != count {
+        fail .Evidence("incomplete comparison")
+    }
+    let shapes = replay_shapes()
+    let size = shapes.len() * clients.len() * replay_directions().len()
+    for runs in rounds {
+        if runs.len() != size { fail .Evidence("incorrect comparison process count") }
+    }
+    let table = "shape\tdriver\trounds\tprocesses\tqueries\trows\telapsed_ns\tcpu_ns\tcpu_ns_per_row\trows_per_s"
+    table.push("\tp50_ns\tp95_ns\tp99_ns\tmax_ns\n")
+    for shape in shapes {
+        let job = replay_workload(shape)?
+        for driver in clients { summarize_queries(mut table, job, driver, rounds)? }
+    }
+    move table
+}

@@ -58,6 +58,23 @@ The two Rust drivers share a harness. Building it also requires Cargo, a C
 toolchain, CMake, pkg-config and OpenSSL development headers. The Node
 harness requires Node 22 or newer.
 
+### Repeating the comparison
+
+Choose the number of rounds before starting. For example, run two rounds
+from `tools` with the same build and the same set of controls.
+
+```sh
+blood run --frozen -- compare --rounds 2 --reports ../.blood/evidence
+```
+
+Use `--rounds` once with a whole number from 1 to 16, written without a
+sign or leading zeros. Omitting it and passing `--rounds 1` give the same
+single round and report layout. Each round measures the selected clients
+in both directions. The first round starts in table order. Each subsequent
+round moves the first selected client to the end and then measures that
+order and its reverse. With all six clients, six rounds give each client
+every starting position once in each direction.
+
 ## What each client reads
 
 Each process establishes one TLS-first TDS 8.0 connection. The peer checks
@@ -80,15 +97,16 @@ NUL, ASCII, accented and decomposed characters, Japanese text and emoji.
 Both text checks compare every character. The changed final field keeps
 the same byte length and digest.
 
-1. Before timing, verify that each client rejects a changed last value and
-   an error after the last row. Each control injects its fault on the final
-   measured request. A startup error, timeout, partial injection or crash
-   fails the check. The full comparison requires all 48 rejections.
-2. Run one client at a time in the order above, then repeat in reverse.
-   Each client, workload and direction gets a fresh process. Exclude
-   connection setup, a session probe and three warm-up queries.
+1. Before the first round, verify that each client rejects a changed last
+   value and an error after the last row. Each control injects its fault
+   on the final measured request. A startup error, timeout, partial injection
+   or crash fails the check. The full comparison requires all 48 rejections.
+2. Run one client at a time in the round’s order, then repeat in reverse.
+   Start a fresh process for each client, workload and direction every
+   round. Exclude connection setup, a session probe and three warm-up
+   queries.
 3. Time 25 complete queries on that connection, then check a final probe.
-   Both probes use synthetic session values. Each full run measures 1,200
+   Both probes use synthetic session values. Each full round measures 1,200
    queries and validates 44,236,800 rows, excluding controls and warm-up.
 
 ## Reading the evidence
@@ -102,6 +120,17 @@ recorded source tree, host, compiler and `client-tools.tsv` with the data.
 | `client-summary.tsv` | One line per direction, workload and client. Compare both directions. |
 | `client-samples.json` | All timings, row counts, digests, process totals and peer observations. |
 | `client-controls.tsv` | Both rejected responses per client and workload. |
+
+For two or more rounds, open `round-1/`, `round-2/` and so on for each
+round’s `client-summary.tsv` and `client-samples.json`. The controls and
+tool versions stay at the top level. The top-level `client-aggregate.tsv`
+has one row per workload and client. It pools all 50 timed queries per
+round from both directions. For each row, divide total rows by total
+elapsed seconds for rows/s and total process CPU nanoseconds by total
+rows for CPU ns/row. The p50, p95, p99 and maximum are query times in
+nanoseconds. Each percentile uses nearest rank over all queries, including
+outliers. In two rounds p99 is the 99th of 100 sorted times. A failed
+round stops the run. Earlier files may remain without a completion marker.
 
 **CPU ns per row** is the process CPU delta across the timed loop divided by
 the number of validated rows. It includes client threads, runtime work,
