@@ -1394,28 +1394,36 @@ let pull_slot_state = do {
     return (slot,present);
 };
 
-// Shared by the two checkpoint failures. Preserve every error byte and
-// check the address of a retained server message in a separate execution.
-let cursor_checkpoint observe = do {
-    image <- verify_reader (do {
-        cause <- llvm_fresh_var "error" (llvm_array 26 (llvm_int 64));
+// Preserve the complete error image before releasing an item. Independently
+// check that a diagnostic still points to the same storage afterwards.
+let item_checkpoint emit observe = do {
+    let failure fields = verify_reader (do {
         status <- result_buffer 26;
         result_tag status {{ 1 : [8] }};
-        llvm_points_to (llvm_elem status 1) (llvm_term cause);
-        out <- llvm_alloc (llvm_array 26 (llvm_int 64));
-        llvm_execute_func [status,out];
-        llvm_points_to out (llvm_term (observe cause));
+        (before,after) <- fields;
+        before (llvm_elem status 1);
+        emit status after;
     });
-    diagnostic <- verify_reader (do {
+    image <- failure (do {
+        cause <- llvm_fresh_var "checkpoint error" (llvm_array 26 (llvm_int 64));
+        let write slot = llvm_points_to slot (llvm_term cause);
+        let check slot = llvm_points_to slot (llvm_term (observe cause));
+        return (write,check);
+    });
+    diagnostic <- failure (do {
         bytes <- llvm_alloc_readonly (llvm_array 32 (llvm_int 8));
-        status <- result_buffer 26;
-        result_tag status {{ 1 : [8] }};
-        pull_heap_error bytes (llvm_elem status 1);
-        out <- llvm_alloc (llvm_array 26 (llvm_int 64));
-        llvm_execute_func [status,out];
-        pull_heap_error bytes out;
+        return (pull_heap_error bytes,pull_heap_error bytes);
     });
     return ();
+};
+
+let cursor_checkpoint observe = do {
+    let transfer status after = do {
+        out <- llvm_alloc (llvm_array 26 (llvm_int 64));
+        llvm_execute_func [status,out];
+        after out;
+    };
+    item_checkpoint transfer observe;
 };
 
 // The caller owns EndSet immediately. A later bad token remains unread.
@@ -1438,3 +1446,108 @@ let pull_end_set into completed = verify_reader (do {
     } else observe_set (word 1) (word 2);
     observe {{ 0 : [8] }} {{ 0 : [8] }};
 });
+
+// Three complete optional-item layouts are copied by next_item. Probe
+// arbitrary data, a live backing pointer and a None with no readable payload.
+let item_words words raw = do {
+    let layout = llvm_array words (llvm_int 64);
+    image <- llvm_fresh_var "item words" layout;
+    let tag = {{ drop (image@0) : [8] }};
+    if raw then return () else llvm_precond {{ tag < 2 }};
+    let live = if raw then {{ image@2 != 0xffffffffffffffff }} else {{ tag == 1 }};
+    let observe slot = llvm_points_to_at_type slot layout (llvm_term image);
+    return (live,observe);
+};
+
+let missing_item raw = do {
+    let observe slot = if raw then
+        llvm_points_to_at_type (llvm_elem slot 2) (llvm_int 64) (llvm_term {{ 0xffffffffffffffff : [64] }})
+    else llvm_points_to_at_type slot (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    return ({{ False }},observe);
+};
+
+let owned_item raw = do {
+    size <- llvm_fresh_var "item length" (llvm_int 64);
+    capacity <- llvm_fresh_var "item capacity" (llvm_int 64);
+    llvm_precond {{ (capacity > 0) && (capacity < 2^^59) && (size <= capacity) }};
+    let bytes = if raw then {{ capacity }} else {{ capacity << 5 }};
+    backing <- llvm_symbolic_alloc true 8 {{ bytes + 8 }};
+    let observe slot = if raw then retain_vector slot 0 1 2 backing size capacity
+        else pull_event_descriptor {{ 1 : [8] }} backing {{ [size,capacity] }} slot;
+    return ({{ True }},observe);
+};
+
+// A vector's contents are inaccessible. A present item never needs the
+// cursor's EOM flag. In the other two cases quantify both EOM states.
+let item_ready words raw decision = do {
+    let ready item partial = verify_reader (do {
+        (live,observe) <- item;
+        body <- llvm_alloc_readonly (llvm_array 135 (llvm_int 8));
+        let layout = llvm_array words (llvm_int 64);
+        observe (llvm_cast_pointer (llvm_elem body 7) layout);
+        slot <- llvm_alloc layout;
+        cursor <- llvm_alloc_readonly (llvm_array 61 (llvm_int 64));
+        ended <- llvm_fresh_var "EOM" (llvm_int 8);
+        llvm_precond {{ ended < 2 }};
+        let bytes = llvm_cast_pointer cursor (llvm_array 488 (llvm_int 8));
+        if partial then return () else llvm_points_to (llvm_elem bytes 481) (llvm_term ended);
+        llvm_execute_func [body,slot,cursor];
+        observe slot;
+        llvm_return (llvm_term (decision live {{ ended == 1 }}));
+    });
+    fields <- ready (item_words words raw) false;
+    address <- ready (owned_item raw) true;
+    absent <- ready (missing_item raw) false;
+    return ();
+};
+
+let item_publish words raw tag = do {
+    let publish item = verify_reader (do {
+        (_,observe) <- item;
+        let layout = llvm_array words (llvm_int 64);
+        slot <- llvm_alloc_readonly layout;
+        observe slot;
+        status <- result_buffer 26;
+        out <- result_buffer 26;
+        llvm_execute_func [status,out,slot];
+        tag out;
+        observe (llvm_cast_pointer (llvm_elem out 1) layout);
+    });
+    fields <- publish (item_words words raw);
+    address <- publish (owned_item raw);
+    absent <- publish (missing_item raw);
+    return ();
+};
+
+// A release decision inspects only the discriminator. No vector address
+// or event body is needed. The compiler tests absence for raw fragments.
+let item_release_test raw = do {
+    if raw then do {
+        capacity <- llvm_fresh_var "capacity" (llvm_int 64);
+        slot <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
+        llvm_points_to (llvm_elem slot 2) (llvm_term capacity);
+        return (slot,{{ capacity == 0xffffffffffffffff }});
+    } else do {
+        tag <- llvm_fresh_var "tag" (llvm_int 8);
+        slot <- llvm_alloc_readonly (llvm_int 8);
+        llvm_points_to slot (llvm_term tag);
+        return (slot,{{ tag == 1 }});
+    };
+};
+
+let item_refill raw decision = verify_reader (do {
+    (slot,selected) <- item_release_test raw;
+    llvm_execute_func [slot];
+    llvm_return (llvm_term (decision selected));
+});
+
+let item_revoke raw decision = do {
+    let emit status after = do {
+        (slot,selected) <- item_release_test raw;
+        out <- llvm_alloc (llvm_array 26 (llvm_int 64));
+        llvm_execute_func [status,out,slot];
+        after out;
+        llvm_return (llvm_term (decision selected));
+    };
+    item_checkpoint emit (\cause -> cause);
+};

@@ -1,0 +1,54 @@
+// Refill only when the callback returned None before EOM. Advance the
+// cursor's EOM bit only after the borrowed payload was accepted.
+namespace checks
+
+priv fn packet_slots(mode: ItemMode) -> PacketLocals from {} {
+    if mode == .Raw { .{ data: "%i92", size: "%i94", eom: "%i96" } }
+    else { .{ data: "%i89", size: "%i91", eom: "%i93" } }
+}
+
+priv fn require_item_fault(block: str, label: str, mode: ItemMode, push: bool) fails { Failure } {
+    let (copy, role, cause) = if push {
+        ("call void @\"<pushfail.call>\"(ptr %i24, ptr %i19)", "input", "%i19")
+    } else {
+        ("call void @\"<fault.call>\"(ptr %i20, ptr %i16)", "event", "%i16")
+    }
+    let (out, field, kind) = if !push { ("%i42", "%i43", "%i44") }
+        else if mode == .Raw { ("%i112", "%i113", "%i114") }
+        else { ("%i109", "%i110", "%i111") }
+    require_stream_arm(block, label, [
+        move copy,
+        pull_field(out, 8),
+        "$field = getelementptr inbounds nuw i8, ptr %arg11, i64 480",
+        "$kind = load i8, ptr $field, align 1, !range !3, !noundef !1",
+        "call fastcc void @\"<$CURSOR_DECODE_ERROR.$role.effect>\"(ptr sret(%8) align 8 $out, i8 $kind, ptr $cause)",
+        "store i8 1, ptr %arg, align 1",
+        "br label %common.ret",
+    ])?
+}
+
+priv fn require_item_refill(block: str, mode: ItemMode, label: str) fails { Failure } {
+    let packet = "call fastcc void @\"<$CURSOR_PACKET.effect>\""
+    let (read, failed) = channel_arms(continuation_arm(block, label)?, [
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i23)",
+        "$packet(ptr sret(%7) align 8 %i23, ptr %arg10, i16 %arg12, i64 %arg13, ptr %arg15)",
+    ], "%i23", 0)?
+    let out = if mode == .Raw { "%i102" } else { "%i99" }
+    require_stream_arm(block, failed, [
+        "call void @\"<readfail.call>\"(ptr %i23, ptr %i18)",
+        pull_field(out, 8),
+        "call fastcc void @\"<mssql.cursor_error.effect>\"(ptr sret(%8) align 8 $out, ptr %arg11, ptr %i18)",
+        "store i8 1, ptr %arg, align 1",
+        "br label %common.ret",
+    ])?
+    let fields = packet_slots(mode)
+    let inputs = packet_transfer("%i23", fields, "%i24")
+    let push = "call fastcc void @\"<$CURSOR_QUEUE.effect>\""
+    inputs.push("$push(ptr sret(%1) align 8 %i24, ptr %arg11, ptr ${fields.data}.reload, i64 ${fields.size}.reload)")
+    let (queued, refused) = channel_arms(continuation_arm(block, read)?, inputs, "%i24", 0)?
+    require_item_fault(block, refused, mode, true)?
+    require_stream_arm(block, queued, [
+        "call void @\"<advance.call>\"(ptr %i24, ptr %arg11, i8 ${fields.eom}.reload)",
+        "br label %bb27",
+    ])?
+}

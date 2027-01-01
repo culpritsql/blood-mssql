@@ -1,0 +1,85 @@
+// Readiness does not authorize publication. Both an event and terminal
+// None pass the second checkpoint, which can still revoke the item.
+namespace checks
+
+priv fn require_item_entry(block: str, mode: ItemMode) fails { Failure } {
+    let .Ok(chunks) = try std.text.split_once(block, "\n\n") else { fail .Evidence("missing item entry") }
+    let fields = packet_slots(mode)
+    require_transport_block(chunks.before, "stream cursor", [
+        "${fields.eom}.loc = alloca i8, align 1",
+        "${fields.size}.loc = alloca i64, align 8",
+        "${fields.data}.loc = alloca ptr, align 8",
+        "%i = alloca %1, align 8",
+        "%i16 = alloca %2, align 8",
+        "%i17 = alloca %5, align 8",
+        "%i18 = alloca %6, align 8",
+        "%i19 = alloca %2, align 8",
+        "%i20 = alloca [135 x i8], align 1",
+        "%i21 = alloca %0, align 8",
+        "%i22 = alloca %0, align 8",
+        "%i23 = alloca %7, align 8",
+        "%i24 = alloca %1, align 8",
+        pull_field("%i25", 8),
+        "br label %bb27",
+    ])?
+    require_stream_arm(block, "common.ret", ["ret void"])?
+}
+
+priv fn item_checkpoint(block: str, label: str, after: bool) -> (str, str) from {} fails { Failure } {
+    let (slot, site) = if after { ("%i22", "after") } else { ("%i21", "before") }
+    channel_arms(continuation_arm(block, label)?, [
+        "call void @llvm.lifetime.start.p0(i64 216, ptr nonnull $slot)",
+        "call fastcc void @\"<$CURSOR_CHECK.$site.effect>\"(ptr sret(%0) align 8 $slot, ptr %arg11, i64 %arg13)",
+    ], slot, 0)?
+}
+
+// The first word in the capture selects the function. Its environment
+// comes from the second. The 135 bytes after the result tag start with
+// seven padding bytes, skipped in both the success and failure regions.
+priv fn item_result(block: str, mode: ItemMode, decoder: str) -> (str, str) from {} fails { Failure } {
+    let (value, failed) = if mode == .Raw { ("codeRepl119", "codeRepl118") } else { ("codeRepl116", "codeRepl115") }
+    require_stream_arm(block, decoder, [
+        "call void @llvm.lifetime.end.p0(i64 216, ptr nonnull %i21)",
+        "%i31 = load ptr, ptr %arg14, align 8",
+        "%i32 = getelementptr inbounds nuw i8, ptr %arg14, i64 8",
+        "%i33 = load ptr, ptr %i32, align 8",
+        "${item_callback()}1",
+        "call void @llvm.lifetime.start.p0(i64 135, ptr nonnull %i20)",
+        "%i34 = load i8, ptr %i, align 8",
+        "%i35 = getelementptr inbounds nuw i8, ptr %i, i64 1",
+        ITEM_PAYLOAD.clone(),
+        "switch i8 %i34, label %bb36 [",
+        "i8 0, label %$value",
+        "i8 1, label %$failed",
+        "]",
+    ])?
+    require_stream_arm(block, "bb36", ["unreachable"])?
+    require_item_fault(block, failed, mode, false)?
+    pull_branch(continuation_arm(block, value)?, "call i1 @\"<${item_mode(mode)}.call>\"(ptr %i20, ptr %i17, ptr %arg11)")?
+}
+
+// The raw sentinel branches around the drop. Event tag 1 branches to it.
+priv fn after_item_release(block: str, label: str, mode: ItemMode, revoke: bool) -> str from {} fails { Failure } {
+    let (role, slots) = if revoke { ("revoke", "ptr %i22, ptr %i25, ptr %i17") } else { ("refill", "ptr %i17") }
+    let shape = if mode == .Raw { "raw" } else { "tag" }
+    let (yes, no) = pull_branch(continuation_arm(block, label)?, "call i1 @\"<${shape}$role.call>\"($slots)")?
+    let (drop, next) = if mode == .Raw { (move no, move yes) } else { (move yes, move no) }
+    require_stream_arm(block, drop, [item_release(mode), "br label %$next"])?
+    move next
+}
+
+priv fn require_item_edges(block: str, mode: ItemMode) fails { Failure } {
+    require_item_entry(block, mode)?
+    let (decoder, failed) = item_checkpoint(block, "bb27", false)?
+    require_failed_return(block, failed, "call void @\"<precheck.call>\"(ptr %arg, ptr %i21)")?
+    let (ready, waiting) = item_result(block, mode, decoder)?
+    let (publish, rejected) = item_checkpoint(block, ready, true)?
+    require_stream_arm(block, publish, [
+        "call void @\"<${item_mode(mode)}out.call>\"(ptr %i22, ptr %arg, ptr %i17)",
+        "br label %common.ret",
+    ])?
+    let revoked = after_item_release(block, rejected, mode, true)?
+    require_failed_return(block, revoked, "call void @\"<failure.call>\"(ptr %arg)")?
+    let refill = after_item_release(block, waiting, mode, false)?
+    require_item_refill(block, mode, refill)?
+}

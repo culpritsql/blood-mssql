@@ -1,0 +1,127 @@
+namespace checks
+
+@tag("host")
+test "each item callback sees its own cursor and the same deadline on both sides" {
+    provide { std.sys.Host } {
+        for mode in [ItemMode.Typed, .Batch, .Raw] {
+            reject_channel_edits(stream_item(mode), [
+                ("sret(%0) align 8 %i21, ptr %arg11, i64 %arg13", "sret(%0) align 8 %i21, ptr %arg11, i64 0"),
+                ("sret(%0) align 8 %i22, ptr %arg11, i64 %arg13", "sret(%0) align 8 %i22, ptr %arg11, i64 0"),
+                ("ptr %arg14, i64 8", "ptr %arg14, i64 0"),
+                ("ptr nonnull align 8 %arg11, ptr %i33", "ptr nonnull align 8 %arg10, ptr %i33"),
+                ("align 8 %arg11, ptr %i33", "align 8 %arg11, ptr %i31"),
+                ("%i35, i64 135", "%i35, i64 134"),
+                ("i8 0, label %", "i8 1, label %"),
+                ("trunc nuw i8 %i28", "trunc nuw i8 %i34"),
+                ("<fault.call>\"(ptr %i20, ptr %i16)", "<fault.call>\"(ptr %i20, ptr %i19)"),
+                ("<precheck.call>\"(ptr %arg, ptr %i21)", "<precheck.call>\"(ptr %arg, ptr %i22)"),
+                ("ptr %i22, ptr %arg, ptr %i17", "ptr %i22, ptr %arg, ptr %i20"),
+                ("ptr %i22, ptr %i25, ptr %i17", "ptr %i21, ptr %i25, ptr %i17"),
+            ])?
+        }
+    }
+}
+
+@tag("host")
+test "a withheld item releases only an owned event and empty raw bytes are present" {
+    provide { std.sys.Host } {
+        for mode in [ItemMode.Typed, .Batch] {
+            reject_channel_edits(stream_item(mode), [
+                ("label %bb73, label %bb84", "label %bb84, label %bb73"),
+                ("label %bb82, label %codeRepl122", "label %codeRepl122, label %bb82"),
+                ("br i1 %targetBlock, label %bb66", "br i1 %targetBlock, label %bb84"),
+                ("${item_release(mode)}\n  br label %bb84", "br label %bb84"),
+            ])?
+        }
+        reject_channel_edits(stream_item(.Raw), [
+            ("label %bb87, label %bb75", "label %bb75, label %bb87"),
+            ("label %codeRepl125, label %bb85", "label %bb85, label %codeRepl125"),
+            ("br i1 %targetBlock, label %bb67", "br i1 %targetBlock, label %bb87"),
+            ("${item_release(.Raw)}\n  br label %codeRepl125", "br label %codeRepl125"),
+        ])?
+    }
+}
+
+@tag("host")
+test "a cursor advances only after push accepts the exact packet loan" {
+    provide { std.sys.Host } {
+        for mode in [ItemMode.Typed, .Batch, .Raw] {
+            let fields = packet_slots(mode)
+            reject_channel_edits(stream_item(mode), [
+                ("i16 %arg12, i64 %arg13", "i16 %arg12, i64 0"),
+                ("<readfail.call>\"(ptr %i23, ptr %i18)", "<readfail.call>\"(ptr %i23, ptr %i19)"),
+                ("${fields.data}.reload = load ptr, ptr ${fields.data}.loc", "${fields.data}.reload = load ptr, ptr ${fields.size}.loc"),
+                ("ptr ${fields.data}.reload, i64 ${fields.size}.reload", "ptr ${fields.data}.reload, i64 0"),
+                ("<pushfail.call>\"(ptr %i24, ptr %i19)", "<pushfail.call>\"(ptr %i24, ptr %i16)"),
+                ("ptr %arg11, i8 ${fields.eom}.reload", "ptr %arg11, i8 1"),
+                ("i8 ${fields.eom}.reload)\n  br label %bb27", "i8 ${fields.eom}.reload)\n  br label %common.ret"),
+            ])?
+        }
+    }
+}
+
+test "cursor callback binding excludes foreign variants and duplicated release or indirect edges" {
+    for mode in [ItemMode.Typed, .Batch, .Raw] {
+        let owner = item_symbol(mode)
+        let declaration = "declare hidden void @${item_drop(mode)}(ptr nonnull captures(none)) #3\n"
+        let callback = "  ${item_callback()}7\n"
+        let release = "  ${item_release(mode)}\n"
+        let prefix = "define hidden void @\"$owner\"() {\n"
+        let valid = "$prefix$callback$release$release}\n$declaration"
+        require_item_runtime(valid, owner, mode)?
+        for wrong in [
+            "$prefix$release$release}\n$declaration",
+            "$prefix$callback$callback$release$release}\n$declaration",
+            "$prefix$callback$release}\n$declaration",
+            "$prefix$callback$release$release$release}\n$declaration",
+            "$valid$prefix  call fastcc void %other()\n}\n",
+            replace_once(valid, "dereferenceable(136)", "dereferenceable(128)")?,
+            replace_once(valid, "captures(none)", "captures(address)")?,
+        ] {
+            assert (try require_item_runtime(wrong, owner, mode)).is_err()
+        }
+        assert (try require_item_runtime(valid, "other", mode)).is_err()
+    }
+}
+
+test "all three cursor roles require the prior check and packet proof once" {
+    let selected = select_proofs(llvm_contracts(), outlined_proofs(), [NEXT_ITEM.clone(), CURSOR_PACKET.clone()])?
+    let plan = proof_plan(selected)?
+    let checkpoint = single_owner_job(selected, plan, CURSOR_CHECK)?
+    let packet = single_owner_job(selected, plan, CURSOR_PACKET)?
+    for mode in [ItemMode.Typed, .Batch, .Raw] {
+        let spec = stream_item(mode)
+        let job = single_owner_job(selected, plan, spec.subject)?
+        assert plan[job].requires_jobs.contains(checkpoint)
+        assert plan[job].requires_jobs.contains(packet)
+        assert (try require_prior_continuations(spec, [CURSOR_PACKET.clone()])).is_err()
+        assert (try require_prior_continuations(spec, [CURSOR_CHECK.clone()])).is_err()
+        check_continuation_roles(spec)?
+        spec.regions[2].goals -= 1
+        assert (try check_continuation_roles(spec)).is_err()
+    }
+}
+
+@tag("host")
+test "a reviewed name cannot change the event width or the decoder callback layout" {
+    provide { std.sys.Host } {
+        for mode in [ItemMode.Typed, .Batch, .Raw] {
+            let item = stream_item(mode)
+            let control = read_text("../verification/continuation/${item.subject}.cfg")?
+            require_item_signature(control, mode)?
+            for other in [ItemMode.Typed, .Batch, .Raw] {
+                assert (try require_item_signature(control, other)).is_ok() == (other == mode)
+            }
+            for (original, changed) in [
+                ("sret(%0) align 8 dereferenceable(216)", "sret(%0) align 8 dereferenceable(208)"),
+                ("dereferenceable(488)", "dereferenceable(480)"),
+                ("dereferenceable(16)", "dereferenceable(8)"),
+                ("%1 = type { i8, [16", "%1 = type { i8, [15"),
+                ("!0 = !{i8 0, i8 2}", "!0 = !{i8 0, i8 3}"),
+                ("#1 = { nounwind }", "#1 = { readnone }"),
+            ] {
+                assert (try require_item_signature(replace_once(control, original, changed)?, mode)).is_err()
+            }
+        }
+    }
+}

@@ -16,6 +16,24 @@ The packet reader pins the negotiated size and the selected mode at the first un
 
 Once a request has been flushed, an interrupted read before EOM keeps both the partial packet and the incremental decoder. Cleanup sends ATTENTION once, finishes that decoder in cancellation mode and accepts at most one racing ordinary completion before an acknowledgement. Once EOM is in hand, cleanup can finish the terminal grammar locally without sending ATTENTION. No callback runs during cleanup. Recovery has its own bounded budget and requires a clean channel boundary. Timeouts, malformed input, missing acknowledgement, fatal server errors and extra buffered bytes during recovery retire the session. A transaction whose statement was interrupted can only roll back.
 
+## The next item in a callback stream
+
+The [cursor loop](../../mssql/connection/stream_cursor.blood) serves typed events, batch events and raw fragments. Each concrete compiler specialization has a separately reviewed control flow graph. Each graph contains eleven regions with eighteen symbolic postconditions and eleven deliberately incorrect postconditions. The proof runner requires a counterexample for each incorrect claim.
+
+| Item | Optional storage | Absence test |
+| --- | ---: | --- |
+| [Reply event](../../verification/continuation/mssql.next_item.typed.cfg) | 40 bytes | tag zero |
+| [Batch event](../../verification/continuation/mssql.next_item.batch.cfg) | 104 bytes | tag zero |
+| [Raw bytes](../../verification/continuation/mssql.next_item.raw.cfg) | 24 bytes | capacity equal to the all-ones 64-bit word |
+
+An empty raw vector with capacity zero is a present item. The [wrapper check](../../tools/llvm/continuation_items_control.blood) binds the closure code and environment separately, including the 136-byte result destination, the status byte and the copy of the remaining 135 bytes. Seven bytes of padding precede either active payload. A failed pull forwards the full 128-byte reply failure to the decoder error converter.
+
+The [region checks](../../verification/llvm/exchanges.saw) quantify initialized item words with legal option tags or arbitrary raw capacity. Two additional executions test a missing item with unreadable payload and a present row or raw vector with a real opaque allocation. For that pointer case, length is at most capacity and capacity lies in 1 through 2⁵⁹−1. Neither the fields of a row nor the fragment contents can be read. A present item bypasses the EOM load. Otherwise EOM separates exhaustion from refill.
+
+A successful first checkpoint permits the decoder call. A second successful checkpoint against the same deadline is necessary for publication, even for terminal absence. Refusal preserves the complete 208-byte error, including a separate pointer-bearing diagnostic check. An owned item reaches the matching destructor exactly once on that branch. No event is published on a packet or push failure. Only a successful push of the exact borrowed pointer and length commits the EOM byte and takes the loop backedge. Every other cursor byte remains unchanged by that region.
+
+The [refill rank](../../verification/smt/pull.smt2) uses the remaining stream budget plus one before EOM. Its arithmetic applies to each successful refill with a positive nonfinal payload or an empty or nonempty final payload. The [direct and continuation checks](../../tools/llvm/continuation_items.blood) take the decoder, checkpoint, transport and destructor calls as returning effects at these boundaries. They assume valid, disjoint owners, the native status and option representations, a correctly typed closure and normal return. They do not prove callback termination, recursive deallocation, the host clock or network progress.
+
 ## A visitor that holds the connection
 
 [Four live schedules](../../tests/live/stream_scheduling_tests.blood) exercise the point at which the callback gives control back to the reader. A sibling can cancel the surrounding task while the callback is active. The callback can also take longer than the request deadline. The local test host cannot interrupt arbitrary application code. The driver must check cancellation and time again before delivering another event or beginning a drain.
