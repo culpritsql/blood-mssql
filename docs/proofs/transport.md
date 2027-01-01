@@ -29,6 +29,18 @@ On ARM64 Darwin, the [channel contracts](../../tools/llvm/targets/channel_clock.
 
 Negative controls shift the expected body start back into the header, shorten the expected head advance, reverse the write result, change the timeout cause, accept equality or alter the login outcome. The buffered cases cover a single packet at the current cursor. Allocation on growth, waiting for more input and combinations of several queued continuation packets remain outside these direct checks.
 
+## Rejection before sending login bytes
+
+The [send_login](../../verification/llvm/mssql.send_login.saw) proof runs the compiled LOGIN7 encoder and checks the first failing credential, packet-size or field guard and the 131,071-byte total limit. It reuses the [encoder’s inputs](../../verification/llvm/tds.encode_login7.saw) for SQL, token and integrated authentication. Integrated admission checks the non-credential fields before the provider runs. Its later output can still be empty, exceed the credential bound or put the total over the limit. The wrapper must preserve the exact wire diagnostic at the login stage with `NotSent`.
+
+Three other checks cover defensive branches. Ordinary admission already rejects invalid instances, malformed SQL and token credentials, and invalid login fields. The LOGIN7 and SSPI callers also cap messages at 131,071 bytes.
+
+* [prelogin](../../verification/llvm/mssql.prelogin.saw) rejects lengths above 65,490 without reading the data. At or below that bound, a nonprintable byte in the first 23 positions selects the printable-ASCII diagnostic. The checks include inline and external storage.
+* [login](../../verification/llvm/mssql.login.saw) forwards SQL and token field failures with one ASCII byte per field, including NUL, an absent or one-byte username or token, all packet sizes and either value of each requested feature.
+* [send_secret](../../verification/llvm/mssql.send_secret.saw) rejects LOGIN7 and SSPI payloads above 16 MiB through the largest signed slice length with the payload unreadable.
+
+Each proof leaves the channel and service slot unreadable. The controls change a stage, error tag or diagnostic byte. The proved paths stop before reserving a successful message or acquiring a buffer to wipe. They establish no encryption or erasure property.
+
 ## Session and provider identity
 
 SQL transaction descriptors and `sql.Db` transaction IDs occupy separate domains. The server issues the descriptor and only a matching ENVCHANGE may release the pin. An ordinary SQL error can require rollback while retaining the same descriptor. The provider reserves a distinct runtime ID for each admitted BEGIN, including a failed attempt. After loss of the server session there is no pin to publish. A clean close can preserve an already confirmed operation if its caller needs no active transaction.
