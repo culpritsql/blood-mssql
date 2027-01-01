@@ -1,5 +1,65 @@
 # Streaming reads across six SQL Server clients
 
+Three GitHub-hosted Linux x86-64 runs put Blood first for throughput,
+CPU per row and p95 query time on all four streaming workloads in both
+client orders. On a busy Linux ARM64 host, Blood led 14 of 16 throughput
+comparisons. The results below keep the builds and hosts separate.
+
+[Run the comparison](../benchmarks/clients/README.md#reproduce-the-comparison) · [Workloads](../benchmarks/clients/README.md#what-each-client-reads) · [Recorded results](../benchmarks/clients/results)
+
+The same loopback peer replays TLS 1.3 responses. Every client sends a
+request, decodes every field and checks the final result. SQL Server
+execution, connection setup and warm-up are outside the timed interval.
+Elapsed time includes TLS, scheduling, the application checks and any
+waiting for the peer.
+
+## Hosted Linux x86-64
+
+Each number is the median of six rates in millions of rows per second.
+Each rate covers 25 queries in one run order. All three builds used
+identical driver, workload and peer sources.
+
+| Client | Numeric | Nullable | Unicode | Mixed text |
+| --- | ---: | ---: | ---: | ---: |
+| Blood mssql | **9.55** | **9.35** | **2.42** | **4.13** |
+| Rust mssql-rs | 8.49 | 7.51 | 1.70 | 3.24 |
+| Rust Tiberius | 5.15 | 4.39 | 0.68 | 1.28 |
+| .NET SqlClient | 6.42 | 5.93 | 0.90 | 1.55 |
+| Go go-mssqldb | 3.56 | 3.19 | 0.52 | 1.48 |
+| Node.js Tedious | 4.91 | 4.44 | 1.45 | 2.29 |
+
+Compare within a pass, since runner speed varies. The lead over mssql-rs
+ranged from 3.8% to 13.1% for numeric rows, 8.3% to 28.6% for nullable
+rows, 21.5% to 47.9% for Unicode and 5.5% to 31.3% for mixed text.
+These are observed ranges across orders, without a statistical confidence
+interval. The p95 is the 24th of 25 sorted durations in each pass.
+
+| Build | Client replay | Measurements |
+| --- | --- | --- |
+| [`d3b1ccc`](https://github.com/culpritsql/blood-mssql/commit/d3b1ccc2c83ed07995bb7f147a1c88a7ebabbb23) | [Job 164524753508](https://github.com/culpritsql/blood-mssql/actions/runs/53130205201/job/164524753508) | [Both orders](../benchmarks/clients/results/x86-64/job-164524753508.txt) |
+| [`8087b10`](https://github.com/culpritsql/blood-mssql/commit/8087b106491d2ac355c07528629a4fe644611570) | [Job 164535656932](https://github.com/culpritsql/blood-mssql/actions/runs/53133685770/job/164535656932) | [Both orders](../benchmarks/clients/results/x86-64/job-164535656932.txt) |
+| [`e1c218e`](https://github.com/culpritsql/blood-mssql/commit/e1c218e9a063352832387ff4acc8b5bc46d9bdbf) | [Job 164539800936](https://github.com/culpritsql/blood-mssql/actions/runs/53135012350/job/164539800936) | [Both orders](../benchmarks/clients/results/x86-64/job-164539800936.txt) |
+
+All three replay jobs passed. The first two builds separately failed a
+compiled check of the raw fragment reader. The third updated its verifier
+profile. The job extracts retain integer measurements and source tree IDs.
+The hosted logs report the TLS version and omit the selected cipher suite.
+
+## Linux ARM64 under load
+
+The same [driver build](https://github.com/culpritsql/blood-mssql/commit/d3b1ccc2c83ed07995bb7f147a1c88a7ebabbb23)
+ran twice in the ARM64 container on a busy machine.
+[Run one](../benchmarks/clients/results/d3b1ccc/run-1) and
+[run two](../benchmarks/clients/results/d3b1ccc/run-2) contain 2,400 timed
+queries and 96 fault trials. Blood used the least client CPU per row in
+15 of 16 passes and had the lowest peak resident memory in all 16.
+It had the lowest p95 in 11. In the two throughput losses mssql-rs
+was faster on Unicode and mixed text, once each. Other work was using
+the host during both runs, so these timings cannot establish a speedup
+over the earlier ARM64 measurements.
+
+## Earlier measurements on Linux ARM64
+
 On this Linux ARM64 host, Blood read **16.78 million numeric rows/s** and
 **3.01 million Unicode rows/s**. It used the least client CPU per row on all
 four workloads in both orders of two runs. Each client read identical TLS
@@ -7,7 +67,7 @@ four workloads in both orders of two runs. Each client read identical TLS
 
 [Reproduce with Docker](../benchmarks/clients/README.md#reproduce-the-comparison) · [Workload definitions](../benchmarks/clients/README.md#what-each-client-reads) · [Raw reports](../benchmarks/clients/results/9e6bd9b)
 
-## Validated rows per second
+### Validated rows per second
 
 Millions of rows per second, higher is faster. Each result is the median
 of four rates. Each rate divides all rows read by the elapsed time for
@@ -27,7 +87,7 @@ where the difference ranged from 14% to 19% across the four paired rates.
 The numeric difference ranged from 20% to 48%. The range is a reminder
 to check individual runs before drawing conclusions about small changes.
 
-## CPU and memory
+### CPU and memory
 
 Process CPU in nanoseconds per row, lower is better. These medians include
 driver work, TLS, system calls, runtime threads and application checks.
@@ -44,7 +104,7 @@ for each client and includes runtime startup and warm-up.
 | Go go-mssqldb | 332.24 | 342.94 | 2,296.51 | 741.56 | 18.06–48.04 |
 | Node.js Tedious | 165.31 | 181.93 | 810.78 | 406.99 | 102.36–138.36 |
 
-## Query latency
+### Query latency
 
 Milliseconds per query, lower is better. Each cell is the median of
 four p95 measurements. Each p95 is the 24th of 25 sorted durations.
@@ -60,7 +120,7 @@ Numeric and nullable queries return 65,536 rows. The text queries return
 | Go go-mssqldb | 42.58 | 41.44 | 46.80 | 14.96 |
 | Node.js Tedious | 11.48 | 11.97 | 6.09 | 3.59 |
 
-## Cross-check on Linux x86-64
+## Earlier measurements on Linux x86-64
 
 On GitHub-hosted Ubuntu runners the lead changed hands. The
 [first replay](https://github.com/culpritsql/blood-mssql/actions/runs/53126608282/job/164513519239)
@@ -88,11 +148,13 @@ load. Compare clients within each pass. In all four passes mssql-rs was
 fastest on both numeric workloads and Blood was fastest on Unicode.
 The drivers split mixed text two passes apiece.
 
-## Reproduce and inspect
+## Reproduce and inspect the ARM64 runs
 
-1. Check out [`9e6bd9b`](https://github.com/culpritsql/blood-mssql/commit/9e6bd9b4b0e785a8d9b0fab20bf2834cb246794f).
+1. For the quieter run, check out [`9e6bd9b`](https://github.com/culpritsql/blood-mssql/commit/9e6bd9b4b0e785a8d9b0fab20bf2834cb246794f).
    `git rev-parse 'HEAD^{tree}'` should print
-   `04396597dab3104335a2897db7abd1116da8df1d`.
+   `04396597dab3104335a2897db7abd1116da8df1d`. For the newer build, use
+   [`d3b1ccc`](https://github.com/culpritsql/blood-mssql/commit/d3b1ccc2c83ed07995bb7f147a1c88a7ebabbb23)
+   with tree `46c5aecec39f0bf67e899304d6a2f7a450b579b6`.
 2. Run the [container instructions](../benchmarks/clients/README.md#reproduce-the-comparison)
    twice on an idle host. Each run starts a fresh process per workload,
    client and direction. It excludes login, probes and three warm-ups.
