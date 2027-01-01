@@ -20,6 +20,10 @@ Blood 0.0.28's `std.sys.Net.connect` returns a blocking socket. A successful `co
 
 ## Compiled descriptor handoff
 
+The [direct admission proof](../../verification/llvm/mssql.supplied_target.saw) runs the compiled port, authentication, configuration and deadline checks together. All three authentication mechanisms use the matching constructor. The configuration ranges over every positive TCP port, supported packet size, feature flag combination and positive timeout that fits in nanoseconds. Database and credential fields use the [configuration fixture](../../verification/llvm/mssql.validate_config.saw). The physical host and optional certificate name each have four one-digit decimal IPv4 octets.
+
+With cancellation masked and the host sample strictly before the deadline, admission returns the original descriptor and the IPv4 address selected for certificate verification. The calling thread’s state stays unchanged. The [clock check](../../tools/llvm/supplied_clock_origin.blood) follows the successful validator result to the single sample and rules out a successful return through any earlier refusal. This direct case ends before trust lookup. The failure path and effects of closing the socket are checked separately.
+
 The [supplied_target control check](../../tools/llvm/continuation_supplied.blood) follows the original 32-bit descriptor on every arm. Port zero builds the [discovery rejection](../../verification/continuation/mssql.supplied_target.invalid.saw) without calling endpoint admission. A positive port passes the original configuration, deadline and integrated flag to `prepare_endpoint`.
 
 * On success the [returned pair](../../verification/continuation/mssql.supplied_target.ready.saw) contains the same descriptor and all 32 bytes of the server identity. An allocated DNS name retains its pointer, length and capacity. This path does not close the descriptor.
