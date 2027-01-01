@@ -1,0 +1,80 @@
+/// Rebuild the catalog and compiled identities locally. Only an exact set
+/// of completed shards can produce the full source-level coverage tables.
+namespace checks
+
+priv struct CombinedProofs {
+    priv times: ShardTimings = .{},
+    priv regions: ShardRegions = .{},
+}
+
+priv fn check_direct_receipts(directory: str, selection: ProofSelection, modules: Modules)
+    needs { std.sys.Fs } fails { Failure }
+{
+    let contracts = selection.contracts
+    let direct = direct_evidence(contracts, modules, selection.omitted_clock_sources)?
+    expect_shard_file(directory, "symbolic.tsv", direct.table)?
+    expect_shard_file(directory, "reservation-grants.tsv", reservation_evidence(contracts)?)?
+    expect_shard_file(directory, "vector-instructions.tsv", instruction_evidence(contracts)?)?
+}
+
+priv fn collect_shard(
+    mut combined: CombinedProofs, directory: str, shard: ProofSlice,
+    roots: [str], selected: ProofSelection, modules: Modules,
+) needs { std.sys.Fs } fails { Failure } {
+    let jobs = proof_plan(selected)?
+    let receipt = proof_shard_receipt(shard, roots, selected, jobs)?
+    expect_shard_file(directory, "proof-shard.tsv", receipt)?
+    expect_shard_file(directory, "focus.tsv", focus_table(.Symbolic, roots))?
+    let observed = read_worker_timings(directory)?
+    verify_shard_timeline(mut combined.times, shard.index, observed, selected, jobs)?
+    check_direct_receipts(directory, selected, modules)?
+    collect_shard_regions(mut combined.regions, directory, selected)?
+}
+
+priv fn collect_proofs(
+    reports: str, source: str, catalog: [Contract], regions: [OutlinedProof], modules: Modules,
+) -> CombinedProofs from {} needs { std.sys.Fs } fails { Failure } {
+    let count = shard_count(source)?
+    let partitions = proof_shards(catalog, regions, count)?
+    let combined = CombinedProofs {}
+    for i in 0..count {
+        let shard = ProofSlice { index: i + 1, count }
+        let directory = "$source/$SHARD_PREFIX${shard.index}"
+        require_shard_identity(reports, directory)?
+        let selected = select_proofs(catalog, regions, partitions[i])?
+        let _ = restrict_clocks(mut selected, modules.triple, [])?
+        collect_shard(mut combined, directory, shard, partitions[i], selected, modules)?
+    }
+    move combined
+}
+
+priv fn publish_combined_proofs(
+    reports: str, selected: ProofSelection, modules: Modules, results: CombinedProofs,
+) needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let jobs = proof_plan(selected)?
+    require_job_union(results.times, selected, jobs)?
+    require_region_symbols(results.regions, modules.primary)?
+    publish_shard_regions(reports, selected, results.regions)?
+    write_text("$reports/proof-shard-jobs.tsv", results.times.table)?
+    say("Verified all ${jobs.len()} jobs across ${results.times.dispatches} dispatches")?
+}
+
+priv fn merge_symbolic(ctx: Context, opts: Options)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure }
+{
+    let .Some(source) = opts.shard_directory else { fail .Usage("expected --from DIRECTORY") }
+    require_symbolic_tools(ctx)?
+    let catalog = llvm_contracts()
+    let regions = outlined_proofs()
+    let plan = read_obligations(ctx.root)?
+    let (modules, reviewed) = emit_modules(ctx, catalog, plan, opts.proof_target)?
+    check_outline_inventory(ctx.root, reviewed, modules)?
+    let combined = collect_proofs(ctx.reports, source, catalog, regions, modules)?
+    let selected = select_proofs(catalog, regions, [])?
+    let _ = restrict_clocks(mut selected, modules.triple, [])?
+    publish_combined_proofs(ctx.reports, selected, modules, combined)?
+    let evidence = direct_evidence(selected.contracts, modules, selected.omitted_clock_sources)?
+    write_direct_tables(ctx.reports, selected.contracts, evidence)?
+    write_proof_status(ctx.reports, plan, reviewed, evidence)?
+    describe_goals(evidence, selected.contracts.len())?
+}

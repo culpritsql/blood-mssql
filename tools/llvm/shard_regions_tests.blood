@@ -1,0 +1,157 @@
+namespace checks
+
+priv fn stage_region_tables(directory: str, tables: RegionTables) needs { std.sys.Fs } fails { Failure } {
+    write_text("$directory/loops.tsv", tables.loops)?
+    write_text("$directory/composition.tsv", tables.composition)?
+    write_text("$directory/continuation.tsv", tables.continuation)?
+}
+
+test "region shards require every report even when no region was selected" {
+    provide { std.sys.MemFs } {
+        create_dir("one")?
+        create_dir("out")?
+        let none = ProofSelection {}
+        let combined = ShardRegions {}
+        assert (try publish_shard_regions("out", none, combined)) is .Err(.Evidence(_))
+        assert (try collect_shard_regions(mut combined, "one", none)).is_err()
+        stage_region_tables("one", RegionTables {})?
+        collect_shard_regions(mut combined, "one", none)?
+        assert (try collect_shard_regions(mut combined, "one", none)) is .Err(.Evidence(_))
+        require_region_symbols(combined, Map.new<str, Definition>())?
+        publish_shard_regions("out", none, combined)?
+        let empty = RegionTables {}
+        assert read_text("out/loops.tsv")? == empty.loops
+        assert read_text("out/composition.tsv")? == empty.composition
+        assert read_text("out/continuation.tsv")? == empty.continuation
+    }
+}
+
+// Use distinct, structurally valid symbols for ordinary owners. Generic
+// instances need their exact published identities, even in this fixture.
+priv const REGION_TEST_KEY: str = "0123456789abcdef0123456789abcdef"
+
+priv fn region_example_symbol(item: OutlinedProof) -> str from {} {
+    if item is .Continuation(spec) && spec.specialization is .Some(target) { return target.symbol.clone() }
+    let source = outline_subject(item)
+    let prefix = if source.starts_with("tds.") { "blood$$tds_" }
+        else if source.starts_with("mssql.sql.") { "blood$$mssql.sql_" } else { "blood$$mssql_" }
+    "$prefix$source$$$REGION_TEST_KEY"
+}
+
+priv fn region_example_tables(specs: [OutlinedProof]) -> RegionTables from {} fails { Failure } {
+    let proofs = Map.new<str, RegionEvidence>()
+    for item in specs {
+        let symbol = region_example_symbol(item)
+        let targets = match item {
+            .Loop(spec) => loop_symbols(spec, symbol)?,
+            .Composition(spec) => composition_symbols(spec, symbol)?,
+            .Continuation(spec) => region_symbols(continuation_owner(spec), spec.regions, symbol)?,
+        }
+        proofs.insert(outline_subject(item), .{ symbol: move symbol, targets: move targets })
+    }
+    region_tables(specs, proofs)?
+}
+
+test "region shards reconstruct the full reports from every selected region in the actual split" {
+    provide { std.sys.MemFs } {
+        let catalog = llvm_contracts()
+        let regions = outlined_proofs()
+        let full = select_proofs(catalog, regions, [])?
+        let split = proof_shards(catalog, regions, 8)?
+        let combined = ShardRegions {}
+        for i in 0..split.len() {
+            let local = select_proofs(catalog, regions, split[i])?
+            let directory = "part-$i"
+            create_dir(directory)?
+            stage_region_tables(directory, region_example_tables(local.regions)?)?
+            collect_shard_regions(mut combined, directory, local)?
+        }
+        let direct = Map.new<str, Definition>()
+        for item in regions {
+            direct.insert(outline_subject(item), .{ shard: "test.ll", symbol: region_example_symbol(item) })
+        }
+        require_region_symbols(combined, direct)?
+        create_dir("joined")?
+        publish_shard_regions("joined", full, combined)?
+        let expected = region_example_tables(regions)?
+        assert read_text("joined/loops.tsv")? == expected.loops
+        assert read_text("joined/composition.tsv")? == expected.composition
+        assert read_text("joined/continuation.tsv")? == expected.continuation
+    }
+}
+
+test "region shards reject malformed tables and edits to rank, cleanup, grant and effect evidence" {
+    provide { std.sys.MemFs } {
+        create_dir("one")?
+        let selected = ProofSelection { regions: [
+            .Loop(frame_loop()), .Composition(packet_cleanup(false)),
+            .Composition(typed_columns()), .Continuation(materialized_rows()),
+        ] }
+        let tables = region_example_tables(selected.regions)?
+        let combined = ShardRegions {}
+        let loop_row = tables.loops.split("\n")[1]
+        let changes: Vec<(str, str, str)> = [
+            ("loops", "name\tsymbol", "symbol\tname"),
+            ("loops", "$loop_row\n", ""),
+            ("loops", "$loop_row\n", "$loop_row\n$loop_row\n"),
+            ("loops", ".bb_3.split", ".bb_3"),
+            ("loops", "\t1\t2\n", "\t2\t2\n"),
+            ("loops", "\t1\t2\n", "\t1\t1\n"),
+            ("composition", ".cleanup.wipe", ".cleanup.dispose"),
+            ("composition", "\tdispose\t", "\twipe\t"),
+            ("composition", FRESH_VECTOR_SYMBOL, ALIGNED_VECTOR_SYMBOL),
+            ("composition", RECORD_COLUMNS, FRESH_VECTOR_SYMBOL),
+            ("continuation", INSERT_ENTRY, INSERT_NEXT),
+            ("continuation", "BulkInsert", "BulkCopy"),
+            ("continuation", "mssql.Conn.bulk_copy", "mssql.Conn.bulk_insert"),
+            ("continuation", "opaque_calls\n", "opaque_calls\tignored\n"),
+        ]
+        for (table, before, after) in changes {
+            stage_region_tables("one", tables)?
+            let path = "one/$table.tsv"
+            let report = read_text(path)?
+            assert report.contains(before)
+            write_text(path, report.replace(before, after))?
+            assert (try collect_shard_regions(mut combined, "one", selected)) is .Err(.Evidence(_))
+            assert combined.directories.is_empty() && combined.records.is_empty()
+        }
+        stage_region_tables("one", tables)?
+        collect_shard_regions(mut combined, "one", selected)?
+    }
+}
+
+test "region shards admit only identical repeated owners and require the fresh module symbols" {
+    provide { std.sys.MemFs } {
+        create_dir("left")?
+        create_dir("right")?
+        create_dir("out")?
+        let left = ProofSelection { regions: [.Loop(frame_loop())] }
+        let both = ProofSelection { regions: [.Loop(scan_plp_loop()), .Loop(frame_loop())] }
+        let combined = ShardRegions {}
+        stage_region_tables("left", region_example_tables(left.regions)?)?
+        collect_shard_regions(mut combined, "left", left)?
+        assert (try publish_shard_regions("out", both, combined)) is .Err(.Evidence(_))
+        assert (try read_text("out/loops.tsv")).is_err()
+
+        let direct = Map.new<str, Definition>()
+        assert (try require_region_symbols(combined, direct)) is .Err(.Evidence(_))
+        direct.insert("tds.frame", .{ shard: "test.ll", symbol: FRAME_COUNTER })
+        assert (try require_region_symbols(combined, direct)) is .Err(.Evidence(_))
+
+        // Changing the hash on every row keeps a coherent source and CFG.
+        // Overlap with the first shard still has to fail before any insertion.
+        let tables = region_example_tables(both.regions)?
+        stage_region_tables("right", tables)?
+        let stale = tables.loops.replace(region_example_symbol(left.regions[0]), FRAME_COUNTER)
+        write_text("right/loops.tsv", stale)?
+        let isolated = ShardRegions {}
+        collect_shard_regions(mut isolated, "right", both)?
+        assert (try collect_shard_regions(mut combined, "right", both)) is .Err(.Evidence(_))
+        assert combined.records.len() == 1 && combined.directories.len() == 1
+        write_text("right/loops.tsv", tables.loops)?
+        collect_shard_regions(mut combined, "right", both)?
+        assert (try publish_shard_regions("out", left, combined)) is .Err(.Evidence(_))
+        publish_shard_regions("out", both, combined)?
+        assert read_text("out/loops.tsv")? == tables.loops
+    }
+}

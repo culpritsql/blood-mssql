@@ -1,0 +1,67 @@
+/// Validate each completed focused run against the current source
+/// snapshot and the compiler inputs used by the collecting job.
+namespace checks
+
+priv const SHARD_PREFIX: str = "proof-shard-"
+
+priv fn shard_count(parent: str) -> u64 needs { std.sys.Fs } fails { Failure } {
+    let source = try { std.sys.Fs.list_lossless(parent)? } catch { _ => fail .Action("cannot list proof shards") }
+    let count = source.entries.len()
+    if !source.invalid.is_empty() || count < 2 || count > MAX_PROOF_SHARDS {
+        fail .Evidence("invalid shard directory inventory")
+    }
+    for item in source.entries {
+        if item.kind != .Dir { fail .Evidence("expected a proof shard directory") }
+        let .Ok(suffix) = try item.name.strip_prefix(SHARD_PREFIX) else { fail .Evidence("unexpected proof shard name") }
+        let index = try { std.num.parse_u64(suffix)? } catch { _ => fail .Evidence("invalid proof shard number") }
+        if suffix != "$index" || index == 0 || index > count { fail .Evidence("missing or noncanonical shard") }
+    }
+    count
+}
+
+priv fn read_shard_file(directory: str, file: str) -> str from {} needs { std.sys.Fs } fails { Failure } {
+    let path = "$directory/$file"
+    let stat = try { std.sys.Fs.stat(path)? } catch { _ => fail .Evidence("missing shard evidence $path") }
+    if stat.kind != .File { fail .Evidence("expected regular file $path") }
+    read_text(path)?
+}
+
+priv fn expect_shard_file(directory: str, file: str, expected: str) needs { std.sys.Fs } fails { Failure } {
+    if read_shard_file(directory, file)? != expected { fail .Evidence("mismatched shard evidence $directory/$file") }
+}
+
+// LLVM may report a different host CPU on each runner. The LLVM build,
+// default target and explicit target manifest must still agree exactly.
+priv fn llvm_build_identity(version: str) -> str from {} fails { Failure } {
+    if !version.contains("LLVM version 21.") { fail .Evidence("unexpected LLVM build") }
+    let identity = ""
+    let cpu = false
+    for line in version.split("\n") {
+        if line.trim().starts_with("Host CPU: ") {
+            if cpu { fail .Evidence("repeated LLVM host CPU") }
+            cpu = true
+        } else {
+            identity.push("$line\n")
+        }
+    }
+    move identity
+}
+
+priv fn require_shard_identity(reports: str, directory: str) needs { std.sys.Fs } fails { Failure } {
+    for name in ["tree", "package.lock", "compiler", "llvm-manifest.txt", "saw", "solver", "yices"] {
+        expect_shard_file(directory, name, read_text("$reports/$name")?)?
+    }
+    expect_shard_file(directory, "focused-complete", read_text("$reports/tree")?)?
+    for tool in ["llvm-extract", "llvm-link", "opt"] {
+        let local = llvm_build_identity(read_text("$reports/$tool")?)?
+        let worker = llvm_build_identity(read_shard_file(directory, tool)?)?
+        if local != worker { fail .Evidence("different $tool builds for $directory") }
+    }
+}
+
+priv fn read_worker_timings(directory: str) -> Map<str, RecordedProof> from {} needs { std.sys.Fs } fails { Failure } {
+    let total = read_shard_file(directory, "duration_ns")?
+    let duration = proof_timestamp(total.trim())?
+    if duration == 0 || total != "$duration\n" { fail .Evidence("invalid worker duration") }
+    read_shard_timings(read_shard_file(directory, "proof-jobs.tsv")?, duration)?
+}

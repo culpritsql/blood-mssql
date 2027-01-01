@@ -1,0 +1,83 @@
+/// Times in separate workers have unrelated origins. Keep each timeline
+/// labelled and check its actual order against the local dependency graph.
+namespace checks
+
+priv const PROOF_TIME_HEADER: str = "check\tstart_ns\tduration_ns\tpartition_law\n"
+
+priv struct RecordedProof {
+    priv start: u64,
+    priv end: u64,
+    priv law: str,
+}
+
+priv struct ShardTimings {
+    priv covered: Map<str, str> = Map.new<str, str>(),
+    priv table: str = "shard\tcheck\tstart_ns\tduration_ns\tpartition_law\n",
+    priv dispatches: u64 = 0,
+}
+
+priv fn proof_timestamp(value: str) -> u64 fails { Failure } {
+    let ns = try { std.num.parse_u64(value)? } catch { _ => fail .Evidence("invalid proof time") }
+    if value != "$ns" { fail .Evidence("noncanonical proof time") }
+    ns
+}
+
+priv fn read_shard_timings(table: str, wall: u64) -> Map<str, RecordedProof> from {} fails { Failure } {
+    let .Ok(rows) = try table.strip_prefix(PROOF_TIME_HEADER) else { fail .Evidence("unexpected proof job header") }
+    if !rows.ends_with("\n") { fail .Evidence("truncated job timings") }
+    let times = Map.new<str, RecordedProof>()
+    let lines = rows[..rows.len() - 1].clone()
+    for row in lines.split("\n") {
+        let fields = row.split("\t")
+        if fields.len() != 4 || fields[0].is_empty() || times.contains(fields[0]) {
+            fail .Evidence("invalid or duplicate timed job")
+        }
+        let start = proof_timestamp(fields[1])?
+        let duration = proof_timestamp(fields[2])?
+        if start > wall || duration > wall - start { fail .Evidence("proof outside shard lifetime") }
+        times.insert(fields[0].clone(), .{ start, end: start + duration, law: fields[3].clone() })
+    }
+    move times
+}
+
+priv fn record_shard_timing(
+    mut combined: ShardTimings, index: u64, name: str, timing: RecordedProof,
+) fails { Failure } {
+    if (try combined.covered.get(name)) is .Ok(prior) && prior != timing.law {
+        fail .Evidence("inconsistent partition for shared prerequisite $name")
+    }
+    combined.covered.insert(name.clone(), timing.law.clone())
+    combined.dispatches += 1
+    append_cells(mut combined.table, [
+        "$index", name.clone(), "${timing.start}", "${timing.end - timing.start}", timing.law.clone(),
+    ])?
+}
+
+priv fn verify_shard_timeline(
+    mut combined: ShardTimings, index: u64, times: Map<str, RecordedProof>, selected: ProofSelection, plan: [ProofNode],
+) fails { Failure } {
+    if plan.is_empty() || times.len() != plan.len() { fail .Evidence("incomplete shard timing inventory") }
+    let finishes: Vec<u64> = Vec.with_capacity(plan.len())
+    for step in plan {
+        let name = proof_job_name(selected, step.job)
+        let .Ok(timing) = try times.get(name) else { fail .Evidence("missing timing for $name") }
+        if timing.law != proof_partition(selected, step.job) { fail .Evidence("wrong partition for $name") }
+        for parent in step.requires_jobs {
+            if parent >= finishes.len() || finishes[parent] > timing.start {
+                fail .Evidence("unsatisfied dependency for $name")
+            }
+        }
+        finishes.push(timing.end)
+        record_shard_timing(mut combined, index, name, timing)?
+    }
+}
+
+priv fn require_job_union(combined: ShardTimings, selected: ProofSelection, jobs: [ProofNode]) fails { Failure } {
+    if jobs.is_empty() || combined.covered.len() != jobs.len() { fail .Evidence("incomplete proof job union") }
+    for node in jobs {
+        let name = proof_job_name(selected, node.job)
+        if (try combined.covered.get(name)) != .Ok(proof_partition(selected, node.job)) {
+            fail .Evidence("unverified proof job $name")
+        }
+    }
+}
