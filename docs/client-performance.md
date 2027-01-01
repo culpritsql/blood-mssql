@@ -277,3 +277,30 @@ These results describe sequential streaming reads on this host. They
 cannot predict write performance, concurrent use, connection setup or
 production latency. For measurements that include a real SQL Server,
 see [live result delivery](row-performance.md).
+
+## Measuring borrowed events
+
+Run `blood run -- compare --visit --client blood --shape Numeric` from
+`tools` to measure the synchronous `QueryStream.for_each` API. The flag
+selects a single Blood delivery method for the entire run. It works with
+`--types`, `--shape`, `--rounds` and the usual client selection. The
+default comparison and `profile` continue to use `QueryStream.next_into`.
+
+The visitor borrows an event until its callback returns. It uses the same
+field checks as the pull loop and accepts the observations only after
+the stream completes successfully. The driver checks the deadline and
+task cancellation on each refill and between groups of at most 32 events.
+
+The `delivery.tsv` receipt records the API and whether it replaces or
+supplements the default. Selecting a delivery method alone leaves the
+`complete` marker unchanged. A client or shape selection still produces
+`focused-complete`.
+
+Look for `blood-visit` in the capability table, control receipts, samples
+and summaries. The ratio tables use `blood_visit_elapsed_ns` and
+`blood_visit_cpu_ns` for this mode. A separate pull run is required
+to compare the two APIs. The historical measurements above are unchanged.
+
+For the live lab, add `--visit` to `live --measure-rows`. This retains
+the original six cases and adds `Numeric.Visit` and `Unicode.Visit` in
+both measurement orders.

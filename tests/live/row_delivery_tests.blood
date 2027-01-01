@@ -1,9 +1,9 @@
-/// The three APIs consume the same ordered batch. Validate each field
+/// The delivery APIs consume the same ordered batch. Validate each field
 /// while its row is alive. Never accumulate a second copy of the result.
 namespace mssql.sql
 
 @derive(Copy, Eq)
-priv enum RowForm { Buffered, Callback, Pull }
+priv enum RowForm { Buffered, Callback, Pull, Visit }
 
 priv enum RowValues { Squares, NullableSquares, Uniform(str), Mixed([str; 8]), Typed(Vec<ReplayField>) }
 
@@ -32,7 +32,7 @@ priv fn mixed_text() -> [str; 8] {
 priv fn row_workload(name: str, query: str) -> RowWorkload from {} fails { RowTimingFailure } {
     let .Ok(parts) = try std.text.split_once(name, ".") else { fail .Workload }
     let form: RowForm = match parts.after {
-        "Buffered" => .Buffered, "Callback" => .Callback, "Pull" => .Pull,
+        "Buffered" => .Buffered, "Callback" => .Callback, "Pull" => .Pull, "Visit" => .Visit,
         _ => fail .Workload,
     }
     match parts.before {
@@ -136,7 +136,7 @@ priv fn stream_observation(seen: RowObservation, result: Result<tds.QueryResult,
     completed_rows(seen)
 }
 
-priv fn read_pull(move c: mssql.Conn, job: RowWorkload) -> (mssql.Conn, Result<RowObservation, RowTimingFailure>) from {}
+priv fn read_stream(move c: mssql.Conn, job: RowWorkload) -> (mssql.Conn, Result<RowObservation, RowTimingFailure>) from {}
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
 {
     let stream = match move c.query_stream(.Batch(job.query)) {
@@ -144,13 +144,17 @@ priv fn read_pull(move c: mssql.Conn, job: RowWorkload) -> (mssql.Conn, Result<R
         .Failed { conn, .. } => return (move conn, .Err(.Query)),
     }
     let seen = RowObservation {}
-    let slot: Option<tds.ReplyEvent> = .None
-    while stream.next_into(mut slot) {
-        let .Some(event) = slot else { seen.stage = .Rejected; break }
-        observe_event(job, mut seen, event)
+    let (returned, summary) = if job.form == .Visit {
+        stream.for_each(|event: tds.ReplyEvent| { observe_event(job, mut seen, event) })
+    } else {
+        let slot: Option<tds.ReplyEvent> = .None
+        while stream.next_into(mut slot) {
+            let .Some(event) = slot else { seen.stage = .Rejected; break }
+            observe_event(job, mut seen, event)
+        }
+        if slot.is_some() { seen.stage = .Rejected }
+        stream.finish()
     }
-    if slot.is_some() { seen.stage = .Rejected }
-    let (returned, summary) = stream.finish()
     (move returned, stream_observation(seen, summary))
 }
 
@@ -170,6 +174,6 @@ priv fn read_delivery(move c: mssql.Conn, job: RowWorkload) -> (mssql.Conn, Resu
             })
             (move c, stream_observation(seen, summary))
         },
-        .Pull => read_pull(move c, job),
+        .Pull | .Visit => read_stream(move c, job),
     }
 }
