@@ -18,7 +18,7 @@ The emitted code returns a configuration error marked `NotSent` with the exact f
 
 An [empty trust store](../../verification/llvm/mssql.open_endpoint.saw) fails at the trust stage before DNS or dialing, with no server diagnostic or cleanup error. The proof checks the full message and runs cleanup for a fresh empty store with an IPv4 or IPv6 identity, a static or inline DNS name, or an allocated DNS name. For an allocated name it supplies a data pointer and an eight-byte-aligned capacity from 24 to below 2^48. The length stays unreadable. The uncached worker and empty slab root must survive the real runtime release path.
 
-Separate checks bind both failure sites to the returned error, the original store, and the DNS-only name destructor. They confirm that only a positive capacity reaches the string release routine with the original pointer and capacity. The direct proof excludes dial execution, stores with retained backing storage, other allocator modes and host reclamation.
+Separate checks bind both failure sites to the returned error, the original store, and the DNS-only name destructor. They confirm that only a positive capacity reaches the string release routine with the original pointer and capacity. A store with zero anchors can retain space after every source certificate was skipped. It can also contain denied certificate digests. Three further direct cases run the same DNS refusal with retained anchor space, a nonempty deny vector or both. The anchor capacity is positive and below 2^40. The deny count is positive and at most its capacity, which is below 2^43. The checks bind the two storage releases to strides 144 and 32. The direct proof excludes dial execution, other allocator modes and host reclamation.
 
 ## Socket preparation
 
