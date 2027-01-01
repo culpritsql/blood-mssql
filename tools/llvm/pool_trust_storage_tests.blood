@@ -1,0 +1,120 @@
+namespace checks
+
+test "pool trust disposal uses the original stores and the cleared policy" {
+    let instructions: Vec<str> = [
+        "entry:",
+        "  call void @$DROP_POOL_CONFIG(ptr nonnull %p)",
+        "  %roots = getelementptr inbounds nuw i8, ptr %p, i64 416",
+        "  call void @$DROP_TRUST_STORE(ptr nonnull %roots)",
+        "  %policy = getelementptr inbounds nuw i8, ptr %p, i64 240",
+        "  call void @$DROP_POOL_SLOTS(ptr nonnull %policy)",
+        "  ret void",
+    ]
+    let body = std.text.join(instructions, "\n")
+    require_pool_fields(body)?
+    for (before, after) in [
+        ("i64 416", "i64 424"), ("i64 240", "i64 416"), ("nonnull %roots", "nonnull %policy"),
+        (DROP_TRUST_STORE.clone(), DROP_POOL_CONFIG.clone()), (instructions[3].clone(), "  ret void"),
+        ("ret void", "${instructions[3]}\n  ret void"),
+    ] {
+        let changed = replace_once(body, before, after)?
+        assert (try require_pool_fields(changed)).is_err()
+    }
+}
+
+test "pool trust disposal gives the DER loop private slots and the real anchor length" {
+    let instructions: Vec<str> = [
+        "entry:",
+        "  $DER_CAPACITY_SLOT = alloca i64, align 8",
+        "  $DER_DATA_SLOT = alloca ptr, align 8",
+        "  %di.reg2mem = alloca i64, align 8",
+        "  $ANCHOR_COUNT_SLOT = alloca i64, align 8",
+        "  %hv.unpack.reg2mem = alloca ptr, align 8",
+        "  %base = load ptr, ptr %p, align 8",
+        "  store ptr %base, ptr %hv.unpack.reg2mem, align 8",
+        "  %room = getelementptr inbounds nuw i8, ptr %p, i64 16",
+        "  %cap = load i64, ptr %room, align 8",
+        "  %empty = icmp eq i64 %cap, 0",
+        "  br i1 %empty, label %done, label %owned",
+        "",
+        "owned:",
+        "  %length = getelementptr inbounds nuw i8, ptr %p, i64 8",
+        "  %used = load i64, ptr %length, align 8",
+        "  store i64 %used, ptr $ANCHOR_COUNT_SLOT, align 8",
+        "  call void @$DROP_ANCHOR_BUFFER.dloop($ANCHOR_LOOP_SLOTS)",
+        "  %data = load ptr, ptr %hv.unpack.reg2mem, align 8",
+        "  %bits = ptrtoint ptr %data to i64",
+        "  %ok = call fastcc i8 @\"$FREE_PAYLOAD_SYMBOL\"(i64 %bits, i64 %cap, i64 144) #7",
+        "  br label %done",
+        "",
+        "done:",
+        "  ret void",
+    ]
+    let body = std.text.join(instructions, "\n")
+    require_pool_anchor_storage(body)?
+    for (before, after) in [
+        (instructions[1].clone(), instructions[3].clone()), (instructions[2].clone(), instructions[5].clone()),
+        ("store i64 %used", "store i64 %cap"), ("store ptr %base", "store ptr %p"),
+        (ANCHOR_LOOP_SLOTS.clone(), VECTOR_LOOP_SLOTS.clone()), ("i64 %cap, i64 144", "i64 %used, i64 144"),
+        ("i64 144", "i64 24"), ("icmp eq", "icmp ne"),
+    ] {
+        let changed = replace_once(body, before, after)?
+        assert (try require_pool_anchor_storage(changed)).is_err()
+    }
+}
+
+test "pool trust disposal releases only the current anchor DER before advancing" {
+    let instructions: Vec<str> = [
+        "newFuncRoot:",
+        "  br label %dloop",
+        "",
+        "dloop:",
+        "  %cursor = phi i64 [ 0, %newFuncRoot ], [ %next, %advance ]",
+        "  store i64 %cursor, ptr %di.reg2mem, align 8",
+        "  %length = load i64, ptr $ANCHOR_COUNT_SLOT, align 8",
+        "  %live = icmp ult i64 %cursor, %length",
+        "  br i1 %live, label %dbody, label %dfree.exitStub",
+        "",
+        "dbody:",
+        "  %index = load i64, ptr %di.reg2mem, align 8",
+        "  %base = load ptr, ptr %hv.unpack.reg2mem, align 8",
+        "  %der = getelementptr inbounds %anchor, ptr %base, i64 %index, i32 1",
+        "  store ptr %der, ptr $DER_DATA_SLOT, align 8",
+        "  %room = getelementptr inbounds nuw i8, ptr %der, i64 16",
+        "  %cap = load i64, ptr %room, align 8",
+        "  store i64 %cap, ptr $DER_CAPACITY_SLOT, align 8",
+        "  %zero = icmp eq i64 %cap, 0",
+        "  br i1 %zero, label %advance, label %release",
+        "",
+        "release:",
+        "  %item = load ptr, ptr $DER_DATA_SLOT, align 8",
+        "  %data = load ptr, ptr %item, align 8",
+        "  %bits = ptrtoint ptr %data to i64",
+        "  %capacity = load i64, ptr $DER_CAPACITY_SLOT, align 8",
+        "  %ok = call fastcc i8 @\"$FREE_PAYLOAD_SYMBOL\"(i64 %bits, i64 %capacity, i64 1) #7",
+        "  br label %advance",
+        "",
+        "advance:",
+        "  %prior = load i64, ptr %di.reg2mem, align 8",
+        "  %next = add nuw i64 %prior, 1",
+        "  br label %dloop",
+        "",
+        "dfree.exitStub:",
+        "  ret void",
+    ]
+    let body = std.text.join(instructions, "\n")
+    require_pool_anchor_loop(body, "%anchor")?
+    for (before, after) in [
+        ("[ 0,", "[ 1,"), ("icmp ult", "icmp ule"), ("i64 %index,", "i64 0,"), ("i32 1", "i32 0"),
+        ("ptr %base,", "ptr %other,"), ("store ptr %der", "store ptr %base"), ("i64 16", "i64 8"),
+        ("store i64 %cap", "store i64 %length"), ("icmp eq", "icmp ne"),
+        ("label %advance, label %release", "label %release, label %advance"),
+        ("ptr %item,", "ptr %base,"), ("i64 %bits,", "i64 0,"),
+        ("i64 %capacity, i64 1", "i64 %length, i64 1"), ("i64 1)", "i64 144)"),
+        ("br label %advance", "br label %dbody"), ("i64 %prior, 1", "i64 %prior, 2"),
+        (instructions[26].clone(), "${instructions[26]}\n${instructions[26]}"),
+    ] {
+        let changed = replace_once(body, before, after)?
+        assert (try require_pool_anchor_loop(changed, "%anchor")).is_err()
+    }
+}
