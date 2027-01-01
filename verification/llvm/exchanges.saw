@@ -198,6 +198,53 @@ let command_diagnostic typed = do {
     };
 };
 
+// A release probe may inspect only the aligned eight-byte guard.
+// The caller supplies a positive multiple of eight below 2^48.
+let guarded_release_buffer room = do {
+    let span = {{ room + 8 }};
+    held <- llvm_symbolic_alloc false 8 span;
+    payload <- llvm_fresh_cryptol_var "payload" {| Array [64] [8] |};
+    let guarded = {{ arrayCopy (arrayConstant (0:[8])) 0 payload 0 room }};
+    llvm_points_to_array_prefix held guarded span;
+    return held;
+};
+
+let channel_buffer = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 64];
+
+// A Bytes owner reserves an independent block. No payload byte is
+// initialized. A move preserves the allocation and avoids payload reads.
+let channel_storage = do {
+    capacity <- llvm_fresh_var "capacity" (llvm_int 64);
+    extent <- llvm_fresh_var "extent" (llvm_int 64);
+    used <- llvm_fresh_var "used" (llvm_int 64);
+    llvm_precond {{ (0 < capacity) && (capacity < 2^^48) && (used <= extent) && (extent <= capacity) }};
+    data <- llvm_symbolic_alloc true 1 capacity;
+    let layout pointer = llvm_struct_value [pointer, llvm_term extent, llvm_term capacity, llvm_term used];
+    return (data, used, layout);
+};
+
+// MessageReader starts at byte 464 in the channel. The three backing
+// pointers belong to the unread queue, partial payload and receive buffer.
+let channel_slots = do {
+    transport <- llvm_fresh_var "transport" (llvm_array 58 (llvm_int 64));
+    (queue,used,queued) <- channel_storage;
+    (payload,_,loaded) <- channel_storage;
+    (scratch,_,received) <- channel_storage;
+    consumed <- llvm_fresh_var "head" (llvm_int 64);
+    mode <- llvm_fresh_var "packet state" (llvm_int 64);
+    llvm_precond {{ consumed <= used }};
+    let storage = channel_buffer;
+    let place owner incoming assembly temporary = do {
+        llvm_points_to_at_type (llvm_elem owner 0) (llvm_array 58 (llvm_int 64)) (llvm_term transport);
+        llvm_points_to_at_type (llvm_elem owner 58) storage (queued incoming);
+        llvm_points_to_at_type (llvm_elem owner 62) storage (loaded assembly);
+        llvm_points_to_at_type (llvm_elem owner 66) (llvm_array 2 (llvm_int 64)) (llvm_term {{ [consumed,mode] }});
+        llvm_points_to_at_type (llvm_elem owner 68) storage (received temporary);
+    };
+    let idle = {{ (transport@43 == 0) && (consumed == used) && (drop `{48} mode == 0) }};
+    return (place,queue,payload,scratch,idle);
+};
+
 // The four error continuations copy the complete ErrorKind into a
 // fallible result, independently of the caller's success type.
 let channel_failure flag = do {
