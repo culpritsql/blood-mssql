@@ -225,6 +225,42 @@ models memory movement only and grants no right to drop an aliased
 allocation. Arbitrary interior overlap, allocation failure, and a
 complete end-to-end rendering for arbitrary inputs remain open.
 
+### Rendering a single-declaration insert
+
+The [compiled insert writer](../../verification/llvm/mssql.insert_bulk.saw)
+receives a rendered table name, a one-element declaration vector, an
+empty order list and four disabled clause flags. The materialized columns,
+other address fields and unused options remain unreadable. For each
+table/declaration length pair in bytes, every input byte is symbolic.
+
+| Table | Declaration | First allocation |
+| ---: | ---: | --- |
+| 3 | 8 | Declaration |
+| 4 | 7 | Declaration |
+| 8 | 10 | Declaration |
+| 9 | 23 | Declaration |
+| 23 | 12 | Table |
+| 24 | 11 | Table |
+| 34 | 7 | Table |
+
+The success result must own exactly the bytes of `INSERT BULK `, the
+table, ` (`, the declaration and `)` in sequence. The proof checks the
+returned length and 56-byte capacity, the zero guard, a single 64-byte
+charge and the same disabled cache, limit and thread state as the
+projection writer. The `mssql.insert_address` law checks the same address
+addition and excludes intermediate 24-byte strings that would require
+another allocation. Negative controls reverse the declaration bytes and
+reduce the returned capacity by one.
+
+The [binding checks](../../tools/llvm/binding_table.blood) isolate five
+clause insertions and one optional suffix append. The four constant
+clauses include their complete conditional retain edges. The dynamic
+order clause transfers its descriptor directly. Each isolated call has
+no implementation and must be unreachable. The other storage hints
+stay with their original owners until LLVM consumes them. This proof
+does not cover multiple declarations, enabled clauses, later disposal,
+server acceptance or allocation failure.
+
 ### Catalog rejection paths
 
 The [catalog reader](../../verification/llvm/mssql.read_catalog.saw)

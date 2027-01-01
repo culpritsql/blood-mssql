@@ -10,14 +10,25 @@ priv const PROJECT_COLUMN: str = "blood$$mssql_mssql.project_column$$2be1c59f8b3
 priv const BULK_PROJECTION: str = "blood$$mssql_mssql.bulk_projection$$06a9c0beb5b44f7876f400861ca8b091"
 
 @derive(Copy)
-priv enum TableAppend { Component, Separator, Catalog, AssignmentPrefix, TypeSeparator, Collation, Projection }
+priv struct DescriptorAppend {
+    priv argument: u64,
+    priv successor: u64,
+    priv retain: Option<u64> = .None,
+}
+
+@derive(Copy)
+priv enum TableAppend {
+    Component, Separator, Catalog, AssignmentPrefix, TypeSeparator, Collation, Projection, Clause(DescriptorAppend), ClauseEnd,
+}
 
 priv fn table_slot(operation: TableAppend) -> str {
     match operation {
         .Catalog | .AssignmentPrefix => "%slot_4",
-        .TypeSeparator => "%slot_9",
+        .TypeSeparator | .Projection => "%slot_9",
+        .Clause(_) => "%slot_6",
+        .ClauseEnd => "%slot_8",
         .Collation => "%slot_10",
-        .Separator | .Component | .Projection => "%slot_5",
+        .Separator | .Component => "%slot_5",
     }
 }
 
@@ -34,7 +45,22 @@ priv fn table_fragment_index(write: TableWrite) -> u64 {
     if write.operation is .Collation { 24 } else { write.index + 1 }
 }
 
+priv fn clause_write(index: u64, argument: u64, successor: u64, retain: Option<u64>) -> TableWrite from {} {
+    let append = DescriptorAppend { argument, successor, retain }
+    .{ owner: INSERT_BULK_QUERY.clone(), block: "bp_write_$index", index, operation: .Clause(append) }
+}
+
 priv fn table_writes(subject: str) -> Vec<TableWrite> from {} {
+    if subject == "mssql.insert_bulk" {
+        return [
+            clause_write(25, 17, 4, .Some(28)),
+            clause_write(32, 22, 8, .Some(35)),
+            clause_write(39, 27, 12, .Some(42)),
+            clause_write(46, 32, 16, .Some(49)),
+            clause_write(74, 49, 22, .None),
+            .{ owner: INSERT_BULK_QUERY.clone(), block: "sp_fast_85", index: 85, operation: .ClauseEnd },
+        ]
+    }
     if subject == "mssql.project_column" {
         return [
             .{ owner: PROJECT_COLUMN.clone(), block: "sp_fast_8", index: 8, operation: .TypeSeparator },
@@ -62,7 +88,7 @@ priv fn table_writes(subject: str) -> Vec<TableWrite> from {} {
 }
 
 priv fn table_write_helper(w: TableWrite) -> str from {} {
-    if w.operation is .Projection { "${w.owner}.${w.block}.split" } else { "${w.owner}.${w.block}" }
+    if w.operation is .Projection | .Clause(_) { "${w.owner}.${w.block}.split" } else { "${w.owner}.${w.block}" }
 }
 
 priv fn table_arguments(subject: str) -> (u64, str) from {} fails { Failure } {
@@ -82,6 +108,7 @@ priv fn table_arguments(subject: str) -> (u64, str) from {} fails { Failure } {
             let native = "ptr noalias nonnull readonly align 1 dereferenceable(2) %arg_3"
             (6, "$selected, $column, $options %arg_2, $native")
         },
+        "mssql.insert_bulk" => (6, "$view %arg_0, $view dereferenceable(48) %arg_1, $options %arg_2"),
         "mssql.bulk_projection" => (6, "$view %arg_0, $options %arg_1"),
         "mssql.Conn.column_metadata" => (26, "$connection, $services %arg_2"),
         "mssql.Conn.bulk_copy" => (26, "$connection, $view dereferenceable(16) %arg_2, $options %arg_3, $services %arg_4"),
@@ -104,21 +131,51 @@ priv fn require_table_entry(ir: str, subject: str, owner: str) fails { Failure }
     require_declaration(ir, prefix, if subject is "mssql.prepare_bulk" | "mssql.Update.new" { " {" } else { " align 64 {" })?
 }
 
+// Keep hints on the live string and buffer builders intact. The stock
+// optimizer consumes these. Check each owner and reject any residual hint.
+priv fn require_live_hints(ir: str, owner: str, operands: [str]) -> u64 fails { Failure } {
+    let source = observed_loop(ir, owner, [])?
+    for pair in operands {
+        let line = "  call void @llvm.assume(i1 true) [ \"separate_storage\"($pair) ]\n"
+        let _ = replace_once(source, line, "<unmodified storage>")?
+    }
+    operands.len()
+}
+
+priv fn live_storage_hints(ir: str, owner: str) -> u64 fails { Failure } {
+    if owner != INSERT_BULK_QUERY { return 0 }
+    let string = require_live_hints(ir, owner, [
+        "ptr %sp_d_9, ptr %slot_4", "ptr %sp_d_16, ptr %slot_4", "ptr %sp_d_92, ptr %slot_5",
+    ])?
+    let buffer = require_live_hints(ir, BYTES_CAPACITY_SYMBOL, ["ptr %bgw0_h, ptr %slot_1", "ptr %bgwn_0, ptr %slot_1"])?
+    string + buffer
+}
+
+priv fn checked_table_blocks(ir: str, write: TableWrite) -> str from {} fails { Failure } {
+    let source = observed_loop(ir, write.owner, [])?
+    if write.operation is .Projection {
+        check_projection_write(source)?
+    } else if write.operation is .Clause(append) {
+        check_descriptor_append(source, write.index, table_slot(write.operation), append)?
+        if append.retain is .Some(site) { return "${write.block};srcl_$site;srdn_$site" }
+    } else {
+        check_name_write(ir, source, write)?
+    }
+    write.block.clone()
+}
+
 priv fn bind_table_writes(ir: str, writes: [TableWrite]) -> BindingEdges from {} fails { Failure } {
-    if writes.is_empty() || ir.split("\"separate_storage\"").len() != writes.len() + 1 {
+    if writes.is_empty() { fail .Evidence("missing table storage assumptions") }
+    let live = live_storage_hints(ir, writes[0].owner)?
+    if ir.split("\"separate_storage\"").len() != writes.len() + live + 1 {
         fail .Evidence("unexpected table storage assumptions")
     }
     let edges = BindingEdges {}
     for write in writes {
-        let source = observed_loop(ir, write.owner, [])?
-        if write.operation is .Projection {
-            check_projection_write(source)?
-        } else {
-            check_name_write(ir, source, write)?
-        }
+        let blocks = checked_table_blocks(ir, write)?
         let helper = table_write_helper(write)
         if ir.contains("@\"$helper\"") { fail .Evidence("preexisting table writer") }
-        edges.blocks.push("${write.owner} ${write.block}\n")
+        edges.blocks.push("${write.owner} $blocks\n")
         edges.helpers.push(move helper)
     }
     move edges
