@@ -78,6 +78,7 @@ These operations use [the public API](../mssql/connection/conn.blood) and return
 | `conn.stream(query, visit)` | Borrows the connection for the entire call. A visitor can continue, drain or cancel. |
 | [`conn.query_stream(query)`](proofs/owned-stream.md) | Takes the connection. An open stream exclusively owns the channel, cursor, original deadline and session. A failed start returns the connection and an error. |
 | `stream.next()` | Borrows a single stream to return one provisional event. Delivery stops on exhaustion or failure. |
+| `stream.next_into(mut slot)` | Replaces an owned event slot and can reuse its row vector. A stopped stream clears the slot. The caller still owns completion. |
 | `stream.finish()`, `stream.cancel()`, `stream.close_checked()` | Consume a stream exactly once. Finish and cancel return the connection and outcome. Close abandons the query and reports shutdown failures. |
 | `conn.exec(text, params)` | Uses the same RPC path and returns ordered statement counts. Unexpected row sets produce a shape error after the response is consumed. |
 | `conn.begin()`, `commit()`, `rollback()` | Explicit operations for clients that own a transaction across calls, including the adapter. |

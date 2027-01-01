@@ -1,4 +1,4 @@
-/// Compare the complete request and delivery on two fresh TLS pairs. A
+/// Compare the complete request and delivery on fresh TLS pairs. A
 /// copied exchange would allocate its packet buffer again for every row.
 namespace mssql
 
@@ -32,8 +32,8 @@ priv struct DeliveredRows {
     priv valid: bool = true,
 }
 
-priv fn observe_row(mut seen: DeliveredRows, move event: tds.ReplyEvent) {
-    match move event {
+priv fn observe_row(mut seen: DeliveredRows, event: tds.ReplyEvent) {
+    match event {
         .Metadata(columns) => {
             seen.valid = seen.valid && seen.columns == 0 && seen.rows == 0 && seen.count.is_none()
             seen.columns = columns.len()
@@ -54,23 +54,31 @@ priv fn observe_row(mut seen: DeliveredRows, move event: tds.ReplyEvent) {
 }
 
 @derive(Copy)
-priv enum RowConsumer { Callback, Pull }
+priv enum RowConsumer { Callback, Pull, Slot }
 
 priv fn deliver_sample(move c: Conn, mode: RowConsumer, mut seen: DeliveredRows)
     -> (Conn, Result<tds.QueryResult, Error>) from {}
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
 {
-    if mode is .Pull {
+    if mode is .Pull | .Slot {
         match move c.query_stream(.Batch(STREAM_BATCH)) {
             .Opened(s) => {
-                while s.next() is .Some(event) { observe_row(mut seen, move event) }
+                if mode is .Slot {
+                    let slot: Option<tds.ReplyEvent> = .None
+                    while s.next_into(mut slot) {
+                        if slot is .Some(event) { observe_row(mut seen, event) } else { seen.valid = false }
+                    }
+                    seen.valid = seen.valid && slot.is_none()
+                } else {
+                    while s.next() is .Some(event) { observe_row(mut seen, event) }
+                }
                 return s.finish()
             },
             .Failed { conn, error } => return (move conn, .Err(move error)),
         }
     }
     let result = try c.stream(.Batch(STREAM_BATCH), |move event: tds.ReplyEvent| -> StreamAction {
-        observe_row(mut seen, move event)
+        observe_row(mut seen, event)
         .Continue
     })
     (move c, move result)
@@ -139,6 +147,13 @@ test "owned reads allocate no more than callback delivery for narrow and wide ro
             assert pull.allocations <= callback.allocations
             assert pull.bytes <= callback.bytes
             assert pull.copies <= callback.copies
+            if rows == 128 {
+                let slot = provide { SimulatedNetwork } { delivery_cost(config, packet, width, rows, .Slot)? }
+                // One packet, one projection and no retained aliases. All
+                // rows after the first should reuse the same allocation.
+                assert slot.allocations + rows - 1 <= pull.allocations
+                assert slot.bytes < pull.bytes && slot.copies <= pull.copies
+            }
         }
     }
 }

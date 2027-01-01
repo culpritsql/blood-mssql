@@ -5,6 +5,8 @@ priv enum RowPhase { Empty, Metadata, Ordered, Rows }
 
 priv struct PendingRows {
     priv phase: RowPhase = .Empty,
+    // Uncompressed ROW length including its tag. Zero requires scanning.
+    priv fixed_end: u32 = 0,
     priv wire: Vec<WireType> = [],
     priv set: RowSet = .{ columns: [] },
 }
@@ -38,7 +40,18 @@ priv fn begin_rows(mut decoder: ReplyDecoder, mut r: std.bytes.Reader) fails { E
     decoder.pending.phase = .Metadata
     decoder.pending.wire.reserve(width)
     decoder.pending.set.columns.reserve(width)
-    for _ in 0..width { read_column(mut decoder.pending, mut r, decoder.native)? }
+    // Every admitted fixed descriptor occupies at most eight bytes.
+    // Once a variable field appears, later fixed fields cannot restore
+    // the extent. Publish it only after the entire projection is valid.
+    let fixed = 1u32
+    for i in 0..width {
+        read_column(mut decoder.pending, mut r, decoder.native)?
+        if fixed != 0 {
+            let wire = decoder.pending.wire[i]
+            fixed = if wire.format == .Fixed { fixed + wire.width } else { 0 }
+        }
+    }
+    decoder.pending.fixed_end = fixed
 }
 
 priv fn check_column_flags(flags: u16) fails { Error } {
@@ -129,9 +142,9 @@ priv fn accept_row(
 // A batch visitor can take ownership of the row directly, even when an
 // earlier statement failed. Every consumer pays the same cumulative budget.
 priv fn consume_row(
-    mut decoder: ReplyDecoder, mut r: std.bytes.Reader, compressed: bool, retain: bool,
+    mut decoder: ReplyDecoder, mut r: std.bytes.Reader, compressed: bool, retain: bool, move reuse: Vec<Value> = [],
 ) -> Vec<Value> from {} fails { Error } {
-    let row = read_row(decoder.pending, mut r, compressed, retain, decoder.decoding)?
+    let row = read_row(decoder.pending, mut r, compressed, retain, decoder.decoding, move reuse)?
     decoder.rows += 1
     decoder.cells += decoder.pending.wire.len()
     decoder.pending.phase = .Rows
@@ -145,14 +158,15 @@ priv fn omitted_column(data: [u8], bitmap: u64, i: u64) -> bool {
 // MS-TDS 2.2.7.15. A set bit omits the entire field, including its length.
 // A bookmark keeps the bitmap available while the main cursor consumes values.
 priv fn read_row(
-    pending: PendingRows, mut r: std.bytes.Reader, compressed: bool, retain: bool, decoding: TextDecoding = .{},
+    pending: PendingRows, mut r: std.bytes.Reader, compressed: bool, retain: bool, decoding: TextDecoding = .{}, move reuse: Vec<Value> = [],
 ) -> Vec<Value> from {} fails { Error } {
     let width = pending.wire.len()
     let bitmap = r.pos()
     if compressed {
         let _ = read_span(mut r, (width + 7) / 8)?
     }
-    let row = Vec.with_capacity<Value>(if retain { width } else { 0 })
+    let row = if retain && reuse.cap() < width { Vec.with_capacity<Value>(width) } else { move reuse }
+    row.clear()
     for i in 0..width {
         let omitted = compressed && omitted_column(r.view_of(), bitmap, i)
         let value: Value = if omitted {

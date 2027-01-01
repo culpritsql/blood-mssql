@@ -1,6 +1,6 @@
 namespace tds
 
-priv fn advance_reply(mut s: ReplyStream) -> Option<ReplyEvent> from {} fails { Error } {
+priv fn advance_reply(mut s: ReplyStream, mut reuse: Vec<Value>) -> Option<ReplyEvent> from {} fails { Error } {
     let limits = RowLimits { rows: MAX_STREAM_ROWS, cells: MAX_STREAM_CELLS }
     while s.head < s.queue.len() {
         if s.decoder.phase == .Final { fail .Protocol("data after final DONE") }
@@ -21,11 +21,18 @@ priv fn advance_reply(mut s: ReplyStream) -> Option<ReplyEvent> from {} fails { 
             // Reuse the complete grammar. A disagreement about the boundary
             // rejects the response before either cursor or event can advance.
             let r = std.bytes.Reader.new(data[1..end])
-            decode_token(mut s.decoder, mut r, token, limits)?
+            let row_event: Option<ReplyEvent> = if token is .Row(compressed) {
+                let deliver = publish_events(s.decoder)
+                let row = consume_row(mut s.decoder, mut r, compressed, deliver, std.mem.take(mut reuse))?
+                if deliver { .Some(.Row(move row)) } else { .None }
+            } else {
+                decode_token(mut s.decoder, mut r, token, limits)?
+                .None
+            }
             if !r.is_empty() { fail .Protocol("incorrect response token length") }
             if token is .Metadata && s.decoder.raw { project_raw_column(mut s.decoder.pending) }
             if s.procedure is .Some(outputs) { check_outer_outputs(s.decoder, outputs.view().values)? }
-            (end, take_event(mut s, token)?)
+            if token is .Row(_) { (end, move row_event) } else { (end, take_event(mut s, token)) }
         }
         s.head += end
         s.scan = TokenScan {}
@@ -34,19 +41,11 @@ priv fn advance_reply(mut s: ReplyStream) -> Option<ReplyEvent> from {} fails { 
     .None
 }
 
-priv fn take_event(mut s: ReplyStream, token: ReplyToken) -> Option<ReplyEvent> from {} fails { Error } {
+priv fn take_event(mut s: ReplyStream, token: ReplyToken) -> Option<ReplyEvent> from {} {
     let publish = publish_events(s.decoder)
     match token {
         .Metadata => {
             if publish { return .Some(.Metadata(s.decoder.pending.set.columns.clone())) }
-        },
-        .Row(_) => {
-            if publish {
-                let .Some(row) = s.decoder.pending.set.rows.try_pop() else {
-                    fail .Protocol("missing decoded row")
-                }
-                return .Some(.Row(move row))
-            }
         },
         .Done(_) => {
             if s.decoder.reply.result.sets.try_pop() is .Some(set) {
@@ -54,7 +53,7 @@ priv fn take_event(mut s: ReplyStream, token: ReplyToken) -> Option<ReplyEvent> 
                 if publish { return .Some(.EndSet(set.row_count)) }
             }
         },
-        .ReturnStatus | .Sized(_) => {},
+        .Row(_) | .ReturnStatus | .Sized(_) => {},
     }
     .None
 }

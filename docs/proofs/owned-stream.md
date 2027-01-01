@@ -14,6 +14,7 @@ producer task.
 | --- | --- | --- |
 | `Conn.query_stream` | One connection | Either an open `QueryStream` or the connection and the bind or send error |
 | `QueryStream.next` | An exclusive borrow | One owned `tds.ReplyEvent`, or `None` when delivery stops |
+| `QueryStream.next_into` | An exclusive borrow and a caller-owned event slot | Replaces the slot and returns true for an event. Clears it and returns false when delivery stops. |
 | `QueryStream.finish` | One stream | The connection and the result of draining and validating every remaining token |
 | `QueryStream.cancel` | One stream | The connection and the cancellation outcome, including any cleanup failure |
 | `QueryStream.close_checked` | One stream | A shutdown error if present. No connection is returned. |
@@ -26,6 +27,14 @@ from a transport, decoding or server error. The type checker requires
 each branch to finish, cancel or close the stream. Keeping an event
 does not extend the borrow. It stays valid after the next step and after
 connection closure.
+
+## Reusing an event slot
+
+A tight loop can pass the previous event back to [`next_into`](../../mssql/connection/query_stream.blood). The driver can reuse the storage of a uniquely owned row. The slot is an ordinary `Option<tds.ReplyEvent>`. Move a value out with `slot.take()` to keep it. A clone kept by the caller must remain readable and unchanged. Sharing, an intervening packet or a change of result set can require a new allocation. No particular reuse count is part of the API.
+
+The lower-level [`tds.ReplyStream.next_into`](../../tds/response/stream/reply.blood) returns false when the current packet needs more bytes or no visible event remains. It clears the slot on false and before propagating a failure. The client handles packet reads and records the first failure for `finish()`. Both entry points replace the previous event even when no new row can be published.
+
+The [storage test](../../mssql/fault/query_storage_tests.blood) checks narrow and wide projections over TLS. For a single packet of 128 rows, each slot read after the first must save at least one allocation compared with ordinary owned reads. The [interruption tests](../../mssql/fault/query_interrupt_tests.blood) advance the clock between decoding and delivery. A rejected row must leave no visible event, the original timeout must reach the caller, and the validated session must handle another query.
 
 ## Ownership and dependencies
 
@@ -121,14 +130,18 @@ pending error, and returns only the shutdown status.
   automatic rollback on finish can retire a channel and still report a
   completed failure. A clean peer close can also follow a successful query.
 * The [compiled reader](../../verification/llvm/mssql.QueryStream.next.saw)
-  checks both stopped states with no other input data initialized. The
-  [control graph](../../verification/continuation/mssql.QueryStream.next.cfg)
-  binds the call to the existing cursor. Its three regions prove the
-  call decision, event transfer, end and error transitions. Extra goals
-  follow the actual row, metadata and diagnostic pointers. The returned
-  buffers have independent, unreadable contents. This checks which
-  pointer crosses the boundary. The proof assumes a returned cursor
-  operation, separate input and output slots and the pinned ABI.
+  and its [slot entry](../../verification/llvm/mssql.QueryStream.next_into.saw)
+  check both stopped states with just the stream's progress byte initialized.
+  The slot can be empty, hold an arbitrary EndSet image or hold an empty
+  metadata or row vector with zero capacity. The entry returns false and
+  clears the slot.
+* The [value wrapper](../../verification/continuation/mssql.QueryStream.next.cfg)
+  binds the borrow to its empty local slot. The [slot control graph](../../verification/continuation/mssql.QueryStream.next_into.cfg)
+  checks both checkpoint calls and the decoder, refill and failure paths.
+  Its [proof obligations](symbolic-exchanges.md#the-borrowed-event-slot)
+  track the event pointer, saved diagnostics, end state and owned error
+  across returned effects. They assume disjoint owners, valid effect
+  results and the pinned ABI.
 * The public `cancel` entry forwards its result slot, stream and host
   unchanged. The [interruption proof](../../verification/continuation/mssql.interrupt_query.cfg)
   verifies the [move](../../verification/continuation/mssql.interrupt_query.unpack.saw)

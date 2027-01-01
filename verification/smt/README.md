@@ -34,6 +34,7 @@ The [manifest](../../tools/proofs/solver.blood) lists every property and negativ
 | [Partially length-prefixed values](plp.smt2) | 8 | 8 | 8 | Cursors, committed chunks, split headers, output length and terminator | [Evidence and limitations](../../docs/proofs/plp.md) |
 | [Reply transitions](reply.smt2) | 17 | 17 | 15 | Token placement, DONE flags, diagnostics and projection onto stream events | [Evidence and limitations](../../docs/proofs/reply-induction.md) |
 | [Reply allocation](reply_data.smt2) | 8 | 8 | 7 | Result and row counters, quota checks, order and cell budgets | [Evidence and limitations](../../docs/proofs/reply-induction.md) |
+| [Fixed rows](fixed_rows.smt2) | 5 | 5 | 5 | [Projection size and completion](../../tds/response/rows.blood), [ROW and NBCROW selection and fragment bounds](../../tds/response/stream/window.blood) | [Split payloads and mixed projections](../../tds/response/stream/fixed_rows_tests.blood) |
 | [Procedure returns](returns.smt2) | 9 | 9 | 9 | Lazy slot activation, receipt, storage, output position, publication and total | [Evidence and limitations](../../docs/proofs/procedures.md) |
 | [Large values](lob.smt2) | 7 | 7 | 7 | Length markers, name chains, bounded cursors and CLR widths | [Evidence and limitations](../../docs/proofs/lob.md) |
 | [Replacement decoding](replacement.smt2) | 5 | 5 | 5 | Forward progress, malformed trails, prior contents and expansion bounds | [Evidence and limitations](../../docs/proofs/codepage-replacement.md) |
@@ -63,7 +64,7 @@ The [manifest](../../tools/proofs/solver.blood) lists every property and negativ
 | [Adapter iteration](adapter-iteration.smt2) | 5 | 5 | 5 | Cursor, capacity and byte preservation across row decoding | [Iteration proof](../../docs/proofs/symbolic-adapter.md) |
 | [REAL conversion](adapter-widen.smt2) | 3 | 3 | 3 | Exact widening of finite binary32 values to binary64 | [Value conversion](../../docs/proofs/symbolic-adapter.md) |
 | [Adapter](adapter.smt2) | 4 | 4 | 3 | [Affected count](../../mssql.sql/rows.blood), [statement and slots](../../mssql.sql/binding.blood), [parameter budget](../../mssql.sql/parameters.blood), [comment depth](../../mssql.sql/lexer.blood) | [Rows](../../mssql.sql/rows_tests.blood), [binding](../../mssql.sql/binding_tests.blood), [slot model](../../mssql.sql/slot_model_tests.blood) |
-| **Total** | 322 | 322 | 302 | 43 suites | 946 solver queries |
+| **Total** | 327 | 327 | 307 | 44 suites | 961 solver queries |
 
 ## Assumptions and composition
 

@@ -1,0 +1,107 @@
+/// An owned event slot may be occupied on entry. Only the next visible
+/// event can fill it again. Retained aliases remain independently readable.
+namespace tds
+
+priv fn prior_row() -> Option<ReplyEvent> from {} {
+    let values = Vec.with_capacity<Value>(16)
+    values.push(.Binary(Vec.filled<u8>(67, 0x7d)))
+    values.push(.Text("a prior value longer than inline storage"))
+    .Some(.Row(move values))
+}
+
+test "next_into reuses a unique row, detaches a shared row and releases the slot at EndSet" {
+    let stream = ReplyStream.new(.Query)?
+    stream.push(reply_bytes([FIXTURE_INT, "d12a000000d200feffffff", "fd100000000200000000000000"])?)?
+    let slot = prior_row()
+    assert stream.next_into(mut slot)?
+    let assert .Some(.Metadata(columns)) = move slot
+    assert columns.len() == 1 && columns[0].name == "i" && columns[0].sql_type == .Int
+    slot = prior_row()
+    let assert .Some(.Row(prior)) = slot
+    let spare = prior.cap()
+    assert stream.next_into(mut slot)?
+    let assert .Some(.Row(first)) = slot
+    assert first.cap() == spare && first == [Value.Int(42)]
+    let held = slot.clone()
+    assert stream.next_into(mut slot)?
+    assert slot == .Some(.Row([.Int(-2)]))
+    assert stream.next_into(mut slot)?
+    assert slot == .Some(.EndSet(.Some(2)))
+    assert !stream.next_into(mut slot)? && slot.is_none()
+    let reply = stream.finish()?
+    assert !reply.failed && reply.result.counts == [2u64] && reply.result.sets.is_empty()
+    assert held == .Some(.Row([.Int(42)])) && columns[0].name == "i"
+}
+
+test "next_into clears an occupied slot for every partial ROW and waits for its last byte" {
+    let row = reply_bytes(["d12a000000"])?
+    for cut in 0..row.len() {
+        let stream = ReplyStream.new(.Query)?
+        stream.push(reply_bytes([FIXTURE_INT])?)?
+        assert stream.next()? is .Some(.Metadata(_))
+        stream.push(row[..cut])?
+        let slot = prior_row()
+        assert !stream.next_into(mut slot)? && slot.is_none()
+        stream.push(row[cut..])?
+        assert stream.next_into(mut slot)? && slot == .Some(.Row([.Int(42)]))
+        stream.push(reply_bytes([FIXTURE_FINAL])?)?
+        assert stream.next_into(mut slot)? && slot == .Some(.EndSet(.None))
+        assert !stream.finish()?.failed
+    }
+}
+
+test "next_into raw projection carries original metadata, split surrogate bytes and EndSet" {
+    let stream = ReplyStream.raw(.Query)?
+    stream.push(raw_document("e710000904d00034", "02003dd8", "020000de")?)?
+    let slot = prior_row()
+    assert stream.next_into(mut slot)?
+    let assert .Some(.Metadata(columns)) = slot
+    assert columns.len() == 1 && columns[0].name == "v" && columns[0].sql_type == .Text
+    assert stream.next_into(mut slot)? && slot == .Some(.Row([.Binary([0x3d,0xd8])]))
+    let held = slot.clone()
+    assert stream.next_into(mut slot)? && slot == .Some(.Row([.Binary([0,0xde])]))
+    assert stream.next_into(mut slot)? && slot == .Some(.EndSet(.None))
+    assert !stream.next_into(mut slot)? && slot.is_none()
+    assert !stream.finish()?.failed
+    assert held == .Some(.Row([.Binary([0x3d,0xd8])]))
+}
+
+test "next_into clears a delivered row on late server error, discard and acknowledged interruption" {
+    for (cancel, discard) in [(false, false), (false, true), (true, false)] {
+        let stream = ReplyStream.new(.Query)?
+        let slot: Option<ReplyEvent> = .None
+        stream.push(reply_bytes([FIXTURE_INT, "d12a000000"])?)?
+        assert stream.next_into(mut slot)? && slot is .Some(.Metadata(_))
+        assert stream.next_into(mut slot)? && slot == .Some(.Row([.Int(42)]))
+        if cancel { stream.interrupt()? }
+        if discard { stream.discard_events() }
+        let done = if cancel { FIXTURE_ATTENTION } else { "fd020000000000000000000000" }
+        // A server failure itself suppresses later valid rows. In the
+        // other two modes the row must stay hidden even before ERROR.
+        if cancel || discard { stream.push(reply_bytes(["d12b000000"])?)? }
+        stream.push(reply_bytes([FIXTURE_ERROR, "d12c000000", done])?)?
+        assert !stream.next_into(mut slot)? && slot.is_none()
+        let reply = stream.finish()?
+        assert reply.failed && reply.attention_ack == cancel
+        assert reply.server_error == first_error_value(.Recoverable)
+    }
+}
+
+test "next_into empties a failed slot on malformed rows and sticky failures with diagnostics" {
+    for discarded in [false, true] {
+        let stream = ReplyStream.new(.Query)?
+        let slot = prior_row()
+        stream.push(reply_bytes([FIXTURE_INT, "d12a000000"])?)?
+        assert stream.next_into(mut slot)? && slot is .Some(.Metadata(_))
+        assert stream.next_into(mut slot)? && slot == .Some(.Row([.Int(42)]))
+        if discarded { stream.discard_events() }
+        stream.push(reply_bytes([FIXTURE_ERROR, "d201"])?)?
+        let assert .Err(problem) = try stream.next_into(mut slot)
+        assert slot.is_none() && problem.cause == .Protocol("unexpected SQL NULL")
+        assert problem.server == first_error_value(.Recoverable)
+        slot = prior_row()
+        assert (try stream.next_into(mut slot)) == .Err(problem.clone())
+        assert slot.is_none()
+        require_stopped(move stream, problem)
+    }
+}

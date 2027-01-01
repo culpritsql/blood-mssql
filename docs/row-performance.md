@@ -8,7 +8,9 @@ the same work through three public interfaces.
 | --- | --- |
 | `Conn.simple_query` | All result sets until it releases the result |
 | `Conn.stream` | One event per callback |
-| `Conn.query_stream` | A live cursor, each returned event and the obligation to finish or cancel |
+| `Conn.query_stream` | A live cursor, one event slot and the obligation to finish or cancel |
+
+The current pull reader uses [`next_into`](proofs/owned-stream.md#reusing-an-event-slot). The historical measurement below used `next()` with a fresh event on each read. Compare results from the same API and source tree when measuring a change.
 
 ## Reproduce the measurement
 

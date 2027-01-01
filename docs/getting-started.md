@@ -80,6 +80,19 @@ let result = c.query("SELECT @P1 AS number", [.Int(42)])?
 
 Use [`c.query_stream(query)`](proofs/owned-stream.md) to move the connection into an owned reader. Each `next()` yields an event. Call `finish()` to recover the connection and final outcome. Even after `None`, the result may contain a late error. Use `cancel()` to interrupt work or `close_checked()` to abandon the connection.
 
+For a large result, pass one slot back to the reader. This lets the driver reuse the previous row's storage. In the `.Opened(stream)` branch, for example,
+
+```blood
+let slot: Option<tds.ReplyEvent> = .None
+let rows = 0u64
+while stream.next_into(mut slot) {
+    if slot is .Some(.Row(_)) { rows += 1 }
+}
+let (conn, result) = stream.finish()
+```
+
+Check `result` before using the count and consume the returned connection. Use `slot.take()` inside the loop to keep an event beyond the next call. See the [complete pull reader](../tests/live/row_delivery_tests.blood) for per-field checks.
+
 A [streaming callback](proofs/stream-client.md) returns `.Continue`, `.Drain` or `.Cancel`. Rows remain provisional until the server confirms completion. [Raw streaming](proofs/raw-streaming.md) lets a consumer assemble column bytes across row boundaries before text conversion.
 
 ## Choose a data representation

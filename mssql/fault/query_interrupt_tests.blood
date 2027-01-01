@@ -206,6 +206,8 @@ test "end of delivery is stable and a second read cannot change a completed repl
             assert stream.next() == .Some(.EndSet(.Some(1)))
             assert stream.next().is_none()
             std.sim.ClockCtrl.advance(10 * NS_PER_MS)
+            let slot: Option<tds.ReplyEvent> = .Some(.Row([.Int(42)]))
+            assert !stream.next_into(mut slot) && slot.is_none() && stream.progress is .End
             assert stream.next().is_none() && stream.progress is .End
             stream.finish()
         }
@@ -273,6 +275,40 @@ test "cancel after exhaustion preserves a completed server error without another
         errdefer conn.close()
         assert error.kind == .Cancelled && error.stage == .Receive && error.outcome == .Completed
         assert error.server is .Some(message) && message.number == 2627
+        assert error.cleanup.is_none() && !conn.is_closed()
+        expect_batch(mut peer, STREAM_BATCH, 0)?
+        assert queued_ciphertext(peer)? == 0
+        drive_exchange(mut conn, mut peer, .Batch, true, 0)?
+        conn.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+@tag("fault")
+test "the pull slot withholds a decoded row when its delivery checkpoint expires" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (c, peer, sizes) = query_peer([SINGLE_ROW])?
+        errdefer close_peer(move peer)
+        let (conn, result) = provide { ScriptedDelivery(move sizes) } {
+            let stream = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+            let slot: Option<tds.ReplyEvent> = .None
+            assert stream.next_into(mut slot) && slot is .Some(.Metadata(_))
+            let held = slot.clone()
+            // The packet already contains the row. The entry check passes,
+            // then the simulated clock steps past the request deadline.
+            std.sim.ClockCtrl.set_step(20 * NS_PER_MS)
+            let delivered = stream.next_into(mut slot)
+            std.sim.ClockCtrl.set_step(0)
+            assert !delivered && slot.is_none()
+            assert stream.progress is .Failed(failure) && failure.kind == .Timeout
+            slot = move held
+            assert !stream.next_into(mut slot) && slot.is_none()
+            stream.finish()
+        }
+        errdefer conn.close()
+        let assert .Err(error) = result
+        assert error.kind == .Timeout && error.stage == .Receive && error.outcome == .Completed
         assert error.cleanup.is_none() && !conn.is_closed()
         expect_batch(mut peer, STREAM_BATCH, 0)?
         assert queued_ciphertext(peer)? == 0

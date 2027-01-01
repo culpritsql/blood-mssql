@@ -1,0 +1,107 @@
+/// The fixtures encode independent TDS tags. They deliberately do not
+/// consult the decoder's descriptor widths when constructing payloads.
+namespace tds
+
+priv fn append_fixed_column(mut data: Vec<u8>, tag: u8) {
+    let descriptor: [u8; 8] = [0, 0, 0, 0, 1, 0, tag, 0]
+    data.push_bytes(descriptor)
+}
+
+test "all fixed scalar tags predict one complete ROW and never an NBCROW" {
+    let tags: [u8; 11] = [0x30, 0x32, 0x34, 0x38, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x7a, 0x7f]
+    let metadata: Vec<u8> = [0x81, 11, 0]
+    for tag in tags { append_fixed_column(mut metadata, tag) }
+    let stream = ReplyStream.new(.Query)?
+    stream.push(metadata)?
+    let assert .Some(.Metadata(columns)) = stream.next()?
+    assert columns.len() == 11 && stream.decoder.pending.fixed_end == 53
+
+    // A cached endpoint must not let the decoder see a partial field.
+    let row: Vec<u8> = [0xd1]
+    for _ in 0..52 { row.push(0) }
+    for i in 0..52 {
+        stream.push(row[i..i + 1])?
+        assert stream.next()?.is_none()
+        assert stream.decoder.rows == 0 && stream.decoder.cells == 0
+        assert stream.scan.offset == 0 && stream.scan.column == 0
+    }
+    stream.push(row[52..])?
+    let assert .Some(.Row(values)) = stream.next()?
+    assert values.len() == 11 && values[0] == .TinyInt(0) && values[10] == .BigInt(0)
+    stream.push([0xd2, 0xff])?
+    assert stream.next()?.is_none()
+    stream.push([0x07])?
+    let assert .Some(.Row(nulls)) = stream.next()?
+    assert nulls.len() == columns.len()
+    for i in 0..nulls.len() { assert nulls[i] == .Null(columns[i].sql_type) }
+    assert stream.decoder.rows == 2 && stream.decoder.cells == 22
+    stream.push(reply_bytes([FIXTURE_FINAL])?)?
+    assert stream.next()? == .Some(.EndSet(.None))
+    assert stream.decoder.pending.fixed_end == 0
+    assert !stream.finish()?.failed
+}
+
+test "a variable descriptor anywhere disables the fixed end until new metadata" {
+    let stream = ReplyStream.new(.Query)?
+    for variable in 0..3 {
+        let metadata: Vec<u8> = [0x81, 3, 0]
+        for field in 0..3 {
+            if field == variable {
+                let info: [u8; 9] = [0, 0, 0, 0, 1, 0, 0x26, 4, 0]
+                metadata.push_bytes(info)
+            } else {
+                append_fixed_column(mut metadata, 0x30)
+            }
+        }
+        stream.push(metadata)?
+        assert stream.next()? is .Some(.Metadata(_))
+        assert stream.decoder.pending.fixed_end == 0
+        stream.push([0xd1, 0, 0, 0])?
+        let assert .Some(.Row(values)) = stream.next()?
+        assert values.len() == 3 && values[variable] == .Null(.Int)
+        stream.push(reply_bytes([STATE_MORE])?)?
+        assert stream.next()? == .Some(.EndSet(.None))
+    }
+    stream.push(reply_bytes([FIXTURE_INT, "d12a000000", FIXTURE_FINAL])?)?
+    assert stream.next()? is .Some(.Metadata(_))
+    assert stream.decoder.pending.fixed_end == 5
+    let assert .Some(.Row(row)) = stream.next()?
+    assert row == [.Int(42)]
+    assert stream.next()? == .Some(.EndSet(.None))
+    assert !stream.finish()?.failed
+}
+
+test "maximum fixed projection has a bounded extent and retains no rows on discard" {
+    let metadata: Vec<u8> = [0x81, 0x00, 0x10]
+    for _ in 0..4096 { append_fixed_column(mut metadata, 0x7f) }
+    let stream = ReplyStream.new(.Query)?
+    stream.discard_events()
+    stream.push(metadata)?
+    assert stream.next()?.is_none()
+    assert stream.decoder.pending.fixed_end == 32769
+    let row = std.bytes.Bytes.new()
+    row.push_byte(0xd1)
+    row.resize(32768, 0)
+    stream.push(row.view_of())?
+    assert stream.next()?.is_none() && stream.decoder.rows == 0
+    stream.push([0])?
+    assert stream.next()?.is_none()
+    assert stream.decoder.rows == 1 && stream.decoder.cells == 4096
+    assert stream.decoder.pending.set.rows.is_empty()
+    stream.push(reply_bytes([FIXTURE_FINAL])?)?
+    assert stream.next()?.is_none() && stream.decoder.pending.fixed_end == 0
+    assert stream.finish()?.result == QueryResult {}
+}
+
+test "cached ROW boundaries never authorize invalid scalar payloads" {
+    for discard in [false, true] {
+        let stream = ReplyStream.new(.Query)?
+        if discard { stream.discard_events() }
+        stream.push(reply_bytes(["8101000000000000003200", "d102", FIXTURE_FINAL])?)?
+        if !discard { assert stream.next()? is .Some(.Metadata(_)) }
+        let assert .Err(error) = try stream.next()
+        assert error.cause is .Protocol(_)
+        assert stream.decoder.rows == 0 && stream.decoder.cells == 0
+        require_stopped(move stream, error)
+    }
+}

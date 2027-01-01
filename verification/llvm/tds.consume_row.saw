@@ -14,7 +14,7 @@ let row_owner cols wires = do {
     rows <- llvm_fresh_var "rows" (llvm_int 64);
     cells <- llvm_fresh_var "cells" (llvm_int 64);
     flags <- llvm_fresh_var "remaining words" (llvm_array 2 (llvm_int 64));
-    let phase = {{ prior && 255 }};
+    let phase = {{ (prior >> 32) && 255 }};
     llvm_precond {{ (phase >= 1) && (phase <= 3) && ((flags@1 && 0x000000000000fefe) == 0) }};
     llvm_precond {{ (rows < ~zero) && (cells <= ~zero - 2) }};
     let word = llvm_int 64;
@@ -25,7 +25,7 @@ let row_owner cols wires = do {
     let state p r c = llvm_struct_value [llvm_term initial,current p,llvm_term {{ [r,c] # flags }}];
     decoder <- llvm_alloc (llvm_struct_type [llvm_array 26 word,layout,llvm_array 4 word]);
     let original = state prior rows cells;
-    let updated = state {{ (prior && 0xffffffffffffff00) || 3 }} {{ rows + 1 }} {{ cells + 2 }};
+    let updated = state {{ (prior && 0xffffff00ffffffff) || 0x0000000300000000 }} {{ rows + 1 }} {{ cells + 2 }};
     llvm_points_to decoder original;
     return (decoder, original, updated);
 };
@@ -46,7 +46,25 @@ let rejected_row queued = do {
     return check;
 };
 
-let reading queued retain outcome expected = verify_reader (do {
+let fresh_row = do {
+    let empty = llvm_term {{ 0 : [64] }};
+    return (llvm_struct_value [empty,empty,empty], retained_pair);
+};
+
+// The allocation belongs to the caller. Consuming the next complete row
+// must preserve its address and guard and never charge the worker.
+let supplied_row = do {
+    (previous,count) <- prior_row;
+    let capacity = {{ 2 : [64] }};
+    let vector = llvm_struct_value [llvm_elem previous 0,llvm_term count,llvm_term capacity];
+    let stored result memory a b tag = do {
+        uncached_counters {{ 0 : [64] }} {{ 0 : [64] }};
+        retained_pair_at previous capacity result memory a b tag;
+    };
+    return (vector, stored);
+};
+
+let reading_from supply queued retain outcome expected = verify_reader (do {
     if retain then uncached_thread else return ();
     let success = eval_bool {{ (`outcome : [8]) == 0 }};
     let unchanged memory a = return ();
@@ -62,11 +80,12 @@ let reading queued retain outcome expected = verify_reader (do {
     (cols,wires) <- two_column_metadata first second;
     (decoder, original, updated) <- row_owner cols wires;
     out <- result_buffer 4;
-    llvm_execute_func [out,decoder,reader,llvm_term compressed,llvm_term keep];
+    (spare,stored) <- supply;
+    llvm_execute_func [out,decoder,reader,llvm_term compressed,llvm_term keep,spare];
     if success then do {
         reader_progress reader source len end;
         result_tag out {{ 0 : [8] }};
-        if retain then retained_pair (llvm_elem out 1) memory a b expected
+        if retain then stored (llvm_elem out 1) memory a b expected
         else llvm_points_to_at_type (llvm_elem out 1) (llvm_array 3 (llvm_int 64))
             (llvm_term {{ zero : [3][64] }});
     } else do {
@@ -79,9 +98,11 @@ let reading queued retain outcome expected = verify_reader (do {
     llvm_points_to decoder (if success then updated else original);
     llvm_points_to_array_prefix source memory len;
 });
+let reading = reading_from fresh_row;
 let consumed = reading false;
 committed <- consumed false 0 {{ 4 : [8] }};
 retained <- consumed true 0 {{ 4 : [8] }};
+reused <- reading_from supplied_row false true 0 {{ 4 : [8] }};
 late <- consumed false 1 {{ 4 : [8] }};
 early <- consumed false 2 {{ 4 : [8] }};
 retainedLate <- consumed true 1 {{ 4 : [8] }};
@@ -105,7 +126,9 @@ partial <- verify_reader (do {
     decoder <- llvm_alloc (llvm_array 42 (llvm_int 64));
     llvm_points_to decoder (llvm_term state);
     out <- result_buffer 4;
-    llvm_execute_func [out,decoder,reader,llvm_term {{1 : [1]}},llvm_term retain];
+    let emptyWord = llvm_term {{ 0 : [64] }};
+    let spare = llvm_struct_value [emptyWord,emptyWord,emptyWord];
+    llvm_execute_func [out,decoder,reader,llvm_term {{1 : [1]}},llvm_term retain,spare];
     reader_outcome reader source len pos out {{ False }};
     llvm_points_to decoder (llvm_term state);
 });

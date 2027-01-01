@@ -1,0 +1,105 @@
+/// Inactive and failed pulls release a live event exactly once before
+/// clearing its tag. Successful pulls consume the decoder's slot in place.
+namespace checks
+
+priv const PULL_CURSOR_OFFSET: u64 = 1592
+
+priv fn require_pull_adapter(block: str) fails { Failure } {
+    require_transport_block(block, "next", [
+        "%i = alloca %0, align 8",
+        "store i8 0, ptr %i, align 1",
+        "%i4 = call fastcc i1 @\"<$NEXT_INTO.effect>\"(ptr %arg1, ptr %i, ptr %arg2)",
+        "call void @\"<result.call>\"(ptr %arg, ptr %i)",
+        "ret void",
+    ])?
+}
+
+priv fn pull_field(name: str, offset: u64) -> str from {} {
+    "$name = getelementptr inbounds nuw i8, ptr %arg, i64 $offset"
+}
+
+priv fn pull_branch(body: str, call: str) -> (str, str) from {} fails { Failure } {
+    let lines = body.split("\n")
+    if lines.len() != 2 { fail .Evidence("unexpected pull decision") }
+    status_edges(lines[1], release_value(lines[0], call)?, false)?
+}
+
+priv fn pull_start(block: str) -> (str, str) from {} fails { Failure } {
+    let .Ok(chunks) = try std.text.split_once(block, "\n\n") else { fail .Evidence("missing pull entry") }
+    let .Ok(entry) = try std.text.rsplit_once(chunks.before, "\n  %targetBlock = ") else {
+        fail .Evidence("missing stream selector")
+    }
+    let layouts = [
+        ("%i154.loc", "i8", 1u64), ("%i152.loc", "i64", 8), ("%i150.loc", "ptr", 8),
+        ("%i188.loc", "i8", 1), ("%i185.loc", "i8", 1), ("%i101.loc", "i1", 1),
+        ("%i", "[127 x i8]", 1), ("%i32", "%0", 8), ("%i33", "[127 x i8]", 1),
+        ("%i34", "%4", 8), ("%i35", "%3", 8), ("%i36", "%4", 8),
+        ("%i37", "%0", 8), ("%i38", "%0", 8), ("%i40", "[127 x i8]", 1),
+        ("%i41", "%6", 8), ("%i42", "%6", 8), ("%i43", "%2", 8), ("%i44", "%7", 8), ("%i45", "%7", 8),
+    ]
+    let lines = entry.before.split("\n")
+    if lines.len() != layouts.len() { fail .Evidence("wrong pull storage count") }
+    for i in 0..layouts.len() {
+        let (name, layout, alignment) = layouts[i]
+        if lines[i] != "  $name = alloca $layout, align $alignment" { fail .Evidence("wrong pull scratch") }
+    }
+    pull_branch("  %targetBlock = ${entry.after}", "call i1 @\"<select.call>\"(ptr %arg)")?
+}
+
+priv fn clear_pull_slot(block: str, label: str, failed: bool) -> str from {} fails { Failure } {
+    let (condition, finish) = if failed {
+        ("revoke.call>\"(ptr %i38, ptr %i37, ptr %i32, ptr %arg30)", "failed.call>\"(ptr %arg30, ptr %i32, ptr %arg)")
+    } else {
+        ("stopped.call>\"(ptr %arg30)", "stopclear.call>\"(ptr %arg30)")
+    }
+    let (owned, clear) = pull_branch(continuation_arm(block, label)?, "call i1 @\"<$condition")?
+    require_stream_arm(block, owned, [RELEASE_EVENT.clone(), "br label %$clear"])?
+    require_stream_arm(block, clear, ["call void @\"<$finish", "br label %common.ret"])?
+    move clear
+}
+
+priv const CURSOR_FAILURE: str = "codeRepl198"
+
+priv fn require_cursor_checkpoint(block: str, label: str, after: bool) -> str from {} fails { Failure } {
+    let (site, slot, cursor, capture) = if after { ("after", "%i42", "%i137", "postcheck") }
+        else { ("before", "%i41", "%i107", "precheck") }
+    let (ready, failed) = channel_arms(continuation_arm(block, label)?, [
+        "call void @llvm.lifetime.start.p0(i64 216, ptr nonnull $slot)",
+        pull_field(cursor, PULL_CURSOR_OFFSET),
+        "call fastcc void @\"<$CURSOR_CHECK.$site.effect>\"(ptr sret(%6) align 8 $slot, ptr $cursor, i64 %i67)",
+    ], slot, 0)?
+    require_stream_arm(block, failed, [
+        "call void @\"<$capture.call>\"(ptr $slot, ptr %i37)",
+        "br label %$CURSOR_FAILURE",
+    ])?
+    move ready
+}
+
+priv fn require_pull_edges(block: str) fails { Failure } {
+    let (stopped, active) = pull_start(block)?
+    let empty = clear_pull_slot(block, stopped, false)?
+    let cleared = clear_pull_slot(block, CURSOR_FAILURE, true)?
+    require_stream_arm(block, active, [
+        pull_field("%i64", 864), "%i65 = load i16, ptr %i64, align 2",
+        pull_field("%i66", 2376), "%i67 = load i64, ptr %i66, align 8",
+        "br label %bb106",
+    ])?
+    let decoder = require_cursor_checkpoint(block, "bb106", false)?
+    let decision = require_cursor_item(block, decoder)?
+    let (available, packet) = pull_branch(continuation_arm(block, decision)?,
+        "call i1 @\"<ready.call>\"(ptr %i40, i8 %i193, ptr %arg)")?
+    require_cursor_refill(block, packet)?
+    let accepted = require_cursor_checkpoint(block, available, true)?
+    require_stream_arm(block, accepted, [
+        "call void @llvm.lifetime.end.p0(i64 216, ptr nonnull %i42)",
+        "call void @llvm.lifetime.start.p0(i64 -1, ptr %i101.loc)",
+        "call void @\"<accept.call>\"(i8 %i193, ptr %arg, ptr %i101.loc)",
+        "%i101.reload = load i1, ptr %i101.loc, align 1",
+        "call void @llvm.lifetime.end.p0(i64 -1, ptr %i101.loc)",
+        "br label %common.ret",
+    ])?
+    require_stream_arm(block, "common.ret", [
+        "%common.ret.op = phi i1 [ false, %$empty ], [ false, %$cleared ], [ %i101.reload, %$accepted ]",
+        "ret i1 %common.ret.op",
+    ])?
+}

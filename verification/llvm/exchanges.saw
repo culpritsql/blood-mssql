@@ -959,3 +959,93 @@ let stream_argument rpc null_sql empty_args = do {
     args <- if rpc then stream_view query 3 empty_args else return (\_ -> return ());
     return (query,tag,sql,args);
 };
+
+// End and Failed are absorbing while the owner is borrowed. The
+// active progress tag is the only initialized byte of the stream.
+let stopped_query = do {
+    state <- llvm_fresh_var "progress" (llvm_int 8);
+    llvm_precond {{ (state == 1) || (state == 2) }};
+    owner <- llvm_alloc_readonly (llvm_array 299 (llvm_int 64));
+    let bytes = llvm_cast_pointer owner (llvm_array 2392 (llvm_int 8));
+    llvm_points_to (llvm_elem bytes 2080) (llvm_term state);
+    services <- llvm_alloc_readonly (llvm_int 64);
+    return (owner,services);
+};
+
+// An event slot transfers all active words or no payload at all.
+let pull_event_descriptor kind data fields buffer = do {
+    llvm_points_to_at_type (llvm_elem buffer 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+    llvm_points_to_at_type (llvm_elem buffer 1) (llvm_int 8) (llvm_term kind);
+    llvm_points_to_at_type (llvm_elem buffer 2) (llvm_pointer (llvm_int 8)) data;
+    llvm_points_to_at_type (llvm_elem buffer 3) (llvm_array 2 (llvm_int 64)) (llvm_term fields);
+};
+
+let pull_slot_state = do {
+    present <- llvm_fresh_var "slot tag" (llvm_int 8);
+    llvm_precond {{ present < 2 }};
+    slot <- llvm_alloc_readonly (llvm_array 5 (llvm_int 64));
+    llvm_points_to_at_type (llvm_elem slot 0) (llvm_int 8) (llvm_term present);
+    return (slot,present);
+};
+
+// Shared by the two checkpoint failures. Preserve every error byte and
+// check the address of a retained server message in a separate execution.
+let cursor_checkpoint observe = do {
+    image <- verify_reader (do {
+        cause <- llvm_fresh_var "error" (llvm_array 26 (llvm_int 64));
+        status <- result_buffer 26;
+        result_tag status {{ 1 : [8] }};
+        llvm_points_to (llvm_elem status 1) (llvm_term cause);
+        out <- llvm_alloc (llvm_array 26 (llvm_int 64));
+        llvm_execute_func [status,out];
+        llvm_points_to out (llvm_term (observe cause));
+    });
+    diagnostic <- verify_reader (do {
+        bytes <- llvm_alloc_readonly (llvm_array 32 (llvm_int 8));
+        status <- result_buffer 26;
+        result_tag status {{ 1 : [8] }};
+        pull_heap_error bytes (llvm_elem status 1);
+        out <- llvm_alloc (llvm_array 26 (llvm_int 64));
+        llvm_execute_func [status,out];
+        pull_heap_error bytes out;
+    });
+    return ();
+};
+
+// EndSet is unconditionally local. Prior rows and metadata here have
+// empty zero-capacity vectors. A vacant slot need not have a payload.
+let prior_local_event = do {
+    present <- llvm_fresh_var "present" (llvm_int 8);
+    kind <- llvm_fresh_var "event" (llvm_int 8);
+    llvm_precond {{ (present < 2) && (kind < 3) }};
+    prior <- llvm_fresh_var "report" (llvm_array 3 (llvm_int 64));
+    slot <- result_buffer 4;
+    result_tag slot present;
+    let marked = {{ present == 1 }};
+    llvm_conditional_points_to_at_type marked (llvm_elem (llvm_elem slot 1) 0) (llvm_int 8) (llvm_term kind);
+    let at = llvm_elem (llvm_elem slot 1) 1;
+    llvm_conditional_points_to_at_type marked at (llvm_array 3 (llvm_int 64))
+        (llvm_term {{ if kind == 2 then prior else zero }});
+    return slot;
+};
+
+// The caller owns EndSet immediately. A later bad token remains unread.
+let pull_end_set into completed = verify_reader (do {
+    (stream,reported,trailing,more,observe) <- completed_set {{ 0 : [8] }};
+    out <- result_buffer 16;
+    slot <- llvm_alloc (llvm_array 5 (llvm_int 64));
+    llvm_points_to_at_type slot (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    if into then llvm_execute_func [out,stream,slot] else llvm_execute_func [out,stream];
+    result_tag out {{ 0 : [8] }};
+    let word i = llvm_elem (llvm_elem out 1) i;
+    llvm_points_to_at_type (word 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+    let observe_set tag payload = do {
+        llvm_points_to_at_type tag (llvm_int 8) (llvm_term completed);
+        llvm_points_to_at_type payload (llvm_array 2 (llvm_int 64)) (llvm_term reported);
+    };
+    if into then do {
+        llvm_points_to_at_type slot (llvm_int 8) (llvm_term {{ 1 : [8] }});
+        observe_set (llvm_elem slot 1) (llvm_elem slot 2);
+    } else observe_set (word 1) (word 2);
+    observe {{ 0 : [8] }} {{ 0 : [8] }};
+});

@@ -271,17 +271,22 @@ let raw_result cell publish = do {
         llvm_term {{ payload@0 }}, llvm_term {{ payload@1 }}, llvm_term {{ payload@2 }}]);
 };
 
-// A fresh two-element vector needs 64 bytes and a separate guard word.
-let retained_pair result memory a b expected = do {
-    uncached_counters {{ 1 : [64] }} {{ 72 : [64] }};
-    cells <- llvm_alloc (llvm_array 9 (llvm_int 64));
+// Check all active cell fields in the promised storage, including its guard.
+let retained_pair_at cells capacity result memory a b expected = do {
     let n = {{ 2 : [64] }};
-    retain_vector result 0 1 2 cells n n;
+    retain_vector result 0 1 2 cells n capacity;
     llvm_points_to (llvm_elem cells 8) (llvm_term {{ 0 : [64] }});
     let (active,start) = a;
     let (other,after) = b;
     checked_int_cell cells 0 active memory start expected;
     checked_int_cell cells 4 other memory after expected;
+};
+
+// A fresh two-element vector needs 64 bytes and a separate guard word.
+let retained_pair result memory a b expected = do {
+    uncached_counters {{ 1 : [64] }} {{ 72 : [64] }};
+    cells <- llvm_alloc (llvm_array 9 (llvm_int 64));
+    retained_pair_at cells {{ 2 : [64] }} result memory a b expected;
 };
 
 // A complete row starts at queue offset one. The delivery adapter can
@@ -329,7 +334,7 @@ let row_stream_image modes metadata input = do {
         llvm_points_to (field 2) row;
         llvm_points_to (field 3) (llvm_term {{ zero : [2][64] }});
         llvm_points_to (field 4) (span wires);
-        llvm_points_to (field 5) (llvm_term {{ [(zero : [56]) # p,r,c,(zero:[56]) # failed] }});
+        llvm_points_to (field 5) (llvm_term {{ [(zero : [24]) # p # (zero : [32]),r,c,(zero:[56]) # failed] }});
         llvm_points_to (field 6) (llvm_term {{ policy # [kind,phase,muted,raw] }});
         llvm_points_to (field 8) (llvm_term {{ zero : [5][64] }});
         llvm_points_to (field 9) queue;
@@ -347,7 +352,7 @@ let row_stream_image modes metadata input = do {
     return (stream,finish);
 };
 
-let live_row_stream ordered suppressed = do {
+let live_row_stream_with stored ordered suppressed = do {
     (columns,wires,bytes,memory,scan,end,a,b) <- ready_row;
     source <- llvm_alloc_readonly (llvm_array 13 (llvm_int 8));
     llvm_points_to source (llvm_term bytes);
@@ -356,9 +361,9 @@ let live_row_stream ordered suppressed = do {
     (stream,finish) <- row_stream_image (ordered,suppressed,{{0 : [8]}})
         (columns,wires,{{2 : [64]}}) (llvm_elem source 0,room,extent,scan);
     let word = llvm_int 64;
-    let observe out tag = do {
+    let observe out slot tag = do {
         result_tag out {{ 0 : [8] }};
-        let event n = llvm_elem (llvm_elem out 1) n;
+        let event n = llvm_elem slot n;
         if suppressed then do {
             llvm_points_to_at_type (event 0) (llvm_int 8) (llvm_term {{ 0 : [8] }});
             uncached_counters {{ 0 : [64] }} {{ 0 : [64] }};
@@ -366,7 +371,7 @@ let live_row_stream ordered suppressed = do {
             llvm_points_to_at_type (event 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
             llvm_points_to_at_type (event 1) (llvm_int 8) (llvm_term tag);
             let receipt = llvm_cast_pointer (event 2) (llvm_array 3 word);
-            retained_pair receipt memory a b {{ 4 : [8] }};
+            stored receipt memory a b {{ 4 : [8] }};
         };
         finish end {{False}};
         llvm_points_to source (llvm_term bytes);
@@ -374,12 +379,65 @@ let live_row_stream ordered suppressed = do {
     return (stream,observe);
 };
 
+let live_row_stream = live_row_stream_with retained_pair;
+
 let row_event ordered suppressed tag = verify_reader (do {
     uncached_thread;
     (stream,observe) <- live_row_stream ordered suppressed;
     out <- result_buffer 16;
     llvm_execute_func [out,stream];
-    observe out tag;
+    observe out (llvm_elem out 1) tag;
+});
+
+let row_into suppressed tag = verify_reader (do {
+    uncached_thread;
+    (stream,observe) <- live_row_stream {{ False }} suppressed;
+    out <- result_buffer 16;
+    slot <- empty_event_slot;
+    llvm_execute_func [out,stream,slot];
+    let emit = if suppressed then {{ False }} else {{ True }};
+    slot_flag out {{ False }} emit;
+    observe out slot tag;
+});
+
+// Take ownership of one or two Int cells, clear them and reuse the exact
+// two-slot allocation. Only the live tag and payload bytes need exist.
+let prior_row = do {
+    let word = llvm_int 64;
+    previous <- llvm_alloc (llvm_array 9 word);
+    count <- llvm_fresh_var "prior row width" word;
+    llvm_precond {{ (count == 1) || (count == 2) }};
+    prior <- llvm_fresh_var "prior row values" (llvm_array 2 (llvm_int 32));
+    let cell i = llvm_elem previous i;
+    let intTag = llvm_term {{ 4 : [8] }};
+    llvm_points_to_at_type (cell 0) (llvm_int 8) intTag;
+    llvm_points_to_at_type (cell 1) (llvm_int 32) (llvm_term {{ prior@0 }});
+    llvm_conditional_points_to_at_type {{ count == 2 }} (cell 4) (llvm_int 8) intTag;
+    llvm_conditional_points_to_at_type {{ count == 2 }} (cell 5) (llvm_int 32) (llvm_term {{ prior@1 }});
+    llvm_points_to (llvm_elem previous 8) (llvm_term {{ 0 : [64] }});
+    return (previous,count);
+};
+
+let reuse_row expectedCapacity = verify_reader (do {
+    uncached_thread;
+    (previous,count) <- prior_row;
+    let word = llvm_int 64;
+    let cap = {{ 2 : [64] }};
+    let zero_count = {{ 0 : [64] }};
+    slot <- llvm_alloc (llvm_array 5 word);
+    let mark n = llvm_points_to_at_type (llvm_elem slot n) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+    mark 0;
+    mark 1;
+    retain_vector slot 2 3 4 previous count cap;
+    let stored result memory a b tag = do {
+        uncached_counters zero_count zero_count;
+        retained_pair_at previous expectedCapacity result memory a b tag;
+    };
+    (stream,observe) <- live_row_stream_with stored {{ False }} false;
+    out <- result_buffer 16;
+    llvm_execute_func [out,stream,slot];
+    slot_flag out {{ False }} {{ True }};
+    observe out slot {{ 1 : [8] }};
 });
 
 // The selected record declares two string descriptors, each 24 bytes.
