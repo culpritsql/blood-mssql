@@ -677,6 +677,28 @@ the actual loop backedge and forwards the same channel, borrowed packet,
 deadline and services to [the send path](transport-schedule.md#plaintext-windows-and-send-retries).
 Send failure returns the original error without another append.
 
+### Bulk writer deadlines
+
+With cancellation masked on one thread, the compiled
+[packet sender](../../verification/llvm/mssql.send_bulk_packet.saw) and
+[row writer](../../verification/llvm/mssql.write_bulk_row.saw) return
+`Timeout` whenever the sampled nanosecond count reaches or exceeds the
+deadline. The [clock check](../../tools/llvm/bulk_clock_origin.blood)
+requires the original slice bound and a mandatory Darwin clock read.
+The sole assumed callee returns one arbitrary 64-bit sample and writes
+nothing. Packet lengths cover the signed allocation range. Row counts
+cover that range divided by the 32-byte value stride. No payload, channel,
+service table, encoder, packetizer or budget storage needs to be readable
+or writable on this branch. The runtime mask stays intact.
+
+Before expiry, each wrong-width row with one to 4,096 projected fields
+runs the encoder's reset and returns a wire value error with the exact
+column-count message. Both fresh and retained idle storage keep their
+addresses and capacities. The plan length becomes zero, every retained
+byte survives, and no cell, budget or channel access is needed. Controls
+change the packet result, replace its timeout with cancellation, report
+a timeout on the wrong-width row and require a spurious planned cell. Live network writes remain outside these checks.
+
 ### Encoded row lifetime
 
 The [row owner](../../verification/continuation/mssql.write_bulk_row.cfg)
