@@ -22,6 +22,17 @@ The [compiled preparation check](../../tools/llvm/continuation_socket_setup.bloo
 
 Both failures pass the descriptor once to the [checked raw close](supplied-transport.md#compiled-descriptor-handoff). Only after close does preparation publish the updated diagnostic. [Success](../../verification/continuation/mssql.prepare_socket.ready.saw) transfers the original descriptor with the full 320-byte watch, including a pointer in the poller. These proofs quantify over configuration and registration results. The separate deadline check below covers refusal before configuration performs I/O.
 
+## TLS to PRELOGIN
+
+The [secure_endpoint control check](../../tools/llvm/continuation_secure.blood) follows the descriptor, identity, trust store, deadline and service reference into `secure_socket`. It checks the handoff around the handshake and PRELOGIN calls for both results.
+
+* A [handshake failure](../../verification/continuation/mssql.secure_endpoint.failed.saw) returns the whole diagnostic, including separate primary and cleanup pointers. It does not construct a channel.
+* On success the caller moves the 464-byte transport into [open_channel](../../verification/llvm/mssql.open_channel.saw) and supplies that channel to PRELOGIN with the original configuration and deadline.
+* A [PRELOGIN refusal](../../verification/continuation/mssql.secure_endpoint.reject.saw) preserves the cause and any I/O detail. The caller sets the PRELOGIN stage, then transfers the **updated** channel to [close_opening](../../verification/continuation/mssql.close_opening.record.saw) once.
+* An [accepted PRELOGIN](../../verification/continuation/mssql.secure_endpoint.ready.saw) transfers all 576 bytes of the updated channel, the original 16-bit dialed port and the returned federated-auth flag. The typed case follows two retained buffer pointers and their extents, capacities and lengths.
+
+The proof starts at the caller boundary. The TLS provider remains responsible for authentication. The check of PRELOGIN argument rejection below covers a separate subset of the protocol step.
+
 ## Direct channel and login checks
 
 On ARM64 Darwin, the [channel contracts](../../tools/llvm/targets/channel_clock.blood) execute the emitted wrappers with [one arbitrary clock sample](deadlines.md) and masked cancellation. The [origin check](../../tools/llvm/channel_clock_origin.blood) follows the initial deadline into `time_left` and checks the login reader's 4,096-byte packet size. The transport service slot stays unreadable. A read that needs additional input reaches an unresolved call and cannot pass this proof.
