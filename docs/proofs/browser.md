@@ -39,6 +39,17 @@ The [single-instance grammar](https://learn.microsoft.com/en-us/openspecs/window
 
 [Transport dispatch](../../mssql/browser/transports.blood) owns one local bit mask. It rejects a repeated tag even if the spelling changes case or another block intervenes. The server name and field storage stay inside the parser. Only the TCP port crosses into connection setup. [Release measurements](../performance.md#sql-browser-reply-parsing) cover four packet shapes including rejection.
 
+## Named connection admission
+
+The [compiled opening contract](../../verification/llvm/mssql.open_named_socket.saw)
+rejects every invalid name in the [request grammar](../../verification/llvm/browser.saw).
+It covers inline and external text, every deadline, the complete diagnostic,
+the `Configure` stage, the `NotSent` outcome and both absent optional errors.
+The host descriptor remains unreadable, so even parsing the target too early
+would fail this proof. The [driver test](../../mssql/fault/browser_tests.blood)
+exercises the same precedence at an expired deadline. Valid names continue
+to address resolution outside this admission check.
+
 ## Datagram retry policy
 
 The [compiled retry contract](../../verification/llvm/mssql.retry_datagram.saw)
