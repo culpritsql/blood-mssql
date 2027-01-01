@@ -82,6 +82,12 @@ The [address check](../../tools/llvm/handshake_address.blood) isolates the gener
 
 The [compiled close layer](../../tools/llvm/continuation_report_close.blood) borrows the raw descriptor before passing the same descriptor to the external network close. A [successful close](../../verification/continuation/mssql.ReportHandshakeClose.outcome.saw) bypasses the recorder with no readable error payload. Failure hands the I/O error, closed descriptor, expected descriptor and original shared handle to the recorder. The [return path](../../verification/continuation/mssql.ReportHandshakeClose.return.saw) returns the same I/O fault after that borrow. The recorder proof above governs the uncontended, allocation-free copies. The operating system's choice of close result remains external.
 
+## Releasing the handshake poller
+
+The compiled [watch release](../../verification/llvm/mssql.release_watch.saw) exercises two states in the pinned poll provider. A test poller with descriptor −1 yields an I/O cause containing the exact “test poller” diagnostic. A previously closed poller with descriptor −2 yields no cause. Both cases have empty internal maps, no wake handle and a distinct external event vector. The proof covers an empty vector and a retained vector with 0 through capacity live events, positive capacity below 2⁴⁴ and a trailing allocation guard. Its [release check](../../tools/llvm/watch_event_storage.blood) follows the original capacity and the 16-byte event width into the real buffer release before poll close.
+
+The fresh transport normally owns a live descriptor. These inactive fixtures make no reachability claim about that path. The [live close continuation](../../verification/continuation/mssql.release_watch.cfg) checks both outcomes across the poll provider boundary and the drop of its returned poller.
+
 ## TLS to PRELOGIN
 
 The [secure_endpoint control check](../../tools/llvm/continuation_secure.blood) follows the descriptor, identity, trust store, deadline and service reference into `secure_socket`. It checks the handoff around the handshake and PRELOGIN calls for both results.
