@@ -92,7 +92,18 @@ Three regions check five properties of the result transfer. Each region has an a
 * [Driver failure](../../verification/continuation/mssql.stream_request.driver.saw) transfers the 208-byte diagnostic. A second case preserves an actual diagnostic address.
 * [Visitor failure](../../verification/continuation/mssql.stream_request.visitor.saw) reads no active payload, publishes tag two and preserves all other output bytes.
 
-The receiver and decoder share one compiler source name. The registry checks both emitted identities in one continuation. The proof requires the matching typed delivery and direct decoder checks with their own preconditions. It assumes disjoint, live arguments and valid returned tags. It does not execute arbitrary visitor code, prove callback termination or count the adapter as an independent direct contract.
+The receiver and decoder share one compiler source name. The registry checks both emitted identities in one continuation. The proof requires the matching typed delivery and direct decoder checks with their own preconditions. It assumes disjoint, live arguments and valid returned tags. The [decoder body](../../verification/llvm/mssql.stream_request.decoder.saw) now also executes directly on the same six decoder cases as the recovery adapter. Delivered and suppressed rows and end-of-set events exercise successful returns. The matching negative controls change sticky failure precedence and the end-of-set tag. Neither path proves execution or termination of an arbitrary visitor.
+
+### Admission without a send
+
+The direct checks for the [receiver](../../verification/llvm/mssql.stream_request.typed.saw) and the [typed](../../verification/llvm/mssql.stream_delivery.typed.saw), [batch](../../verification/llvm/mssql.stream_delivery.batch.saw) and [raw](../../verification/llvm/mssql.stream_delivery.raw.saw) delivery callers run the compiled [cursor opening path](../../mssql/connection/stream.blood) and the request destructors. They share the [admission conditions](../../verification/llvm/exchanges.saw) of [start_delivery](../../verification/llvm/mssql.start_delivery.saw). They use an empty frame and output slots without backing storage, one non-migrating thread, five command tags, both Boolean decoding fields, all six incoming type settings and arbitrary 64-bit deadlines. The services and callback storage are disjoint and uninitialized.
+
+Of the 20 combinations of five reply kinds, two stream modes and presence of an output contract, typed RPC with outputs needs a box allocation and is outside this proof. The checks cover the other 19 at each caller, including combinations a correctly constructed public request would never choose.
+
+* Thirteen invalid bindings produce a wire error at Bind and preserve the whole connection, for either channel state. A declared output mismatch reports `Protocol`. A mode incompatible with the reply kind reports `Value`.
+* Six valid bindings with no channel produce Closed at Send. The absent tag and every connection byte after the channel stay unchanged. Inactive channel payload bytes can differ.
+
+Both paths return NotSent without a server or cleanup diagnostic and restore the modeled thread state. A separate incorrect stage must fail on each path. The borrowed request from `start_delivery` retains its policy and deadline with an empty frame and no output owner. The outer callers consume their requests. The checks do not read moved request storage afterward. A successful send, network progress and destruction of a nonempty frame remain outside these direct cases. The continuation proofs cover caller decisions after successful admission under the stated effect contracts.
 
 ## The typed stream caller
 
