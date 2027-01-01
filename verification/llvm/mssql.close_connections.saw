@@ -1,6 +1,11 @@
+let no_shutdown_errors = do {
+    let z = llvm_term {{ 0 : [64] }};
+    llvm_return (llvm_struct_value [z,z,z]);
+};
+
 // A consumed empty list has no initialized elements. Its inactive base
 // can be any word. The whole semaphore must retain its prior state.
-empty <- verify_contract (do {
+let empty_entries = verify_contract (do {
     permits <- llvm_alloc (llvm_array 4 (llvm_int 64));
     ledger <- llvm_fresh_var "semaphore" (llvm_array 4 (llvm_int 64));
     llvm_points_to permits (llvm_term ledger);
@@ -10,5 +15,54 @@ empty <- verify_contract (do {
     let entries = llvm_struct_value [llvm_term inactive,z,z];
     llvm_execute_func [permits, entries, services];
     llvm_points_to permits (llvm_term ledger);
-    llvm_return (llvm_struct_value [z,z,z]);
+    no_shutdown_errors;
 });
+
+set_path_sat_solver "z3";
+enable_what4_eval;
+
+// These owners have spent their channels and report no shutdown error.
+// No other operation may use the borrowed services.
+let spent_entry entries offset = do {
+    (owner,_,stored) <- pool_retired_fields pool_droppable;
+    llvm_precond {{ drop `{56} (stored@0) == 0 }};
+    let image = llvm_points_to_at_type (llvm_elem entries offset) connection_layout (llvm_term owner);
+    image;
+    return image;
+};
+
+// Two slots plus an aligned guard. With one entry the second slot
+// remains uninitialized. Each real disposal restores a held permit.
+let shutdown_entries pair deferred = verify_reader (do {
+    caller <- release_caller;
+    let active = if deferred then {{ 1 : [1] }} else {{ 0 : [1] }};
+    (clean,state,queue) <- empty_drop_queue active;
+    entries <- llvm_alloc (llvm_array 255 (llvm_int 64));
+    first <- spent_entry entries 0;
+    second <- if pair then spent_entry entries 127 else return (return ());
+    let guard = llvm_points_to (llvm_elem entries 254) (llvm_term {{ 0 : [64] }});
+    guard;
+    let used = if pair then {{ 2 : [64] }} else {{ 1 : [64] }};
+    let room = {{ 2 : [64] }};
+    let base = llvm_elem entries 0;
+    let descriptors = llvm_struct_value [base,llvm_term used,llvm_term room];
+    permits <- llvm_alloc (llvm_array 4 (llvm_int 64));
+    (count,wake) <- pool_held_permit permits;
+    llvm_precond {{ count <= (~zero - used) }};
+    services <- llvm_alloc_readonly (llvm_int 64);
+    llvm_execute_func [permits,descriptors,services];
+    pool_release_output permits caller {{ count + used }} wake;
+    if deferred then do {
+        state {{ 1 : [64] }};
+        pending_drop queue 0 base {{ 0 : [64] }} room "__blood_dispose_t_Buf_904e866585971ab96932b4e2ebf36a4f";
+        first;
+        second;
+        guard;
+    } else clean;
+    no_shutdown_errors;
+});
+single <- shutdown_entries false false;
+pair <- shutdown_entries true false;
+queued <- shutdown_entries true true;
+empty <- empty_entries;
+growth_arithmetic;
