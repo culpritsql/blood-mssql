@@ -1,0 +1,94 @@
+namespace checks
+
+priv fn check_handshake_dependencies(
+    proof: ContinuationProof, required: Vec<str>, sources: Vec<str> = [],
+) needs { std.test.Asserts } fails { Failure } {
+    assert prior_continuations(proof) == required
+    require_prior_continuations(proof, required)?
+    for omitted in required {
+        let partial: Vec<str> = []
+        for name in required {
+            if name != omitted { partial.push(name.clone()) }
+        }
+        assert (try require_prior_continuations(proof, partial)).is_err()
+    }
+    assert continuation_sources(proof) == sources
+    let completed = Map.new<str, bool>()
+    for source in sources {
+        assert (try require_continuation_sources(proof, completed)).is_err()
+        completed.insert(source.clone(), true)
+    }
+    require_continuation_sources(proof, completed)?
+    check_selectors(proof.inline_selection)?
+}
+
+test "handshake advancement needs the checked deadline, TLS error and pending wait paths" {
+    let proof = checked_handshake_loop()
+    let required: Vec<str> = ["mssql.checkpoint", "mssql.tls_failure", "mssql.wait_ready"]
+    check_handshake_dependencies(proof, required)?
+    check_selectors(proof.helpers)?
+}
+
+test "the pending poll borrows one watch with the original descriptor, mask and deadline" {
+    let output = "ptr noalias nonnull sret(%12) align 8 dereferenceable(56)"
+    let watch = "ptr nonnull align 8 dereferenceable(320)"
+    let call = "declare hidden fastcc void @\"effect\"($output, $watch, i32 noundef, i8 noundef, i64 noundef) #2 align 64"
+    reject_socket_signature("mssql.wait_ready", call, [
+        ("sret(%12)", "sret(%11)"), ("dereferenceable(320)", "dereferenceable(288)"),
+        ("i32 noundef", "i64 noundef"), ("i8 noundef", "i16 noundef"), ("i64 noundef", "i32 noundef"),
+        (watch, "ptr noalias nonnull align 8 dereferenceable(320)"), (" align 64", ""),
+    ], .Handshake(.Advance))?
+    assert (try require_effect_abi(call, "mssql.wait_for_stream", "effect", .Opening(.Handshake(.Advance)))).is_err()
+}
+
+@tag("host")
+test "handshake progress preserves deadline, watch and both pending closure paths" {
+    provide { std.sys.Host } {
+        reject_channel_edits(checked_handshake_loop(), [
+            ("ptr %i, ptr %arg7", "ptr %i, ptr %arg8"),
+            ("align 8 %i21, i64 %arg9", "align 8 %i21, i64 0"),
+            ("label %bb29, label %codeRepl1", "label %codeRepl1, label %bb29"),
+            ("ptr %i21, ptr %i13", "ptr %i21, ptr %i17"),
+            ("%i35 = call fastcc", "%i35 = tail call fastcc"),
+            ("ptr %arg, ptr %i13", "ptr %arg, ptr %i17"),
+            ("align 8 %i22, ptr %i, ptr %arg10", "align 8 %i22, ptr %i16, ptr %arg12"),
+            ("label %codeRepl4, label %codeRepl3", "label %codeRepl3, label %codeRepl4"),
+            ("ptr %i22, ptr %i14", "ptr %i22, ptr %i13"),
+            ("align 8 %i49, ptr %i14", "align 8 %i49, ptr %i16"),
+            ("ptr %arg, ptr %i16, ptr %i61.loc", "ptr %arg, ptr %i19, ptr %i61.loc"),
+            ("label %UnifiedReturnBlock, label %verified.pending", "label %verified.pending, label %UnifiedReturnBlock"),
+            ("ptr %arg8, i32 %i63.reload", "ptr %arg8, i32 %arg11"),
+            ("i8 %i61.reload, i64 %arg9", "i8 3, i64 0"),
+            ("label %codeRepl7, label %codeRepl5", "label %codeRepl5, label %codeRepl7"),
+            ("ptr %i23, ptr %i, ptr %i16", "ptr %i23, ptr %i, ptr %i19"),
+            ("ptr %i17, ptr %i19, ptr %i16", "ptr %i17, ptr %i16, ptr %i19"),
+            ("ptr %i19, ptr %arg10, i32 %arg11", "ptr %i19, ptr %arg12, i32 0"),
+            ("ptr %i19, ptr %arg, ptr %i17", "ptr %i19, ptr %arg, ptr %i13"),
+        ])?
+    }
+}
+
+test "the TLS runtime consumes the exact pending state on advance or close" {
+    let calls = advance_runtime()
+    let (advance, steps) = calls[0]
+    let (close, closes) = calls[1]
+    let service = "ptr noalias nonnull readonly align 8 dereferenceable(8)"
+    let inputs = "ptr noalias nonnull align 8 dereferenceable(112), $service, i32 noundef, $service"
+    let output = "ptr noalias nonnull sret(%13) align 8 dereferenceable(144)"
+    let provider = "declare hidden fastcc void @\"$TLS_ADVANCE\"($output, $inputs) #1 align 64"
+    let release = "declare hidden fastcc i8 @\"$PENDING_CLOSE\"($inputs) #2"
+    let slots = "ptr %pending, ptr %tls, i32 %fd, ptr %report"
+    let step = "  call fastcc void @\"$TLS_ADVANCE\"(ptr sret(%13) align 8 %out, $slots)"
+    let stop = "  call fastcc i8 @\"$PENDING_CLOSE\"($slots)"
+    let ir = "$provider\n$release\ndefine hidden fastcc void @\"owner\"() {\n$step\n$stop\n$stop\n  ret void\n}"
+    require_runtime_effect(ir, "owner", advance, steps)?
+    require_runtime_effect(ir, "owner", close, closes)?
+    let short = replace_once(ir, output, "ptr noalias nonnull sret(%13) align 8 dereferenceable(128)")?
+    assert (try require_runtime_effect(short, "owner", advance, steps)).is_err()
+    let unaligned = replace_once(ir, " align 64", "")?
+    assert (try require_runtime_effect(unaligned, "owner", advance, steps)).is_err()
+    let stale = replace_once(ir, release, release.replace("(112)", "(128)"))?
+    assert (try require_runtime_effect(stale, "owner", close, closes)).is_err()
+    let missing = replace_once(ir, "$stop\n$stop", stop)?
+    assert (try require_runtime_effect(missing, "owner", close, closes)).is_err()
+}

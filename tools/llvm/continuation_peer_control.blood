@@ -1,0 +1,100 @@
+// Check the owner, seed and clock operands on both provider calls.
+// Only a selected protocol and a successful final checkpoint can publish.
+namespace checks
+
+priv const PEER_REPORT: str = "ptr %arg16, i32 %arg17, ptr %arg18"
+
+priv fn require_peer_edges(block: str) fails { Failure } {
+    let parts = block.split("\n\n")
+    if parts.len() != 14 { fail .Evidence("unexpected peer authentication graph") }
+    let inputs = "ptr %arg12, i32 %arg11, ptr %arg13, i64 %i32, $PEER_REPORT"
+    let (active, rejected) = channel_arms(parts[0], [
+        "%i = alloca { ptr, i64, i64 }, align 8",
+        "%i19 = alloca %1, align 8", "%i20 = alloca %2, align 8", "%i21 = alloca %9, align 8",
+        "%i22 = alloca { ptr, i64, i64 }, align 8",
+        "%i23 = alloca %11, align 8", "%i24 = alloca %11, align 8", "%i25 = alloca %9, align 8",
+        "%i26 = alloca %9, align 8", "%i27 = alloca %12, align 8", "%i28 = alloca %0, align 8",
+        "%i29 = alloca %13, align 8", "%i30 = alloca %13, align 8",
+        "%i32 = call fastcc i64 @\"$WALL_CLOCK\"()",
+        "call void @llvm.lifetime.start.p0(i64 120, ptr nonnull %i27)",
+        "call fastcc void @\"$MANUAL_CLIENT\"(ptr sret(%12) align 8 %i27, $inputs)",
+    ], "%i27", 1)?
+    require_stream_arm(block, rejected, [
+        "call void @\"<fault.call>\"(ptr %i27, ptr %i19)",
+        "%i42 = getelementptr inbounds nuw i8, ptr %arg, i64 8",
+        "call fastcc void @\"<mssql.tls_failure.effect>\"(ptr sret(%11) align 8 %i42, ptr %i19)",
+        "store i8 1, ptr %arg, align 1",
+        "br label %UnifiedReturnBlock",
+    ])?
+    require_peer_advance(block, active)?
+    require_final_checkpoint(block)?
+    require_stream_arm(block, "UnifiedReturnBlock", ["ret void"])?
+}
+
+priv fn require_peer_advance(block: str, active: str) fails { Failure } {
+    let inputs = "ptr %i20, ptr %arg14, i64 %arg15, $PEER_REPORT"
+    let (ready, failed) = channel_arms(continuation_arm(block, active)?, [
+        "call void @\"<initial.call>\"(ptr %i27, ptr %i20)",
+        "call void @\"<wipe.call>\"(ptr %arg13)",
+        memory_barrier("%arg13", 4, true),
+        "call void @llvm.lifetime.start.p0(i64 136, ptr nonnull %i28)",
+        "call fastcc void @\"<$ADVANCE_HANDSHAKE.effect>\"(ptr sret(%0) align 8 %i28, $inputs)",
+    ], "%i28", 1)?
+    require_stream_arm(block, failed, [
+        "call void @\"<failed.call>\"(ptr %arg, ptr %i28)",
+        "br label %UnifiedReturnBlock",
+    ])?
+    require_stream_arm(block, ready, [
+        "call void @\"<ready.call>\"(ptr %i28, ptr %i21)",
+        "call void @llvm.lifetime.start.p0(i64 -1, ptr %i)",
+        "%targetBlock = call i1 @\"<protocol.call>\"(ptr %i, ptr %i21)",
+        "br i1 %targetBlock, label %bb57, label %codeRepl6",
+    ])?
+    require_stream_arm(block, "bb57", [protocol_retain(), "br label %codeRepl6"])?
+    require_stream_arm(block, "codeRepl6", [
+        "call void @\"<selection.call>\"(ptr %i, ptr %i22)",
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i29)",
+        "call fastcc void @\"<$CHECK_SELECTION.effect>\"(ptr sret(%13) align 8 %i29, ptr %i22)",
+        "%targetBlock8 = call i1 @\"<own.call>\"(ptr %i22)",
+        "br i1 %targetBlock8, label %bb70, label %bb71",
+    ])?
+    require_stream_arm(block, "bb70", [protocol_drop(), "br label %bb71"])?
+}
+
+priv fn require_final_checkpoint(block: str) fails { Failure } {
+    let result = continuation_arm(block, "bb71")?
+    if result.split("\n").len() != 4 { fail .Evidence("unexpected protocol return") }
+    let (accepted, declined) = status_arms("\n$result", "%i29", 1, 2)?
+    let (confirmed, expired) = channel_arms(continuation_arm(block, accepted)?, [
+        "call void @llvm.lifetime.end.p0(i64 56, ptr nonnull %i29)",
+        "call void @llvm.lifetime.start.p0(i64 56, ptr nonnull %i30)",
+        "call fastcc void @\"<mssql.checkpoint.effect>\"(ptr sret(%13) align 8 %i30, i64 %arg15)",
+    ], "%i30", 1)?
+    require_stream_arm(block, confirmed, [
+        "call void @\"<publish.call>\"(ptr %arg, ptr %i30, ptr %i21)",
+        "br label %UnifiedReturnBlock",
+    ])?
+    require_peer_abort(continuation_arm(block, declined)?, .Declined)?
+    require_peer_abort(continuation_arm(block, expired)?, .Expired)?
+}
+
+@derive(Copy)
+priv enum PeerRejection { Declined, Expired }
+
+priv fn require_peer_abort(body: str, problem: PeerRejection) fails { Failure } {
+    let (cause, handoff, publish, status, saved, stream, closed) = match problem {
+        .Declined => ("declined", "refused", "denied", "%i29", "%i23", "%i25", "%i111"),
+        .Expired => ("expired", "timeout", "late", "%i30", "%i24", "%i26", "%i120"),
+    }
+    let lines = body.split("\n")
+    if lines.len() != 24 || lines[0] != "  call void @\"<$cause.call>\"(ptr $status, ptr $saved)" ||
+        lines[11] != "  call void @llvm.lifetime.start.p0(i64 -1, ptr $stream)" ||
+        lines[12] != "  call void @\"<$handoff.call>\"(ptr $stream, ptr %i21)" ||
+        lines[13] != "  $closed = call fastcc i8 @\"$PEER_CLOSE\"(ptr $stream, $PEER_REPORT)" ||
+        lines[14] != "  call void @llvm.lifetime.end.p0(i64 128, ptr nonnull $stream)" ||
+        lines[22] != "  call void @\"<$publish.call>\"(ptr %arg, ptr $saved)" ||
+        lines[23] != "  br label %UnifiedReturnBlock"
+    { fail .Evidence("wrong authentication close or cause") }
+    let depth = enter_shield(lines[1..11])?
+    leave_shield(lines[15..22], depth)?
+}

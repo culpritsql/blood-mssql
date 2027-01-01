@@ -909,6 +909,107 @@ let take_dial_failure words owner = verify_reader (do {
 
 let take_target_cause = take_dial_failure 6;
 
+// A waiting handshake keeps its receive and transmit buffers until it
+// advances or closes. Both are opaque while it waits on the descriptor.
+let pending_handshake typed = do {
+    let image = llvm_array 14 (llvm_int 64);
+    state <- llvm_fresh_var "pending handshake" image;
+    let sent = {{ state@7 }};
+    if typed then do {
+        (rx,received,receive_buffer) <- channel_storage;
+        (tx,queued,send_buffer) <- channel_storage;
+        llvm_precond {{ (state@6 <= received) && (sent <= queued) }};
+        let place slot = do {
+            let at = llvm_elem (llvm_cast_pointer slot image);
+            llvm_points_to_at_type (at 0) channel_buffer (receive_buffer rx);
+            llvm_points_to_at_type (at 3) channel_buffer (send_buffer tx);
+            llvm_points_to_at_type (at 6) (llvm_array 8 (llvm_int 64)) (llvm_term {{ drop `{6} state }});
+        };
+        return (place,state,queued,sent);
+    } else do {
+        let words slot = llvm_points_to_at_type slot image (llvm_term state);
+        return (words,state,{{ state@4 }},sent);
+    };
+};
+
+// The incoming state and each successful wait install the next
+// checkpoint owner. A successful wait has no readable error payload.
+let install_handshake resumed typed observe = verify_reader (do {
+    (place,state,_,_) <- pending_handshake typed;
+    let image = llvm_array 14 (llvm_int 64);
+    input <- llvm_alloc_readonly image;
+    place input;
+    current <- llvm_alloc image;
+    if resumed then do {
+        result <- result_buffer 6;
+        result_tag result {{ 0 : [8] }};
+        llvm_execute_func [result,current,input];
+    } else llvm_execute_func [current,input];
+    if typed then place current else llvm_points_to current (llvm_term (observe state));
+});
+
+// Closing the pending owner consumes it. Only the original cause may
+// be read when publishing failure, including after a failed poll.
+let stopped_handshake polled cause expect = verify_reader (do {
+    place <- cause;
+    fault <- llvm_alloc_readonly (llvm_array 6 (llvm_int 64));
+    place fault;
+    out <- result_buffer 16;
+    if polled then do {
+        closed <- llvm_alloc (llvm_array 14 (llvm_int 64));
+        llvm_execute_func [closed,out,fault];
+    } else llvm_execute_func [out,fault];
+    result_tag out expect;
+    place (llvm_elem out 1);
+});
+
+// Only the active TLS fault can be classified on provider failure.
+let take_provider_fault words = verify_reader (do {
+    status <- llvm_alloc (llvm_array words (llvm_int 64));
+    (detail,fields) <- tls_io_flow status {{ 1 : [8] }};
+    fault <- llvm_alloc (llvm_array 5 (llvm_int 64));
+    llvm_execute_func [status,fault];
+    forwarded_fault fault detail fields;
+});
+
+let take_handshake_owner words place = do {
+    result <- result_buffer words;
+    result_tag result {{ 0 : [8] }};
+    place (llvm_elem result 1);
+    saved <- llvm_alloc (llvm_array words (llvm_int 64));
+    llvm_execute_func [result,saved];
+    return saved;
+};
+
+let peer_stream = do {
+    words <- llvm_fresh_var "accepted stream" (llvm_array 16 (llvm_int 64));
+    place <- tls_stream_image true words;
+    return (\slot -> place (llvm_cast_pointer slot (llvm_array 16 (llvm_int 64))) 0);
+};
+
+// Both errdefer sites consume the authenticated stream and preserve
+// its receive, transmit and protocol allocations without reading them.
+let handoff_peer_stream place = do {
+    ready <- llvm_alloc_readonly (llvm_array 16 (llvm_int 64));
+    place ready;
+    closing <- llvm_alloc (llvm_array 16 (llvm_int 64));
+    llvm_execute_func [closing,ready];
+    return closing;
+};
+
+let peer_protocol = do {
+    capacity <- llvm_fresh_var "protocol capacity" (llvm_int 64);
+    llvm_precond {{ (capacity == 0) || ((7 <= capacity) && (capacity < 2^^48)) }};
+    data <- llvm_symbolic_alloc true 1 {{ if capacity == 0 then 7 else capacity }};
+    let place slot = retain_vector slot 0 1 2 data {{ 7 : [64] }} capacity;
+    return (place,capacity);
+};
+
+let peer_protocol_image = do {
+    (place,_) <- peer_protocol;
+    return place;
+};
+
 let dial_io_detail = do {
     text <- llvm_alloc_readonly (llvm_array 32 (llvm_int 8));
     kind <- llvm_fresh_var "I/O kind" (llvm_int 64);
@@ -1003,6 +1104,41 @@ let retained_watch = do {
     events <- retained_addresses [36];
     return (\base -> do { poller base; events base; });
 };
+// A volatile wipe covers the entire 32-byte seed. The compiler barrier
+// stays in the reviewed caller and takes this same address.
+let wipe_seed expected = verify_reader (do {
+    bytes <- llvm_fresh_var "seed bytes" (llvm_array 32 (llvm_int 8));
+    storage <- llvm_alloc (llvm_array 32 (llvm_int 8));
+    llvm_points_to storage (llvm_term bytes);
+    llvm_execute_func [storage];
+    llvm_points_to storage (llvm_term expected);
+});
+
+// The active result is either a complete Transport or an Error. The
+// original watch and negotiated stream occupy contiguous disjoint slots.
+let secure_watch typed = if typed then retained_watch else opening_image 40;
+let secure_stream typed = if typed then peer_stream else opening_image 16;
+
+let secure_transport = do {
+    watch <- retained_watch;
+    stream <- peer_stream;
+    return (\body -> do {
+        let address = llvm_cast_pointer body (llvm_array 56 (llvm_int 64));
+        watch address;
+        stream (llvm_elem address 40);
+    });
+};
+
+let secure_result words owner expected = verify_reader (do {
+    state <- owner;
+    source <- llvm_alloc_readonly (llvm_array words (llvm_int 64));
+    state source;
+    out <- result_buffer 56;
+    llvm_execute_func [out,source];
+    result_tag out expected;
+    state (llvm_elem out 1);
+});
+
 let retained_buffers = retained_addresses [56,59,64];
 
 let quiet_transport typed t = do {

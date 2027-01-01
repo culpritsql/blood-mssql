@@ -1,0 +1,92 @@
+// Peer authentication and progress consume the same pending TLS owner.
+// The session checks a negotiated protocol only after advancement.
+namespace checks
+
+@derive(Copy, Eq, Show)
+priv enum HandshakeStep { Advance, Authenticate, SecureSocket }
+
+priv fn handshake_stage(phase: HandshakeStep) -> (str, Vec<str>) {
+    match phase {
+        .Advance => (ADVANCE_HANDSHAKE.clone(), handshake_roles()),
+        .Authenticate => (AUTHENTICATE_PEER.clone(), peer_roles()),
+        .SecureSocket => (SECURE_SOCKET.clone(), secure_socket_roles()),
+    }
+}
+
+priv fn handshake_handoffs(phase: HandshakeStep) -> Vec<str> {
+    match phase {
+        .Advance => ["mssql.checkpoint", "mssql.tls_failure", "mssql.wait_ready"],
+        .Authenticate => ["mssql.tls_failure", ADVANCE_HANDSHAKE.clone(), "mssql.checkpoint"],
+        .SecureSocket => [
+            PREPARE_SOCKET.clone(), REPORT_HANDSHAKE_CLOSE.clone(), AUTHENTICATE_PEER.clone(), HANDSHAKE_FAILURE.clone(),
+        ],
+    }
+}
+
+priv fn handshake_sources(phase: HandshakeStep) -> Vec<str> {
+    match phase {
+        .Advance => [],
+        .Authenticate => [CHECK_SELECTION.clone()],
+        .SecureSocket => [HANDSHAKE_RELEASE.clone()],
+    }
+}
+
+priv fn handshake_calls(phase: HandshakeStep) -> Vec<str> {
+    // ReportHandshakeClose is installed through the hidden arguments
+    // of authenticate_peer. Its prerequisite is tracked separately.
+    if phase == .SecureSocket {
+        return [PREPARE_SOCKET.clone(), AUTHENTICATE_PEER.clone(), HANDSHAKE_RELEASE.clone(), HANDSHAKE_FAILURE.clone()]
+    }
+    let calls = handshake_handoffs(phase)
+    calls.append_move(handshake_sources(phase))
+    move calls
+}
+
+priv fn handshake_runtime(phase: HandshakeStep) -> Vec<(RuntimeEffect, u64)> {
+    match phase {
+        .Advance => advance_runtime(),
+        .Authenticate => authentication_runtime(),
+        .SecureSocket => secure_socket_runtime(),
+    }
+}
+
+priv fn handshake_report(mut calls: Vec<str>, phase: HandshakeStep) {
+    for (call, _) in handshake_runtime(phase) { calls.push(call.label.clone()) }
+    if phase == .Authenticate {
+        calls.append_move(["protocol retain", "protocol drop"])
+    }
+    if phase == .SecureSocket { calls.append_move(["trust store drop", "server name drop"]) }
+    if phase != .Advance {
+        calls.append_move(["compiler memory barrier", "thread control"])
+    }
+}
+
+priv fn require_handshake_runtime(ir: str, owner: str, phase: HandshakeStep) fails { Failure } {
+    for (call, count) in handshake_runtime(phase) { require_runtime_effect(ir, owner, call, count)? }
+    if phase == .Authenticate { require_peer_cleanup(ir, owner)? }
+    if phase == .SecureSocket { require_secure_cleanup(ir, owner)? }
+}
+
+priv fn handshake_intrinsic(phase: HandshakeStep, op: str) -> bool {
+    match phase {
+        .Advance => false,
+        .Authenticate => peer_intrinsic(op),
+        .SecureSocket => secure_socket_intrinsic(op),
+    }
+}
+
+priv fn require_handshake_abi(ir: str, name: str, target: str, phase: HandshakeStep) fails { Failure } {
+    match phase {
+        .Advance => require_advance_abi(ir, name, target)?,
+        .Authenticate => require_peer_effect(ir, name, target)?,
+        .SecureSocket => require_secure_socket_effect(ir, name, target)?,
+    }
+}
+
+priv fn require_handshake_edges(block: str, phase: HandshakeStep) fails { Failure } {
+    match phase {
+        .Advance => require_handshake_loop(block)?,
+        .Authenticate => require_peer_edges(block)?,
+        .SecureSocket => require_secure_socket_edges(block)?,
+    }
+}
