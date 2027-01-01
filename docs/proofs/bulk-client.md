@@ -682,6 +682,16 @@ also redirect the charge, send, cleanup and restore edges.
 
 ### Producing rows and transferring the final packet
 
+The [direct writer check](../../verification/llvm/mssql.write_bulk_rows.saw)
+covers every 16-bit packet size outside 512 through 32767 and every deadline.
+It follows the compiled packet constructor to the original wire value
+diagnostic, including its static text and descriptor. Bulk setup has already
+run, so the caller reports an unknown send outcome with no optional server
+or cleanup diagnostic. The plan, callback, service table and channel need
+no readable fields and receive no writes. Controls change the outcome to
+a local rejection and the nested wire tag to a different error. Valid sizes
+and the negotiated size invariant at the caller are separate obligations.
+
 The [producer loop](../../verification/continuation/mssql.write_bulk_rows.cfg)
 has 17 compiled regions with 50 positive checks and 17 witnessed changes
 to their conclusions. The [caller checks](../../tools/llvm/continuation_bulk_rows_control.blood)
