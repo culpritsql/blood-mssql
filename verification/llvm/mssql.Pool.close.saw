@@ -68,11 +68,9 @@ let empty_shutdown policy pool = do {
     policy pool;
 };
 
-let spent_shutdown_owner = shutdown_owner (simple_shutdown false);
-
 // Move only the connection from one idle slot. Both timestamps stay
 // in the source. An existing retirement record stays at index zero.
-let populated_shutdown pair deferred pool = do {
+let populated_shutdown pair deferred previous owner pool = do {
     let active = if deferred then {{ 1 : [1] }} else {{ 0 : [1] }};
     (clean,state,queue) <- empty_drop_queue active;
     trust_fields <- llvm_fresh_var "trust fields" (llvm_array 9 (llvm_int 64));
@@ -80,7 +78,6 @@ let populated_shutdown pair deferred pool = do {
     (count,_) <- pool_held_permit (pool_permits pool);
     let prior = if pair then {{ 1 : [64] }} else {{ 0 : [64] }};
     llvm_precond {{ count <= (~zero - prior - 1) }};
-    (owner,_) <- spent_shutdown_owner;
     times <- llvm_fresh_var "creation and release" (llvm_array 2 (llvm_int 64));
     idle <- llvm_alloc (llvm_array 130 (llvm_int 64));
     let idle_owner = do {
@@ -93,7 +90,6 @@ let populated_shutdown pair deferred pool = do {
     retain_vector pool 35 36 37 (llvm_elem idle 0) one one;
     retired <- llvm_alloc (llvm_array 255 (llvm_int 64));
     prefix <- if pair then do {
-        (previous,_) <- spent_shutdown_owner;
         let stable = previous (llvm_cast_pointer (llvm_elem retired 0) connection_layout);
         stable;
         return stable;
@@ -118,8 +114,43 @@ let populated_shutdown pair deferred pool = do {
     return (if deferred then transferred else clean);
 };
 
-let close_pool policy denied = verify_reader (do {
+let successful_pool policy pool = do {
     caller <- release_caller;
+    clean <- policy pool;
+    let finish = do {
+        clean;
+        llvm_points_to (llvm_global "__blood_rt_tls") (llvm_term caller);
+        let z = llvm_term {{ 0 : [64] }};
+        llvm_return (llvm_struct_value [z,z,z]);
+    };
+    return finish;
+};
+
+let quiet_pool pair deferred pool = do {
+    let absent = shutdown_owner (simple_shutdown false);
+    (owner,_) <- absent;
+    previous <- if pair then do {
+        (prefix,_) <- absent;
+        return prefix;
+    } else return (\_ -> return ());
+    populated_shutdown pair deferred previous owner pool;
+};
+
+// Temporary storage belongs to the pool. The returned vector owns
+// any saved failures, including the original nested cause pointers.
+let failed_pool first last deferred pool = do {
+    uncached_thread;
+    (previous,earlier) <- shutdown_owner first;
+    (owner,later) <- shutdown_owner last;
+    clean <- populated_shutdown true deferred previous owner pool;
+    let finish = do {
+        clean;
+        shutdown_errors earlier later;
+    };
+    return finish;
+};
+
+let close_pool policy denied = verify_reader (do {
     config <- llvm_fresh_var "configuration" (llvm_array 30 (llvm_int 64));
     pool_disposable_config config;
     settings <- llvm_fresh_var "policy" (llvm_array 5 (llvm_int 64));
@@ -139,15 +170,18 @@ let close_pool policy denied = verify_reader (do {
     services <- llvm_alloc_readonly (llvm_int 64);
     llvm_execute_func [pool, services];
     clean;
-    llvm_points_to (llvm_global "__blood_rt_tls") (llvm_term caller);
-    let z = llvm_term {{ 0 : [64] }};
-    llvm_return (llvm_struct_value [z,z,z]);
 });
-deferred <- close_pool (empty_shutdown (retained_policy true)) true;
-immediate <- close_pool (empty_shutdown (retained_policy false)) false;
-with_denials <- close_pool (empty_shutdown unused_policy) true;
-without_denials <- close_pool (empty_shutdown unused_policy) false;
-single <- close_pool (populated_shutdown false true) false;
-pair <- close_pool (populated_shutdown true true) true;
-drained <- close_pool (populated_shutdown true false) false;
+let successful_close policy = close_pool (successful_pool policy);
+deferred <- successful_close (empty_shutdown (retained_policy true)) true;
+immediate <- successful_close (empty_shutdown (retained_policy false)) false;
+with_denials <- successful_close (empty_shutdown unused_policy) true;
+without_denials <- successful_close (empty_shutdown unused_policy) false;
+single <- successful_close (quiet_pool false true) false;
+pair <- successful_close (quiet_pool true true) true;
+drained <- successful_close (quiet_pool true false) false;
+let no_failure = simple_shutdown false;
+let saved = simple_shutdown true;
+earlier <- close_pool (failed_pool saved no_failure false) false;
+later <- close_pool (failed_pool no_failure grouped_shutdown true) true;
+both <- close_pool (failed_pool grouped_shutdown grouped_shutdown true) true;
 growth_arithmetic;
