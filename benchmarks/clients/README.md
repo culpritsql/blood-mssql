@@ -102,7 +102,12 @@ From `tools`, run the same loopback workloads through Blood alone.
 
 ```sh
 blood run --frozen -- profile --types --reports ../.blood/evidence
+blood run --frozen -- profile --types --visit --reports ../.blood/evidence
 ```
+
+The first command measures `next_into`. The second measures `for_each`
+and marks the client layer as `client-visit`. Both use the same decoder
+and consumer checks. Keep the two sets of client timings separate.
 
 Use `--shape VarChar` to profile one workload. Omitting both selectors runs
 the original four. The detailed trace uses a private, temporary copy of the
@@ -123,10 +128,14 @@ trace can differ from the timed averages.
 
 The first row has its own entry. Further rows use the row number modulo
 the value cycle. For example, `row-mod-8-1` starts with row nine.
-`completion` is the final empty poll, `finish` checks the result summary,
-and `validation` covers the consumer of every event. Only the decoder
-separates packet framing, input and polls that need more input. The client
-charges that work to the stream call that performed it.
+`validation` covers the consumer of each event. Only the decoder separates
+packet framing, input and polls that need more input. The client charges
+that work to the stream call that performed it.
+
+For pull delivery and the decoder, `completion` is the final empty poll.
+A visitor observes only callbacks and a returned result, so it records
+zero empty polls. Its `finish` includes the work from the last callback
+through the return of the connection and validation of the summary.
 
 The `profile-*.json` files retain individual readings and both traces.
 `profile-controls.tsv` records the responses rejected by the client.

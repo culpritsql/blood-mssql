@@ -56,9 +56,25 @@ priv fn complete_trace(
     if (try check_trace(trace, scope, job.count, value_period(job))).is_err() { fail .Measurement }
 }
 
-// Match the pull consumer's ownership rules. Even a failed next_into
-// must return the connection through finish before the error is reported.
-priv fn trace_pull(move c: mssql.Conn, job: RowWorkload, mut trace: AllocationTrace)
+// The last callback is the final observable event. Charge the remaining
+// work, including the end-of-input check, to returning the connection.
+priv fn trace_visit(move stream: mssql.QueryStream, job: RowWorkload, mut trace: AllocationTrace)
+    -> (mssql.Conn, Result<RowObservation, RowTimingFailure>) from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
+{
+    let seen = RowObservation {}
+    let before = heap_snapshot()
+    let (returned, summary) = stream.for_each(|event: tds.ReplyEvent| {
+        trace_event(job, mut trace, mut seen, event, before)
+        before = heap_snapshot()
+    })
+    let result = stream_observation(seen, summary)
+    charge(mut trace.finish, before)
+    (move returned, result)
+}
+
+// Both paths return the connection even when the query fails.
+priv fn trace_delivery(move c: mssql.Conn, job: RowWorkload, mut trace: AllocationTrace)
     -> (mssql.Conn, Result<RowObservation, RowTimingFailure>) from {}
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
 {
@@ -68,6 +84,7 @@ priv fn trace_pull(move c: mssql.Conn, job: RowWorkload, mut trace: AllocationTr
         .Failed { conn, .. } => return (move conn, .Err(.Query)),
     }
     charge(mut trace.startup, startup)
+    if job.form == .Visit { return trace_visit(move stream, job, mut trace) }
     let seen = RowObservation {}
     let slot: Option<tds.ReplyEvent> = .None
     loop {
