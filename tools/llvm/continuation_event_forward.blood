@@ -1,30 +1,44 @@
-// The recovery cursor supplies a concrete, capture-free callback. Check
-// all three emitted forwarders between drain_cursor and the two proofs.
+// Both the recovery cursor and the typed receiver build capture-free
+// adapters to pull_reply. Inspect each distinct thunk and body. For
+// next_event, also check the caller itself. stream_request has its own
+// outlined regions and control graph.
 namespace checks
 
 priv const NEXT_EVENT_ENTRY: str = "blood$$mssql_mssql.next_event_2dcd070efe8979bdd35a1182c4293f70a2855c4d2$$136cf9454e3e002e989a4d07743a89ab"
 priv const NEXT_EVENT_PULL: str = "blood$$mssql_mssql.next_event_bae089d944ee001d7d632986c95fa60d736ec9e51$$25c879e97247bb0914f728270e9a6608"
 priv const PULL_REPLY: str = "mssql.pull_reply"
 
-priv fn check_event_forwarder(modules: Modules, output: str)
+priv fn check_event_forwarder(modules: Modules, output: str, boundary: ReturnBoundary)
     needs { std.sys.Process, std.sys.Fs } fails { Failure }
 {
-    let .Ok(item) = try modules.primary.get("$NEXT_ITEM.typed") else { fail .Evidence("missing typed item owner") }
+    let (source, entry, adapter) = match boundary {
+        .DrainEvent => ("mssql.next_event", NEXT_EVENT_ENTRY.clone(), NEXT_EVENT_PULL.clone()),
+        .StreamRequest => (STREAM_REQUEST.clone(), STREAM_RECEIVER.clone(), VISITOR_PULL.clone()),
+        _ => fail .Evidence("unsupported decoder adapter"),
+    }
     let .Ok(pull) = try modules.primary.get(PULL_REPLY) else { fail .Evidence("missing typed decoder") }
-    if !modules.effects.contains(NEXT_EVENT_ENTRY) || !modules.effects.contains(NEXT_EVENT_PULL) ||
-        item.symbol != item_symbol(.Typed) || source_symbol(pull.symbol) != .Some(PULL_REPLY.clone())
-    { fail .Evidence("missing concrete recovery cursor binding") }
-    let thunk = visitor_symbol(NEXT_EVENT_PULL)?
-    let file = "$output/mssql.next_event"
+    if !modules.effects.contains(entry) || !modules.effects.contains(adapter) ||
+        source_symbol(pull.symbol) != .Some(PULL_REPLY.clone())
+    { fail .Evidence("missing concrete decoder binding") }
+    let thunk = visitor_symbol(adapter)?
+    let file = "$output/$source.adapter"
     let _ = run(modules.directory, [
-        "llvm-extract", "--func=$NEXT_EVENT_ENTRY", "--func=$thunk", "--func=$NEXT_EVENT_PULL",
+        "llvm-extract", "--func=$entry", "--func=$thunk", "--func=$adapter",
         LINKED_IR.clone(), "-o", "$file.bc",
     ])?
     let passes = "verify,function(sroa,instcombine<max-iterations=16>,dce,simplifycfg),strip,function(instnamer),verify"
     let _ = run(modules.directory, ["opt", "-S", "-passes=$passes", "$file.bc", "-o", "$file.ll"])?
     let ir = read_text("$file.ll")?
-    require_event_entry(ir, item.symbol, thunk)?
-    require_reply_adapter(ir, NEXT_EVENT_PULL, pull.symbol)?
+    if boundary == .DrainEvent {
+        let .Ok(item) = try modules.primary.get("$NEXT_ITEM.typed") else { fail .Evidence("missing typed item owner") }
+        if item.symbol != item_symbol(.Typed) { fail .Evidence("wrong recovery specialization") }
+        require_event_entry(ir, item.symbol, thunk)?
+    } else {
+        let .Ok(receiver) = try modules.primary.get(VISITOR_REQUEST) else { fail .Evidence("missing typed receiver") }
+        let .Ok(decoder) = try modules.primary.get(VISITOR_DECODER) else { fail .Evidence("missing typed decoder closure") }
+        if receiver.symbol != entry || decoder.symbol != adapter { fail .Evidence("changed typed receiver") }
+    }
+    require_reply_adapter(ir, adapter, pull.symbol, if boundary == .DrainEvent { 1 } else { 0 })?
 }
 
 priv fn require_event_entry(ir: str, item: str, thunk: str) fails { Failure } {
@@ -49,10 +63,10 @@ priv fn require_event_entry(ir: str, item: str, thunk: str) fails { Failure } {
     require_thunk_body(ir, definition, std.text.join(expected, "\n"))?
 }
 
-priv fn require_reply_adapter(ir: str, adapter: str, pull: str) fails { Failure } {
+priv fn require_reply_adapter(ir: str, adapter: str, pull: str, record: u64) fails { Failure } {
     let thunk = visitor_symbol(adapter)?
-    if !ir.contains("\n%1 = type { i8, [16 x i64] }\n") { fail .Evidence("changed decoder result type") }
-    let out = "ptr noalias nonnull sret(%1) align 8"
+    if !ir.contains("\n%$record = type { i8, [16 x i64] }\n") { fail .Evidence("changed decoder result type") }
+    let out = "ptr noalias nonnull sret(%$record) align 8"
     let slot = "ptr noalias nonnull align 8 dereferenceable(480)"
     let callback = "define weak_odr hidden fastcc void @$thunk($out %arg, ptr %arg1, ptr %arg2) #"
     require_thunk_body(ir, callback,
@@ -60,6 +74,6 @@ priv fn require_reply_adapter(ir: str, adapter: str, pull: str) fails { Failure 
     let result = "$out dereferenceable(136)"
     let forward = "define hidden fastcc void @\"$adapter\"($result %arg, $slot %arg1) #"
     require_thunk_body(ir, forward,
-        "bb:\n  call fastcc void @\"$pull\"(ptr sret(%1) align 8 %arg, ptr %arg1)\n  ret void\n}\n")?
+        "bb:\n  call fastcc void @\"$pull\"(ptr sret(%$record) align 8 %arg, ptr %arg1)\n  ret void\n}\n")?
     require_declaration(ir, "declare hidden fastcc void @\"$pull\"($result, $slot) #", "")?
 }

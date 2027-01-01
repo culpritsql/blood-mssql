@@ -74,6 +74,18 @@ The [stream preparation wrapper](../../verification/continuation/mssql.prepare_s
 
 The caller contract checks the statement planning call, the borrowed connection, the output slot and the forwarded operation. It depends on the [statement preparation](../../verification/continuation/mssql.prepare_statement.cfg) and [command selection](../../verification/llvm/mssql.operation_command.saw) checks within their own domains. No SQL validation, I/O or callback behavior is inferred from this transfer.
 
+## The typed stream receiver
+
+The [receiver](../../verification/continuation/mssql.stream_request.cfg) passes the original connection, request, mode, visitor and service handle to the typed `stream_delivery`. The [binding check](../../tools/llvm/continuation_event_forward.blood) inspects the generated decoder thunk and the separate closure body. The caller initializes the code pointer with that exact thunk and stores a null capture. The thunk forwards the decoder and output addresses to its adapter. The adapter can only call `pull_reply` with those addresses and return.
+
+Three regions check five properties of the result transfer. Each region has an altered postcondition that must fail.
+
+* [Success](../../verification/continuation/mssql.stream_request.completed.saw) transfers all 104 bytes of the procedure result, clears the moved prefix of the 112-byte temporary and preserves the byte after it there. The drain flag stays private. One case quantifies initialized words and another preserves four independent vector pointers with unreadable backing elements.
+* [Driver failure](../../verification/continuation/mssql.stream_request.driver.saw) transfers the 208-byte diagnostic. A second case preserves an actual diagnostic address.
+* [Visitor failure](../../verification/continuation/mssql.stream_request.visitor.saw) reads no active payload, publishes tag two and preserves all other output bytes.
+
+The receiver and decoder share one compiler source name. The registry checks both emitted identities in one continuation. The proof requires the matching typed delivery and direct decoder checks with their own preconditions. It assumes disjoint, live arguments and valid returned tags. It does not execute arbitrary visitor code, prove callback termination or count the adapter as an independent direct contract.
+
 ## The typed stream caller
 
 The [Conn.stream handoff](../../verification/continuation/mssql.Conn.stream.cfg) adds four regions with twelve checks and four altered postconditions. The [request and response checks](../../verification/llvm/exchanges.saw) share their layout oracles with buffered execution. The wrapper checks use each caller's emitted operands independently.
@@ -82,7 +94,7 @@ The [Conn.stream handoff](../../verification/continuation/mssql.Conn.stream.cfg)
 * Only success enters projection. A driver failure preserves its diagnostic. A visitor failure writes only the callback-error tag and preserves every other byte of the caller's result.
 * Projection moves the 104-byte response and returns two distinct addresses, the result destination and the output vector. The caller drops that vector exactly once. Publication reads only the 80-byte query, sets the success tag and clears the complete response slot. The discarded vector contents are uninitialized at publication.
 
-Arbitrary initialized images and separate pointer-bearing fixtures exercise transfer. The typed cases preserve backing identities with no array elements initialized. These conditional results depend on the stream preparation checks. They assume the return ABI and ownership contract of `stream_request` and the output destructor, and leave callback execution, transport and allocation behavior to separate evidence.
+Arbitrary initialized images and separate pointer-bearing fixtures exercise transfer. The typed cases preserve backing identities with no array elements initialized. The caller depends on both stream preparation and the typed receiver. The output destructor remains an effect with its own ownership obligation. Callback execution, transport and allocation behavior require separate evidence.
 
 ```sh
 cd tools
