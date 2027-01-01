@@ -108,6 +108,33 @@ The hosted logs report the TLS version and omit the selected cipher suite.
 
 ## Linux ARM64 under load
 
+### Fixed-width decoding on [`5216d78`](https://github.com/culpritsql/blood-mssql/commit/5216d78455a320933e065d8b6227557fd02a572a)
+
+The [ARM64 replay](../benchmarks/clients/results/5216d78/run-1) used
+the same driver as the two latest hosted builds. Docker limited the
+Linux container to four CPUs and 8 GiB on an Apple M4 Pro. Both client
+orders ran while other processes used the host. A single run under load
+gives limited evidence about the size of the lead.
+
+Each cell averages the two rates in millions of validated rows per second.
+
+| Client | Numeric | Nullable | Unicode | Mixed text |
+| --- | ---: | ---: | ---: | ---: |
+| Blood mssql | **17.69** | **14.46** | **2.28** | **4.81** |
+| Rust mssql-rs | 10.90 | 10.32 | 1.50 | 3.39 |
+| Rust Tiberius | 5.36 | 4.44 | 0.41 | 0.94 |
+| .NET SqlClient | 4.01 | 4.80 | 0.78 | 1.20 |
+| Go go-mssqldb | 1.60 | 1.60 | 0.20 | 0.63 |
+| Node.js Tedious | 4.72 | 3.66 | 1.11 | 2.13 |
+
+Blood led all eight passes in throughput, CPU per row and p95.
+It also had the lowest peak resident memory at 3.22–3.27 MiB. The
+[1,200 timings](../benchmarks/clients/results/5216d78/run-1/client-samples.json)
+cover 44,236,800 validated rows. All [48 negative controls](../benchmarks/clients/results/5216d78/run-1/client-controls.tsv)
+rejected the altered value or late error.
+
+### Previous driver build
+
 The same [driver build](https://github.com/culpritsql/blood-mssql/commit/d3b1ccc2c83ed07995bb7f147a1c88a7ebabbb23)
 ran twice in the ARM64 container on a busy machine.
 [Run one](../benchmarks/clients/results/d3b1ccc/run-1) and
