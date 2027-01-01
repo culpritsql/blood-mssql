@@ -861,6 +861,110 @@ let failed_race_step words width owner skip = verify_reader (do {
     llvm_return (llvm_term (skip room));
 });
 
+// Separate checks retain arbitrary bits or actual uninterpreted
+// pointers. No pointee, event or provider may be used on these paths.
+let retained_addresses indices = do {
+    addresses <- for indices (\index -> do {
+        data <- llvm_alloc_readonly (llvm_int 8);
+        return (\base -> llvm_points_to_at_type (llvm_elem base index) (llvm_pointer (llvm_int 8)) data);
+    });
+    return (\base -> do { for addresses (\bind -> bind base); return (); });
+};
+
+let retained_watch = retained_addresses [0,3,6,10,13,16,19,22,25,36];
+let retained_buffers = retained_addresses [58,62,68];
+
+let quiet_transport typed t = do {
+    watch <- if typed then retained_watch else do {
+        words <- llvm_fresh_var "watch" (llvm_array 40 (llvm_int 64));
+        return (\base -> llvm_points_to_at_type (llvm_elem base 0) (llvm_array 40 (llvm_int 64)) (llvm_term words));
+    };
+    image <- stream_addresses typed;
+    let bind state = do {
+        watch t;
+        image state t 40;
+    };
+    prior <- llvm_fresh_var "prior stream" (llvm_array 18 (llvm_int 64));
+    bind prior;
+    return (prior,bind);
+};
+
+// The live flag and the peer-close flag occupy consecutive bytes.
+// An inactive stream rejects either direction before testing the queue.
+let inactive_stream typed t = do {
+    (prior,bind) <- quiet_transport typed t;
+    let flags = {{ prior@17 }};
+    llvm_precond {{ (drop `{56} flags == 0) && (take `{8} (drop `{48} flags) < 2) }};
+    return (bind prior);
+};
+
+// At or beyond the end of TX, draining clears its logical length,
+// cumulative sent count and cursor. Neither buffer is released.
+let drained_stream sent typed t = do {
+    (prior,bind) <- quiet_transport typed t;
+    llvm_precond {{ (prior@9) >= (prior@7) }};
+    let cleared = {{ take `{7} prior # [0,0,sent] # drop `{10} prior }};
+    return (cleared,bind);
+};
+
+let ended_stream unread typed t = do {
+    (drained,bind) <- drained_stream {{ 0 : [64] }} typed t;
+    llvm_precond {{ drop `{48} (drained@17) == 0x0101 }};
+    return (bind {{ take `{3} drained # [unread] # drop `{4} drained }});
+};
+
+let empty_stream typed t = do {
+    (drained,bind) <- drained_stream {{ 0 : [64] }} typed t;
+    llvm_precond {{ (drop `{48} (drained@17) == 1) && (drained@3 == 0) }};
+    return (bind drained);
+};
+
+// Only the protocol tag, rule and phase are active in this failure.
+let inactive_error marker out = do {
+    result_tag out {{ 1 : [8] }};
+    let err = llvm_elem out 1;
+    llvm_points_to_at_type (llvm_elem err 0) (llvm_int 8) (llvm_term {{ 5 : [8] }});
+    llvm_points_to_at_type (llvm_elem err 1) (llvm_int 8) (llvm_term {{ 2 : [8] }});
+    llvm_points_to_at_type (llvm_elem err 2) (llvm_array 2 (llvm_int 8)) (llvm_term marker);
+};
+
+let stopped_channel timed typed prepare observe final_size = verify_contract (do {
+    ch <- llvm_alloc (llvm_array 72 (llvm_int 64));
+    check <- prepare typed ch;
+    preserve <- if typed then retained_buffers else do {
+        rest <- llvm_fresh_var "message reader and scratch owner" (llvm_array 13 (llvm_int 64));
+        return (\base -> llvm_points_to_at_type (llvm_elem base 58) (llvm_array 13 (llvm_int 64)) (llvm_term rest));
+    };
+    let bind n = do {
+        preserve ch;
+        llvm_points_to (llvm_elem ch 71) (llvm_term n);
+    };
+    stale <- llvm_fresh_var "stale length" (llvm_int 64);
+    bind stale;
+    services <- llvm_alloc_readonly (llvm_int 64);
+    out <- result_buffer 6;
+    if timed then do {
+        deadline <- llvm_fresh_var "deadline" (llvm_int 64);
+        llvm_execute_func [out,ch,llvm_term deadline,services];
+    } else llvm_execute_func [out,ch,services];
+    check;
+    bind (final_size stale);
+    observe out;
+});
+
+let channel_stops timed end_code final_size = do {
+    let ended out = do {
+        result_tag out {{ 1 : [8] }};
+        llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8) (llvm_term end_code);
+    };
+    let failed = inactive_error {{ [3,6] : [2][8] }};
+    closed_peer <- stopped_channel timed false (ended_stream {{ 0 : [64] }}) ended final_size;
+    inactive <- stopped_channel timed false inactive_stream failed final_size;
+    closed_owned <- stopped_channel timed true (ended_stream {{ 0 : [64] }}) ended final_size;
+    failed_owned <- stopped_channel timed true inactive_stream failed final_size;
+    return ();
+};
+
 // The poller is provider-owned until Poll.open succeeds. Its first
 // embedded allocation and remaining 280 bytes move together.
 let dial_poller = do {

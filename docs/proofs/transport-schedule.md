@@ -80,6 +80,54 @@ write cap, reverse flush disposition, shift the failure payload and reject
 a full-width write. TLS engine behavior and progress over a sequence of
 service calls remain external assumptions.
 
+## Direct checks through the local stream operations
+
+Six [direct contracts](../../tools/llvm/targets/local_io.blood) execute the
+compiled client and the selected stream and wire functions together.
+The 26 checks take paths that finish locally. They use no host overrides.
+The service slot and all granted backing allocations have no readable
+contents. A socket operation, record operation or wait would reach an
+unresolved function and fail the proof.
+
+* [try_send](../../verification/llvm/mssql.try_send.saw) flushes zero
+  offered bytes when the TX cursor is at or beyond the logical length.
+  It clears the TX length, cursor and cumulative sent count and returns
+  Some(0). For every positive slice length below 2⁶³ an inactive stream
+  instead returns its protocol failure with the original owner restored.
+* [try_receive](../../verification/llvm/mssql.try_receive.saw) reports
+  the inactive stream failure for either source. On a live stream with
+  no TX suffix, a closed peer clears the RX length and returns Closed.
+  With an open peer and empty RX, the buffered source returns Waiting.
+  These checks permit any prior plaintext count and grant no write to
+  the plaintext descriptor. The inactive failure in both directions
+  carries the library's sequence-overflow rule and connected phase.
+* [receive_available](../../verification/llvm/mssql.receive_available.saw),
+  [collect_bytes](../../verification/llvm/mssql.collect_bytes.saw),
+  [supply_input](../../verification/llvm/mssql.supply_input.saw) and
+  [relieve_backpressure](../../verification/llvm/mssql.relieve_backpressure.saw)
+  carry both socket-read failures through the actual caller. An inactive
+  stream retains its protocol cause. A closed peer yields EndOfStream.
+  Both clear an arbitrary scratch length, keep the descriptor and leave
+  the message reader intact. Both timed callers admit every deadline.
+
+Each case checks the raw words including unused state, then separately
+tracks the watch, RX, TX and ALPN addresses. The channel cases also
+track the queue, payload and scratch addresses. The pointer cases model
+unreadable, distinct allocations. The raw cases include defensive cursor
+states beyond the queue, which need no assumption of reachability.
+The twelve negative controls change a write or read status, a cleared
+TX cursor or RX length, the end-of-stream cause or the scratch-length reset.
+These checks do not model backpressure at a live socket, authenticated
+record processing, the allocator or eventual progress.
+
+Two additional [transfer](../../verification/llvm/mssql.transfer.saw)
+checks start a nonempty write with every positive 16-bit packet size,
+every deadline and an inactive stream. The entire offered slice may
+remain unreadable. The first attempted write fails before a wait,
+preserves the transport and passes through the same protocol cause.
+The pre-existing zero packet size and empty transfer checks, including
+the rejected control on zero packet size, remain in force.
+
 ## Cancellation and I/O error routing
 
 The [TLS error route](../../verification/continuation/mssql.tls_failure.route.saw)
