@@ -87,31 +87,44 @@ priv fn legacy_range() -> LegacyRange fails { std.Malformed } {
     .{ first: first - epoch, last: last - epoch, day_ticks: 24 * 60 * 60 * 300 }
 }
 
-priv fn check_datetime_field(days: i32, ticks: u32, legal: bool, mut out: std.bytes.Bytes) needs { std.test.Asserts } {
+// TYPE_INFO occurs once per column. Decode the fixed DATETIME descriptor
+// once per sweep and send every independent payload through the scalar path.
+priv fn datetime_column() -> WireType needs { std.test.Asserts } fails { Error } {
+    let extra: Option<std.Box<ColumnMetadata>> = .None
+    let r = std.bytes.Reader.new([0x3d])
+    let wire = read_column_type(mut r, mut extra, false)?
+    assert r.is_empty() && extra.is_none()
+    assert wire.sql_type == .DateTime && wire.format == .Fixed && wire.width == 8
+    wire
+}
+
+priv fn check_datetime_field(
+    wire: WireType, days: i32, ticks: u32, legal: bool, mut out: std.bytes.Bytes,
+) needs { std.test.Asserts } {
     let d = days.to_u32()
-    let bytes: [u8; 9] = [
-        0x3d,
+    let bytes: [u8; 8] = [
         (d % 256).to_u8(), (d / 256 % 256).to_u8(), (d / 65_536 % 256).to_u8(), (d / 16_777_216).to_u8(),
         (ticks % 256).to_u8(), (ticks / 256 % 256).to_u8(), (ticks / 65_536 % 256).to_u8(), (ticks / 16_777_216).to_u8(),
     ]
     let r = std.bytes.Reader.new(bytes)
-    let result = try fixture_value(mut r)
+    let result = try read_value(mut r, wire)
     assert r.is_empty()
     if !legal { assert result is .Err(.Protocol(_)); return }
     assert result is .Ok(.DateTime { days: actual_days, ticks: actual_ticks }) &&
         actual_days == days && actual_ticks == ticks
     out.clear()
     assert (try push_scalar(mut out, .DateTime { days, ticks })).is_ok()
-    assert std.bytes.eq(out.view_of(), bytes[1..9])
+    assert std.bytes.eq(out.view_of(), bytes)
 }
 
 @tag("large")
 @timeout(ms: 30000)
 test "every legal DATETIME day uses signed days since 1900" {
     let range = legacy_range()?
-    let out = std.bytes.Bytes.new()
+    let wire = datetime_column()?
+    let out = std.bytes.Bytes.with_capacity(8)
     for n in 0u64..=(range.last - range.first).to_u64() {
-        check_datetime_field((n.to_i64() + range.first).to_i32(), 0, true, mut out)
+        check_datetime_field(wire, (n.to_i64() + range.first).to_i32(), 0, true, mut out)
     }
 }
 
@@ -130,18 +143,19 @@ test "DATETIME accepts every tick of a 300 Hz day and excludes the next midnight
 @tag("large")
 test "DATETIME word partitions cross both calendar limits and the tick limit" {
     let range = legacy_range()?
-    let out = std.bytes.Bytes.new()
+    let wire = datetime_column()?
+    let out = std.bytes.Bytes.with_capacity(8)
     for part in 0u64..65_536 {
         for edge in [range.first.to_u32().to_u64(), range.last.to_u64()] {
             for raw in [part * 65_536 + edge % 65_536, edge / 65_536 * 65_536 + part] {
                 let day = raw.to_i32()
                 let legal = day.to_i64() >= range.first && day.to_i64() <= range.last
-                check_datetime_field(day, 0, legal, mut out)
+                check_datetime_field(wire, day, 0, legal, mut out)
             }
         }
         let edge = range.day_ticks
         for raw in [part * 65_536 + edge % 65_536, edge / 65_536 * 65_536 + part] {
-            check_datetime_field(0, raw.to_u32(), raw < edge, mut out)
+            check_datetime_field(wire, 0, raw.to_u32(), raw < edge, mut out)
         }
     }
 }
