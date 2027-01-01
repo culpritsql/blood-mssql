@@ -1,0 +1,106 @@
+namespace checks
+
+priv fn terminal_clock_fixture() -> (Modules, str) from {} fails { Failure } {
+    let dispatch = item_symbol(.Typed)
+    let modules = Modules { directory: "", triple: DARWIN_ARM64 }
+    for (name, symbol) in [
+        ("mssql.interrupt_request", "worker"),
+        ("mssql.interrupted_reply", "replier"),
+        ("mssql.drain_cursor", "drainer"),
+        ("$NEXT_ITEM.typed", dispatch.clone()),
+        ("mssql.time_left", "remaining"),
+    ] {
+        modules.primary.insert(name.clone(), .{ shard: "", symbol: symbol.clone() })
+    }
+
+    let read = "  call fastcc void @\"remaining\"(ptr sret(%E_aabedffcbbc633af455675dc0495885a) align 8"
+    let output = "ptr sret($RECOVERY_RESULT) align 8 %areg_38"
+    let calls = terminal_reply_edge("replier", .Buffered)
+    calls.push("\n$read %areg_4.i, i64 %arg_3), !noalias !74\n")
+    calls.push(terminal_reply_edge("replier", .Attention))
+    calls.push("\n$read %areg_4.i59, i64 %arg_3), !noalias !85\n  ret void")
+    let ir = replace_once(recovery_clock_fixture()?, "  ret void", calls)?
+    ir.push("define internal fastcc void @\"replier\"() {\nentry_alloca:\n")
+    ir.push("  call fastcc void @\"drainer\"($output, ptr %arg_0, ptr %slot_9, i16 %arg_1, i8 %arg_2, i64 %arg_4, ptr %arg_7)\n")
+    ir.push("  ret void\n}\ndefine internal fastcc void @\"drainer\"() {\nentry_alloca:\n")
+    ir.push(terminal_pull_route(dispatch, false)?)
+    ir.push("  ret void\n}\ndefine internal fastcc void @\"$dispatch\"() {\nentry_alloca:\n  br label %bb_1\nbb_1:\n")
+    ir.push("$read %areg_4.i.i, i64 %arg_3), !noalias !287\n")
+    ir.push("$read %areg_4.i.i10, i64 %arg_3), !noalias !331\n  ret void\n}\n")
+    ir.push("define internal fastcc void @\"remaining\"() {\nentry_alloca:\n")
+    ir.push("  %now = call i64 @$CLOCK_PRIMITIVE(i32 8)\n  ret void\n}\n")
+    ir.push("uselistorder ptr @\"replier\", { 1, 0 }\n")
+    ir.push("uselistorder ptr @\"remaining\", { 2, 3, 1, 0 }\n")
+    (move modules, move ir)
+}
+
+test "all recovery checkpoints receive the fresh deadline through the typed pull" {
+    let (modules, ir) = terminal_clock_fixture()?
+    check_clock_origin(ir, modules, RECOVER_INTERRUPTION, "clock_owner")?
+    for (old, bad) in [
+        ("ptr %slot_20, i64 %arg_3", "ptr %slot_20, i64 0"),
+        ("ptr %slot_13, i64 %arg_3", "ptr %slot_13, i64 1"),
+        ("i64 %arg_4, ptr %arg_7", "i64 %arg_5, ptr %arg_7"),
+        ("i64 %arg_4, ptr %slot_6.i", "i64 0, ptr %slot_6.i"),
+        ("store ptr null", "store ptr %env"),
+        ("@qfnthunk_", "@another_"),
+        ("  br label %bb_1", "  br i1 %skip, label %bb_1, label %end"),
+        ("%areg_4.i.i, i64 %arg_3", "%areg_4.i.i, i64 1"),
+        ("%areg_4.i.i10, i64 %arg_3", "%areg_4.i.i10, i64 1"),
+        ("%areg_4.i, i64 %arg_3", "%areg_4.i, i64 1"),
+        ("%areg_4.i59, i64 %arg_3", "%areg_4.i59, i64 1"),
+        ("  %now =", "  br label %skip\nskip:\n  %now ="),
+        ("$CLOCK_PRIMITIVE(i32 8)\n  ret", "$CLOCK_PRIMITIVE(i32 9)\n  ret"),
+        ("  %now =", "  %extra = call i64 @$CLOCK_PRIMITIVE(i32 8)\n  %now ="),
+        ("{ 1, 0 }", "{ 0, 1 }"),
+        ("{ 2, 3, 1, 0 }", "{ 3, 2, 1, 0 }"),
+    ] {
+        let wrong = replace_once(ir, old, bad)?
+        assert (try check_clock_origin(wrong, modules, RECOVER_INTERRUPTION, "clock_owner")).is_err()
+    }
+}
+
+test "cancellation calls recovery with the moved cursor, negotiated budget and primary reason" {
+    let modules = Modules { directory: "", triple: DARWIN_ARM64 }
+    modules.primary.insert(RECOVER_INTERRUPTION.clone(), .{ shard: "", symbol: "recover" })
+    let call = interrupt_budget_call("recover")
+    let wrapper = "define void @entry() {\n${call}  ret void\n}\n"
+    let target = "define i8 @\"recover\"() {\n  ret i8 0\n}\n"
+    let body = recovery_callee("$wrapper$target", modules, wrapper, QUERY_INTERRUPTION)?
+    assert body == target
+    for (old, bad) in [
+        ("i64 960", "i64 952"), ("i64 760", "i64 768"),
+        ("store i8 1", "store i8 0"), ("i64 480", "i64 472"),
+        ("i64 %r_8.i", "i64 0"), ("ptr %areg_5.i, ptr", "ptr null, ptr"),
+        ("(208) %slot_10", "(208) %slot_11"),
+    ] {
+        let wrong = replace_once(wrapper, old, bad)?
+        assert (try recovery_callee("$wrong$target", modules, wrong, QUERY_INTERRUPTION)).is_err()
+    }
+}
+
+test "the sampled cancellation wrapper moves the full stream and clears the previous owner" {
+    let modules = Modules { directory: "", triple: DARWIN_ARM64 }
+    modules.primary.insert(QUERY_INTERRUPTION.clone(), .{ shard: "", symbol: "stop" })
+    let wrapper = "define void @entry() {\nentry_alloca:\n"
+    wrapper.push(cancellation_storage())
+    let pair = "{ $CONNECTION_ELEMENT, %S_3eae25bbefa584cb629fd4a1df9db97e }"
+    wrapper.push("  call fastcc void @\"stop\"(ptr sret($pair) align 8 %__sret, ptr %call_arg_0_1_0, ptr %arg_1)\n")
+    wrapper.push("  ret void\n}\n")
+    let target = "define void @\"stop\"() {\n  ret void\n}\n"
+    assert interrupt_caller("$wrapper$target", modules, wrapper, QUERY_CANCEL)? == target
+    let erase = row_clear("%areg_0", QUERY_STREAM_BYTES)
+    for (old, bad) in [
+        ("(2296) %arg_0", "(2296) %arg_1"),
+        ("(2296) %call_arg_0_1_0", "(2288) %call_arg_0_1_0"),
+        (erase.clone(), ""),
+        (erase.clone(), row_clear("%call_arg_0_1_0", QUERY_STREAM_BYTES)),
+        ("ptr %call_arg_0_1_0, ptr %arg_1", "ptr %areg_0, ptr %arg_1"),
+        ("ptr %call_arg_0_1_0, ptr %arg_1", "ptr %call_arg_0_1_0, ptr %arg_0"),
+        ("%__sret", "%other"),
+        ("  ret void", "$erase\n  ret void"),
+    ] {
+        let wrong = replace_once(wrapper, old, bad)?
+        assert (try interrupt_caller("$wrong$target", modules, wrong, QUERY_CANCEL)).is_err()
+    }
+}

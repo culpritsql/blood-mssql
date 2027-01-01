@@ -17,10 +17,13 @@ The additional allocator transcript has the suffix `.grant.log`. Each row in `re
 | [encode_prelogin](../../verification/llvm/tds.encode_prelogin.saw) | No arguments. The compatibility entry supplies the empty instance and disables the federated option. | All 39 bytes of the compatibility request. |
 | [prelogin_request](../../verification/llvm/tds.prelogin_request.saw) | Both offer bits. All inline lengths 0–23. External lengths 0–65,490, with a readable prefix of that length and any storage word whose top three bits differ from `100`. Each byte is arbitrary. | The first `min(length, 68)` output bytes, including every option entry and the complete frame for every inline case. |
 
-Here `length` denotes the published frame length. All three checks
-require a distinct allocation, the exact logical length in the backing
-buffer and the published view, and the expected usable capacity.
-The fixed entries also check the zero guard word after 56 usable bytes.
+Here `length` denotes the published frame length. All three writers
+return one 24-byte `Bytes` descriptor by value. The proofs check all
+three words in order. The pointer must name a fresh allocation, the
+used length must match the frame, and the capacity must match the
+independently computed size class. Both fixed entries also check the
+zero guard word after 56 usable bytes.
+
 The direct variable-size observer is bounded because the verifier does
 not represent a fresh `malloc` result as an initialized symbolic array.
 The [full-frame composition](../../verification/composition/tds.prelogin_request.finish.saw)
@@ -33,13 +36,18 @@ experiments have different memory premises.
 
 SAW 1.6 cannot load the emitted `nonnull` operand bundle. The
 [entry checker](../../tools/llvm/reservation_site.blood) requires the
-actual 64-bit, address-space-zero cast of field zero of the reviewed
-growth call. It pins the source-site pointer, zero prior data, length,
-capacity and used bytes, byte mode, result fields, both bound checks
-and their assumptions. It admits the first straight-line call only.
-Earlier operations are confined to stack allocation, alias-scope
-declarations, local empty-string setup, or the checked size computation.
-No path can first change the modeled heap counters or thread state.
+byte allocator to be the first call. Only scalar stack allocations
+and the checked size computation may precede it. Neither can change
+the modeled heap counters or thread state.
+
+The [grant checker](../../tools/llvm/composition_grant.blood) verifies
+the source-site pointer, four zero inputs for the previous allocation,
+the requested byte count and the byte-mode flag. It follows the
+allocator's 64-bit address in lane zero through the cast to address
+space zero and checks the exact pointer in the non-null assumption.
+Lane two supplies the capacity. The emitted comparison and assumption
+require at least the requested size. The independent allocator proof
+also checks the length returned in lane one.
 
 The two fixed requests use literal sizes 37 and 39. In the variable
 case, the checker follows the instance representation and offer bit
@@ -69,8 +77,14 @@ non-poison, non-null pointer in this model.
 Only under these premises does the proof runner expand the bundle
 as `icmp ne ptr %address, null` followed by the same `llvm.assume`
 on the comparison. The conversion has a fresh SSA name, a checked
-inverse and an exact LLVM assembly round trip. The distinct private
-allocator return uses the [complete aggregate argument](compiled-returns.md).
+inverse and an exact LLVM assembly round trip. The private allocator
+return uses the [complete aggregate argument](compiled-returns.md).
+Both fixed writers update an already complete triple. The
+[named PRELOGIN writer](../../tools/llvm/writer_output.blood)
+constructs a new triple after the payload paths join. It must pass the
+same complete-return check for all three fields before the verifier
+can use that representation.
+
 The [input controls](../../tools/llvm/reservation_site_tests.blood)
 reject changed operands, earlier effects, wrong size calculations,
 pointer mismatches and missing scope checks. Every run also replaces
@@ -85,7 +99,7 @@ pins the emitted allocation site, element size, operands and result
 fields for each of two additional constructors. They use the same
 non-null expansion and fresh-block argument as the frame writers.
 The slot allocator returns an address and capacity. The plan allocator
-also returns a length. These are separate ABI checks.
+returns an address, length and capacity. These are separate ABI checks.
 
 [handle_output](../../verification/llvm/tds.handle_output.saw)
 has no input. Its aligned allocation requests index two in an empty
@@ -100,9 +114,9 @@ The controls reduce capacity to three and change the type byte from
 
 [BulkLayout.encoder](../../verification/llvm/tds.BulkLayout.encoder.saw)
 covers every count from one through 4,096. Only the field pointer
-and count are initialized in the layout. Their field storage is
-allocated but unreadable. The result must preserve the field view,
-have an empty byte buffer and publish a fresh empty vector of
+and count are initialized in the 48-byte layout. Their field storage
+is allocated but unreadable. The 64-byte encoder must preserve the field
+view, have an empty byte buffer and publish a fresh empty vector of
 56-byte plans. Its capacity equals the number of whole plans that
 fit in the rounded bytes before the eight-byte guard. The dynamic
 observer checks the size of the block, without inspecting its contents.
