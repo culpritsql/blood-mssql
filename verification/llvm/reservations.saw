@@ -359,7 +359,7 @@ let row_stream_image modes metadata input = do {
     return (stream,finish);
 };
 
-let live_row_stream_with stored ordered suppressed = do {
+let row_stream_with_prior stored prior ordered suppressed = do {
     (columns,wires,bytes,memory,scan,end,a,b) <- ready_row;
     source <- llvm_alloc_readonly (llvm_array 13 (llvm_int 8));
     llvm_points_to source (llvm_term bytes);
@@ -372,7 +372,7 @@ let live_row_stream_with stored ordered suppressed = do {
         result_tag out {{ 0 : [8] }};
         let event n = llvm_elem slot n;
         if suppressed then do {
-            llvm_points_to_at_type (event 0) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+            llvm_points_to_at_type (event 0) (llvm_int 8) (llvm_term prior);
             uncached_counters {{ 0 : [64] }} {{ 0 : [64] }};
         } else do {
             llvm_points_to_at_type (event 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
@@ -386,6 +386,7 @@ let live_row_stream_with stored ordered suppressed = do {
     return (stream,observe);
 };
 
+let live_row_stream_with stored = row_stream_with_prior stored {{ 0 : [8] }};
 let live_row_stream = live_row_stream_with retained_pair;
 
 let row_event ordered suppressed tag = verify_reader (do {
@@ -409,7 +410,7 @@ let row_into suppressed tag = verify_reader (do {
 
 // Take ownership of one or two Int cells, clear them and reuse the exact
 // two-slot allocation. Only the live tag and payload bytes need exist.
-let prior_row = do {
+let observed_row = do {
     let word = llvm_int 64;
     previous <- llvm_alloc (llvm_array 9 word);
     count <- llvm_fresh_var "prior row width" word;
@@ -417,25 +418,54 @@ let prior_row = do {
     prior <- llvm_fresh_var "prior row values" (llvm_array 2 (llvm_int 32));
     let cell i = llvm_elem previous i;
     let intTag = llvm_term {{ 4 : [8] }};
-    llvm_points_to_at_type (cell 0) (llvm_int 8) intTag;
-    llvm_points_to_at_type (cell 1) (llvm_int 32) (llvm_term {{ prior@0 }});
-    llvm_conditional_points_to_at_type {{ count == 2 }} (cell 4) (llvm_int 8) intTag;
-    llvm_conditional_points_to_at_type {{ count == 2 }} (cell 5) (llvm_int 32) (llvm_term {{ prior@1 }});
-    llvm_points_to (llvm_elem previous 8) (llvm_term {{ 0 : [64] }});
+    let payload = do {
+        llvm_points_to_at_type (cell 0) (llvm_int 8) intTag;
+        llvm_points_to_at_type (cell 1) (llvm_int 32) (llvm_term {{ prior@0 }});
+        llvm_conditional_points_to_at_type {{ count == 2 }} (cell 4) (llvm_int 8) intTag;
+        llvm_conditional_points_to_at_type {{ count == 2 }} (cell 5) (llvm_int 32) (llvm_term {{ prior@1 }});
+        llvm_points_to (llvm_elem previous 8) (llvm_term {{ 0 : [64] }});
+    };
+    payload;
+    return (previous,count,payload);
+};
+
+let prior_row = do {
+    (previous,count,_) <- observed_row;
     return (previous,count);
 };
 
+let occupied_row = do {
+    (previous,count,payload) <- observed_row;
+    slot <- llvm_alloc (llvm_array 5 (llvm_int 64));
+    let mark n = llvm_points_to_at_type (llvm_elem slot n) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+    let owned = do {
+        mark 0;
+        mark 1;
+        retain_vector slot 2 3 4 previous count {{ 2 : [64] }};
+    };
+    owned;
+    let unchanged = do { owned; payload; };
+    return (slot,previous,unchanged);
+};
+
+// A complete but suppressed row advances the scanner and the same row
+// budget. Preserve the prior address, both tags, width, live cells,
+// capacity and reference word. No new allocation is charged.
+let preserve_row = verify_reader (do {
+    uncached_thread;
+    (slot,_,unchanged) <- occupied_row;
+    (stream,observe) <- row_stream_with_prior retained_pair {{ 1 : [8] }} {{ False }} true;
+    out <- result_buffer 16;
+    llvm_execute_func [out,stream,slot];
+    slot_flag out {{ False }} {{ False }};
+    observe out slot {{ 1 : [8] }};
+    unchanged;
+});
+
 let reuse_row expectedCapacity = verify_reader (do {
     uncached_thread;
-    (previous,count) <- prior_row;
-    let word = llvm_int 64;
-    let cap = {{ 2 : [64] }};
+    (slot,previous,_) <- occupied_row;
     let zero_count = {{ 0 : [64] }};
-    slot <- llvm_alloc (llvm_array 5 word);
-    let mark n = llvm_points_to_at_type (llvm_elem slot n) (llvm_int 8) (llvm_term {{ 1 : [8] }});
-    mark 0;
-    mark 1;
-    retain_vector slot 2 3 4 previous count cap;
     let stored result memory a b tag = do {
         uncached_counters zero_count zero_count;
         retained_pair_at previous expectedCapacity result memory a b tag;

@@ -432,3 +432,157 @@
 (assert (and cleanup-fault (not (preserves secondary first-diagnostic))))
 (check-sat)
 (pop 1)
+
+; Event ownership inside one resumed next_into. Zero is a vacant slot.
+; A positive ID names one logical event, not an allocation address. The
+; new event has its own ID even when it reuses an old row's storage.
+; Caller-held clones are outside this exclusive slot.
+(declare-const slot-id Int)
+(declare-const fresh-id Int)
+(assert (<= 0 slot-id))
+(assert (> fresh-id slot-id))
+(define-fun live ((id Int)) Bool (> id 0))
+
+; A parser step can reach no event, metadata, a row, or EndSet. An
+; incomplete row has not reached row_storage. A failure can occur
+; before the attempt or after taking storage, including a commit error.
+(declare-const candidate Int)
+(assert (<= 0 candidate 3))
+(declare-const parser-error Bool)
+(declare-const suppress Bool)
+(declare-const server-error Bool)
+(declare-const cancelling Bool)
+(define-fun permit () Bool (not (or suppress server-error cancelling)))
+(define-fun select-row () Bool (and (= candidate 2) permit))
+(define-fun take-control () Bool (and (or (= candidate 1) (= candidate 3)) permit))
+(define-fun decoded () Bool (and (not parser-error) (or select-row take-control)))
+(define-fun slot-after ((take-row Bool)) Int
+    (ite parser-error 0 (ite decoded fresh-id (ite take-row 0 slot-id))))
+(define-fun polled () Int (slot-after select-row))
+(define-fun pending-input () Bool (and (not parser-error) (not decoded)))
+(define-fun observed-slot ((id Int)) Bool
+    (and (= (not (live id)) (or parser-error (and pending-input (not (live slot-id)))))
+         (= (= id fresh-id) (and (not parser-error) permit (> candidate 0)))
+         (=> pending-input (= id slot-id))))
+(echo "pull.polled")
+(push 1)
+(assert (and (live slot-id) select-row parser-error (= polled 0)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (observed-slot polled)))
+(check-sat)
+(pop 1)
+(push 1)
+; Taking a suppressed row loses the event retained across a silent drain.
+(assert (and (= candidate 2) suppress (not (observed-slot (slot-after true)))))
+(check-sat)
+(pop 1)
+
+; Each nonfinal packet supplies at least one byte. A final, empty
+; packet is allowed, so include an outstanding EOM in the rank. Model
+; only successful pushes. Packet, parser and budget failures exit.
+(define-fun stream-limit () Int 1073741824)
+(define-fun queue-limit () Int (+ 16777216 32767))
+(declare-const first-slot Int)
+(declare-const received Int)
+(declare-const buffered Int)
+(declare-const consumed Int)
+(declare-const payload Int)
+(declare-const final-packet Bool)
+(declare-const refills Int)
+(define-fun packet-prefix ((id Int) (total Int) (queued Int) (n Int) (last Bool)) Bool
+    (and (= id first-slot) (<= 0 queued total stream-limit)
+         (<= queued queue-limit) (<= 0 n (+ total (tick last)))))
+(define-fun outstanding ((total Int) (last Bool)) Int
+    (+ (- stream-limit total) (tick (not last))))
+(define-fun wait-for-input () Bool
+    (and (packet-prefix slot-id received buffered refills false)
+         pending-input (<= 0 consumed buffered)
+         (<= 0 payload 32759)
+         (<= payload (- stream-limit received))
+         (<= payload (- queue-limit (- buffered consumed)))))
+(define-fun refill-step () Bool
+    (and (packet-prefix polled (+ received payload) (+ (- buffered consumed) payload)
+                        (+ refills 1) final-packet)
+         (<= 0 (outstanding (+ received payload) final-packet))
+         (< (outstanding (+ received payload) final-packet) (outstanding received false))))
+(echo "pull.refill")
+(push 1)
+(assert (and wait-for-input (live slot-id) (= payload 0) final-packet
+             (= received stream-limit) (= refills received) (= buffered queue-limit)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (not (and (=> (and (= slot-id first-slot) (<= 0 buffered received stream-limit)
+                           (<= buffered queue-limit))
+                      (packet-prefix slot-id received buffered 0 false))
+                  (=> (and wait-for-input (or final-packet (> payload 0))) refill-step))))
+(check-sat)
+(pop 1)
+(push 1)
+; Accepting an empty nonfinal packet admits a stuttering refill.
+(assert (and wait-for-input (= payload 0) (not final-packet) (not refill-step)))
+(check-sat)
+(pop 1)
+
+; Connect that packet prefix to the last outcome of the call. A transport
+; fault can bypass the decoder. A decoder fault has already cleared the
+; slot. Both routes converge on the same error branch in the caller.
+(declare-const decoder-fault Bool)
+(define-fun attempted () Bool (and suspended reading before-ok))
+(define-fun poll-returned () Bool
+    (and attempted (distinct parse interrupted) (or (distinct parse fault) decoder-fault)))
+(assert (=> poll-returned
+            (and (= parser-error (= parse fault)) (= decoded (= parse event))
+                 (=> (= parse end) eom))))
+(define-fun made () Bool (and poll-returned decoded))
+(define-fun provisional () Int (ite poll-returned polled slot-id))
+(define-fun retain-item () Bool (and made after-ok))
+(define-fun caller-slot ((retain Bool)) Int (ite retain provisional 0))
+(define-fun delivered-slot ((id Int)) Bool
+    (and (= id (ite handoff fresh-id 0)) (= (live id) handoff)))
+(echo "pull.visibility")
+(push 1)
+(assert (and suspended made (live slot-id) after-ok (live (caller-slot retain-item))))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (and suspended (not (delivered-slot (caller-slot retain-item)))))
+(check-sat)
+(pop 1)
+(push 1)
+; A successful poll preserves the old slot at EOM. A caller that relies
+; on the decoder to have cleared it would publish an old event again.
+(assert (and suspended poll-returned (= parse end) after-ok
+             (not (delivered-slot provisional))))
+(check-sat)
+(pop 1)
+
+; Count semantic retirements of old and newly decoded events. The move
+; into a recycled vector consumes the old event. A decoder failure can
+; do so too. A post-check failure must also revoke a provisional event.
+(define-fun retired-by-poll () Int
+    (tick (and poll-returned (live slot-id) (or parser-error decoded))))
+(define-fun retired-by-owner () Int (tick (and (not retain-item) (live provisional))))
+(define-fun accounted ((released Int)) Bool
+    (and (= (+ (tick (live slot-id)) (tick made))
+            (+ retired-by-poll released (tick handoff)))
+         (=> handoff (= released 0))
+         (=> (and (live slot-id) (not made)) (= (+ retired-by-poll released) 1))))
+(echo "pull.retirement")
+(push 1)
+(assert (and suspended made (live slot-id) stopped-after
+             (= retired-by-poll 1) (= retired-by-owner 1)))
+(check-sat)
+(pop 1)
+(push 1)
+(assert (and suspended (not (accounted retired-by-owner))))
+(check-sat)
+(pop 1)
+(push 1)
+; Skip only the revoke after decoding a new event across the deadline.
+(assert (and suspended made (>= after deadline) (not stopped-after)
+             (not (accounted 0))))
+(check-sat)
+(pop 1)

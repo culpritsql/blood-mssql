@@ -157,3 +157,37 @@ test "owned reads allocate no more than callback delivery for narrow and wide ro
         }
     }
 }
+
+@tag("fault")
+test "the pull slot reuses its row across packet boundaries and clears at terminal EOM" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        errdefer close_peer(move peer)
+        let c = ready_connection(move transport)
+        let sizes = try { queue_split_row(c, mut peer, .Complete)? } catch { failure => { c.close(); fail failure } }
+        let (conn, result) = provide { ScriptedDelivery(move sizes) } {
+            let stream = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+            assert stream.next() is .Some(.Metadata(_))
+            let values = Vec.with_capacity<tds.Value>(16)
+            let capacity = values.cap()
+            let slot: Option<tds.ReplyEvent> = .Some(.Row(move values))
+            assert stream.next_into(mut slot)
+            let assert .Some(.Row(before)) = slot
+            assert before.cap() == capacity && before == [tds.Value.Int(42)]
+            assert stream.next_into(mut slot)
+            let assert .Some(.Row(after)) = slot
+            assert after.cap() == capacity && after == [tds.Value.Int(43)]
+            assert stream.next_into(mut slot) && slot == .Some(.EndSet(.Some(2)))
+            assert !stream.next_into(mut slot) && slot.is_none() && stream.progress is .End
+            stream.finish()
+        }
+        errdefer conn.close()
+        let assert .Ok(summary) = result
+        assert summary.counts == [2u64] && summary.sets.is_empty()
+        expect_batch(mut peer, STREAM_BATCH, 0)?
+        drive_exchange(mut conn, mut peer, .Batch, true, 0)?
+        conn.close()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}

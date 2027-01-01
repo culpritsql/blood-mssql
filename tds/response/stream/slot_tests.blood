@@ -105,3 +105,96 @@ test "next_into empties a failed slot on malformed rows and sticky failures with
         require_stopped(move stream, problem)
     }
 }
+
+test "poll_into keeps the prior row and its capacity until a complete replacement is available" {
+    for encoded in ["d12a000000", "d2002a000000"] {
+        let row = reply_bytes([encoded.clone()])?
+        for cut in 0..row.len() {
+            let stream = ReplyStream.new(.Query)?
+            stream.push(reply_bytes([FIXTURE_INT])?)?
+            assert stream.next()? is .Some(.Metadata(_))
+            let slot = prior_row()
+            let assert .Some(.Row(before)) = slot
+            let capacity = before.cap()
+            stream.push(row[..cut])?
+            assert !stream.poll_into(mut slot)? && slot == prior_row()
+            stream.push(row[cut..])?
+            assert stream.poll_into(mut slot)?
+            let assert .Some(.Row(after)) = slot
+            assert after.cap() == capacity && after == [Value.Int(42)]
+
+            let held = slot.clone()
+            stream.push(reply_bytes(["d12b000000"])?)?
+            assert stream.poll_into(mut slot)? && slot == .Some(.Row([.Int(43)]))
+            stream.push(reply_bytes([FIXTURE_FINAL])?)?
+            assert stream.poll_into(mut slot)? && slot == .Some(.EndSet(.None))
+            assert !stream.poll_into(mut slot)? && slot == .Some(.EndSet(.None))
+            assert !stream.next_into(mut slot)? && slot.is_none()
+            assert !stream.finish()?.failed
+            assert held == .Some(.Row([.Int(42)]))
+        }
+    }
+}
+
+test "poll_into preserves the prior event through discarded rows and interrupted replies" {
+    for cancel in [false, true] {
+        let stream = ReplyStream.new(.Query)?
+        stream.push(reply_bytes([FIXTURE_INT])?)?
+        let slot = prior_row()
+        assert stream.poll_into(mut slot)? && slot is .Some(.Metadata(_))
+        let columns = slot.clone()
+        if cancel { stream.interrupt()? } else { stream.discard_events() }
+        stream.push(reply_bytes(["d12a000000d2002b000000"])?)?
+        assert !stream.poll_into(mut slot)? && slot == columns
+        slot = prior_row()
+        let done = if cancel { FIXTURE_ATTENTION } else { "fd020000000000000000000000" }
+        stream.push(reply_bytes([FIXTURE_ERROR, "d12c000000", done])?)?
+        assert !stream.poll_into(mut slot)? && slot == prior_row()
+        let reply = stream.finish()?
+        assert reply.failed && reply.attention_ack == cancel
+        assert reply.server_error == first_error_value(.Recoverable)
+    }
+}
+
+test "poll_into drains rows after a server error without replacing the last delivered event" {
+    let stream = ReplyStream.new(.Query)?
+    stream.push(reply_bytes([FIXTURE_INT, "d12a000000"])?)?
+    let slot: Option<ReplyEvent> = .None
+    assert stream.poll_into(mut slot)? && slot is .Some(.Metadata(_))
+    assert stream.poll_into(mut slot)? && slot == .Some(.Row([.Int(42)]))
+    stream.push(reply_bytes([FIXTURE_ERROR, "d12b000000", "fd020000000000000000000000"])?)?
+    assert !stream.poll_into(mut slot)? && slot == .Some(.Row([.Int(42)]))
+    let summary = stream.finish()?
+    assert summary.failed && summary.server_error == first_error_value(.Recoverable)
+}
+
+test "poll_into clears an occupied slot for both new and sticky failures" {
+    for late in [false, true] {
+        let stream = ReplyStream.new(.Query)?
+        stream.push(reply_bytes([FIXTURE_INT])?)?
+        assert stream.next()? is .Some(.Metadata(_))
+        let slot = prior_row()
+        if late { stream.push(reply_bytes([FIXTURE_ERROR])?)? }
+        stream.push(reply_bytes(["d201"])?)?
+        let assert .Err(problem) = try stream.poll_into(mut slot)
+        assert slot.is_none() && problem.cause == .Protocol("unexpected SQL NULL")
+        assert problem.server == if late { first_error_value(.Recoverable) } else { .None }
+        slot = prior_row()
+        assert (try stream.poll_into(mut slot)) == .Err(problem.clone())
+        assert slot.is_none()
+        require_stopped(move stream, problem)
+    }
+}
+
+test "poll_into retains the last event across return status and fragmented procedure outputs" {
+    let contract = procedure_contract()?
+    let stream = ReplyStream.for_procedure(move contract)
+    let slot: Option<ReplyEvent> = .Some(.EndSet(.Some(7)))
+    let body = reply_bytes([FIXTURE_STATUS, OUTPUT_B, OUTPUT_D, OUTPUT_A, OUTPUT_C, FIXTURE_DONEPROC])?
+    for byte in body {
+        stream.push([byte])?
+        assert !stream.poll_into(mut slot)? && slot == .Some(.EndSet(.Some(7)))
+    }
+    let final = stream.finish_with_outputs()?
+    assert final.outputs.len() == 4 && final.reply.result.return_status.is_some()
+}

@@ -1,0 +1,179 @@
+/// Independent NVARCHAR(512) and VARBINARY(1024) fixtures. Both columns
+/// accept NULL, so their cells can change storage class in either order.
+namespace tds
+
+priv fn field_headers() -> Vec<u8> from {} fails { std.Malformed } {
+    reply_bytes([
+        "810200",
+        "000000000100e700040904d00034016e00",
+        "000000000100a50004016200",
+    ])?
+}
+
+priv fn append_fields(mut body: Vec<u8>, units: u16, code: u16, length: u16, byte: u8)
+    requires units <= 512 && length <= 1024
+{
+    body.push(0xd1)
+    body.push_u16_le(units * 2)
+    for _ in 0u64..units.to_u64() { body.push_u16_le(code) }
+    body.push_u16_le(length)
+    for _ in 0u64..length.to_u64() { body.push(byte) }
+}
+
+priv fn expect_fields(slot: Option<ReplyEvent>, text: str, length: u64, byte: u8) needs { std.test.Asserts } {
+    let assert .Some(.Row(values)) = slot
+    assert values.len() == 2
+    let assert .Text(actual) = values[0]
+    assert actual == text
+    let assert .Binary(data) = values[1]
+    assert data.len() == length
+    for b in data { assert b == byte }
+}
+
+priv fn field_stream(move body: Vec<u8>) -> ReplyStream
+    needs { std.test.Asserts } fails { ReplyFailure, std.Malformed }
+{
+    body.push_bytes(reply_bytes([FIXTURE_FINAL])?)
+    let stream = ReplyStream.new(.Query)?
+    stream.push(body)?
+    assert stream.next()? is .Some(.Metadata(_))
+    move stream
+}
+
+test "owned fields overwrite every byte as the decoded payload shrinks" {
+    let body = field_headers()?
+    append_fields(mut body, 192, 0x03bb, 96, 0xaa)
+    append_fields(mut body, 128, 0x00e9, 64, 0x17)
+    append_fields(mut body, 80, 65, 14, 0)
+    let stream = field_stream(move body)?
+    let slot = stream.next()?
+    expect_fields(slot, std.text.repeat("λ", 192), 96, 0xaa)
+    assert stream.next_into(mut slot)?
+    expect_fields(slot, std.text.repeat("é", 128), 64, 0x17)
+    assert stream.next_into(mut slot)?
+    expect_fields(slot, std.text.repeat("A", 80), 14, 0)
+    assert stream.next_into(mut slot)? && slot == .Some(.EndSet(.None))
+    assert !stream.finish()?.failed
+}
+
+test "retained fields survive reuse, growth, omission and empty values" {
+    let body = field_headers()?
+    append_fields(mut body, 80, 0x03bb, 88, 0x45)
+    append_fields(mut body, 80, 0x00e9, 88, 0x87)
+    append_fields(mut body, 512, 0x03a9, 1024, 0x91)
+    body.push_bytes([0xd2, 0x03])
+    append_fields(mut body, 0, 0, 0, 0)
+    let stream = field_stream(move body)?
+    let slot = stream.next()?
+    let kept = slot.clone()
+    assert stream.next_into(mut slot)?
+    expect_fields(slot, std.text.repeat("é", 80), 88, 0x87)
+    assert stream.next_into(mut slot)?
+    expect_fields(slot, std.text.repeat("Ω", 512), 1024, 0x91)
+    assert stream.next_into(mut slot)?
+    assert slot == .Some(.Row([.Null(.Text), .Null(.Binary)]))
+    assert stream.next_into(mut slot)?
+    expect_fields(slot, "", 0, 0)
+    assert stream.next_into(mut slot)? && slot == .Some(.EndSet(.None))
+    assert !stream.finish()?.failed
+    expect_fields(kept, std.text.repeat("λ", 80), 88, 0x45)
+}
+
+test "invalid text after an owned row clears the output and preserves the earlier alias" {
+    let body = field_headers()?
+    append_fields(mut body, 97, 0x00e9, 51, 0x67)
+    append_fields(mut body, 1, 0xd800, 4, 0x55)
+    let stream = field_stream(move body)?
+    let slot = stream.next()?
+    let held = slot.clone()
+    let assert .Err(problem) = try stream.next_into(mut slot)
+    assert problem.cause is .Protocol(_) && slot.is_none()
+    assert (try stream.next_into(mut slot)) == .Err(problem.clone())
+    let assert .Err(terminal) = try stream.finish()
+    assert terminal == problem
+    expect_fields(held, std.text.repeat("é", 97), 51, 0x67)
+}
+
+test "a reused rowversion retains its exact length check after a prior field was replaced" {
+    let body = reply_bytes([
+        "810200",
+        "000000000100e700040904d00034016e00",
+        "500000000100a5080000",
+    ])?
+    append_fields(mut body, 192, 0x03bb, 8, 0x0f)
+    append_fields(mut body, 160, 0x03a9, 8, 0xab)
+    append_fields(mut body, 127, 0x03bb, 7, 0xcd)
+    let stream = field_stream(move body)?
+    let slot = stream.next()?
+    expect_fields(slot, std.text.repeat("λ", 192), 8, 0x0f)
+    assert stream.next_into(mut slot)?
+    expect_fields(slot, std.text.repeat("Ω", 160), 8, 0xab)
+    let held = slot.clone()
+    let assert .Err(problem) = try stream.next_into(mut slot)
+    assert problem.cause is .Protocol(_) && slot.is_none()
+    expect_fields(held, std.text.repeat("Ω", 160), 8, 0xab)
+    let assert .Err(terminal) = try stream.finish()
+    assert terminal == problem
+}
+
+test "owned fields reject overlarge and incompatible storage from callers" {
+    let wire = WireType { sql_type: .Binary, tag: 0xa5, width: 42, format: .Data(.Binary) }
+    let long = SHORT_DATA_BYTES.to_u64() + 1
+    let row: Vec<Value> = [
+        .Binary(Vec.filled<u8>(long, 0x17)),
+        .Text(std.text.repeat("x", long)),
+        .Text("short"),
+        .Int(128),
+        .Binary([0xa3]),
+    ]
+    for i in 0u64..4 { assert take_field_storage(mut row, i, wire, .Binary).is_empty() }
+    assert take_field_storage(mut row, 5, wire, .Binary).is_empty()
+    assert take_field_storage(mut row, 4, wire, .Utf8).is_empty()
+    let plp = WireType { width: 0xffff, ..wire }
+    assert take_field_storage(mut row, 4, plp, .Binary).is_empty()
+    assert row[4] == .Binary([0xa3])
+    assert take_field_storage(mut row, 4, wire, .Binary) == [0xa3]
+    assert row[4] == .Null(.Binary)
+}
+
+test "owned fields accept caller storage of a different width or payload type" {
+    let body = field_headers()?
+    append_fields(mut body, 93, 0x03bb, 38, 0x0f)
+    append_fields(mut body, 130, 65, 73, 0x9d)
+    append_fields(mut body, 69, 0x03b6, 32, 0x8e)
+    let stream = field_stream(move body)?
+    let slot: Option<ReplyEvent> = .Some(.Row([.Text("unrelated")]))
+    assert stream.next_into(mut slot)?
+    expect_fields(slot, std.text.repeat("λ", 93), 38, 0x0f)
+    let prior = slot.clone()
+    slot = .Some(.Row([.Int(1), .Int(2), .Int(3)]))
+    assert stream.next_into(mut slot)?
+    expect_fields(slot, std.text.repeat("A", 130), 73, 0x9d)
+    slot = .Some(.Row([.Binary(Vec.filled<u8>(300, 0xff)), .Text(std.text.repeat("!", 200))]))
+    let held = slot.clone()
+    assert stream.next_into(mut slot)?
+    expect_fields(slot, std.text.repeat("ζ", 69), 32, 0x8e)
+    assert stream.next_into(mut slot)? && slot == .Some(.EndSet(.None))
+    assert !stream.finish()?.failed
+    assert held == .Some(.Row([.Binary(Vec.filled<u8>(300, 0xff)), .Text(std.text.repeat("!", 200))]))
+    expect_fields(prior, std.text.repeat("λ", 93), 38, 0x0f)
+}
+
+// The runtime allocation counter is a host effect. The shared tests above
+// check the same replacement and alias behavior in the virtual machine.
+@tag("host")
+test "owned fields reuse both backing buffers on a native pull" {
+    let body = field_headers()?
+    append_fields(mut body, 192, 0x03bb, 96, 0xaa)
+    append_fields(mut body, 128, 0x00e9, 64, 0x17)
+    let stream = field_stream(move body)?
+    let slot = stream.next()?
+    expect_fields(slot, std.text.repeat("λ", 192), 96, 0xaa)
+    let before = std.perf.heap_allocs()
+    let delivered = stream.next_into(mut slot)?
+    let after = std.perf.heap_allocs()
+    assert delivered && before == after
+    expect_fields(slot, std.text.repeat("é", 128), 64, 0x17)
+    assert stream.next_into(mut slot)? && slot == .Some(.EndSet(.None))
+    assert !stream.finish()?.failed
+}

@@ -30,11 +30,20 @@ connection closure.
 
 ## Reusing an event slot
 
-A tight loop can pass the previous event back to [`next_into`](../../mssql/connection/query_stream.blood). The driver can reuse the storage of a uniquely owned row. The slot is an ordinary `Option<tds.ReplyEvent>`. Move a value out with `slot.take()` to keep it. A clone kept by the caller must remain readable and unchanged. Sharing, an intervening packet or a change of result set can require a new allocation. No particular reuse count is part of the API.
+A tight loop can pass the previous event back to [`next_into`](../../mssql/connection/query_stream.blood). The driver can reuse the storage of a uniquely owned row. The slot is an ordinary `Option<tds.ReplyEvent>`. Move a value out with `slot.take()` to keep it. A clone kept by the caller must remain readable and unchanged. A row split across packets can reuse the same storage. A retained alias, a wider row or a change of result set can require a new allocation. No particular reuse count is part of the API.
 
-The lower-level [`tds.ReplyStream.next_into`](../../tds/response/stream/reply.blood) returns false when the current packet needs more bytes or no visible event remains. It clears the slot on false and before propagating a failure. The client handles packet reads and records the first failure for `finish()`. Both entry points replace the previous event even when no new row can be published.
+The [packet decoder](../../tds/response/stream/reply.blood) offers two operations. Each returns true only after replacing the slot with a complete provisional event. Each clears the slot before returning a decoding failure, including a stored failure.
 
-The [storage test](../../mssql/fault/query_storage_tests.blood) checks narrow and wide projections over TLS. For a single packet of 128 rows, each slot read after the first must save at least one allocation compared with ordinary owned reads. The [interruption tests](../../mssql/fault/query_interrupt_tests.blood) advance the clock between decoding and delivery. A rejected row must leave no visible event, the original timeout must reach the caller, and the validated session must handle another query.
+| Packet operation | What happens when no new event is available |
+| --- | --- |
+| `tds.ReplyStream.next_into` | Returns false and clears the slot. |
+| `tds.ReplyStream.poll_into` | Returns false and preserves the previous slot. The decoder may still have consumed tokens, including a server error, procedure outputs or discarded rows. |
+
+Use the returned Boolean to decide whether to inspect a new event. Keep polling after every push until the result is false. At the end of the message, call `finish` or `finish_with_outputs` to check the final tokens and server status. A false result alone cannot confirm success.
+
+The client uses `poll_into` across packet reads. Only the next visible event, the end of delivery or a failure can replace the caller's slot. The public `QueryStream.next_into` clears it on every false result and keeps the first failure for `finish`.
+
+The [storage test](../../mssql/fault/query_storage_tests.blood) checks narrow and wide projections over TLS. A separate encrypted reply splits one row across packets. It checks the original spare capacity before and after the split, verifies both rows, consumes EndSet, clears the slot at message end and issues another request on the same connection. For a single packet of 128 rows, each slot read after the first must save at least one allocation compared with ordinary owned reads. The [interruption tests](../../mssql/fault/query_interrupt_tests.blood) advance the clock between decoding and delivery. A rejected row must leave no visible event, the original timeout must reach the caller, and the validated session must handle another query.
 
 ## Ownership and dependencies
 
@@ -121,6 +130,21 @@ pending error, and returns only the shutdown status.
 
 ## Evidence and limits
 
+* Four additional obligations in the [pull model](../../verification/smt/pull.smt2)
+  follow a caller-owned event through arbitrary refills. A logical ID
+  distinguishes successive events even when they share an allocation.
+  The slot can change on actual delivery or decoder failure. Every
+  successful refill preserves the previous event and decreases remaining
+  stream bytes plus one for an outstanding EOM. This rank counts an
+  empty final packet and relies on rejection of empty continuations.
+  Returned effects and progress are assumptions. No bound on time
+  spent waiting for input follows from this arithmetic.
+* Only a delivered event that passes the second checkpoint may reach
+  the caller. The ownership ledger counts one retirement of a prior
+  event if present. A newly decoded event can require a second retirement
+  when cancellation or timeout intervenes. The counts apply to logical
+  events, including moves into a reused row. They do not model allocator
+  reference counts, individual cell destruction or caller-held aliases.
 * The [pull model](../../verification/smt/pull.smt2) checks the finite
   ownership and delivery decisions. Each property has a satisfiable
   guard, a proof by contradiction and a reachable incorrect decision.

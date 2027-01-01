@@ -1086,7 +1086,7 @@ let track_row_state field phase = do {
     return observe;
 };
 
-// Option<ReplyEvent> occupies five words. Rejection, suppression and
+// A consuming next_into clears the slot. Rejection, suppression and
 // incomplete input must all leave the caller's slot empty. On success
 // the separate returned Boolean must agree with the slot.
 let empty_event_slot = do {
@@ -1107,16 +1107,51 @@ let replace_event initial out stream rejected emit = do {
 
 let into_event = replace_event empty_event_slot;
 
-let delivery_cases invoke batch precedence = do {
+// EndSet is unconditionally local. Prior rows and metadata here have
+// empty zero-capacity vectors. A vacant slot need not have a payload.
+let local_event = do {
+    present <- llvm_fresh_var "present" (llvm_int 8);
+    kind <- llvm_fresh_var "event" (llvm_int 8);
+    llvm_precond {{ (present < 2) && (kind < 3) }};
+    prior <- llvm_fresh_var "report" (llvm_array 3 (llvm_int 64));
+    slot <- result_buffer 4;
+    result_tag slot present;
+    let payload visible = do {
+        llvm_conditional_points_to_at_type visible (llvm_elem (llvm_elem slot 1) 0) (llvm_int 8) (llvm_term kind);
+        let at = llvm_elem (llvm_elem slot 1) 1;
+        llvm_conditional_points_to_at_type visible at (llvm_array 3 (llvm_int 64))
+            (llvm_term {{ if kind == 2 then prior else zero }});
+    };
+    payload {{ present == 1 }};
+    return (slot,present,payload);
+};
+let prior_local_event = do {
+    (slot,_,_) <- local_event;
+    return slot;
+};
+
+// A poll must preserve a prior event until one becomes available.
+// A reported error clears the slot even when the stream was stopped.
+let poll_event out stream rejected emit = do {
+    (slot,present,payload) <- local_event;
+    llvm_execute_func [out,stream,slot];
+    slot_flag out rejected emit;
+    result_tag slot {{ if rejected then 0 else if emit then 1 else present }};
+    payload {{ ~rejected && ~emit && (present == 1) }};
+};
+
+let stream_cases invoke reject batch precedence = do {
     rule <- first_stream_byte invoke batch precedence;
     stopped <- verify_reader (do {
         (out,stream,observe) <- stopped_stream;
-        invoke out stream {{ True }} {{ False }};
+        reject out stream {{ True }} {{ False }};
         observe;
     });
     retention <- stream_diagnostic invoke batch;
     return ();
 };
+let delivery_cases invoke = stream_cases invoke invoke;
+let poll_cases = stream_cases poll_event (replace_event prior_local_event);
 
 // None of a byte vector has a sentinel capacity. In particular this
 // differs from Some of an empty vector, which can have zero capacity.

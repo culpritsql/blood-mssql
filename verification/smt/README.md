@@ -26,7 +26,7 @@ The [manifest](../../tools/proofs/solver.blood) lists every property and negativ
 | [Notification request](notifications.smt2) | 8 | 8 | 8 | UTF-16 byte lengths, timeout admission, first packet, message capacity and continuation boundaries | [Notification requests](../../docs/proofs/notifications.md) |
 | [Notification read](receipt.smt2) | 6 | 6 | 6 | Result shape, conversation settlement, commit outcome, provisional message transfer, cleanup and shared deadline | [Notification reads](../../docs/proofs/notifications.md) |
 | [Deferred release](shield.smt2) | 3 | 3 | 3 | Saturating shield entry, saved depth restoration and nested exits for all 64-bit control words | [Owned queries](../../docs/proofs/owned-stream.md) |
-| [Pull streams](pull.smt2) | 11 | 11 | 11 | Inductive owner counts, sticky read failures, request deadlines, result delivery, interruption, release and preservation of independent failure details | [Owned queries](../../docs/proofs/owned-stream.md) |
+| [Pull streams](pull.smt2) | 15 | 15 | 15 | Event and channel owner counts, packet refill rank, sticky read failures, request deadlines, result delivery, interruption, release and preservation of independent failure details | [Owned queries](../../docs/proofs/owned-stream.md) |
 | [Session traces](session.smt2) | 23 | 23 | 22 | Opening, command admission, descriptors, recovery, cleanup and completion | [Evidence and limitations](../../docs/proofs/session-decisions.md) |
 | [Idle inspection](health.smt2) | 4 | 4 | 4 | TLS and packet boundaries, write admission, release and ping shape | [Evidence and limitations](../../docs/proofs/liveness.md) |
 | [Reset](reset.smt2) | 7 | 7 | 7 | Admission, first packet, acknowledgement budget, completion, environment and owner release | [Reset barrier](../../docs/proofs/reset.md) |
@@ -64,7 +64,7 @@ The [manifest](../../tools/proofs/solver.blood) lists every property and negativ
 | [Adapter iteration](adapter-iteration.smt2) | 5 | 5 | 5 | Cursor, capacity and byte preservation across row decoding | [Iteration proof](../../docs/proofs/symbolic-adapter.md) |
 | [REAL conversion](adapter-widen.smt2) | 3 | 3 | 3 | Exact widening of finite binary32 values to binary64 | [Value conversion](../../docs/proofs/symbolic-adapter.md) |
 | [Adapter](adapter.smt2) | 4 | 4 | 3 | [Affected count](../../mssql.sql/rows.blood), [statement and slots](../../mssql.sql/binding.blood), [parameter budget](../../mssql.sql/parameters.blood), [comment depth](../../mssql.sql/lexer.blood) | [Rows](../../mssql.sql/rows_tests.blood), [binding](../../mssql.sql/binding_tests.blood), [slot model](../../mssql.sql/slot_model_tests.blood) |
-| **Total** | 327 | 327 | 307 | 44 suites | 961 solver queries |
+| **Total** | 331 | 331 | 311 | 44 suites | 973 solver queries |
 
 ## Assumptions and composition
 

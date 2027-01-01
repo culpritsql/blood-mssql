@@ -6,7 +6,7 @@ priv const PLP_NULL: u64 = 0xffff_ffff_ffff_ffff
 priv const PLP_UNKNOWN: u64 = 0xffff_ffff_ffff_fffe
 
 priv fn read_data(
-    mut r: std.bytes.Reader, wire: WireType, encoding: DataEncoding, decoding: TextDecoding = .{},
+    mut r: std.bytes.Reader, wire: WireType, encoding: DataEncoding, decoding: TextDecoding = .{}, move storage: Vec<u8> = [],
 ) -> Value from {} fails { Error } {
     if uses_plp(wire) { return read_plp(mut r, wire, encoding, decoding)? }
     if wire.sql_type is .Image | .LegacyText | .NText { return read_legacy(mut r, wire, encoding, decoding)? }
@@ -16,6 +16,12 @@ priv fn read_data(
     if length > wire.width { fail .Protocol("data exceeds column width") }
     let bytes = read_span(mut r, length.to_u64())?
     if wire.sql_type is .Vector(dimensions) { return decode_vector(bytes, dimensions)? }
+    if encoding is .Utf16 { return .Text(decode_utf16(bytes, decoding.utf16, move storage)?) }
+    if (encoding is .Binary | .RowVersion) && !bytes.is_empty() && storage.cap() >= bytes.len() {
+        storage.clear()
+        storage.push_bytes(bytes)
+        return .Binary(move storage)
+    }
     decode_data(bytes, encoding, decoding)?
 }
 
@@ -142,4 +148,24 @@ priv fn read_plp_chunk(mut r: std.bytes.Reader, mut stream: Plp) -> bool fails {
     if piece.is_empty() { return false }
     stream.payload.push_bytes(piece)
     true
+}
+
+// Take storage only from the current column. Conversion and mutation must
+// detach shared buffers before writing. Bound any retained capacity by
+// the maximum short-field size, even if a caller supplied the previous row.
+priv fn take_field_storage(mut cells: Vec<Value>, i: u64, wire: WireType, encoding: DataEncoding) -> Vec<u8> from {} {
+    if i >= cells.len() || wire.width > SHORT_DATA_BYTES || !(wire.sql_type is .Text | .Binary) ||
+        !(encoding is .Utf16 | .Binary | .RowVersion) { return [] }
+    let prior = std.mem.replace(mut cells[i], .Null(wire.sql_type))
+    let buffer = match move prior {
+        .Text(s) => {
+            if s.len() <= INLINE_UTF8_BYTES || s.len() > SHORT_DATA_BYTES { return [] }
+            let bytes = std.text.into_bytes(move s)
+            bytes.into_vec()
+        },
+        .Binary(bytes) => move bytes,
+        _ => return [],
+    }
+    if buffer.cap() > SHORT_DATA_BYTES { return [] }
+    move buffer
 }

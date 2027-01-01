@@ -453,3 +453,89 @@ let scalar_checked_scale input scale = do {
     return {{ \(wanted:[8]) (units:Integer) ->
         (scale == wanted) && (layouts == expected) && aligned units }};
 };
+
+// Integer decoding and scalar-prefix validation are independent of
+// both InvalidText choices. Quantify all four UTF-16/code-page combinations.
+let scalar_decoding = do {
+    options <- llvm_fresh_var "decoding" (llvm_array 2 (llvm_int 8));
+    llvm_precond {{ (options@0 < 2) && (options@1 < 2) }};
+    policy <- llvm_alloc_readonly (llvm_array 2 (llvm_int 8));
+    llvm_points_to policy (llvm_term options);
+    return policy;
+};
+
+// Fixed and nullable BIT, TINYINT, SMALLINT, INT and BIGINT. A prefix
+// that disagrees with the physical width rejects before reading payload.
+// A BIT payload is consumed, then rejected if it is not zero or one.
+let read_ordinal execute tag_of = verify_yices (do {
+    (reader, source, len, pos, memory) <- new_reader;
+    kind <- llvm_fresh_var "sqlKind" (llvm_int 8);
+    format <- llvm_fresh_var "format" (llvm_int 8);
+    llvm_precond {{ (kind <= 4) && ((format == 20) || (format == 21)) }};
+    let size = {{ (if kind < 2 then 1 else if kind == 2 then 2 else if kind == 3 then 4 else 8) : [8] }};
+    let width = {{ (zero : [56]) # size }};
+    let fixed = {{ format == 20 }};
+    let transmitted = {{ (~fixed) && (pos < len) }};
+    let code = {{ arrayLookup memory pos }};
+    let field = {{ if transmitted then pos + 1 else pos }};
+    let absent = {{ transmitted && (code == 0) }};
+    let payload = {{ fixed || (transmitted && (code == size)) }};
+    let full = {{ payload && (len - field >= width) }};
+    let octets = {{ arrayRangeLookup memory field : [8][8] }};
+    let integer = {{ full && ((kind != 0) || (octets@0 < 2)) }};
+    let end = {{ if full then field + width else field }};
+    let ok = {{ absent || integer }};
+    let sql = {{ [kind,0,0] : [3][8] }};
+    let tag = {{ (if fixed then (if kind == 0 then 0x32 else if kind == 1 then 0x30
+                  else if kind == 2 then 0x34 else if kind == 3 then 0x38 else 0x7f)
+                  else if kind == 0 then 0x68 else 0x26) : [8] }};
+    wire <- llvm_alloc_readonly (llvm_struct_type [llvm_int 32, llvm_array 12 (llvm_int 8)]);
+    llvm_points_to wire (llvm_struct_value [
+        llvm_term {{ (zero : [24]) # size }}, llvm_term {{ [0,0,0,0,0,0] # sql # [format,0,tag] }}
+    ]);
+    out <- result_buffer 4;
+    policy <- scalar_decoding;
+    execute out reader wire policy;
+    reader_outcome reader source len end out ok;
+    let data = llvm_elem out 1;
+    let value = llvm_elem data 1;
+    llvm_conditional_points_to_at_type ok (llvm_elem data 0) (llvm_int 8)
+        (llvm_term (tag_of absent kind));
+    llvm_conditional_points_to_at_type absent value (llvm_array 3 (llvm_int 8)) (llvm_term sql);
+    llvm_conditional_points_to_at_type {{ integer && (kind < 2) }} value (llvm_int 8)
+        (llvm_term {{ octets@0 }});
+    llvm_conditional_points_to_at_type {{ integer && (kind == 2) }} value (llvm_int 16)
+        (llvm_term {{ join (reverse (take `{2} octets)) }});
+    llvm_conditional_points_to_at_type {{ integer && (kind == 3) }} value (llvm_int 32)
+        (llvm_term {{ join (reverse (take `{4} octets)) }});
+    llvm_conditional_points_to_at_type {{ integer && (kind == 4) }} value (llvm_int 64)
+        (llvm_term {{ join (reverse octets) }});
+});
+
+// In all length-prefixed scalar families the zero prefix preserves the
+// three-byte logical type. A missing prefix or mismatched nondecimal
+// width is terminal. Decimal's variable storage rule is separate.
+let read_prefix execute = verify_yices (do {
+    (reader, source, len, pos, memory) <- new_reader;
+    sql <- llvm_fresh_var "sql" (llvm_array 3 (llvm_int 8));
+    width <- llvm_fresh_var "width" (llvm_int 32);
+    tag <- llvm_fresh_var "tag" (llvm_int 8);
+    let kind = {{ sql@0 }};
+    let code = {{ arrayLookup memory pos }};
+    let present = {{ pos < len }};
+    let absent = {{ present && (code == 0) }};
+    llvm_precond {{ (kind < 19) && (kind != 7) && (kind != 8) }};
+    llvm_precond {{ (~present) || absent || ((kind != 10) && (((zero : [24]) # code) != width)) }};
+    let end = {{ if present then pos + 1 else pos }};
+    wire <- llvm_alloc_readonly (llvm_struct_type [llvm_int 32, llvm_array 12 (llvm_int 8)]);
+    llvm_points_to wire (llvm_struct_value [
+        llvm_term width, llvm_term {{ [0,0,0,0,0,0] # sql # [21,0,tag] }}
+    ]);
+    out <- result_buffer 4;
+    policy <- scalar_decoding;
+    execute out reader wire policy;
+    reader_outcome reader source len end out absent;
+    let data = llvm_elem out 1;
+    llvm_conditional_points_to_at_type absent (llvm_elem data 0) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    llvm_conditional_points_to_at_type absent (llvm_elem data 1) (llvm_array 3 (llvm_int 8)) (llvm_term sql);
+});
