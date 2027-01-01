@@ -88,6 +88,8 @@ The compiled [watch release](../../verification/llvm/mssql.release_watch.saw) ex
 
 The fresh transport normally owns a live descriptor. These inactive fixtures make no reachability claim about that path. The [live close continuation](../../verification/continuation/mssql.release_watch.cfg) checks both outcomes across the poll provider boundary and the drop of its returned poller.
 
+The [handshake failure owner](../../verification/llvm/mssql.handshake_failure.saw) consumes both inactive poller states with an empty event vector and either no previous release or a saved I/O error. The result always keeps the original handshake cause, with no server diagnostic. A single release failure moves directly to the cleanup field. When both releases fail, the compiled collector allocates one 200-byte block, writes the saved socket fault before the poll fault, and publishes two entries with room for four. That case checks distinct message pointers for the primary and saved errors. The other three cases keep an arbitrary initialized primary cause and consume no heap budget.
+
 ## TLS to PRELOGIN
 
 The [secure_endpoint control check](../../tools/llvm/continuation_secure.blood) follows the descriptor, identity, trust store, deadline and service reference into `secure_socket`. It checks the handoff around the handshake and PRELOGIN calls for both results.
