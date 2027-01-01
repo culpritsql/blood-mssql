@@ -305,16 +305,20 @@ let request_retired phase = do {
     llvm_precond {{ phase == 6 }};
     return unchecked_request_text;
 };
-let channel_request_owner reason prior phase = do {
+let occupied_channel prior = do {
     (place,queue,payload,scratch,_) <- channel_slots;
     llvm_precond {{ drop `{56} (prior@0) == 1 }};
-    check <- reason phase;
     let channel conn = do {
         llvm_points_to (llvm_elem conn 0) (llvm_term {{ prior@0 }});
         place (llvm_cast_pointer (llvm_elem conn 1) (llvm_array 72 (llvm_int 64))) queue payload scratch;
         llvm_points_to_at_type (llvm_elem conn 73) (llvm_array 54 (llvm_int 64))
             (llvm_term {{ drop `{73} prior }});
     };
+    return channel;
+};
+let channel_request_owner reason prior phase = do {
+    channel <- occupied_channel prior;
+    check <- reason phase;
     return (channel,check);
 };
 
@@ -1228,21 +1232,47 @@ let pooled_connection typed = do {
     };
 };
 
-// The connection after delivery may differ from the one lent by the
-// pin. Each exit forwards the entire current image to return_pinned.
-let return_stream_owner observe = do {
-    let transfer typed = verify_reader (do {
-        outgoing <- llvm_alloc connection_layout;
-        current <- llvm_alloc_readonly connection_layout;
-        owner <- pooled_connection typed;
-        owner current;
-        llvm_execute_func [outgoing,current];
-        observe owner outgoing;
-    });
-    raw <- transfer false;
-    message <- transfer true;
+// Check arbitrary bytes, a retained rollback message and the three
+// independent channel buffers without reading their backing storage.
+let checked_connection_move transfer = do {
+    let buffered = do {
+        prior <- llvm_fresh_var "connection" connection_layout;
+        occupied_channel prior;
+    };
+    raw <- transfer (pooled_connection false);
+    message <- transfer (pooled_connection true);
+    channel <- transfer buffered;
     return ();
 };
+
+// Follow the pin pointer returned by the claim. The temporary owner
+// must be cleared after its contents reach the borrowed connection.
+let issued_connection cleared = checked_connection_move (\image -> verify_reader (do {
+    reply <- result_buffer 128;
+    pin <- llvm_alloc_readonly pin_layout;
+    saved <- llvm_alloc (llvm_pointer (llvm_int 8));
+    let payload = llvm_elem reply 1;
+    llvm_points_to_at_type (llvm_elem payload 0) (llvm_pointer (llvm_int 8)) pin;
+    owner <- image;
+    owner (llvm_cast_pointer (llvm_elem payload 1) connection_layout);
+    scratch <- llvm_alloc connection_layout;
+    issued <- llvm_alloc connection_layout;
+    llvm_execute_func [reply,scratch,issued,saved];
+    owner issued;
+    llvm_points_to saved pin;
+    llvm_points_to scratch (llvm_term cleared);
+}));
+
+// The connection after delivery may differ from the one lent by the
+// pin. Each exit forwards the entire current image to return_pinned.
+let return_pin_owner observe = checked_connection_move (\image -> verify_reader (do {
+    outgoing <- llvm_alloc connection_layout;
+    current <- llvm_alloc_readonly connection_layout;
+    owner <- image;
+    owner current;
+    llvm_execute_func [outgoing,current];
+    observe owner outgoing;
+}));
 
 // Translate both forms of the public, 40-byte StreamQuery. Its fields
 // are views already, so no string or value bytes are initialized here.

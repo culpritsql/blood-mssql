@@ -1,0 +1,92 @@
+// Each returning outcome copies the current connection to its own
+// outgoing slot and restores it while cancellation remains masked.
+namespace checks
+
+priv const RETURN_PINNED: str = "mssql.return_pinned"
+
+priv struct PinReturn {
+    priv role: str,
+    priv temporary: str,
+    priv entry: OutlineEntry,
+    priv exit: OutlineEntry,
+}
+
+priv fn pin_returns(driver: str, value: str, body: str) -> Vec<PinReturn> from {} {
+    [
+        .{ role: "driver", temporary: driver.clone(), entry: .BeforeDriverReturn, exit: .AfterDriverReturn },
+        .{ role: "value", temporary: value.clone(), entry: .BeforeValueReturn, exit: .AfterValueReturn },
+        .{ role: "body", temporary: body.clone(), entry: .BeforeBodyReturn, exit: .AfterBodyReturn },
+    ]
+}
+
+priv fn pin_return_site(item: PinReturn) -> str from {} {
+    "<$RETURN_PINNED.${item.role}.effect>"
+}
+
+priv fn pin_return_sites(returns: [PinReturn]) -> Vec<str> from {} {
+    let calls: Vec<str> = []
+    for item in returns { calls.push(pin_return_site(item)) }
+    move calls
+}
+
+priv fn add_pin_returns(mut regions: Vec<LoopRegion>, returns: [PinReturn]) {
+    for item in returns {
+        regions.push(.{
+            name: "return${item.role}", blocks: entry_name(item.entry), goals: 3,
+            transition: .{
+                expected: "owner outgoing;",
+                incorrect: "llvm_points_to outgoing (llvm_term {{ zero : [127][64] }});",
+            },
+        })
+    }
+}
+
+priv struct BorrowedPin {
+    priv current: str,
+    priv reference: str,
+    priv services: str,
+}
+
+priv fn pin_restore_call(symbol: str, pin: BorrowedPin, slot: str) -> str from {} {
+    "call fastcc i8 @\"$symbol\"(ptr ${pin.reference}, ptr $slot, ptr ${pin.services})"
+}
+
+priv fn pin_lifetime_start(slot: str) -> str from {} {
+    "  call void @llvm.lifetime.start.p0(i64 1016, ptr nonnull $slot)"
+}
+
+priv fn mark_pin_return(
+    ir: str, lines: [str], restore: str, pin: BorrowedPin, item: PinReturn,
+) -> str from {} fails { Failure } {
+    let slot = item.temporary
+    let start = pin_lifetime_start(slot)
+    let transfer = pool_copy("memcpy", slot, pin.current, 1016)
+    let site = result_site(lines, transfer)?
+    if site == 0 || site + 1 >= lines.len() || lines[site - 1] != start {
+        fail .Evidence("wrong pin return lifetime")
+    }
+    let _ = release_value(lines[site + 1], pin_restore_call(restore, pin, slot))?
+    let marked = split_after(ir, start, item.entry)?
+    split_after(marked, transfer, item.exit)?
+}
+
+priv fn require_pin_return(
+    arm: str, pin: BorrowedPin, item: PinReturn, next: str, publication: Option<str>,
+) fails { Failure } {
+    let lines = arm.split("\n")
+    let finish = if publication.is_some() { 22u64 } else { 21u64 }
+    if lines.len() != finish + 1 { fail .Evidence("incomplete pin restore") }
+    let saved = enter_shield(lines[..10])?
+    let slot = item.temporary
+    if lines[10] != pin_lifetime_start(slot) ||
+        lines[11] != "  call void @\"<return${item.role}.call>\"(ptr $slot, ptr ${pin.current})" ||
+        lines[13] != "  call void @llvm.lifetime.end.p0(i64 1016, ptr nonnull $slot)" {
+        fail .Evidence("wrong pin transfer")
+    }
+    let restore = pin_restore_call(pin_return_site(item), pin, slot)
+    let _ = release_value(lines[12], restore)?
+    leave_shield(lines[14..21], saved)?
+    if (publication is .Some(call) && lines[21] != call) || lines[finish] != "  br label %$next" {
+        fail .Evidence("wrong pin publication")
+    }
+}
