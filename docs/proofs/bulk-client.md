@@ -94,6 +94,28 @@ This proof excludes vector growth, longer comparisons, and general
 text cloning or release. The diagnostic checks cover the indicated
 invalid names without requiring an initialized vector.
 
+### Escaping closing brackets
+
+The [direct quoting proof](../../verification/llvm/mssql.bracket.saw)
+checks every one- and two-byte sequence in both the inline and borrowed
+layouts, including all positions of a closing bracket. It also checks
+each supplementary UTF-8 scalar repeated around two adjacent closing
+brackets in both layouts. An inline name with one arbitrary non-closing
+byte followed by ten closing brackets fills all 23 output bytes.
+The postcondition checks the full returned descriptor, including length
+and zero padding. Arbitrary inline input padding cannot affect the result.
+Controls corrupt an escaped delimiter or exchange two data bytes.
+
+LLVM retains an allocation branch inside the compiled one-byte replacement
+routine. The [storage check](../../tools/llvm/identifier_storage.blood)
+validates its unique grant, result fields, size bounds and non-null
+operand. It translates that last LLVM operand bundle into an explicit
+non-null assumption on the same address, requiring an exact inverse.
+The allocator declaration remains unresolved, so these checks cannot
+reach it. They cover inline output only. Identifier validity belongs
+to the caller. Larger inputs, heap results and arbitrary escape counts
+remain open.
+
 ### Building the projected query
 
 The [compiled projection writer](../../verification/llvm/mssql.projected_query.saw)
