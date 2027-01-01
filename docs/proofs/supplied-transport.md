@@ -56,7 +56,11 @@ through target selection, opening and the matching login helper.
 For system roots, five regions per caller check the selected descriptor and
 name, early rejection, the successful trust store, the failed lookup and
 the opening error. Both trust outcomes reach `open_supplied` so that the
-socket still has an owner when lookup fails. Host lookup stays opaque.
+socket still has an owner when lookup fails. Both require the compiled
+`system_roots` handoff. Its two regions and four checks move a complete
+120-byte store or wrap a 40-byte TLS error as a Trust-stage failure.
+Separate ownership cases preserve both trust vectors and the original I/O
+detail pointer. The TLS package call and host lookup stay opaque.
 
 For explicit roots, two regions per caller check the descriptor and name
 and the opening error. The wrapper checks the move of all 120 store bytes
