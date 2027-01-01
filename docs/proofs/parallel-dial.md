@@ -16,7 +16,7 @@ The [SAW contract](../../verification/llvm/mssql.claim_attempt.saw) checks the c
 
 The result must be true exactly when the token names a pending index and the event has a writable, hangup or error flag. That bit must then be cleared. Every other bit stays unchanged. All rejected events preserve the entire mask. Excluding index 63 from the expected set produces a counterexample with token 63 and the high bit initially set.
 
-This proves a single transition under the [LLVM verification assumptions](../../verification/llvm/README.md). Callers must still establish stable token ownership, register the right descriptors, consume readiness and eventually close resources. The proof does not model poller behavior.
+This proves a single transition under the [LLVM verification assumptions](../../verification/llvm/README.md). The [transport checks](transport.md) also cover compiled registration, waiting, selection, completion and release steps. They assume coherent service returns. Poller behavior, eventual progress and the invariant connecting every live bit to a registered socket across arbitrary event histories remain outside these proofs.
 
 ## Native evidence
 

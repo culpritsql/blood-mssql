@@ -3,13 +3,17 @@
 namespace checks
 
 @derive(Copy, Eq, Show)
-priv enum AttemptStep { Register, Wait, Finish }
+priv enum AttemptStep { Register, Wait, Finish, Select }
 
 priv fn attempt_roles(step: AttemptStep) -> (str, Vec<str>) {
     match step {
         .Register => (REGISTER_ATTEMPT.clone(), ["capacity", "installed", "failure", "limit", "accepted"]),
         .Finish => (FINISH_ATTEMPT.clone(), [
             "bounds", "descriptor", "failure", "result", "release", "cleanup", "retry", "winner",
+        ]),
+        .Select => (CHOOSE_SOCKET.clone(), [
+            "initial", "cursor", "address", "started", "publish", "events", "pending", "exhausted", "interrupted",
+            "more", "event", "deadline", "ready", "failure", "release", "winner", "last",
         ]),
         .Wait => (WAIT_FOR_ATTEMPT.clone(), ["duration", "expired", "failure", "clear"]),
     }
@@ -18,8 +22,18 @@ priv fn attempt_roles(step: AttemptStep) -> (str, Vec<str>) {
 priv fn attempt_dependencies(step: AttemptStep) -> Vec<str> {
     match step {
         .Register | .Finish => ["mssql.io_failure"],
+        .Select => [
+            "mssql.checkpoint", "mssql.io_failure", REGISTER_ATTEMPT.clone(),
+            WAIT_FOR_ATTEMPT.clone(), FINISH_ATTEMPT.clone(),
+        ],
         .Wait => ["mssql.time_left", "mssql.io_failure", "mssql.checkpoint"],
     }
+}
+
+priv fn attempt_calls(step: AttemptStep) -> Vec<str> {
+    let calls = attempt_dependencies(step)
+    if step == .Select { calls.push(CLAIM_ATTEMPT.clone()) }
+    move calls
 }
 
 priv fn attempt_runtime(step: AttemptStep) -> Vec<(RuntimeEffect, u64)> {
@@ -27,12 +41,14 @@ priv fn attempt_runtime(step: AttemptStep) -> Vec<(RuntimeEffect, u64)> {
         .Register => registration_runtime(),
         .Wait => [(attempt_poll(), 1)],
         .Finish => completion_runtime(),
+        .Select => selection_runtime(),
     }
 }
 
 priv fn attempt_cleanup(step: AttemptStep) -> Vec<str> {
     match step {
         .Register => ["pending mask shift trap"],
+        .Select => ["last dial cause drop"],
         .Wait => ["interrupted poll error drop"],
         .Finish => ["socket bounds traps", "last error drop", "cleanup error drop", "socket result drop"],
     }
@@ -40,9 +56,10 @@ priv fn attempt_cleanup(step: AttemptStep) -> Vec<str> {
 
 priv fn require_attempt_abi(ir: str, name: str, symbol: str, step: AttemptStep) fails { Failure } {
     if name == "mssql.io_failure" {
-        let layout = match step { .Register => "%4", .Wait => "%5", .Finish => "%3" }
+        let layout = match step { .Register => "%4", .Wait => "%5", .Finish => "%3", .Select => "%1" }
         return require_io_error_abi(ir, symbol, layout)?
     }
+    if step == .Select { return require_selection_abi(ir, name, "@\"$symbol\"")? }
     if step == .Wait { return require_dial_budget_abi(ir, name, "@\"$symbol\"", 0)? }
     fail .Evidence("unexpected socket attempt effect")
 }
@@ -52,6 +69,7 @@ priv fn require_attempt_cleanup(ir: str, owner: str, step: AttemptStep) fails { 
         .Register => require_declaration(ir, "declare hidden void @__blood_trap_shift_out_of_bounds(ptr) #", "")?,
         .Wait => require_result_destructor(ir, owner, DROP_IO_FAULT)?,
         .Finish => require_completion_drops(ir, owner)?,
+        .Select => require_result_destructor(ir, owner, DROP_DIAL_CAUSE, 9)?,
     }
 }
 
@@ -59,6 +77,7 @@ priv fn attempt_intrinsic(step: AttemptStep, op: str) -> bool {
     match step {
         .Register => op == registration_trap(),
         .Finish => completion_intrinsic(op),
+        .Select => selection_intrinsic(op),
         .Wait => op == "call void @$DROP_IO_FAULT(ptr nonnull %i24)" || op == dial_copy("%i26", "%i24", 32),
     }
 }
@@ -68,5 +87,6 @@ priv fn require_attempt_edges(block: str, step: AttemptStep) fails { Failure } {
         .Register => require_socket_registration(block)?,
         .Wait => require_attempt_wait(block)?,
         .Finish => require_socket_completion(block)?,
+        .Select => require_selection(block)?,
     }
 }
