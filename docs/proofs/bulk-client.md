@@ -480,6 +480,20 @@ The [control checker](../../tools/llvm/composition_cleanup.blood) verifies the s
 
 ## The connection owner
 
+The [direct bulk-copy check](../../verification/llvm/mssql.Conn.bulk_copy.saw)
+takes one [Darwin clock sample](deadlines.md#direct-caller-checks-with-the-darwin-clock-assumption)
+and admits all 64-bit request timeouts. This is the only readable field
+of the connection. For oversized names, the checked empty and whitespace
+cases, a single NUL, qualified temporary tables and a database without a
+schema, it follows the actual planner into table validation. Each returns
+the exact static configuration message at `Bind` with outcome `NotSent`
+and no optional diagnostics. Controls change the stage and outcome.
+The connection cannot be modified. The producer, options and services
+provide no readable fields. The [binding checks](../../tools/llvm/binding_table.blood)
+keep the same six isolated appends as the planner, so executing any of
+them would fail. Valid names and successful planning are outside this
+direct contract.
+
 The [compiled caller](../../verification/continuation/mssql.Conn.bulk_copy.cfg)
 has thirteen checked regions. On each call the driver computes one
 request deadline. The caller binds that value to catalog planning,
