@@ -1,0 +1,105 @@
+namespace checks
+
+test "visitor delivery requires the matching cursor and channel release in every specialization" {
+    let selected = select_proofs(llvm_contracts(), outlined_proofs(), [STREAM_DELIVERY.clone()])?
+    let plan = proof_plan(selected)?
+    let release = single_owner_job(selected, plan, "mssql.release_exchange")?
+    let modules = Modules { directory: "" }
+    for kind in [ItemMode.Typed, .Batch, .Raw] {
+        let next = stream_item(kind)
+        let spec = stream_delivery(kind)
+        let cursor = single_owner_job(selected, plan, next.subject)?
+        let job = single_owner_job(selected, plan, spec.subject)?
+        assert plan[job].requires_jobs.contains(cursor)
+        assert plan[job].requires_jobs.contains(release)
+        assert (try require_prior_continuations(spec, [next.subject.clone()])).is_err()
+        assert (try require_prior_continuations(spec, ["mssql.release_exchange"])).is_err()
+        assert (try require_delivery_target(modules, NEXT_ITEM, item_symbol(kind), kind)).is_err()
+        modules.primary.insert(next.subject.clone(), Definition { shard: "", symbol: item_symbol(kind) })
+        require_delivery_target(modules, NEXT_ITEM, item_symbol(kind), kind)?
+        for other in [ItemMode.Typed, .Batch, .Raw] {
+            assert (try require_delivery_target(modules, NEXT_ITEM, item_symbol(other), kind)).is_ok() == (other == kind)
+        }
+        check_continuation_roles(spec)?
+        spec.regions[0].goals -= 1
+        assert (try check_continuation_roles(spec)).is_err()
+    }
+}
+
+@tag("host")
+test "delivery keeps the packet size and deadline and treats cancel before any further read" {
+    provide { std.sys.Host } {
+        for kind in [ItemMode.Typed, .Batch, .Raw] {
+            let frame = delivery_frame(kind)
+            let spec = stream_delivery(kind)
+            let control = read_text("../verification/continuation/${spec.subject}.cfg")?
+            for other in [ItemMode.Typed, .Batch, .Raw] {
+                assert (try require_delivery_signature(control, other)).is_ok() == (other == kind)
+            }
+            reject_channel_edits(spec, [
+                ("phi i8 [ 0,", "phi i8 [ 2,"),
+                ("[ ${frame.returned}, %${frame.backedge} ]", "[ 0, %${frame.backedge} ]"),
+                ("<cancel.call>\"(i8 ${frame.action})", "<cancel.call>\"(i8 0)"),
+                ("store i8 14,", "store i8 15,"),
+                ("ptr ${frame.conn}, i64 864", "ptr ${frame.conn}, i64 866"),
+                ("ptr ${frame.request}, i64 80", "ptr ${frame.request}, i64 72"),
+                ("ptr ${frame.pull}, ptr ${frame.host})", "ptr ${frame.visit}, ptr ${frame.host})"),
+                ("<failed.call>\"(ptr ${frame.item},", "<failed.call>\"(ptr ${frame.finish},"),
+                ("<complete.call>\"(i8 ${frame.action},", "<complete.call>\"(i8 0,"),
+            ])?
+        }
+    }
+}
+
+@tag("host")
+test "only present items enter the exact visitor and only Drain changes decoder mode" {
+    provide { std.sys.Host } {
+        for kind in [ItemMode.Typed, .Batch] {
+            reject_channel_edits(stream_delivery(kind), [
+                ("label %codeRepl233, label %codeRepl237", "label %codeRepl237, label %codeRepl233"),
+                ("load ptr, ptr %arg48", "load ptr, ptr %arg47"),
+                ("ptr nonnull align 8 %i54, i1 true", "ptr nonnull align 8 %i59, i1 true"),
+                ("lshr i64 %i124, 8", "lshr i64 %i124, 16"),
+                ("icmp eq i8 %i125, 0", "icmp eq i8 %i125, 1"),
+                ("label %bb143, label %bb146", "label %bb146, label %bb143"),
+                ("<drain.call>\"(i8 %i127)", "<drain.call>\"(i8 %i125)"),
+                ("label %bb153, label %bb154", "label %bb154, label %bb153"),
+            ])?
+        }
+        reject_channel_edits(stream_delivery(.Raw), [
+            ("i64 %i123, 0", "i64 %i122, 0"),
+            ("i64 %i120, 2", "i64 %i122, 2"),
+            ("i1 true, ptr %i126", "i1 false, ptr %i126"),
+            ("icmp eq i8 %i132, 0", "icmp eq i8 %i132, 1"),
+            ("label %bb162, label %bb160", "label %bb160, label %bb162"),
+            ("<rawcleanup.call>\"(ptr %i57)", "<rawcleanup.call>\"(ptr %i52)"),
+        ])?
+    }
+}
+
+@tag("host")
+test "all four active exits drop the request and retire or return the original channel before publishing" {
+    provide { std.sys.Host } {
+        for kind in [ItemMode.Typed, .Batch, .Raw] {
+            let f = delivery_frame(kind)
+            let spec = stream_delivery(kind)
+            let control = read_text("../verification/continuation/${spec.subject}.cfg")?
+            for role in ["stopped", "application", "complete", "incomplete"] {
+                let call = "<mssql.release_exchange.$role.effect>\"(ptr "
+                reject_continuation_change(spec, control, "$call${f.conn}", "$call%arg")?
+            }
+            reject_channel_edits(spec, [
+                ("@$DROP_STREAM_CURSOR(ptr nonnull ${f.cursor})", "@$DROP_STREAM_CURSOR(ptr nonnull ${f.channel})"),
+                ("<application.call>\"(ptr %arg)", "<application.call>\"(ptr ${f.request})"),
+                ("<stopped.call>\"(ptr %arg,", "<stopped.call>\"(ptr ${f.cursor},"),
+                ("<incomplete.call>\"(ptr %arg,", "<incomplete.call>\"(ptr ${f.cursor},"),
+                ("<mssql.finish_delivery.effect>\"(ptr sret(%0) align 8 ${f.finish}", "<mssql.finish_delivery.effect>\"(ptr sret(%0) align 8 ${f.item}"),
+                ("<claim.call>\"(ptr ${f.opened}, ptr %i", "<claim.call>\"(ptr ${f.opened}, ptr %arg"),
+            ])?
+        }
+        reject_channel_edits(stream_delivery(.Typed), [
+            ("%i196 = and i64 %i106", "%i196 = and i64 %i194"),
+            ("ptr %i219, i64 280", "ptr %i219, i64 288"),
+        ])?
+    }
+}

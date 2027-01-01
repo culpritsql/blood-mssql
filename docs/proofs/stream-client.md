@@ -36,6 +36,26 @@ The [refill rank](../../verification/smt/pull.smt2) uses the remaining stream bu
 
 The [recovery cursor](../../verification/continuation/mssql.drain_cursor.cfg) also requires the typed item and decoder proofs. A separate [forwarding check](../../tools/llvm/continuation_event_forward.blood) inspects the linked bodies of `next_event`, its generated thunk and its adapter. It checks the original output address, channel, cursor, packet size, deadline and service argument, the exact typed specialization and the null capture. The two forwarding bodies must invoke the bound adapter and then `pull_reply` with the original result and decoder pointers. This structural check covers that particular chain of calls. It adds no independent symbolic execution of `next_event` or arbitrary closure bodies.
 
+## Delivery and release
+
+The [visitor loop](../../mssql/connection/stream.blood) has separate compiled callers for [typed events](../../verification/continuation/mssql.stream_delivery.typed.cfg), [batch events](../../verification/continuation/mssql.stream_delivery.batch.cfg) and [raw fragments](../../verification/continuation/mssql.stream_delivery.raw.cfg). Each event caller has 11 outlined regions with 19 symbolic postconditions. The raw caller has 10 regions with 17. Each of the 32 regions also requires a witnessed rejection of one altered postcondition.
+
+The [region checks](../../verification/llvm/exchanges.saw) start from the returned effect payloads. Initial success separates the 576-byte channel from the 488-byte cursor and clears the 1,064-byte transfer pair. One case quantifies all words. Another traces independent addresses for the queue, partial payload, receive scratch and three query vectors. These allocations have no readable payload. The checks for optional items cover initialized words, an owned row or fragment and an absent item with no readable payload. Only the typed and batch callers need a separate move of the inner event. Raw bytes pass by value as pointer, length and capacity.
+
+The [wrapper checks](../../tools/llvm/continuation_delivery_control.blood) validate both action predecessors, the packet size, the original deadline and the callback code, capture and move flag. Status occupies the low byte of a returned visitor word. Only success feeds the next byte back as the action. The region comparisons quantify every action byte. The calling convention promises a defined action on success. A zero-capacity raw vector is live. Only the all-ones capacity reaches completion.
+
+| Outcome | Cursor and caller result |
+| --- | --- |
+| Start fails | Drop the request and return the driver error. The caller acquired no channel. |
+| Cancel or failed pull | Consume the cursor in `stop_delivery` with the cancellation or original pull error. Publish the diagnostic it returns. |
+| Visitor fails | Drop the cursor. Return the application-error tag with every remaining output byte unchanged. |
+| Drain | Suppress future events. Continue checking the stream with the same deadline. |
+| End of stream | Consume the cursor in `finish_delivery`. Propagate its error or return its 104-byte reply and the Drain flag. |
+
+On all four exits after acquisition, the [return checks](../../tools/llvm/continuation_delivery_exit.blood) bind the exact request drop, generated cancellation shield, one handoff of the same channel to [release_exchange](../../verification/continuation/mssql.release_exchange.cfg) and result publication in that order. On success, the proof preserves all four vector addresses independently, including procedure outputs. On both terminal driver-error exits, a separate case keeps a real diagnostic pointer. The start refusal copy and raw visitor tuple are checked structurally in the original caller.
+
+These are continuation proofs with the matching cursor and channel release as prerequisites. They require returning, correctly typed decoder and visitor effects, valid disjoint ownership and the direct checks of start, interruption, finish and discard within their own domains. They establish caller decisions at those boundaries. They make no claim of arbitrary callback termination, allocator or destructor behavior, a successful recovery or wire completion.
+
 ## A visitor that holds the connection
 
 [Four live schedules](../../tests/live/stream_scheduling_tests.blood) exercise the point at which the callback gives control back to the reader. A sibling can cancel the surrounding task while the callback is active. The callback can also take longer than the request deadline. The local test host cannot interrupt arbitrary application code. The driver must check cancellation and time again before delivering another event or beginning a drain.

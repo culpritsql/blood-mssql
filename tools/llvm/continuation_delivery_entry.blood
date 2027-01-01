@@ -1,0 +1,115 @@
+// Pin the connection borrower, both callbacks and the three status
+// destinations before following their branches. Raw input has no
+// intermediate enum and therefore different slot numbers.
+namespace checks
+
+priv struct DeliveryFrame {
+    priv kind: ItemMode,
+    priv conn: str = "%arg44",
+    priv request: str = "%arg45",
+    priv mode: str = "%arg46",
+    priv pull: str = "%arg47",
+    priv visit: str = "%arg48",
+    priv host: str = "%arg49",
+    priv channel: str = "%i50",
+    priv cursor: str = "%i51",
+    priv cause: str = "%i52",
+    priv temporary: str = "%i53",
+    priv option: str = "%i59",
+    priv opened: str = "%i68",
+    priv item: str = "%i69",
+    priv finish: str = "%i70",
+    priv head: str = "bb82",
+    priv backedge: str = "bb146",
+    priv stop: str = "bb102",
+    priv action: str = "%i83",
+    priv returned: str = "%i127",
+}
+
+priv fn delivery_frame(kind: ItemMode) -> DeliveryFrame from {} {
+    if kind != .Raw { return DeliveryFrame { kind } }
+    DeliveryFrame {
+        kind, conn: "%arg43", request: "%arg44", mode: "%arg45", pull: "%arg46", visit: "%arg47", host: "%arg48",
+        channel: "%i49", cursor: "%i50", cause: "%i51", temporary: "%i52", option: "%i57",
+        opened: "%i66", item: "%i67", finish: "%i68", head: "bb80", backedge: "bb153", stop: "bb100",
+        action: "%i81", returned: "%i134",
+    }
+}
+
+priv fn delivery_storage(mode: ItemMode, types: DeliveryTypes) -> Vec<str> {
+    let locals: Vec<str> = ["%i = alloca { %1, %19 }, align 8"]
+    let index = if mode == .Raw { 49u64 } else { 50u64 }
+    let slots: Vec<str> = ["%1", "%19", DELIVERY_ERROR.clone()]
+    match mode {
+        .Raw => slots.push("{ ptr, i64, i64 }"),
+        .Typed => slots.append_move([types.option.clone(), "%33"]),
+        .Batch => slots.append_move([types.option.clone(), "%23"]),
+    }
+    slots.append_move([
+        types.reply.clone(), "%32", "%19", DELIVERY_ERROR.clone(), types.option.clone(),
+        "%19", DELIVERY_ERROR.clone(), types.reply.clone(),
+    ])
+    for layout in slots {
+        locals.push("%i$index = alloca $layout, align 8")
+        index += 1
+    }
+    // The optimizer leaves one local in the outlined claim region.
+    index += 1
+    for _ in 0..4 {
+        locals.push("%i$index = alloca %1, align 8")
+        index += 1
+    }
+    for layout in [types.opened.clone(), "%0", "%0"] {
+        locals.push("%i$index = alloca $layout, align 8")
+        index += 1
+    }
+    move locals
+}
+
+priv fn require_delivery_entry(block: str, f: DeliveryFrame) fails { Failure } {
+    let .Ok(chunks) = try std.text.split_once(block, "\n\n") else { fail .Evidence("missing delivery entry") }
+    let types = delivery_types(f.kind)
+    let setup = delivery_storage(f.kind, types)
+    let start = "call fastcc void @\"<mssql.start_delivery.effect>\"(ptr sret(${types.opened}) align 8 ${f.opened}"
+    setup.append_move([
+        std.text.trim_view(row_clear("%i", 1064)).to_owned(),
+        "call void @llvm.lifetime.start.p0(i64 1072, ptr nonnull ${f.opened})",
+        "$start, ptr ${f.conn}, ptr ${f.request}, i8 ${f.mode}, ptr ${f.host})",
+    ])
+    let (active, refused) = channel_arms(chunks.before, setup, f.opened, 0)?
+    if active != "codeRepl" { fail .Evidence("wrong initial action predecessor") }
+    require_stream_arm(block, active, [
+        "call void @\"<claim.call>\"(ptr ${f.opened}, ptr %i, ptr ${f.channel}, ptr ${f.cursor})",
+        "br label %${f.head}",
+    ])?
+    require_stream_arm(block, "common.ret", ["ret void"])?
+    let (out, cause) = if f.kind == .Raw { ("%i77", "%i78") } else { ("%i79", "%i80") }
+    require_stream_arm(block, refused, [
+        "$out = getelementptr inbounds nuw i8, ptr %arg, i64 8",
+        "$cause = getelementptr inbounds nuw i8, ptr ${f.opened}, i64 8",
+        std.text.trim_view(pool_copy("memcpy", out, cause, 208)).to_owned(),
+        "call void @llvm.lifetime.end.p0(i64 1072, ptr nonnull ${f.opened})",
+        "call void @$DROP_STREAM_REQUEST(ptr nonnull ${f.request})",
+        "store i8 1, ptr %arg, align 1",
+        "br label %common.ret",
+    ])?
+}
+
+priv fn next_delivery(block: str, f: DeliveryFrame) -> str from {} fails { Failure } {
+    let head = continuation_arm(block, f.head)?
+    let .Ok(decision) = try std.text.split_once(head, "\n") else { fail .Evidence("absent visitor action") }
+    let phi = "  ${f.action} = phi i8 [ 0, %codeRepl ], [ ${f.returned}, %${f.backedge} ]"
+    if decision.before != phi { fail .Evidence("wrong initial or returned action") }
+    let (cancel, next) = pull_branch(decision.after, "call i1 @\"<cancel.call>\"(i8 ${f.action})")?
+    let code = if f.kind == .Raw { "%i54" } else { "%i56" }
+    let err = DELIVERY_ERROR.clone()
+    let cancelled = "call fastcc void @\"<mssql.cursor_error.effect>\"(ptr sret($err) align 8 ${f.cause}"
+    require_stream_arm(block, cancel, [
+        "call void @llvm.lifetime.start.p0(i64 48, ptr nonnull $code)",
+        "store i8 14, ptr $code, align 1",
+        "$cancelled, ptr ${f.cursor}, ptr $code)",
+        "call void @llvm.lifetime.end.p0(i64 48, ptr nonnull $code)",
+        "br label %${f.stop}",
+    ])?
+    move next
+}

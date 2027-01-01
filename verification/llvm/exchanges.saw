@@ -1626,3 +1626,117 @@ let item_revoke raw decision = do {
     };
     item_checkpoint emit (\cause -> cause);
 };
+
+// The successful start carries two disjoint owners in a single result.
+// Check all 133 words and a second case with live vector addresses and
+// unreadable padding. Only the transfer pair is cleared by this region.
+let claim_delivery cleared = do {
+    let claim fields = verify_reader (do {
+        ready <- result_buffer 133;
+        result_tag ready {{ 0 : [8] }};
+        (wire,decode) <- fields;
+        let channel = llvm_array 72 (llvm_int 64);
+        let cursor = llvm_array 61 (llvm_int 64);
+        let payload = llvm_elem ready 1;
+        wire (llvm_cast_pointer payload channel);
+        decode (llvm_cast_pointer (llvm_elem payload 72) cursor);
+        pair <- llvm_alloc (llvm_array 133 (llvm_int 64));
+        ch <- llvm_alloc channel;
+        cur <- llvm_alloc cursor;
+        llvm_execute_func [ready,pair,ch,cur];
+        wire ch;
+        decode cur;
+        llvm_points_to pair (llvm_term cleared);
+    });
+    words <- claim (do {
+        ch <- llvm_fresh_var "channel" (llvm_array 72 (llvm_int 64));
+        cur <- llvm_fresh_var "cursor" (llvm_array 61 (llvm_int 64));
+        return ((\p -> llvm_points_to p (llvm_term ch)),(\p -> llvm_points_to p (llvm_term cur)));
+    });
+    pointers <- claim (do {
+        (place,queue,payload,scratch,_) <- channel_slots;
+        vectors <- query_vectors;
+        let wire p = place p queue payload scratch;
+        let decode p = vectors (llvm_cast_pointer (llvm_elem p 12) (llvm_array 9 (llvm_int 64)));
+        return (wire,decode);
+    });
+    return ();
+};
+
+// The lowered branch takes the finish edge exactly for an absent item.
+// Both the temporary and the inspected option must retain the payload.
+let delivery_option words raw decision = do {
+    let layout = llvm_array words (llvm_int 64);
+    let transfer fields = verify_reader (do {
+        (present,observe) <- fields;
+        incoming <- result_buffer 26;
+        result_tag incoming {{ 0 : [8] }};
+        observe (llvm_cast_pointer (llvm_elem incoming 1) layout);
+        temporary <- llvm_alloc layout;
+        option <- llvm_alloc layout;
+        llvm_execute_func [incoming,temporary,option];
+        observe temporary;
+        observe option;
+        llvm_return (llvm_term (decision present));
+    });
+    image <- transfer (item_words words raw);
+    pointer <- transfer (owned_item raw);
+    missing <- transfer (missing_item raw);
+    return ();
+};
+
+// Typed and batch visitors own the inner enum, stripped of the outer
+// option. Bind both a complete image and a real Row allocation.
+let delivery_move words expected = do {
+    let layout = llvm_array words (llvm_int 64);
+    let handoff fields = verify_reader (do {
+        live <- result_buffer words;
+        result_tag live {{ 1 : [8] }};
+        (before,after) <- fields;
+        before (llvm_elem live 1);
+        value <- llvm_alloc layout;
+        llvm_execute_func [live,value];
+        after value;
+    });
+    image <- handoff (do {
+        bits <- llvm_fresh_var "owned event" layout;
+        let init p = llvm_points_to p (llvm_term bits);
+        let observe p = llvm_points_to p (llvm_term (expected bits));
+        return (init,observe);
+    });
+    pointer <- handoff (do {
+        row <- transferred_vector {{ 32 : [64] }} 1 2 3;
+        let observe p = do {
+            llvm_points_to_at_type (llvm_elem p 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+            row p;
+        };
+        return (observe,observe);
+    });
+    return ();
+};
+
+let delivery_action code = verify_reader (do {
+    action <- llvm_fresh_var "visitor action" (llvm_int 8);
+    llvm_execute_func [llvm_term action];
+    llvm_return (llvm_term {{ [action == code] }});
+});
+
+// The completion byte follows all four response vectors and the status.
+// Both the response and the independent Drain decision must survive.
+let completed_delivery marker = do {
+    let reply typed = verify_reader (do {
+        action <- llvm_fresh_var "last action" (llvm_int 8);
+        out <- result_buffer 26;
+        source <- llvm_alloc_readonly (llvm_array 13 (llvm_int 64));
+        observe <- response_fields typed;
+        observe source;
+        llvm_execute_func [llvm_term action,out,source];
+        result_tag out {{ 0 : [8] }};
+        observe (llvm_elem out 1);
+        let drained = llvm_elem (llvm_elem out 1) 13;
+        llvm_points_to_at_type drained (llvm_int 8) (llvm_term {{ (if action == marker then 1 else 0) : [8] }});
+    });
+    words <- reply false;
+    owners <- reply true;
+    return ();
+};

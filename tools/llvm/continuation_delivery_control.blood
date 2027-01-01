@@ -1,0 +1,105 @@
+// Track one returned pull, one visitor action and both backedges. The
+// packet size and deadline must come from the original connection and
+// request, never from callback state or a fresh clock sample.
+namespace checks
+
+priv fn delivery_pull(block: str, label: str, f: DeliveryFrame) -> (str, str) fails { Failure } {
+    let (a, packet, b, deadline) = if f.kind == .Raw {
+        ("%i88", "%i89", "%i90", "%i91")
+    } else {
+        ("%i90", "%i91", "%i92", "%i93")
+    }
+    let call = "call fastcc void @\"<$NEXT_ITEM.effect>\"(ptr sret(%0) align 8 ${f.item}, ptr ${f.channel}, ptr ${f.cursor}"
+    let (ready, failed) = channel_arms(continuation_arm(block, label)?, [
+        "$a = getelementptr inbounds nuw i8, ptr ${f.conn}, i64 864",
+        "$packet = load i16, ptr $a, align 2",
+        "$b = getelementptr inbounds nuw i8, ptr ${f.request}, i64 80",
+        "$deadline = load i64, ptr $b, align 8",
+        "call void @llvm.lifetime.start.p0(i64 216, ptr nonnull ${f.item})",
+        "$call, i16 $packet, i64 $deadline, ptr ${f.pull}, ptr ${f.host})",
+    ], f.item, 0)?
+    require_stream_arm(block, failed, [
+        "call void @\"<failed.call>\"(ptr ${f.item}, ptr ${f.cause})",
+        "br label %${f.stop}",
+    ])?
+    let event = continuation_arm(block, ready)?
+    if f.kind != .Raw {
+        let start = "  call void @llvm.lifetime.start.p0(i64 -1, ptr ${f.option})\n"
+        if !event.starts_with(start) { fail .Evidence("wrong delivery option") }
+        event = event[start.len()..].clone()
+    }
+    let role = item_mode(f.kind)
+    pull_branch(event, "call i1 @\"<${role}event.call>\"(ptr ${f.item}, ptr ${f.temporary}, ptr ${f.option})")?
+}
+
+// The callback receives the owned payload and the capture loaded from
+// the second word of the visitor descriptor. Every raw vector lane must
+// be defined before the call, including an empty fragment's capacity.
+priv fn delivery_arguments(f: DeliveryFrame) -> Vec<str> from {} {
+    if f.kind != .Raw {
+        return [
+            "call void @\"<${item_mode(f.kind)}move.call>\"(ptr ${f.option}, ptr %i54)",
+            "%i120 = load ptr, ptr ${f.visit}, align 8",
+            "%i121 = getelementptr inbounds nuw i8, ptr ${f.visit}, i64 8",
+            "%i122 = load ptr, ptr %i121, align 8",
+        ]
+    }
+    [
+        "%i119 = getelementptr inbounds nuw i8, ptr ${f.option}, i64 16",
+        "%i120 = load i64, ptr %i119, align 8",
+        "%i121 = getelementptr inbounds nuw i8, ptr ${f.option}, i64 8",
+        "%i122 = load i64, ptr %i121, align 8",
+        "%i123 = load i64, ptr ${f.option}, align 8",
+        "%i124 = load ptr, ptr ${f.visit}, align 8",
+        "%i125 = getelementptr inbounds nuw i8, ptr ${f.visit}, i64 8",
+        "%i126 = load ptr, ptr %i125, align 8",
+        "%i127 = insertvalue { i64, i64, i64 } poison, i64 %i123, 0",
+        "%i128 = insertvalue { i64, i64, i64 } %i127, i64 %i122, 1",
+        "%i129 = insertvalue { i64, i64, i64 } %i128, i64 %i120, 2",
+    ]
+}
+
+priv fn delivery_result(block: str, label: str, f: DeliveryFrame) -> str from {} fails { Failure } {
+    let (answer, packed, result, shift) = if f.kind == .Raw {
+        ("%i130", "%i131", "%i132", "%i133")
+    } else {
+        ("%i123", "%i124", "%i125", "%i126")
+    }
+    let ops = delivery_arguments(f)
+    ops.append_move([
+        "$answer = ${visitor_edge(f.kind)}1",
+        "$packed = extractvalue { i64 } $answer, 0",
+        "$result = trunc i64 $packed to i8",
+        "$shift = lshr i64 $packed, 8",
+        "${f.returned} = trunc i64 $shift to i8",
+    ])
+    let observed = continuation_arm(block, label)?.split("\n")
+    if observed.len() != ops.len() + 2 { fail .Evidence("wrong visitor return shape") }
+    for i in 0..ops.len() {
+        if observed[i] != "  ${ops[i]}" { fail .Evidence("wrong visitor operands") }
+    }
+    let ok = release_value(observed[ops.len()], "icmp eq i8 $result, 0")?
+    let (success, failed) = status_edges(observed[ops.len() + 1], ok, false)?
+    require_visitor_failure(block, failed, f)?
+    move success
+}
+
+priv fn require_delivery_edges(block: str, mode: ItemMode) fails { Failure } {
+    if block.split("\n\n").len() != 20 { fail .Evidence("unexpected stream control flow") }
+    let frame = delivery_frame(mode)
+    require_delivery_entry(block, frame)?
+    let active = next_delivery(block, frame)?
+    let (absent, present) = delivery_pull(block, active, frame)?
+    require_delivery_stop(block, frame)?
+    require_delivery_finish(block, absent, frame)?
+    let success = delivery_result(block, present, frame)?
+    let decision = "call i1 @\"<drain.call>\"(i8 ${frame.returned})"
+    let (drain, resume) = pull_branch(continuation_arm(block, success)?, decision)?
+    if resume != frame.backedge { fail .Evidence("stream cannot resume") }
+    let ignored = if mode == .Raw { "%i151" } else { "%i144" }
+    require_stream_arm(block, drain, [
+        "$ignored = call fastcc i8 @\"<$DISCARD_EVENTS.effect>\"(ptr ${frame.cursor})",
+        "br label %$resume",
+    ])?
+    require_stream_arm(block, resume, ["br label %${frame.head}"])?
+}

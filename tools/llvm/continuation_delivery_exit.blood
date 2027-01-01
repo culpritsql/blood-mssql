@@ -1,0 +1,95 @@
+// An active arm preserves its result, releases the original channel
+// under the generated cancellation shield and publishes only afterwards.
+namespace checks
+
+priv fn require_delivery_return(
+    block: str, label: str, f: DeliveryFrame, capture: [str], outcome: str, outgoing: str, args: str,
+) fails { Failure } {
+    let ops = continuation_arm(block, label)?.split("\n")
+    if ops.len() < capture.len() + 2 { fail .Evidence("truncated stream result") }
+    for i in 0..capture.len() {
+        if ops[i] != capture[i] { fail .Evidence("wrong $outcome capture at $i") }
+    }
+    let publish = ops.len() - 2
+    let site = ReleaseSite { host: f.host.clone(), marker: "mssql.release_exchange.$outcome" }
+    require_release_handoff(ops[capture.len()..publish], f.conn, f.channel, outgoing, site)?
+    if ops[publish] != "  call void @\"<$outcome.call>\"($args)" || ops[publish + 1] != "  br label %common.ret" {
+        fail .Evidence("wrong $outcome publication")
+    }
+}
+
+priv fn require_delivery_stop(block: str, f: DeliveryFrame) fails { Failure } {
+    let (cursor, error, slot) = if f.kind == .Raw { ("%i55", "%i56", "%i62") } else { ("%i57", "%i58", "%i64") }
+    let result = DELIVERY_ERROR.clone()
+    let call = "  call fastcc void @\"<mssql.stop_delivery.effect>\"(ptr sret($result) align 8 $error, ptr ${f.conn}"
+    require_delivery_return(block, f.stop, f, [
+        "  call void @llvm.lifetime.start.p0(i64 488, ptr nonnull $cursor)",
+        pool_copy("memcpy", cursor, f.cursor, 488),
+        "$call, ptr ${f.channel}, ptr ${f.request}, ptr $cursor, ptr ${f.cause}, ptr ${f.host})",
+        "  call void @llvm.lifetime.end.p0(i64 488, ptr nonnull $cursor)",
+        "  call void @$DROP_STREAM_REQUEST(ptr nonnull ${f.request})",
+    ], "stopped", slot, "ptr %arg, ptr $error")?
+}
+
+priv fn require_visitor_failure(block: str, label: str, f: DeliveryFrame) fails { Failure } {
+    let slot = if f.kind == .Raw { "%i63" } else { "%i65" }
+    require_delivery_return(block, label, f, [
+        "  call void @$DROP_STREAM_CURSOR(ptr nonnull ${f.cursor})",
+        "  call void @$DROP_STREAM_REQUEST(ptr nonnull ${f.request})",
+    ], "application", slot, "ptr %arg")?
+}
+
+// The terminal discriminator has opposite polarity in the raw layout.
+// Its drop must stay on the live branch even though the earlier absence
+// check makes that branch unreachable in the joined execution.
+priv fn terminal_arm(block: str, label: str, f: DeliveryFrame) -> str from {} fails { Failure } {
+    let raw = f.kind == .Raw
+    let shape = if raw { "raw" } else { "tag" }
+    let decision = "call i1 @\"<${shape}cleanup.call>\"(ptr ${f.option})"
+    let (yes, no) = pull_branch(continuation_arm(block, label)?, decision)?
+    let (drop, finish) = if raw { (move no, move yes) } else { (move yes, move no) }
+    require_stream_arm(block, drop, [
+        "call void @${item_drop(f.kind)}(ptr nonnull ${f.option})",
+        "br label %$finish",
+    ])?
+    move finish
+}
+
+priv fn finish_delivery_arms(block: str, label: str, f: DeliveryFrame) -> (str, str) fails { Failure } {
+    let cursor = if f.kind == .Raw { "%i58" } else { "%i60" }
+    let call = "call fastcc void @\"<mssql.finish_delivery.effect>\"(ptr sret(%0) align 8 ${f.finish}, ptr ${f.conn}"
+    let ops: Vec<str> = []
+    if f.kind != .Raw {
+        let bytes = if f.kind == .Typed { 40u64 } else { 104u64 }
+        ops.push("call void @llvm.lifetime.end.p0(i64 $bytes, ptr nonnull ${f.option})")
+    }
+    ops.append_move([
+        "call void @llvm.lifetime.start.p0(i64 488, ptr nonnull $cursor)",
+        std.text.trim_view(pool_copy("memcpy", cursor, f.cursor, 488)).to_owned(),
+        "call void @llvm.lifetime.start.p0(i64 216, ptr nonnull ${f.finish})",
+        "$call, ptr ${f.channel}, ptr ${f.request}, ptr $cursor, ptr ${f.host})",
+        "call void @llvm.lifetime.end.p0(i64 488, ptr nonnull $cursor)",
+    ])
+    channel_arms(continuation_arm(block, label)?, ops, f.finish, 0)?
+}
+
+priv fn require_delivery_finish(block: str, label: str, f: DeliveryFrame) fails { Failure } {
+    let terminal = terminal_arm(block, label, f)?
+    let (complete, incomplete) = finish_delivery_arms(block, terminal, f)?
+    let done = "  call void @llvm.lifetime.end.p0(i64 216, ptr nonnull ${f.finish})"
+    let drop = "  call void @$DROP_STREAM_REQUEST(ptr nonnull ${f.request})"
+    let payload = "getelementptr inbounds nuw i8, ptr ${f.finish}, i64 8"
+    let (source, error, released) = if f.kind == .Raw { ("%i168", "%i59", "%i64") } else { ("%i161", "%i61", "%i66") }
+    require_delivery_return(block, incomplete, f, [
+        "  $source = $payload", pool_copy("memcpy", error, source, 208), done.clone(), drop.clone(),
+    ], "incomplete", released, "ptr %arg, ptr $error")?
+    let (fields, saved, reply, channel) = if f.kind == .Raw {
+        ("%i166", "%i53", "%i60", "%i65")
+    } else {
+        ("%i159", "%i55", "%i62", "%i67")
+    }
+    require_delivery_return(block, complete, f, [
+        "  $fields = $payload", pool_copy("memcpy", saved, fields, 104), done.clone(), drop.clone(),
+        pool_copy("memcpy", reply, saved, 104),
+    ], "complete", channel, "i8 ${f.action}, ptr %arg, ptr $reply")?
+}

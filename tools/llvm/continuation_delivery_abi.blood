@@ -1,0 +1,108 @@
+// Concrete wire, cursor, callback and reply layouts. A raw callback
+// accepts three words by value, so there is no intermediate event slot.
+namespace checks
+
+priv const DROP_STREAM_CURSOR: str = "__blood_drop_t_aa6a2366a86c85a9dd2fab1d8b6b6950"
+
+priv const DELIVERY_ERROR: str = "%30"
+
+priv struct DeliveryTypes {
+    priv opened: str = "%35",
+    priv option: str,
+    priv reply: str = "%34",
+}
+
+priv fn delivery_types(mode: ItemMode) -> DeliveryTypes from {} {
+    match mode {
+        .Typed => .{ option: "%29" },
+        .Batch => .{ option: "%33" },
+        .Raw => .{ opened: "%34", option: "%10", reply: "%33" },
+    }
+}
+
+priv fn require_delivery_signature(reviewed: str, mode: ItemMode) fails { Failure } {
+    let types = delivery_types(mode)
+    let frame = delivery_frame(mode)
+    let optional = match mode {
+        .Typed => "i8, [4 x i64]",
+        .Batch => "i8, [12 x i64]",
+        .Raw => "{ ptr, i64, i64 }",
+    }
+    for line in [
+        "%0 = type { i8, [26 x i64] }",
+        "  ${frame.option} = alloca ${types.option}, align 8",
+        "${types.opened} = type { i8, [133 x i64] }",
+        "${types.option} = type { $optional }",
+        "%32 = type { i8, [5 x i64] }",
+        "!0 = !{i8 0, i8 2}",
+        "attributes #1 = { nounwind }",
+    ] {
+        if !reviewed.starts_with("$line\n") && !reviewed.contains("\n$line\n") {
+            fail .Evidence("wrong delivery layout")
+        }
+    }
+    let entry = "define hidden fastcc void @\"<SUBJECT>\"(ptr noalias nonnull sret(%0) align 8 dereferenceable(216) %arg"
+    let slot = "ptr noalias nonnull align 8 dereferenceable"
+    let view = "ptr noalias nonnull readonly align 8 dereferenceable"
+    let conn = "$slot(1016) ${frame.conn}, $slot(96) ${frame.request}, i8 noundef ${frame.mode}"
+    let calls = "$view(16) ${frame.pull}, $view(16) ${frame.visit}, $view(8) ${frame.host}"
+    require_declaration(reviewed, "$entry, $conn, $calls) #", " align 64 {")?
+}
+
+priv fn require_delivery_abi(ir: str, name: str, target: str, mode: ItemMode) fails { Failure } {
+    let fast = "declare hidden fastcc"
+    let slot = "ptr noalias nonnull align 8 dereferenceable"
+    let view = "ptr noalias nonnull readonly align 8"
+    let host = "$view dereferenceable(8)"
+    let types = delivery_types(mode)
+    let status = "ptr noalias nonnull sret(%0) align 8 dereferenceable(216)"
+    let head = "$fast void $target"
+    if name == "mssql.start_delivery" {
+        let start = "ptr noalias nonnull sret(${types.opened}) align 8 dereferenceable(1072)"
+        return require_declaration(ir, "$head($start, $slot(1016), $slot(96), i8 noundef, $host) #", " align 64")?
+    }
+    if name == NEXT_ITEM {
+        let args = "$slot(576), $slot(488), i16 noundef, i64 noundef, $view dereferenceable(16), $host"
+        return require_declaration(ir, "$head($status, $args) #", " align 64")?
+    }
+    if name == DISCARD_EVENTS {
+        let cursor = "ptr noalias nonnull align 8 captures(none) dereferenceable(480)"
+        return require_declaration(ir, "$fast i8 $target($cursor) #", "")?
+    }
+    if name == "mssql.finish_delivery" {
+        let args = "$slot(1016), $slot(576), $view, $slot(488), $host"
+        return require_declaration(ir, "$head($status, $args) #", "")?
+    }
+    require_handoff_abi(ir, name, target, .StreamDelivery(mode))?
+}
+
+// next_item has three bodies. Direct callees outside that family must
+// match the exact primary selected by the direct contract registry.
+priv fn require_delivery_target(modules: Modules, name: str, symbol: str, mode: ItemMode) fails { Failure } {
+    let source = if name == NEXT_ITEM { "$name.${item_mode(mode)}" } else { name.clone() }
+    let .Ok(primary) = try modules.primary.get(source) else { fail .Evidence("missing delivery receiver $source") }
+    if symbol != primary.symbol || (name == NEXT_ITEM && symbol != item_symbol(mode)) {
+        fail .Evidence("different delivery receiver")
+    }
+}
+
+priv fn visitor_edge(mode: ItemMode) -> str from {} {
+    if mode == .Raw { return "call fastcc { i64 } %i124({ i64, i64, i64 } %i129, i1 true, ptr %i126) #" }
+    "call fastcc { i64 } %i120(ptr nonnull align 8 %i54, i1 true, ptr %i122) #"
+}
+
+priv fn delivery_runtime(op: str, mode: ItemMode) -> bool {
+    op == THREAD_CONTROL || op == "${visitor_edge(mode)}1" || op.starts_with("call void @llvm.memcpy.p0.p0.i64(") ||
+        op == std.text.trim_view(row_clear("%i", 1064)) || op.starts_with("call void @$DROP_STREAM_REQUEST(") ||
+        op.starts_with("call void @$DROP_STREAM_CURSOR(") || op.starts_with("call void @${item_drop(mode)}(")
+}
+
+priv fn require_delivery_runtime(ir: str, owner: str, mode: ItemMode) fails { Failure } {
+    if owner != delivery_symbol(mode) { fail .Evidence("wrong stream delivery specialization") }
+    let result = if mode == .Raw { "%i130" } else { "%i123" }
+    require_indirect_effect(ir, owner, "  $result = ${visitor_edge(mode)}")?
+    for drop in [DROP_STREAM_REQUEST.clone(), DROP_STREAM_CURSOR.clone(), item_drop(mode)] {
+        require_declaration(ir, "declare hidden void @$drop(ptr nonnull captures(none)) #", "")?
+        require_effect_count(ir, owner, drop, if drop == DROP_STREAM_REQUEST { 5 } else { 1 }, .Destructor)?
+    }
+}
