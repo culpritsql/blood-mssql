@@ -88,3 +88,66 @@ let poll_test_failure cause detail text = do {
     llvm_points_to (llvm_elem cause 4) (llvm_term detail);
     llvm_points_to (llvm_cast_pointer message (llvm_array 11 (llvm_int 8))) (llvm_term text);
 };
+
+// Preserve all 32 bytes across the vector load and store. The second
+// proof also watches the eight bytes immediately after each buffer.
+let copy_seed size observe = verify_reader (do {
+    let image = llvm_array size (llvm_int 8);
+    input <- llvm_alloc_readonly image;
+    source <- llvm_fresh_var "random bytes" image;
+    llvm_points_to input (llvm_term source);
+    seed <- llvm_alloc image;
+    initial <- llvm_fresh_var "old seed" image;
+    llvm_points_to seed (llvm_term initial);
+    llvm_execute_func [input,seed];
+    llvm_points_to input (llvm_term source);
+    llvm_points_to seed (llvm_term (observe source initial));
+});
+
+// The result either carries ErrorKind.Random or only its success tag.
+let seed_result = llvm_alloc (llvm_array 7 (llvm_int 64));
+let seed_tag result tag = llvm_points_to_at_type (llvm_elem result 0) (llvm_int 8) (llvm_term tag);
+let seed_failure result reason = do {
+    seed_tag result {{ 1 : [8] }};
+    llvm_points_to_at_type (llvm_elem result 1) (llvm_int 8) (llvm_term reason);
+};
+
+let seed_decision observe = verify_reader (do {
+    word <- llvm_fresh_var "provider word" (llvm_int 64);
+    llvm_execute_func [llvm_term word];
+    llvm_return (llvm_term (observe word));
+});
+
+// The upper word of the thread control slot belongs to the runtime.
+// Save the original depth even when entering the defer saturates it.
+let shield_seed stored observe = verify_reader (do {
+    capacity <- llvm_fresh_var "capacity" (llvm_int 64);
+    slot <- llvm_alloc (llvm_int 64);
+    prior <- llvm_fresh_var "prior control" (llvm_int 64);
+    llvm_points_to slot (llvm_term prior);
+    saved <- llvm_alloc (llvm_int 64);
+    current <- llvm_alloc (llvm_int 64);
+    llvm_execute_func [slot,llvm_term capacity,saved,current];
+    let depth = {{ drop `{32} prior }};
+    let entered = {{ take `{32} prior # (if depth == 0xffffffff then depth else depth + 1) }};
+    llvm_points_to slot (llvm_term (stored entered));
+    llvm_points_to saved (llvm_term {{ (0 : [32]) # depth }});
+    llvm_points_to current (llvm_term entered);
+    llvm_return (llvm_term (observe capacity));
+});
+
+// The release can change the control word. Reinstall the saved low
+// half while preserving the upper half observed after the release.
+let finish_seed failed publish = verify_reader (do {
+    depth <- llvm_fresh_var "saved depth" (llvm_int 32);
+    latest <- llvm_fresh_var "current control" (llvm_int 64);
+    slot <- llvm_alloc (llvm_int 64);
+    llvm_points_to slot (llvm_term latest);
+    result <- seed_result;
+    let current = llvm_term latest;
+    let saved = llvm_term {{ (0 : [32]) # depth }};
+    if failed then llvm_execute_func [current,saved,slot,result,llvm_elem result 1]
+    else llvm_execute_func [current,saved,slot,result];
+    llvm_points_to slot (llvm_term {{ take `{32} latest # depth }});
+    publish result;
+});

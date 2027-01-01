@@ -3,10 +3,12 @@
 namespace checks
 
 @derive(Copy, Eq, Show)
-priv enum HandshakeStep { Advance, Authenticate, SecureSocket }
+priv enum HandshakeStep { Seed, Configure, Advance, Authenticate, SecureSocket }
 
 priv fn handshake_stage(phase: HandshakeStep) -> (str, Vec<str>) {
     match phase {
+        .Seed => (FILL_SEED.clone(), seed_roles()),
+        .Configure => (CONFIGURE_SOCKET.clone(), ["timeout", "refused", "publish"]),
         .Advance => (ADVANCE_HANDSHAKE.clone(), handshake_roles()),
         .Authenticate => (AUTHENTICATE_PEER.clone(), peer_roles()),
         .SecureSocket => (SECURE_SOCKET.clone(), secure_socket_roles()),
@@ -15,6 +17,8 @@ priv fn handshake_stage(phase: HandshakeStep) -> (str, Vec<str>) {
 
 priv fn handshake_handoffs(phase: HandshakeStep) -> Vec<str> {
     match phase {
+        .Seed => [],
+        .Configure => ["mssql.checkpoint", "mssql.io_failure", FILL_SEED.clone()],
         .Advance => ["mssql.checkpoint", "mssql.tls_failure", "mssql.wait_ready"],
         .Authenticate => ["mssql.tls_failure", ADVANCE_HANDSHAKE.clone(), "mssql.checkpoint"],
         .SecureSocket => [
@@ -25,7 +29,7 @@ priv fn handshake_handoffs(phase: HandshakeStep) -> Vec<str> {
 
 priv fn handshake_sources(phase: HandshakeStep) -> Vec<str> {
     match phase {
-        .Advance => [],
+        .Seed | .Configure | .Advance => [],
         .Authenticate => [CHECK_SELECTION.clone()],
         .SecureSocket => [HANDSHAKE_RELEASE.clone()],
     }
@@ -44,6 +48,8 @@ priv fn handshake_calls(phase: HandshakeStep) -> Vec<str> {
 
 priv fn handshake_runtime(phase: HandshakeStep) -> Vec<(RuntimeEffect, u64)> {
     match phase {
+        .Seed => seed_runtime(),
+        .Configure => [(nonblocking_socket("%3"), 1)],
         .Advance => advance_runtime(),
         .Authenticate => authentication_runtime(),
         .SecureSocket => secure_socket_runtime(),
@@ -56,27 +62,34 @@ priv fn handshake_report(mut calls: Vec<str>, phase: HandshakeStep) {
         calls.append_move(["protocol retain", "protocol drop"])
     }
     if phase == .SecureSocket { calls.append_move(["trust store drop", "server name drop"]) }
-    if phase != .Advance {
+    if phase is .Seed | .Authenticate | .SecureSocket {
         calls.append_move(["compiler memory barrier", "thread control"])
     }
 }
 
 priv fn require_handshake_runtime(ir: str, owner: str, phase: HandshakeStep) fails { Failure } {
-    for (call, count) in handshake_runtime(phase) { require_runtime_effect(ir, owner, call, count)? }
+    for (call, count) in handshake_runtime(phase) {
+        require_runtime_effect(ir, owner, call, count, phase == .Seed)?
+    }
+    if phase == .Seed { require_seed_runtime(ir)? }
     if phase == .Authenticate { require_peer_cleanup(ir, owner)? }
     if phase == .SecureSocket { require_secure_cleanup(ir, owner)? }
 }
 
 priv fn handshake_intrinsic(phase: HandshakeStep, op: str) -> bool {
     match phase {
-        .Advance => false,
+        .Seed => seed_intrinsic(op),
+        .Configure | .Advance => false,
         .Authenticate => peer_intrinsic(op),
         .SecureSocket => secure_socket_intrinsic(op),
     }
 }
 
-priv fn require_handshake_abi(ir: str, name: str, target: str, phase: HandshakeStep) fails { Failure } {
+priv fn require_handshake_abi(ir: str, name: str, symbol: str, phase: HandshakeStep) fails { Failure } {
+    let target = "@\"$symbol\""
     match phase {
+        .Seed => fail .Evidence("unexpected seed driver call"),
+        .Configure => require_configuration_abi(ir, name, symbol)?,
         .Advance => require_advance_abi(ir, name, target)?,
         .Authenticate => require_peer_effect(ir, name, target)?,
         .SecureSocket => require_secure_socket_effect(ir, name, target)?,
@@ -85,6 +98,8 @@ priv fn require_handshake_abi(ir: str, name: str, target: str, phase: HandshakeS
 
 priv fn require_handshake_edges(block: str, phase: HandshakeStep) fails { Failure } {
     match phase {
+        .Seed => require_seed_edges(block)?,
+        .Configure => require_configuration_edges(block)?,
         .Advance => require_handshake_loop(block)?,
         .Authenticate => require_peer_edges(block)?,
         .SecureSocket => require_secure_socket_edges(block)?,

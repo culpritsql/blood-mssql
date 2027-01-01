@@ -1,0 +1,60 @@
+// Keep the checked copy, both defer arms and their volatile fills in
+// the optimized owner. Only the provider and sized frees stay external.
+namespace checks
+
+@derive(Copy)
+priv enum SeedEdge { Unavailable, Length, Decline, Copy, Thread, Accept, Erase, RejectedBarrier, CopiedBarrier }
+
+priv fn seed_entry(edge: SeedEdge) -> str {
+    match edge {
+        .Unavailable => "verified.unavailable",
+        .Length => "verified.length",
+        .Decline => "verified.decline",
+        .Copy => "verified.copy",
+        .Thread => "verified.thread",
+        .Accept => "verified.accept",
+        .Erase => "verified.erase",
+        .RejectedBarrier => "verified.rejectedbarrier",
+        .CopiedBarrier => "verified.copiedbarrier",
+    }
+}
+
+// The standard optimizer folds the guarded 32-byte copy and inlines
+// Vec.zeroize, exposing the full-capacity stores to verification.
+priv fn seed_owner_options(owner: str) -> Vec<str> from {} {
+    let pipeline = "-passes=internalize,globaldce,default<O2>,globaldce,strip,function(instnamer),function(mergereturn),verify"
+    let options: Vec<str> = [move pipeline, "-internalize-public-api-list=$owner"]
+    add_inline_threshold(mut options, READER_INLINE_THRESHOLD)
+    move options
+}
+
+priv fn seed_fill(scope: u64) -> str {
+    let destination = "ptr nonnull writeonly align 1 %i37"
+    "tail call void @llvm.memset.p0.i64($destination, i8 0, i64 %i32, i1 true), !noalias !$scope"
+}
+
+// The restored word comes from the entered value when capacity is zero,
+// or the reloaded control slot after release. Preserve both PHI operands.
+priv fn seed_predecessors(ir: str) -> str from {} fails { Failure } {
+    let invalid = "  %i70 = phi i64 [ %i50, %bb41 ], [ %i68, %bb65 ]\n"
+    let valid = "  %i77 = phi i64 [ %i63, %bb52 ], [ %i75, %bb73 ]\n"
+    let first = "  %i70 = phi i64 [ %i50, %verified.decline ], [ %i68, %verified.rejectedbarrier ]\n"
+    let second = "  %i77 = phi i64 [ %i63, %verified.accept ], [ %i75, %verified.copiedbarrier ]\n"
+    rebind_predecessor(rebind_predecessor(ir, invalid, first)?, valid, second)?
+}
+
+priv fn mark_seed_entries(ir: str, owner: str) -> str from {} fails { Failure } {
+    let capacity = "  %i32 = extractvalue { i64, i64, i64 } %i31, 2"
+    let initial = split_after(ir, capacity, .Seed(.Unavailable))?
+    let marked = mark_builder_entries(initial, owner, [
+        (.Seed(.Length), "bb34", "%i37 = inttoptr i64 %i36 to ptr"),
+        (.Seed(.Decline), "bb41", "%i43 = getelementptr inbounds nuw i8, ptr %i42, i64 280"),
+        (.Seed(.Accept), "bb52", "%i56 = getelementptr inbounds nuw i8, ptr %i55, i64 280"),
+        (.Seed(.Thread), "bb52", "store <32 x i8> %i54, ptr %arg30, align 1, !noalias !11"),
+        (.Seed(.Copy), "bb52", "tail call void @llvm.assume(i1 %i53)"),
+        (.Seed(.RejectedBarrier), "bb65", seed_fill(12)),
+        (.Seed(.Erase), "bb65", "tail call void @llvm.assume(i1 %i66)"),
+        (.Seed(.CopiedBarrier), "bb73", seed_fill(17)),
+    ])?
+    seed_predecessors(marked)?
+}
