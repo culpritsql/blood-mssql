@@ -114,17 +114,19 @@ cd tools
 blood run --frozen -- symbolic --jobs 1 --subject mssql.Conn.stream_call
 ```
 
-## Streaming on a borrowed session
+## Streams that borrow a connection
 
-The [pooled caller](../../verification/continuation/mssql.PooledSession.stream.cfg) has ten returning regions, 26 checks and ten altered postconditions. These obligations depend on both direct instances of `PooledSession.stream` and the typed stream caller. The two direct instances still count as one source subject. The entry covers a busy pin. The visitor is the concrete `exercise_borrow` closure from the [verification entry point](../../verification/llvm/reachable.blood), which receives a `ReplyEvent` and returns `Drain`.
+The [pooled query](../../verification/continuation/mssql.PooledSession.stream.cfg), [transaction query](../../verification/continuation/mssql.Tx.stream.cfg) and [transaction procedure](../../verification/continuation/mssql.Tx.stream_call.cfg) each have ten returning regions, 26 checks and ten altered postconditions. Each caller requires its own direct entry and visitor adapter in order, and the corresponding `Conn.stream` or `Conn.stream_call` continuation. Each pair of direct instances counts as one source subject. The entry covers a busy pin. The [verification entry point](../../verification/llvm/reachable.blood) supplies distinct `ReplyEvent` visitors that return `Drain`.
 
-* The command carries tag 2 and the original pin pointer. Refusal transfers the diagnostic without a restore. Admission takes the returned pin pointer and connection, clears the scratch owner and passes the query, captured visitor and services to `Conn.stream`.
+* Pool commands carry tag 2 and transaction commands carry tag 0. Both preserve the original pin pointer. Refusal transfers the diagnostic without a restore. Admission takes the returned pin pointer and connection, clears the scratch owner and passes the query or procedure name, visitor and services to the required receiver. A procedure also carries the original parameter pointer and count. The emitted signed nonnegative count assumption is checked and requires a valid Blood slice.
 * Each returning outcome transfers the current 1,016-byte connection to `return_pinned` once. The wrapper checks cover the cancellation shield around that call. Only then can it publish a result, a driver diagnostic or the visitor failure tag. For tag-only failure the other 215 bytes must remain unchanged.
-* The transfer checks use arbitrary initialized images and separate pointer-bearing fixtures. These include the three result vectors, a diagnostic message in the optional connection rollback error and three independently allocated channel buffers on both claim and return. The checks bind the [claim and return calls](../../mssql/connection/tx_scope.blood) to the emitted instances. They assume their return conventions, valid ownership and the documented thread-control layout. They do not execute arbitrary visitor code, prove a mutex schedule or imply that a retired connection is reusable.
+* The transfer checks use arbitrary initialized images and separate pointer-bearing fixtures. These include the three result vectors, the procedure's fourth vector of output parameters, a diagnostic message in the optional connection rollback error and three independently allocated channel buffers on both claim and return. A sibling visitor, switched pin return slots or a change to the original count fails the [wrapper checks](../../tools/llvm/continuation_pinned_tests.blood).
+* The checks bind the [claim and return calls](../../mssql/connection/tx_scope.blood) to the emitted instances. They assume their return conventions, valid ownership and the documented thread-control layout. They do not execute arbitrary visitor code, prove a mutex schedule or imply that a retired connection is reusable.
 
 ```sh
 cd tools
-blood run --frozen -- symbolic --jobs 1 --subject mssql.PooledSession.stream
+blood run --frozen -- symbolic --jobs 1 --subject mssql.PooledSession.stream \
+  --subject mssql.Tx.stream --subject mssql.Tx.stream_call
 ```
 
 ## Evidence required

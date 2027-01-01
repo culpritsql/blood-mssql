@@ -1,0 +1,97 @@
+// An application borrows the same connection through every callback
+// and restores its latest state before publishing any terminal result.
+namespace checks
+
+@derive(Copy, Eq, Show)
+priv enum StreamRoute { SessionQuery, TransactionQuery, TransactionProcedure }
+
+priv const POOLED_STREAM: str = "mssql.PooledSession.stream"
+priv const CLAIM_COMMAND: str = "mssql.claim_command"
+
+priv fn stream_source(route: StreamRoute) -> str from {} {
+    match route {
+        .SessionQuery => POOLED_STREAM.clone(),
+        .TransactionQuery => "mssql.Tx.stream",
+        .TransactionProcedure => "mssql.Tx.stream_call",
+    }
+}
+
+priv fn stream_receiver(route: StreamRoute) -> str from {} {
+    if route == .TransactionProcedure { STREAM_PROCEDURE.clone() } else { STREAM_OWNER.clone() }
+}
+
+// A callback needs two extra slots for the closure and its borrowed
+// capture, as well as a third, independent pin return on visitor failure.
+priv struct PinnedStreamFrame {
+    priv pin: BorrowedPin,
+    priv scratch: str,
+    priv claim: str,
+    priv reply: str,
+    priv stage: str,
+    priv value: str,
+    priv diagnostic: str,
+    priv publish_error: str,
+    priv publish_value: str,
+    priv visitor: str,
+    priv capture: str,
+    priv closure: str,
+    priv context: str,
+}
+
+priv fn stream_frame(route: StreamRoute) -> PinnedStreamFrame {
+    if route == .TransactionProcedure {
+        .{
+            pin: .{ current: "%i8", reference: "%i35", services: "%arg6" },
+            scratch: "%i7", claim: "%i18", reply: "%i19",
+            stage: "%i11", value: "%i14", diagnostic: "%i10",
+            publish_error: "%i13", publish_value: "%i9",
+            visitor: "%arg5", capture: "%i20", closure: "%i12", context: "%i84",
+        }
+    } else {
+        .{
+            pin: .{ current: "%i6", reference: "%i32", services: "%arg4" },
+            scratch: "%i5", claim: "%i16", reply: "%i17",
+            stage: "%i9", value: "%i12", diagnostic: "%i8",
+            publish_error: "%i11", publish_value: "%i7",
+            visitor: "%arg3", capture: "%i18", closure: "%i10", context: "%i81",
+        }
+    }
+}
+
+priv fn stream_returns(route: StreamRoute) -> Vec<PinReturn> {
+    if route == .TransactionProcedure { pin_returns("%i15", "%i16", "%i17") }
+    else { pin_returns("%i13", "%i14", "%i15") }
+}
+
+priv fn stream_claim_type(route: StreamRoute) -> u64 from {} {
+    if route == .TransactionProcedure { 16 } else { 15 }
+}
+
+priv fn pinned_stream_effects(route: StreamRoute, report: bool = false) -> Vec<str> {
+    let calls: Vec<str> = [CLAIM_COMMAND.clone(), stream_receiver(route)]
+    if report { calls.append_move(["visitor capture", "thread control"]) }
+    calls.push(RETURN_PINNED.clone())
+    move calls
+}
+
+priv fn pinned_stream_handoff(route: StreamRoute) -> ContinuationProof {
+    let borrower: CommandBorrower = if route == .SessionQuery { .Session } else { .Transaction }
+    let procedure = route == .TransactionProcedure
+    let regions = if procedure { claim_regions(borrower, "bb22", "bb37", "bb33;bb39") }
+        else { claim_regions(borrower, "bb19", "bb34", "bb30;bb36") }
+    let response = if procedure { "bb86;bb40;bb88;bb41;bb90;bb91" } else { "bb83;bb37;bb85;bb38;bb87;bb88" }
+    regions.push(.{
+        name: "response", blocks: "verified.visited;$response", goals: 5,
+        transition: .{ expected: "0 : [16]", incorrect: "1 : [16]" },
+    })
+    add_pin_returns(mut regions, stream_returns(route))
+    regions.push(tx_publication("drivererror", if procedure { "bb82;bb28" } else { "bb79;bb25" }, true))
+    regions.push(tx_publication("success", if procedure { "bb63;bb26" } else { "bb60;bb23" }, false))
+    regions.push(.{
+        name: "bodyerror", blocks: if procedure { "bb25" } else { "bb22" }, goals: 1,
+        transition: .{ expected: "2 : [8]", incorrect: "1 : [8]" },
+    })
+    specialized_continuation("entry", stream_visitor(route).entry, .{
+        subject: stream_source(route), boundary: .PinnedStream(route), helpers: [], regions: move regions,
+    })
+}
