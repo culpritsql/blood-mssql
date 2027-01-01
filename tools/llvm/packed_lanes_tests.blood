@@ -1,95 +1,97 @@
 namespace checks
 
-priv fn packing_subject() -> Contract from {} {
-    vector_reader([.{ operation: .TableLookup, calls: 4 }], contract(
-        UTF16_PACKER, .AggregateReader, 1, "before", "after",
-        [PACK_TABLE_SELECTOR, PAIR_SELECTOR], .Standard, [], .Some(PACK_PADDING_LAW),
-    ))
-}
-
-priv fn packing_example(input: PackingSource = .EncodedPairs) -> str from {} {
-    let ir = "\ntarget triple = \"aarch64-apple-darwin\"\n${compress_table()}\n"
-    ir.push("${pack_entry(input)}2 align 64 {\n")
-    for group in 0..PACK_GROUPS { ir.push("${pack_lookup(input, group, false)}\n") }
+// Only the entry, constant and its references are needed at this gate.
+// The instruction binder independently validates each call and its ABI.
+priv fn packing_example(input: PackingSource) -> str from {} {
+    let ir = "\ntarget triple = \"aarch64-apple-darwin\"\n${selection_literal()}\n"
+    ir.push("${pack_entry(input)}2 {\n")
+    ir.push("  %p = getelementptr inbounds nuw i8, ptr @$PACK_TABLE, i64 %first\n")
+    if input != .Half {
+        ir.push("  %q = getelementptr inbounds nuw i8, ptr @$PACK_TABLE, i64 %second\n")
+    }
+    if input == .EncodedPairs {
+        ir.push("  %a = shufflevector <16 x i16> %v, <16 x i16> poison, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>\n")
+        ir.push("  %b = shufflevector <16 x i16> %v, <16 x i16> poison, <8 x i32> <i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>\n")
+    }
+    if input == .Indices {
+        ir.push("  <16 x i8> <i8 0, i8 1, i8 2, i8 3, i8 4, i8 5, i8 6, i8 7, i8 8, i8 9, i8 10, i8 11, i8 12, i8 13, i8 14, i8 15>\n")
+        ir.push("  <16 x i8> <i8 16, i8 17, i8 18, i8 19, i8 20, i8 21, i8 22, i8 23, i8 24, i8 25, i8 26, i8 27, i8 28, i8 29, i8 30, i8 31>\n")
+    }
     ir.push("}\n")
+    if input != .Half { ir.push("uselistorder ptr @$PACK_TABLE, { 1, 0 }\n") }
     move ir
 }
 
-test "packed lanes bind the entire mask table and four single-use low-half shuffles" {
-    let spec = packing_subject()
-    let ir = packing_example()
-    assert ir.contains("c\"\\80\\80\\80\\80\\80\\80\\80\\80\\00\\80\\80\\80\\80\\80\\80\\80")
-    assert ir.contains("\\00\\01\\02\\03\\04\\05\\06\\07\", align 8")
-    let bound = checked_pack_input(ir, spec)?
-    assert !bound.contains("poison")
-    assert bound.contains(compress_table())
-    assert bound.split("call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8").len() == 5
-    assert bound.contains("i32 29, i32 30, i32 31, i32 0, i32 0")
-    assert bound.contains("%lcmp_sr_29_3, <16 x i8> zeroinitializer, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>")
+test "packed lanes bind every selector and all four compiled readers" {
+    let table = selection_literal()
+    assert table.contains("c\"\\00\\02\\04\\06\\08\\0A\\0C\\0E\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF")
+    assert table.ends_with("\\00\\01\\02\\03\\04\\05\\06\\07\\08\\09\\0A\\0B\\0C\\0D\\0E\\0F\", align 1")
+    for input in [PackingSource.Half, .Adjacent, .EncodedPairs, .Indices] {
+        let ir = packing_example(input)
+        require_selection_table(ir, input)?
+        assert packing_source(pack_owner(input)) == .Some(input)
+        for other in [PackingSource.Half, .Adjacent, .EncodedPairs, .Indices] {
+            if other != input { assert (try require_selection_table(ir, other)).is_err() }
+        }
+        let other_entry = replace_once(ir, pack_entry(input), "define i64 @other() #")?
+        assert (try require_selection_table(other_entry, input)).is_err()
+    }
+    assert packing_source("tds.pack_ascii_utf16").is_none()
 }
 
 test "packed lanes reject changed live selectors, dead lanes, ownership and extra uses" {
-    let spec = packing_subject()
-    let ir = packing_example()
+    let ir = packing_example(.EncodedPairs)
     for (before, after) in [
         ("pack_utf16_block", "unrelated"),
         ("7f555e28", "8f555e28"),
         ("dereferenceable(16)", "dereferenceable(8)"),
         ("aarch64-apple-darwin", "other"),
-        ("\\00\\01\\02\\03\\04\\05\\06\\07\"", "\\00\\01\\02\\03\\04\\05\\06\\08\""),
-        ("%lcmp_ms_29_2, 255", "%lcmp_ms_29_2, 256"),
-        ("lshr i64 %lcmp_m64_29, 24", "lshr i64 %lcmp_m64_29, 16"),
-        ("%lcmp_lp_29_3, align 8", "%lcmp_lp_29_2, align 8"),
-        ("i32 29, i32 30, i32 31", "i32 29, i32 29, i32 31"),
-        ("%lcmp_vi_29_2, <16 x i8> %lcmp_li_29_2", "%lcmp_li_29_2, <16 x i8> %lcmp_vi_29_2"),
-        ("%lcmp_sr_29_3, <16 x i8> poison", "%lcmp_sr_29_3, <16 x i8> undef"),
-        ("%lcmp_so_29_1 =", "%lcmp_so_29_4 ="),
+        ("internal constant", "internal global"),
+        ("c\"\\00\\02", "c\"\\FF\\02"),
+        ("\\0D\\0E\\0F\"", "\\0D\\0E\\0E\""),
+        ("\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\00", "\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\0F\\00"),
+        ("i32 0, i32 1", "i32 16, i32 1"),
+        ("i32 14, i32 15", "i32 14, i32 16"),
+        ("i64 %first", "i64 32"),
+        ("{ 1, 0 }", "{ 0, 0 }"),
     ] {
         let changed = replace_once(ir, before, after)?
-        assert (try checked_pack_input(changed, spec)).is_err()
+        assert (try require_selection_table(changed, .EncodedPairs)).is_err()
     }
-    for extra in ["%lcmp_sr_29_0", "%lcmp_li_29_2", "%lcmp_vi_29_1", PACK_LUT, "poison", "define hidden void @other()"] {
-        assert (try checked_pack_input("$ir$extra", spec)).is_err()
+    for extra in ["\ndefine hidden void @other()", "\n@copy = alias @$PACK_TABLE", " undef", "poison"] {
+        assert (try require_selection_table("$ir$extra", .EncodedPairs)).is_err()
     }
 }
 
-test "packed lanes require their operation inventory, selector and padding law" {
-    let spec = packing_subject()
-    let valid = try require_pack_profile(spec)
-    assert valid.is_ok()
-    spec.instructions[0].calls = 3
-    assert (try require_pack_profile(spec)).is_err()
-    spec = packing_subject()
-    spec.instructions[0].operation = .PairwiseAdd
-    assert (try require_pack_profile(spec)).is_err()
-    spec = packing_subject()
-    spec.partition_law = .None
-    assert (try require_pack_profile(spec)).is_err()
-    spec = packing_subject()
-    spec.helpers.push("--glob=other")
-    assert (try require_pack_profile(spec)).is_err()
+test "packed lanes require their operation inventory, selector and overlap law" {
+    for input in [PackingSource.Half, .Adjacent, .EncodedPairs, .Indices] {
+        let spec = packing_contract(input, "before", "after")
+        require_pack_profile(spec, input)?
+        spec.instructions[0].calls += 1
+        assert (try require_pack_profile(spec, input)).is_err()
+        spec = packing_contract(input, "before", "after")
+        spec.instructions[0].operation = if input == .Half { .PairwiseAdd } else { .TableLookup }
+        assert (try require_pack_profile(spec, input)).is_err()
+        spec = packing_contract(input, "before", "after")
+        spec.partition_law = if spec.partition_law.is_some() { .None } else { .Some("other") }
+        assert (try require_pack_profile(spec, input)).is_err()
+        spec = packing_contract(input, "before", "after")
+        spec.helpers.push("--glob=other")
+        assert (try require_pack_profile(spec, input)).is_err()
+    }
 }
 
-test "packed lanes bind the four position tables and reject changed ordinals or owners" {
-    let spec = packing_subject()
-    spec.name = UTF16_ORDER.clone()
-    spec.helpers = [PACK_TABLE_SELECTOR]
+test "packed lane ordinals keep both halves in position" {
     let ir = packing_example(.Indices)
-    let normalized = checked_pack_input(ir, spec)?
-    assert !normalized.contains(" undef")
-    assert !normalized.contains("poison")
-    assert (try checked_pack_input(ir, packing_subject())).is_err()
-    assert (try checked_pack_input(packing_example(), spec)).is_err()
     for (before, after) in [
-        ("16, i8 17, i8 18", "16, i8 17, i8 17"),
-        ("i8 31, i8 undef", "i8 31, i8 0"),
-        ("lshr i64 %lcmp_m64_58, 24", "lshr i64 %lcmp_m64_58, 16"),
-        ("%lcmp_lp_58_3, align 8", "%lcmp_lp_58_2, align 8"),
+        ("i8 0, i8 1", "i8 1, i8 0"),
+        ("i8 14, i8 15", "i8 14, i8 16"),
+        ("i8 16, i8 17", "i8 15, i8 17"),
+        ("i8 30, i8 31", "i8 30, i8 30"),
+        ("i8 31>", "i8 undef>"),
+        ("i8 0, i8 1", "i8 poison, i8 1"),
     ] {
         let changed = replace_once(ir, before, after)?
-        assert (try checked_pack_input(changed, spec)).is_err()
-    }
-    for extra in ["%lcmp_sr_58_0", "%lcmp_li_58_2", " undef", "poison"] {
-        assert (try checked_pack_input("$ir$extra", spec)).is_err()
+        assert (try require_selection_table(changed, .Indices)).is_err()
     }
 }

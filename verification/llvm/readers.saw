@@ -235,17 +235,48 @@ let symbolic_string small text n = do {
     };
 };
 
-// Every table entry was checked against its mask. The lower eight
-// lookups can only request 0..7 or 128. Upper lanes of both the table
-// and selectors may vary independently without affecting this result.
-let prove_utf16_padding label = do {
-    live <- fresh_symbolic "lanes" {| [8][8] |};
-    left <- fresh_symbolic "left" {| [8][8] |};
-    right <- fresh_symbolic "right" {| [8][8] |};
-    indices <- fresh_symbolic "indices" {| [8][8] |};
-    let allowed = {{ and [ (i < 8) || (i == 128) | i <- indices ] }};
-    let low = {{ \(extra:[8][8]) -> [ if i < 16 then (live # extra) @ (drop i : [4]) else (0:[8]) | i <- indices ] }};
-    prove_partition label (abstract_symbolic {{ ~allowed || (low left == low right) }});
+// Observe the write at an arbitrary byte of an initialized destination.
+// Distinguish retained data, zeroed padding and untouched storage.
+let packing_window room = do {
+    n <- llvm_fresh_var "size" (llvm_int 64);
+    at <- llvm_fresh_var "at" (llvm_int 64);
+    watched <- llvm_fresh_var "watched" (llvm_int 64);
+    llvm_precond {{ (n >= room) && (n <= 16777216) && (at <= n - room) }};
+    prior <- llvm_fresh_cryptol_var "prior" {| Array [64] [8] |};
+    dest <- llvm_symbolic_alloc false 1 n;
+    llvm_points_to_array_prefix dest prior n;
+    view <- llvm_alloc_readonly (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64]);
+    let desc = llvm_struct_value [dest,llvm_term n];
+    llvm_points_to view desc;
+    return (view,at,(n,watched,prior,dest,desc));
+};
+
+let packing_result state view at count stored = do {
+    let (n,watched,prior,dest,desc) = state;
+    llvm_return (llvm_term count);
+    actual <- llvm_fresh_cryptol_var "encoded" {| Array [64] [8] |};
+    llvm_points_to_array_prefix dest actual n;
+    llvm_postcond {{ (watched >= n) || ((watched >= at) && (watched < at + count)) ||
+        (arrayLookup actual watched == (if (watched >= at) && (watched < at + stored) then 0 else arrayLookup prior watched)) }};
+    llvm_points_to view desc;
+    return actual;
+};
+
+// Every retained byte belongs to exactly one word. The second store
+// begins just past the live first half, clobbering padding only.
+let prove_utf16_overlap label = do {
+    wide <- fresh_symbolic "wide" {| [16] |};
+    slot <- fresh_symbolic "slot" {| [6] |};
+    let lanes = {{ [0..15] : [16][4] }};
+    let lengths = {{ [ if b then (2:[6]) else 1 | b <- wide ] }};
+    let front = {{ sum (take lengths : [8][6]) }};
+    let count = {{ sum lengths }};
+    let starts = {{ [ sum [ if j < i then n else 0 | j <- lanes | n <- lengths ] | i <- lanes ] }};
+    let owners = {{ [ if (p <= slot) && (slot < p + n) then (1:[6]) else 0 | p <- starts | n <- lengths ] }};
+    let unique = {{ sum owners == (if slot < count then 1 else 0) }};
+    let left = {{ sum (take owners : [8][6]) == (if slot < front then 1 else 0) }};
+    let bounds = {{ (8 <= front) && (front <= 16) && (count >= front + 8) && (count <= front + 16) }};
+    prove_partition label (abstract_symbolic {{ unique && left && bounds }});
 };
 
 // Construct canonical UTF-8 by scalar range, independently projecting

@@ -1,62 +1,98 @@
-/// The native compress lowering supplies only eight live bytes to
-/// each table lookup. LLVM poison in its redundant shuffle lanes is
-/// unsupported by the simulator. Accept only the reviewed producer,
-/// mask table and sole low-half consumer before filling dead lanes.
+/// Check the compiler's constant, the original entry and the two
+/// byte-vector operations. No lane or selector is rewritten here.
 namespace checks
 
-priv const UTF16_PACKER: str = "tds.pack_utf16_block"
-priv const UTF16_ORDER: str = "tds.utf16_order"
 priv const PAIR_SELECTOR: str = "--rfunc=^blood[$$]tds_tds[.]utf8_pairs[$$]"
-priv const PACK_PADDING_LAW: str = "tds.utf16_padding"
-priv const PACK_LUT: str = "@__blood_simd_compress8_lut"
-priv const PACK_TABLE_SELECTOR: str = "--rglob=^__blood_simd_compress8_lut$$"
-priv const PACK_GROUPS: u64 = 4
-priv const PACK_ROW_BYTES: u64 = 8
+priv const PACK_TABLE: str = "qconst_val_457e0b8d7a24cc523401ba484e14aa9c"
+priv const PACK_LAW: str = "tds.utf16_overlap"
 
 @derive(Copy, Eq)
-priv enum PackingSource { EncodedPairs, Indices }
+priv enum PackingSource { Half, Adjacent, EncodedPairs, Indices }
 
-priv fn compression_site(input: PackingSource) -> u64 {
-    match input { .EncodedPairs => 29, .Indices => 58 }
-}
-
-priv fn require_pack_profile(spec: Contract) -> PackingSource fails { Failure } {
-    let source = if spec.name == UTF16_PACKER { PackingSource.EncodedPairs }
-        else if spec.name == UTF16_ORDER { PackingSource.Indices }
-        else { fail .Evidence("wrong UTF-16 packing owner") }
-    let helpers: Vec<str> = [PACK_TABLE_SELECTOR.clone()]
-    if source == .EncodedPairs { helpers.push(PAIR_SELECTOR.clone()) }
-    if spec.partition_law != .Some(PACK_PADDING_LAW) ||
-        spec.helpers != helpers || spec.instructions.len() != 1 ||
-        spec.instructions[0].operation != .TableLookup || spec.instructions[0].calls != PACK_GROUPS {
-        fail .Evidence("wrong UTF-16 packing proof profile")
+priv fn pack_owner(input: PackingSource) -> str from {} {
+    match input {
+        .Half => "tds.pack_utf16_half",
+        .Adjacent => "tds.pack_utf16_octets",
+        .EncodedPairs => "tds.pack_utf16_block",
+        .Indices => "tds.utf16_order",
     }
-    source
 }
 
-// NEON TBL returns zero for indices >= 16. Every selector that will
-// survive the low-half extraction must pick an initialized lane or zero.
-priv fn compress_table() -> str from {} {
-    let literal = "$PACK_LUT = internal unnamed_addr constant [2048 x i8] c\""
+priv fn packing_source(name: str) -> Option<PackingSource> {
+    for input in [PackingSource.Half, .Adjacent, .EncodedPairs, .Indices] {
+        if pack_owner(input) == name { return .Some(input) }
+    }
+    .None
+}
+
+priv fn packing_contract(input: PackingSource, before: str, after: str) -> Contract from {} {
+    let helpers: Vec<str> = ["--rglob=^${PACK_TABLE}$$"]
+    let calls: Vec<VectorBinding> = []
+    let law: Option<str> = .None
+    if input is .EncodedPairs | .Indices {
+        helpers.push("--rfunc=^blood[$$]tds_tds[.]pack_utf16_(half|octets)[$$]")
+        if input == .EncodedPairs { helpers.push(PAIR_SELECTOR.clone()) }
+        law = .Some(PACK_LAW.clone())
+    } else if input == .Adjacent {
+        helpers.push("--rfunc=^blood[$$]tds_tds[.]pack_utf16_half[$$]")
+    }
+    if input != .Half { calls.push(.{ operation: .PairwiseAdd, calls: 3 }) }
+    calls.push(.{ operation: .TableLookup, calls: if input == .Half { 1 } else { 2 } })
+    vector_reader(move calls, contract(
+        pack_owner(input), .AggregateReader, 1, before, after, move helpers, .Standard, [], move law,
+    ))
+}
+
+priv fn require_pack_profile(spec: Contract, input: PackingSource) fails { Failure } {
+    let expected = packing_contract(input, "", "")
+    if spec.name != expected.name || spec.partition_law != expected.partition_law ||
+        spec.helpers != expected.helpers || spec.instructions.len() != expected.instructions.len() {
+        fail .Evidence("wrong UTF-16 packing profile")
+    }
+    for i in 0..expected.instructions.len() {
+        let want = expected.instructions[i]
+        let have = spec.instructions[i]
+        if have.operation != want.operation || have.calls != want.calls {
+            fail .Evidence("wrong UTF-16 operation inventory")
+        }
+    }
+}
+
+// Independently filter the positions in an entire 16-byte source.
+// Keep even positions unconditionally. Only odd positions use the mask.
+priv fn selection_literal() -> str from {} {
+    let literal = "@$PACK_TABLE = internal constant [4096 x i8] c\""
+    let hex = "0123456789ABCDEF"
     for mask in 0u64..256 {
         let used = 0u64
-        for bit in 0..PACK_ROW_BYTES {
-            if (mask & (1u64 << bit)) != 0 {
-                literal.push("\\0$bit")
+        for pos in 0u64..16 {
+            if pos % 2 == 0 || (mask & (1u64 << (pos / 2))) != 0 {
+                literal.push("\\0${hex[pos..pos+1]}")
                 used += 1
             }
         }
-        for _ in used..PACK_ROW_BYTES { literal.push("\\80") }
+        for _ in used..16 { literal.push("\\FF") }
     }
-    literal.push("\", align 8")
+    literal.push("\", align 1")
     move literal
 }
 
 priv fn pack_entry(input: PackingSource) -> str from {} {
-    let bytes = "ptr noalias readonly align 1 captures(none) %arg_0_ptr, i64 noundef %arg_0_len"
-    let view = "ptr noalias nonnull align 8 captures(none) dereferenceable(16)"
+    let captures = if input is .Half | .Adjacent { " captures(none)" } else { "" }
+    let bytes = "ptr noalias readonly align 1$captures %arg_0_ptr, i64 noundef %arg_0_len"
+    let view = "ptr noalias nonnull align 8$captures dereferenceable(16)"
     let start = "define hidden fastcc noundef i64"
     match input {
+        .Half => {
+            let owner = "blood$$tds_tds.pack_utf16_half$$9786a323d32440ae8efffd5b81fbc7ea"
+            let data = "ptr noalias nonnull readonly align 16$captures dereferenceable(16)"
+            "$start @\"$owner\"($data %arg_0, i8 noundef %arg_1, $view %arg_2, i64 noundef %arg_3) #"
+        },
+        .Adjacent => {
+            let owner = "blood$$tds_tds.pack_utf16_octets$$b8b3dc0ab5e7ffdfdfa42b12d1851b71"
+            let mask = "ptr noalias nonnull readonly align 1$captures dereferenceable(16)"
+            "$start @\"$owner\"($bytes, $mask %arg_1, $view %arg_2, i64 noundef %arg_3) #"
+        },
         .EncodedPairs => {
             let owner = "blood$$tds_tds.pack_utf16_block$$7f555e287a00657f14c84db6724e4b15"
             "$start @\"$owner\"($bytes, i64 noundef %arg_1, $view %arg_2, i64 noundef %arg_3) #"
@@ -68,90 +104,42 @@ priv fn pack_entry(input: PackingSource) -> str from {} {
     }
 }
 
-priv fn check_compress_module(ir: str, input: PackingSource) fails { Failure } {
-    let header = pack_entry(input)
-    if ir.split("\ndefine ").len() != 2 || !ir.contains("\n$header") ||
-        !ir.contains("\ntarget triple = \"aarch64-apple-darwin\"\n") ||
-        ir.split(PACK_LUT).len() != PACK_GROUPS + 2 || !ir.contains("\n${compress_table()}\n") {
-        fail .Evidence("wrong SIMD packing module or lookup table")
-    }
+priv fn require_ordinal_vector(ir: str, offset: u64) fails { Failure } {
+    let source = "<16 x i8> <i8 $offset"
+    for i in 1u64..16 { source.push(", i8 ${offset + i}") }
+    source.push(">")
+    if ir.split(source).len() != 2 { fail .Evidence("wrong ordinal vector") }
 }
 
-priv fn select_indices(group: u64, site: u64) -> str from {} {
-    let suffix = "${site}_$group"
-    let shift = "%lcmp_ms_$suffix"
-    let word = "%lcmp_m64_$site"
-    let result = ""
-    if group == 0 {
-        result.push("  $word = zext i32 %lcmp_mb_$site to i64\n")
-    } else {
-        result.push("  $shift = lshr i64 $word, ${group * PACK_ROW_BYTES}\n")
-        word = shift.clone()
-    }
-    if group + 1 < PACK_GROUPS {
-        result.push("  %lcmp_mc_$suffix = and i64 $word, 255\n")
-        word = "%lcmp_mc_$suffix"
-    }
-    result.push("  %lcmp_lp_$suffix = getelementptr inbounds nuw i64, ptr $PACK_LUT, i64 $word\n")
-    result.push("  %lcmp_lv_$suffix = load <8 x i8>, ptr %lcmp_lp_$suffix, align 8\n")
-    move result
-}
-
-priv fn first_octet(group: u64) -> str from {} {
-    let lanes: Vec<str> = []
-    for i in 0..PACK_ROW_BYTES { lanes.push("i32 ${group * PACK_ROW_BYTES + i}") }
-    std.text.join(lanes, ", ")
-}
-
-// Position vectors lower to eight constant ordinals plus undef.
-// Table indices 0..7 and 128 cannot observe the trailing lanes.
-priv fn index_table(group: u64, fill: bool) -> str from {} {
-    let lanes: Vec<str> = []
-    for i in 0..PACK_ROW_BYTES { lanes.push("i8 ${group * PACK_ROW_BYTES + i}") }
-    for _ in 0..PACK_ROW_BYTES { lanes.push(if fill { "i8 0" } else { "i8 undef" }) }
-    "<${std.text.join(lanes, ", ")}>"
-}
-
-priv fn pack_lookup(input: PackingSource, group: u64, fill: bool) -> str from {} {
-    let site = compression_site(input)
-    let suffix = "${site}_$group"
-    let indices = "%lcmp_li_$suffix"
-    let table = "%lcmp_vi_$suffix"
-    let answer = "%lcmp_sr_$suffix"
-    let pad = if fill { "0" } else { "poison" }
-    let missing = if fill { "zeroinitializer" } else { "poison" }
-    let unused = std.text.join(Vec.filled<str>(PACK_ROW_BYTES, "i32 $pad"), ", ")
-    let zeros = std.text.join(Vec.filled<str>(PACK_ROW_BYTES - 1, "i8 $pad"), ", ")
-    let redundant = if fill { "zeroinitializer" } else { "<i8 0, $zeros>" }
-    let upper = std.text.join(Vec.filled<str>(PACK_ROW_BYTES, "i32 8"), ", ")
-    let result = select_indices(group, site)
-    result.push("  $indices = shufflevector <8 x i8> %lcmp_lv_$suffix, <8 x i8> $redundant, <16 x i32> <${first_octet(0)}, $upper>\n")
+// In the encoded path LLVM extracts each complete eight-word half.
+// Neither shuffle selects a lane from its unused second operand.
+priv fn require_source_lanes(ir: str, input: PackingSource) fails { Failure } {
+    let first = "<16 x i16> poison, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>"
+    let last = "<16 x i16> poison, <8 x i32> <i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>"
+    if ir.contains(" undef") { fail .Evidence("undefined UTF-16 source") }
     if input == .EncodedPairs {
-        result.push("  $table = shufflevector <32 x i8> %lld_v_14.cast, <32 x i8> $missing, <16 x i32> <${first_octet(group)}, $unused>\n")
-    } else { table = index_table(group, fill) }
-    result.push("  $answer = call $BYTE_VECTOR ${intrinsic(.TableLookup)}($BYTE_VECTOR $table, $BYTE_VECTOR $indices)\n")
-    result.push("  %lcmp_so_$suffix = shufflevector $BYTE_VECTOR $answer, $BYTE_VECTOR $missing, <8 x i32> <${first_octet(0)}>")
-    move result
+        if ir.split("poison").len() != 3 || !ir.contains(first) || !ir.contains(last) {
+            fail .Evidence("wrong source split")
+        }
+    } else if ir.contains("poison") { fail .Evidence("unexpected UTF-16 poison") }
+    if input == .Indices {
+        require_ordinal_vector(ir, 0)?
+        require_ordinal_vector(ir, 16)?
+    }
 }
 
-priv fn checked_pack_input(ir: str, spec: Contract) -> str from {} fails { Failure } {
-    let input = require_pack_profile(spec)?
-    check_compress_module(ir, input)?
-    let site = compression_site(input)
-    let result = ir.clone()
-    for part in 0..PACK_GROUPS {
-        // Definition and sole use in the same contiguous instruction chain.
-        let values: Vec<str> = ["li", "sr"]
-        if input == .EncodedPairs { values.push("vi") }
-        for value in values {
-            if ir.split("%lcmp_${value}_${site}_$part").len() != 3 {
-                fail .Evidence("unreviewed SIMD lookup use")
-            }
-        }
-        let source = pack_lookup(input, part, false)
-        let replacement = pack_lookup(input, part, true)
-        result = replace_once(result, "\n$source\n", "\n$replacement\n")?
+priv fn require_selection_table(ir: str, input: PackingSource) fails { Failure } {
+    let rows = if input == .Half { 1u64 } else { 2u64 }
+    let uses = if input == .Half { 2u64 } else { 4u64 }
+    let reference = "getelementptr inbounds nuw i8, ptr @$PACK_TABLE, i64 %"
+    if ir.split("\ndefine ").len() != 2 || !ir.contains("\n${pack_entry(input)}") ||
+        !ir.contains("\ntarget triple = \"aarch64-apple-darwin\"\n") ||
+        !ir.contains("\n${selection_literal()}\n") || ir.split("@$PACK_TABLE").len() != uses + 1 ||
+        ir.split(reference).len() != rows + 1 {
+        fail .Evidence("wrong UTF-16 packing entry or selection table")
     }
-    if result.contains("poison") || result.contains(" undef") { fail .Evidence("unexpected packing poison") }
-    move result
+    if rows == 2 && !ir.contains("\nuselistorder ptr @$PACK_TABLE, { 1, 0 }\n") {
+        fail .Evidence("unexpected UTF-16 table uses")
+    }
+    require_source_lanes(ir, input)?
 }
