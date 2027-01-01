@@ -247,6 +247,31 @@ a client-side XML parser with network or file access.
   destructor effects. The inactive optional-message destructor and the
   static SQL release must be unreachable. The continuation stops before
   transaction settlement.
+* The [transaction continuation](../../verification/continuation/mssql.Conn.receive_notification.cfg)
+  verifies settlement around returned effects. The queue receives the
+  original wait and both names. A failed validation returns
+  `BeforeCommit` with the original error kind at `Bind` and `NotSent`.
+  On success the caller constructs BEGIN with current isolation. BEGIN,
+  RECEIVE and COMMIT all reuse one deadline. BEGIN failure bypasses
+  rollback. The returned status and the full signed SQL capacity govern
+  the three drop sites. Only capacities 1 through 2^63−1 require a drop.
+  A RECEIVE failure saves the original diagnostic before rollback.
+  A successful RECEIVE constructs COMMIT. On COMMIT failure the original
+  diagnostic and provisional option go to the classifier before cleanup.
+  A successful COMMIT saves the option instead. Each of these three paths
+  calls rollback once inside the defer shield, restores the prior depth
+  and publishes exactly its own saved result. The
+  [control checks](../../tools/llvm/continuation_notification_control.blood)
+  bind the owner, host, deadline, status, storage and release operands.
+  The [transfer checks](../../verification/continuation/mssql.Conn.receive_notification.classified.saw)
+  include the full 288-byte classification, partially initialized errors,
+  both late reasons, an absent option and the same six typed message
+  layouts and guards as the RECEIVE continuation. They assume that the
+  effects return valid results, respect their borrows and honor destructor
+  contracts. The clock read, SQL construction, transaction execution,
+  server state and the runtime behavior of deferred cleanup remain
+  separate obligations. These continuation checks confer no unconditional
+  direct execution credit for the public entry.
 * The [receipt model](../../verification/smt/receipt.smt2) checks shape,
   settlement, deadlines, ownership and cleanup decisions. The compiled
   [column check](../../verification/llvm/mssql.notification_columns.saw)

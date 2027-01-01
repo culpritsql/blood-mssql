@@ -1,0 +1,117 @@
+namespace checks
+
+test "notification settlement requires the prior deadline and both transaction receivers" {
+    let spec = notification_handoff()
+    let sources = [
+        QUEUE_SQL.clone(), "mssql.control", RECEIVE_END.clone(), COMMIT_NOTICE.clone(), ROLLBACK_CLEANUP.clone(),
+    ]
+    assert continuation_sources(spec) == sources
+    for missing in sources {
+        let partial = Map.new<str, bool>()
+        for name in notification_sources() {
+            if name != missing { partial.insert(name.clone(), true) }
+        }
+        assert (try require_continuation_sources(spec, partial)).is_err()
+        partial.insert(missing.clone(), true)
+        require_continuation_sources(spec, partial)?
+    }
+    let prior: Vec<str> = ["mssql.after_ms", RECEIVE_END.clone(), ROLLBACK_CLEANUP.clone()]
+    require_prior_continuations(spec, prior)?
+    for missing in prior {
+        let incomplete = Vec.new<str>()
+        for name in prior_continuations(spec) {
+            if name != missing { incomplete.push(name.clone()) }
+        }
+        assert (try require_prior_continuations(spec, incomplete)).is_err()
+    }
+    assert continuation_sites(spec.boundary, "mssql.control")? == [
+        "<mssql.control.begin.effect>", "<mssql.control.commit.effect>",
+    ]
+    assert continuation_sites(spec.boundary, ROLLBACK_CLEANUP)? == [
+        "<mssql.rollback_uncommitted.receive.effect>", "<mssql.rollback_uncommitted.commit.effect>",
+        "<mssql.rollback_uncommitted.success.effect>",
+    ]
+}
+
+test "notification effect declarations pin the borrowed wait and both classification owners" {
+    let input = "ptr noalias nonnull readonly align 8 dereferenceable"
+    let slot = "ptr noalias nonnull align 8 dereferenceable"
+    let target = "@\"effect\""
+    let call = "declare hidden fastcc void $target(ptr noalias nonnull sret"
+    let reply = "$call(%8) align 8 dereferenceable(216), $slot(1016), $input(24)"
+    let host = "i64 noundef, $input(8)) #7"
+    let begin = "$reply, $host"
+    let wait = "$reply, i32 noundef, $host align 64"
+    let classify = "$call(%7) align 8 dereferenceable(288), $slot(208), $slot(72)) #7 align 64"
+    let rollback = "declare hidden fastcc i8 $target($slot(1016), $input(8)) #7 align 64"
+    require_notification_abi(begin, "mssql.control", target)?
+    require_notification_abi(wait, RECEIVE_END, target)?
+    require_notification_abi(classify, COMMIT_NOTICE, target)?
+    require_notification_abi(rollback, ROLLBACK_CLEANUP, target)?
+    assert (try require_notification_abi(begin, RECEIVE_END, target)).is_err()
+    assert (try require_notification_abi(wait, "mssql.control", target)).is_err()
+    for (name, original, before, after) in [
+        (RECEIVE_END.clone(), move wait, "i32", "i64"),
+        ("mssql.control", move begin, "(24)", "(16)"),
+        (ROLLBACK_CLEANUP.clone(), move rollback, "i8", "void"),
+        (COMMIT_NOTICE.clone(), classify.clone(), "(288)", "(280)"),
+        (COMMIT_NOTICE.clone(), classify.clone(), "(208)", "(200)"),
+        (COMMIT_NOTICE.clone(), move classify, "(72)", "(64)"),
+    ] {
+        let changed = replace_once(original, before, after)?
+        assert (try require_notification_abi(changed, name, target)).is_err()
+    }
+}
+
+@tag("host")
+test "wait and commit use the same deadline and dispose the SQL owner on exactly the required edges" {
+    provide { std.sys.Host } {
+        let spec = notification_handoff()
+        let cfg = read_text("../verification/continuation/$QUEUE_READ.cfg")?
+        require_notification_entry(cfg)?
+        for (before, after) in [
+            ("(296)", "(288)"), ("[36 x i64]", "[35 x i64]"), ("[8 x i64]", "[9 x i64]"),
+            ("(48) %arg8", "(24) %arg8"), ("i32 noundef %arg9", "i64 noundef %arg9"),
+        ] {
+            let changed = replace_once(cfg, before, after)?
+            assert (try require_notification_entry(changed)).is_err()
+        }
+        let drop = notification_sql_drop()
+        reject_channel_edits(spec, [
+            ("(i64 %i28.reload)", "(i64 0)"),
+            ("ptr %arg8, i32 %arg9", "ptr %arg8, i32 1"),
+            ("label %UnifiedReturnBlock, label %verified.begin", "label %verified.begin, label %UnifiedReturnBlock"),
+            ("mssql.control.begin.effect", "mssql.control.commit.effect"),
+            ("ptr %i17, i64 %i29", "ptr %i17, i64 0"),
+            ("i16 0, label %bb61", "i16 0, label %bb54"),
+            ("$drop\n  br label %codeRepl4", "br label %codeRepl4"),
+            ("ptr %i11, i32 %arg9, i64 %i29", "ptr %i11, i32 %arg9, i64 1"),
+            ("ptr %i24, ptr %i14", "ptr %i24, ptr %i15"),
+            ("i16 0, label %codeRepl9", "i16 0, label %codeRepl7"),
+            ("i16 1, label %bb70", "i16 1, label %bb78"),
+            ("$drop\n  br label %codeRepl9", "$drop\n  $drop\n  br label %codeRepl9"),
+            ("$drop\n  br label %codeRepl7", "br label %codeRepl7"),
+            ("ptr %i18, i64 %i29", "ptr %i18, i64 %arg9"),
+        ])?
+    }
+}
+
+@tag("host")
+test "rollback observes the shield and every transfer remains on its original settlement path" {
+    provide { std.sys.Host } {
+        reject_channel_edits(notification_handoff(), [
+            ("[215 x i8]", "[214 x i8]"),
+            ("<retain.call>\"(ptr %i19, ptr %i13)", "<retain.call>\"(ptr %i19, ptr %i12)"),
+            ("ptr %i25, ptr %i15, ptr %i21, ptr %i14", "ptr %i25, ptr %i15, ptr %i21, ptr %i13"),
+            ("label %bb105, label %bb119", "label %bb119, label %bb105"),
+            ("ptr %i15, ptr %i14)", "ptr %i15, ptr %i21)"),
+            ("%i138 = and i64 %i87", "%i138 = and i64 %i88"),
+            ("mssql.rollback_uncommitted.receive.effect", "mssql.rollback_uncommitted.success.effect"),
+            ("<mssql.rollback_uncommitted.commit.effect>\"(ptr %arg7", "<mssql.rollback_uncommitted.commit.effect>\"(ptr %arg8"),
+            ("%i156 = and i64 %i122", "%i156 = and i64 %i124"),
+            ("ptr %arg, ptr %i19)", "ptr %arg, ptr %i13)"),
+            ("ptr %arg, ptr %i20)", "ptr %arg, ptr %i14)"),
+            ("ptr %arg, ptr %i21)", "ptr %arg, ptr %i14)"),
+        ])?
+    }
+}
