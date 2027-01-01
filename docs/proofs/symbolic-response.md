@@ -166,6 +166,8 @@ vector stays empty. The cursor stops before at least one arbitrary
 trailing byte. Independent controls at each entry point substitute a
 non-row event tag. The observations stop before the caller drops the row.
 
+The [stream dispatcher](../../tds/response/stream/events.blood) tests the two row tags before processing control tokens. A control token can require another packet, consume bytes without publishing, or replace the event slot. The decoder loops only after consumption. Both row and control paths check the frame boundary and procedure ordering before publishing.
+
 The [reuse check](../../verification/llvm/reservations.saw) starts with
 one or two arbitrary INTs in a unique two-cell allocation. Delivery through
 `next_into` and `poll_into` must reuse the exact pointer and capacity, keep the guard word,
@@ -176,6 +178,12 @@ uses the public interface. The tests additionally retain aliases across
 reuse, replace occupied slots holding heap values, and exercise raw bytes,
 partial rows, late errors, discard and interruption. Arbitrary heap payload
 lifetimes and aliased growth remain outside the compiled reuse check.
+
+The [scalar replacement tests](../../tds/response/proof/fixed_cell_tests.blood)
+start with owned binary and text fields. They compare retained-row reads
+with independent fixtures and the scalar reader at every truncated prefix.
+They include the four-byte SQL_VARIANT length, typed ROW nulls and NBCROW
+omissions. A rejection releases both old fields and resets the row.
 
 The complementary row cases stop the queue at the computed row end.
 A typed pull must suppress the row after an ERROR, during cancellation

@@ -1,0 +1,116 @@
+// The shipping loop keeps control tokens off the row path. For induction,
+// expose that one compiled handler in its caller before linking any other
+// definitions. Only LLVM writes the module consumed by the inliner.
+namespace checks
+
+priv const REPLY_CONTROL: str = "tds.advance_control"
+priv const REPLY_RESULT_TYPE: str = "%E_6b06994fccca49cd362873de8ec6e465"
+
+priv struct ReplyLoopSymbols {
+    priv owner: str,
+    priv control: str,
+}
+
+priv fn reply_loop_symbols(spec: LoopProof, modules: Modules, symbol: str) -> ReplyLoopSymbols from {} fails { Failure } {
+    if spec.subject != "tds.advance_reply" || source_symbol(symbol) != .Some(spec.subject.clone()) ||
+        spec.normalization != .EventHelpers || spec.final_inlining != .Disabled ||
+        spec.inline_group != [REPLY_CONTROL.clone()] {
+        fail .Evidence("unexpected stream loop profile")
+    }
+    .{ owner: symbol.clone(), control: loop_helper_symbol(modules, REPLY_CONTROL)? }
+}
+
+priv fn reply_loop_header(name: str, owner: bool, group: str) -> str from {} {
+    let output = "ptr noalias nonnull sret($REPLY_RESULT_TYPE) align 8 dereferenceable(40) %__sret"
+    let stream = "ptr noalias nonnull align 8 dereferenceable(472) %arg_0"
+    let event = "ptr noalias nonnull align 8 dereferenceable(40) %arg_1"
+    let limits = if owner { "" } else { ", ptr noalias nonnull readonly align 8 dereferenceable(16) %arg_2" }
+    let alignment = if owner { " align 64" } else { "" }
+    "define hidden fastcc void @\"$name\"($output, $stream, $event$limits) #$group$alignment {"
+}
+
+priv fn reply_control_call(control: str) -> str from {} {
+    let result = "ptr sret($REPLY_RESULT_TYPE) align 8 %areg_90"
+    "  call fastcc void @\"$control\"($result, ptr %arg_0, ptr %arg_1, ptr %slot_2)"
+}
+
+// Check the unique caller and operand order, as well as both attribute
+// groups. The helper moves between two groups that differ only by inlining.
+priv fn expected_reply_module(names: ReplyLoopSymbols, ir: str) -> str from {} fails { Failure } {
+    let owner = reply_loop_header(names.owner, true, "5")
+    let original = reply_loop_header(names.control, false, "0")
+    let eligible = reply_loop_header(names.control, false, "1")
+    let call = reply_control_call(names.control)
+    let in_owner = false
+    let definitions = 0u64
+    let called = false
+    let prior = false
+    let next = false
+    for line in ir.split("\n") {
+        if line.starts_with("define ") {
+            in_owner = line == owner
+            if !in_owner && line != original { fail .Evidence("unexpected stream loop definition") }
+            definitions += 1
+        }
+        if line == "}" { in_owner = false }
+        if line.contains(names.control) && line != original {
+            if called || !in_owner || line != call { fail .Evidence("unexpected stream control call") }
+            called = true
+        }
+        if line.starts_with("attributes #0 ") {
+            if prior || line != "attributes #0 = { noinline nounwind $DRIVER_TARGET_FLAGS }" {
+                fail .Evidence("unexpected stream control attributes")
+            }
+            prior = true
+        }
+        if line.starts_with("attributes #1 ") {
+            if next || line != "attributes #1 = { alwaysinline nounwind $DRIVER_TARGET_FLAGS }" {
+                fail .Evidence("unexpected stream inline attributes")
+            }
+            next = true
+        }
+    }
+    if definitions != 2 || !called || !prior || !next { fail .Evidence("incomplete stream control module") }
+    let before = "; Function Attrs: noinline nounwind\n$original"
+    let after = "; Function Attrs: alwaysinline nounwind\n$eligible"
+    replace_once(ir, before, after)?
+}
+
+priv fn inline_reply_control(dir: str, source: str, names: ReplyLoopSymbols)
+    -> str from {} needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    let before = "$source.before.ll"
+    let after = "$source.after.ll"
+    let inlined = "$source.inlined.bc"
+    let _ = run(dir, ["opt", "-S", "-preserve-ll-uselistorder", "-passes=verify", source.clone(), "-o", before.clone()])?
+    let expected = expected_reply_module(names, read_text(before)?)?
+    let _ = run(dir, [
+        "opt", "-S", "-preserve-ll-uselistorder", "-passes=forceattrs",
+        "-force-remove-attribute=${names.control}:noinline", "-force-attribute=${names.control}:alwaysinline",
+        source.clone(), "-o", after.clone(),
+    ])?
+    if read_text(after)? != expected { fail .Evidence("changed stream control module") }
+    let _ = run(dir, ["opt", "-passes=always-inline", after, "-o", inlined.clone()])?
+    move inlined
+}
+
+// SAW evaluates a poison aggregate before all three reader fields are
+// present. Inline the queue, reader and procedure option accessors first,
+// keeping token sizing and commit callable across the two dispatch paths.
+priv fn join_reply_loop(modules: Modules, path: str, names: ReplyLoopSymbols)
+    -> str from {} needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    let dir = modules.directory
+    let owner = inline_reply_control(dir, "$path.remaining.bc", names)?
+    let aggregate = "--rfunc=^blood[$$]std[.](Option[.]take_7b4b16b5|bytes[.](Reader[.]new|Bytes[.](view_range|len))[$$])"
+    let constructors = "$path.constructors.bc"
+    let ordinary = "$path.ordinary.bc"
+    let staged = "$path.staged.bc"
+    let ready = "$path.ready.bc"
+    let joined = "$path.joined.bc"
+    partition_loop(dir, [aggregate], "$path.inlined.bc", constructors, ordinary)?
+    let _ = run(dir, ["llvm-link", owner, constructors, "-o", staged.clone()])?
+    let _ = run(dir, ["opt", "-passes=always-inline,cgscc(inline)", staged, "-o", ready.clone()])?
+    let _ = run(dir, ["llvm-link", ready, ordinary, "-o", joined.clone()])?
+    move joined
+}

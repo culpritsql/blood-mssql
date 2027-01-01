@@ -3,7 +3,7 @@
 namespace checks
 
 @derive(Copy, Eq)
-priv enum LoopNormalization { Plain, Helpers, BufferedHelpers, ColdHelpers, ColdBitcast, ComparedHelpers, RotateHelpers, ScalarResultHelpers, RotateGroup, RotateAggregate, NaturalAggregate, Utf16Reader }
+priv enum LoopNormalization { Plain, Helpers, BufferedHelpers, ColdHelpers, ColdBitcast, ComparedHelpers, RotateHelpers, EventHelpers, ScalarResultHelpers, RotateGroup, RotateAggregate, NaturalAggregate, Utf16Reader }
 
 @derive(Copy, Eq)
 priv enum LoopInlining { Disabled, Mandatory, Standard, ReaderBudget }
@@ -42,16 +42,18 @@ priv fn iteration_passes(spec: LoopProof) -> str from {} {
         prefix = "function($scalar,dce),hotcoldsplit,$prefix"
         finish.push(",name-anon-globals")
     }
+    let simplify_edges = "early-cse,jump-threading,instcombine,simplifycfg,adce"
     if spec.normalization == .NaturalAggregate {
         // Keep the first read inside the induction step. Eliminate dead
         // aggregate payloads before cutting the unrotated backedge.
-        let simplify = "early-cse,jump-threading,instcombine,simplifycfg,adce"
         let edges = "loop-simplify,break-crit-edges"
-        return "-passes=${prefix}function($scalar,simplifycfg,dce,$simplify,$edges),strip,function(instnamer),$finish"
+        return "-passes=${prefix}function($scalar,simplifycfg,dce,$simplify_edges,$edges),strip,function(instnamer),$finish"
     }
-    if splits_cold_helpers(spec.normalization) || spec.normalization is .ComparedHelpers | .RotateHelpers | .ScalarResultHelpers | .RotateGroup | .RotateAggregate | .Utf16Reader {
+    if splits_cold_helpers(spec.normalization) || spec.normalization is .ComparedHelpers | .RotateHelpers | .EventHelpers | .ScalarResultHelpers | .RotateGroup | .RotateAggregate | .Utf16Reader {
+        // Separate the control handler's pending, consumed and published exits.
+        let thread = if spec.normalization == .EventHelpers { "$simplify_edges," } else { "" }
         // Rotation provides a distinct latch before the extraction pass.
-        return "-passes=${prefix}function($scalar,simplifycfg,dce,loop-simplify,loop(loop-rotate),break-crit-edges),strip,function(instnamer),$finish"
+        return "-passes=${prefix}function($scalar,simplifycfg,dce,${thread}loop-simplify,loop(loop-rotate),break-crit-edges),strip,function(instnamer),$finish"
     }
     // With multiple setup gates the first conditional must remain
     // separate from stack allocation, so it too can be verified.
@@ -70,6 +72,16 @@ priv fn inline_selection(spec: LoopProof, modules: Modules, symbol: str) -> Vec<
     }
     if spec.normalization == .Utf16Reader && spec.subject != "tds.decode_utf16_units" {
         fail .Evidence("wrong target for short conversion profile")
+    }
+    if spec.normalization == .EventHelpers {
+        let names = reply_loop_symbols(spec, modules, symbol)?
+        selected.push("--func=${names.control}")
+        return move selected
+    }
+    if spec.normalization == .ScalarResultHelpers {
+        // This group is separated after helper optimization.
+        let _ = row_scalar_selection(spec, modules)?
+        return move selected
     }
     if spec.inline_group.is_empty() {
         if spec.normalization == .RotateGroup { fail .Evidence("empty loop helper selection") }
@@ -90,9 +102,13 @@ priv fn inline_selection(spec: LoopProof, modules: Modules, symbol: str) -> Vec<
 }
 
 priv fn loop_helper(modules: Modules, name: str) -> str from {} fails { Failure } {
+    "--func=${loop_helper_symbol(modules, name)?}"
+}
+
+priv fn loop_helper_symbol(modules: Modules, name: str) -> str from {} fails { Failure } {
     let .Ok(body) = try modules.primary.get(name) else { fail .Evidence("unknown loop helper $name") }
     if source_symbol(body.symbol) != .Some(name.clone()) { fail .Evidence("invalid loop helper $name") }
-    "--func=${body.symbol}"
+    body.symbol.clone()
 }
 
 // Inlining a tagged scalar before the row loop is outlined carries
@@ -102,7 +118,12 @@ priv fn row_scalar_selection(spec: LoopProof, modules: Modules) -> Vec<str> from
     if spec.normalization != .ScalarResultHelpers || spec.subject != "tds.read_row" {
         fail .Evidence("scalar reader requires a row step")
     }
-    [loop_helper(modules, "tds.checked_scalar")?]
+    if spec.inline_group != row_scalar_group() {
+        fail .Evidence("unexpected row scalar group")
+    }
+    let helpers: Vec<str> = []
+    for name in spec.inline_group { helpers.push(loop_helper(modules, name)?) }
+    move helpers
 }
 
 priv fn partition_loop(
@@ -125,7 +146,7 @@ priv fn helper_profile(mode: LoopNormalization) -> Extraction {
 
 priv fn iteration_module(
     spec: LoopProof, modules: Modules, symbol: str, path: str,
-) -> str from {} needs { std.sys.Process } fails { Failure } {
+) -> str from {} needs { std.sys.Process, std.sys.Fs } fails { Failure } {
     let source = "$path.linked.bc"
     let selected = inline_selection(spec, modules, symbol)?
     // Preserve the original bitcasts until the scalar helper has been inlined.
@@ -149,6 +170,10 @@ priv fn iteration_module(
     if spec.normalization == .BufferedHelpers { return move keep }
     let inlined = "$path.inlined.bc"
     let _ = run(dir, optimizer(helper_profile(spec.normalization), symbol, optimize, inlined, spec.helper_inlining)?)?
+    if spec.normalization == .EventHelpers {
+        let names = reply_loop_symbols(spec, modules, symbol)?
+        return join_reply_loop(modules, path, names)?
+    }
     let joined = "$path.joined.bc"
     let _ = run(dir, ["llvm-link", keep, inlined, "-o", joined.clone()])?
     if spec.normalization == .ScalarResultHelpers {

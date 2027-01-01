@@ -5,10 +5,18 @@
 set_path_sat_solver "yices";
 enable_what4_hash_consing;
 enable_what4_eval;
-let verify_column nulls empty = verify_yices (do {
+let row_scratch_result label = do {
+    result <- result_buffer 4;
+    initial <- llvm_fresh_var label (llvm_int 64);
+    llvm_points_to (llvm_elem (llvm_elem result 1) 0) (llvm_term initial);
+    return result;
+};
+let first_slot direct words = if words then false else direct;
+let column_solver direct words = if first_slot direct words then verify_reader else verify_yices;
+let verify_column nulls empty direct words = column_solver direct words (do {
     (reader, source, len, pos, memory) <- new_reader;
     width <- llvm_fresh_var "width" (llvm_int 64);
-    col <- llvm_fresh_var "column" (llvm_int 64);
+    col <- if first_slot direct words then return {{ 0 : [64] }} else llvm_fresh_var "column" (llvm_int 64);
     nbc <- llvm_fresh_var "compressed" (llvm_int 1);
     origin <- llvm_fresh_var "bookmark" (llvm_int 64);
     kind <- llvm_fresh_var "sqlKind" (llvm_int 8);
@@ -82,7 +90,26 @@ let verify_column nulls empty = verify_yices (do {
     llvm_points_to (llvm_elem pending 5) (llvm_term width);
     decoding <- llvm_alloc_readonly (llvm_int 16);
     llvm_points_to decoding (llvm_term options);
-    (storage, room) <- if empty then return (llvm_null, {{ 0 : [64] }}) else do {
+    previous <- llvm_fresh_cryptol_var "previous" {| Array [64] [8] |};
+    oldCell <- llvm_fresh_var "old cell" (llvm_array 4 (llvm_int 64));
+    let wordKind = {{ (kind < 5) || (kind == 15) || (kind == 16) }};
+    (storage, room) <- if direct then do {
+        let prior = if words then {{ arrayLookup previous (32 * col) }} else {{ drop `{56} (oldCell@0) }};
+        llvm_precond {{ (prior < 8) || ((10 <= prior) && (prior < 20)) }};
+        if words then do {
+            llvm_precond wordKind;
+            capacity <- llvm_fresh_var "capacity" (llvm_int 64);
+            llvm_precond {{ (width <= capacity) && (capacity <= 0x03ffffffffffffff) }};
+            cells <- llvm_symbolic_alloc false 8 {{ capacity * 32 }};
+            llvm_points_to_array_prefix cells previous {{ capacity * 32 }};
+            return (cells, capacity);
+        } else do {
+            llvm_precond {{ ~wordKind }};
+            cell <- llvm_alloc (llvm_array 4 (llvm_int 64));
+            llvm_points_to cell (llvm_term oldCell);
+            return (cell, width);
+        };
+    } else if empty then return (llvm_null, {{ 0 : [64] }}) else do {
         address <- llvm_fresh_pointer (llvm_int 8);
         capacity <- llvm_fresh_var "capacity" (llvm_int 64);
         return (address, capacity);
@@ -91,21 +118,21 @@ let verify_column nulls empty = verify_yices (do {
     // Capacity zero always covers the suppressed descriptor. Its base
     // includes null. A retained row has room for every cell, even on failure.
     populated <- llvm_fresh_var "previous row" (llvm_int 1);
-    let used = {{ if populated == 1 then width else col }};
+    let repopulate = if direct then {{ 1 : [1] }} else if nulls then populated else {{ 0 : [1] }};
+    let used = if direct then width else {{ if populated == 1 then width else col }};
     let layout = {{ \capacity -> if capacity >= width then (used,capacity) else (0,0) }};
     let descriptor = llvm_struct_value
         [storage, llvm_term {{ (layout room).0 }}, llvm_term {{ (layout room).1 }}];
     llvm_points_to row descriptor;
     descriptorCopy <- llvm_alloc (llvm_array 4 (llvm_int 32));
     descriptorView <- llvm_alloc (llvm_array 4 (llvm_int 32));
-    fixedResult <- result_buffer 4;
-    scratch <- result_buffer 4;
-    // The failed field forwards a full word around a one-byte error
+    // A failed field forwards a full word around a one-byte error
     // tag. Check the defined byte for every possible scratch pattern.
-    padding <- llvm_fresh_var "initial error word" (llvm_int 64);
-    spare <- llvm_fresh_var "initial scalar error word" (llvm_int 64);
-    llvm_points_to (llvm_elem (llvm_elem fixedResult 1) 0) (llvm_term spare);
-    llvm_points_to (llvm_elem (llvm_elem scratch 1) 0) (llvm_term padding);
+    prefixResult <- row_scratch_result "initial prefix error word";
+    inPlaceResult <- row_scratch_result "initial in-place error word";
+    fixedResult <- row_scratch_result "initial scalar error word";
+    scratch <- row_scratch_result "initial error word";
+    detached <- llvm_alloc (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64]);
     prefix <- llvm_alloc (llvm_array 10 (llvm_int 8));
     suffix <- llvm_alloc (llvm_array 21 (llvm_int 8));
     field <- llvm_alloc (llvm_array 4 (llvm_int 64));
@@ -114,9 +141,11 @@ let verify_column nulls empty = verify_yices (do {
     detail <- llvm_alloc (llvm_array 3 (llvm_int 64));
     cause <- llvm_alloc (llvm_pointer (llvm_int 8));
     llvm_execute_func [llvm_term col,pending,descriptorCopy,descriptorView,llvm_term nbc,reader,
-                       llvm_term origin,fixedResult,value,prefix,scratch,decoding,row,suffix,field,saved,
+                       llvm_term origin,prefixResult,llvm_term repopulate,row,inPlaceResult,detached,
+                       fixedResult,value,prefix,scratch,decoding,suffix,field,saved,
                        llvm_elem detail 0,llvm_elem detail 1,llvm_elem detail 2,cause];
-    llvm_return (llvm_term {{ [valid] }});
+    let installed = {{ valid && ~absent && (repopulate == 1) }};
+    llvm_return (llvm_term {{ (if ~valid then 0 else if installed then 1 else 2) : [16] }});
     llvm_points_to saved (llvm_term next);
     llvm_conditional_points_to_at_type {{ ~valid }} cause (llvm_int 8) (llvm_term {{ 0 : [8] }});
     llvm_conditional_points_to {{ absent && ~legalNull }} (llvm_elem detail 1) (llvm_term {{ 19 : [64] }});
@@ -125,12 +154,33 @@ let verify_column nulls empty = verify_yices (do {
     llvm_points_to_array_prefix source memory len;
     llvm_points_to row descriptor;
     llvm_postcond {{ (layout 0 == (0,0)) && ((room < width) || (layout room == (used,room))) }};
-    let data = llvm_elem value 1;
-    llvm_conditional_points_to_at_type valid value (llvm_int 8)
+    // A non-null scalar may complete directly. All other successes
+    // leave a typed value for the append or replacement region.
+    let staged = {{ valid && ~installed }};
+    llvm_conditional_points_to_at_type staged value (llvm_int 8)
         (llvm_term {{ if absent then 0 else kind + 1 }});
-    llvm_conditional_points_to_at_type {{ valid && absent }} data (llvm_array 3 (llvm_int 8))
+    llvm_conditional_points_to_at_type {{ valid && absent }} (llvm_elem value 1) (llvm_array 3 (llvm_int 8))
         (llvm_term typeBytes);
-    if nulls then return () else do {
+    if words then do {
+        // Each word store changes exactly its tag and its little-endian
+        // payload. The previous cell and neighboring cells survive failure.
+        let encoded = {{ if kind == 16 then (drop `{4} octets) # (take `{4} octets) else octets }};
+        let tagged = {{ arrayRangeUpdate previous (32 * col) [kind + 1] }};
+        let offset = {{ 32 * col + 8 }};
+        let changed = {{ if size == 1 then arrayRangeUpdate tagged offset (take `{1} encoded)
+                         else if size == 2 then arrayRangeUpdate tagged offset (take `{2} encoded)
+                         else if size == 4 then arrayRangeUpdate tagged offset (take `{4} encoded)
+                         else arrayRangeUpdate tagged offset encoded }};
+        llvm_points_to_array_prefix storage {{ if installed then changed else previous }} {{ room * 32 }};
+    } else if nulls then return () else do {
+        if direct then do {
+            // Structured assignments may overwrite inactive padding.
+            // Check every active byte and the old slot on non-assignment.
+            llvm_conditional_points_to_at_type installed storage (llvm_int 8) (llvm_term {{ kind + 1 }});
+            llvm_conditional_points_to {{ ~installed }} storage (llvm_term oldCell);
+        } else return ();
+        let result = if direct then storage else value;
+        let data = llvm_elem result 1;
         let scalar = {{ valid && ~absent }};
         llvm_conditional_points_to_at_type {{ scalar && (size == 1) }} data (llvm_int 8)
             (llvm_term {{ octets@0 }});
@@ -146,6 +196,8 @@ let verify_column nulls empty = verify_yices (do {
 });
 // Check the literal null base first. The NBC legality control must
 // reject the return status even when no storage can be released.
-empty_nulls <- verify_column true true;
-all_nulls <- verify_column true false;
-all_scalars <- verify_column false false;
+empty_nulls <- verify_column true true false false;
+all_nulls <- verify_column true false false false;
+all_scalars <- verify_column false false false false;
+word_cells <- verify_column false false true true;
+structured_cells <- verify_column false false true false;

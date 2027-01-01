@@ -2,6 +2,7 @@ namespace tds
 
 // A bounded row may leave part of the window for the next token. Publish
 // its actual length only after any procedure ordering checks succeed.
+@inline(always)
 priv fn commit_token(mut s: ReplyStream, token: ReplyToken, boundary: TokenBoundary, reader: std.bytes.Reader) fails { Error } {
     if boundary is .Pending { fail .Protocol("incomplete response token") }
     if !reader.is_empty() && !(boundary is .RowLimit && token is .Row(_)) {
@@ -22,51 +23,70 @@ priv fn advance_reply(mut s: ReplyStream, mut slot: Option<ReplyEvent>) -> bool 
     while s.head < s.queue.len() {
         if s.decoder.phase == .Final { fail .Protocol("data after final DONE") }
         let data = s.queue.view_range(s.head, s.queue.len())
-        if data[0] == RETURN_VALUE_TAG && s.procedure.take() is .Some(outputs) {
-            require_return_phase(s.decoder)?
-            let state = outputs.view_of_mut()
-            let size = scan_output(mut s.scan, data, mut state[0], s.decoder.decoding)?
-            s.procedure = .Some(move outputs)
-            let .Some(end) = size else { return false }
-            advance_input(mut s, end)
-            continue
+        let .Some(compressed) = row_compression(data[0]) else {
+            match advance_control(mut s, mut slot, limits)? {
+                .Pending => return false,
+                .Published => return true,
+                .Consumed => continue,
+            }
         }
-
-        let token = reply_token(data[0])?
+        let token = ReplyToken.Row(compressed)
         let span = token_window(mut s.scan, data, token, s.decoder, s.sets, limits)?
         if span.boundary is .Pending { return false }
         let r = std.bytes.Reader.new(data[1..span.end])
-        if token is .Row(compressed) {
-            let deliver = publish_events(s.decoder)
-            let row = row_storage(mut slot, deliver)
-            try { consume_row(mut s.decoder, mut r, compressed, deliver, mut row)? } catch {
-                cause => fail window_failure(s.decoder.pending, data, token, span.boundary, move cause)
-            }
-            commit_token(mut s, token, span.boundary, r)?
-            if deliver {
-                slot = .Some(.Row(move row))
-                return true
-            }
-            continue
+        let deliver = publish_events(s.decoder)
+        let row = row_storage(mut slot, deliver)
+        try { consume_row(mut s.decoder, mut r, compressed, deliver, mut row)? } catch {
+            cause => fail window_failure(s.decoder.pending, data, token, span.boundary, move cause)
         }
-
-        decode_token(mut s.decoder, mut r, token, limits)?
         commit_token(mut s, token, span.boundary, r)?
-        let event = take_event(mut s, token)
-        if event.is_some() {
-            slot = move event
+        if deliver {
+            slot = .Some(.Row(move row))
             return true
         }
     }
     false
 }
 
+@derive(Copy)
+priv enum EventProgress { Pending, Consumed, Published }
+
+// A non-row token may advance the decoder without producing an event.
+// Leave the caller's row in place until an event can replace it.
+@inline(never)
+priv fn advance_control(
+    mut s: ReplyStream, mut slot: Option<ReplyEvent>, limits: RowLimits,
+) -> EventProgress fails { Error } {
+    let data = s.queue.view_range(s.head, s.queue.len())
+    if data[0] == RETURN_VALUE_TAG && s.procedure.take() is .Some(outputs) {
+        require_return_phase(s.decoder)?
+        let state = outputs.view_of_mut()
+        let size = scan_output(mut s.scan, data, mut state[0], s.decoder.decoding)?
+        s.procedure = .Some(move outputs)
+        let .Some(end) = size else { return .Pending }
+        advance_input(mut s, end)
+        return .Consumed
+    }
+
+    let token = reply_token(data[0])?
+    let span = token_window(mut s.scan, data, token, s.decoder, s.sets, limits)?
+    if span.boundary is .Pending { return .Pending }
+    let r = std.bytes.Reader.new(data[1..span.end])
+    decode_token(mut s.decoder, mut r, token, limits)?
+    commit_token(mut s, token, span.boundary, r)?
+    let event = take_event(mut s, token)
+    if event.is_some() {
+        slot = move event
+        return .Published
+    }
+    .Consumed
+}
+
 priv fn row_storage(mut slot: Option<ReplyEvent>, deliver: bool) -> Vec<Value> from {} {
     if !deliver { return [] }
-    match move slot.take() {
-        .Some(.Row(row)) => move row,
-        _ => [],
-    }
+    let .Some(event) = slot.take() else { return [] }
+    let .Row(row) = move event else { return [] }
+    move row
 }
 
 priv fn take_event(mut s: ReplyStream, token: ReplyToken) -> Option<ReplyEvent> from {} {

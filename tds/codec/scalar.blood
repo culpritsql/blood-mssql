@@ -18,11 +18,8 @@ priv fn read_field(
             return read_data(mut r, wire, encoding, decoding, move storage, i < cells.len())?
         },
         .Nullable => {
-            let actual = read_u8(mut r)?
+            let actual = nullable_width(mut r, wire)?
             if actual == 0 { return .Null(wire.sql_type) }
-            if actual != wire.width && !(wire.sql_type is .Decimal { .. }) {
-                fail .Protocol("value width disagrees with type")
-            }
             actual
         },
         .Fixed => wire.width.to_u8(),
@@ -30,29 +27,51 @@ priv fn read_field(
     checked_scalar(mut r, wire.sql_type, width)?
 }
 
-// Integral, money and GUID payloads have no invalid bit patterns. BIT is
-// checked at its byte. Only the remaining scalar families need a range check.
 @inline(always)
+priv fn nullable_width(mut r: std.bytes.Reader, wire: WireType) -> u8 fails { Error } {
+    let actual = read_u8(mut r)?
+    if actual != 0 && actual != wire.width && !(wire.sql_type is .Decimal { .. }) {
+        fail .Protocol("value width disagrees with type")
+    }
+    actual
+}
+
 priv fn checked_scalar(mut r: std.bytes.Reader, sql_type: SqlType, width: u8) -> Value fails { Error } {
+    let value = Value.Null(sql_type)
+    read_scalar_into(mut r, sql_type, width, mut value)?
+    move value
+}
+
+// Integral and money payloads have no invalid bit patterns. BIT is
+// checked at its byte. Each can replace a complete cell in one assignment.
+@inline(always)
+priv fn read_scalar_into(mut r: std.bytes.Reader, sql_type: SqlType, width: u8, mut cell: Value) fails { Error } {
     match sql_type {
-        .Bit => match read_u8(mut r)? {
+        .Bit => cell = match read_u8(mut r)? {
             0 => .Bit(false),
             1 => .Bit(true),
             _ => fail .Protocol("invalid BIT value"),
         },
-        .TinyInt => .TinyInt(read_u8(mut r)?),
-        .SmallInt => .SmallInt(read_u16(mut r)?.to_i16()),
-        .Int => .Int(read_u32(mut r)?.to_i32()),
-        .BigInt => .BigInt(read_u64(mut r)?.to_i64()),
-        .SmallMoney => .SmallMoney(read_u32(mut r)?.to_i32()),
-        .Money => .Money(read_u64(mut r)?.rotate_left(32).to_i64()),
-        .Guid => .Guid(read_guid(mut r)?),
-        _ => {
-            let value = read_constrained_scalar(mut r, sql_type, width)?
-            if !valid_scalar(value) { fail .Protocol("invalid scalar value") }
-            move value
-        },
+        .TinyInt => cell = .TinyInt(read_u8(mut r)?),
+        .SmallInt => cell = .SmallInt(read_u16(mut r)?.to_i16()),
+        .Int => cell = .Int(read_u32(mut r)?.to_i32()),
+        .BigInt => cell = .BigInt(read_u64(mut r)?.to_i64()),
+        .SmallMoney => cell = .SmallMoney(read_u32(mut r)?.to_i32()),
+        .Money => cell = .Money(read_u64(mut r)?.rotate_left(32).to_i64()),
+        _ => read_structured_scalar(mut r, sql_type, width, mut cell)?,
     }
+}
+
+// Replace an existing cell only after all of its new fields are valid.
+@inline(always)
+priv fn read_structured_scalar(mut r: std.bytes.Reader, sql_type: SqlType, width: u8, mut cell: Value) fails { Error } {
+    if sql_type is .Guid {
+        cell = .Guid(read_guid(mut r)?)
+        return
+    }
+    let value = read_constrained_scalar(mut r, sql_type, width)?
+    if !valid_scalar(value) { fail .Protocol("invalid scalar value") }
+    cell = move value
 }
 
 // Read the wire representation first. The caller validates the complete
@@ -103,6 +122,7 @@ priv fn push_guid(mut out: std.bytes.Bytes, guid: std.Uuid) {
     out.push_u64_be(guid.lo)
 }
 
+@inline(always)
 priv fn valid_scalar(value: Value) -> bool {
     match value {
         .Real(v) => v.is_finite(),
