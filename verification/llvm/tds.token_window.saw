@@ -1,6 +1,6 @@
 // Fixed-width and length-prefixed tokens after dispatch, for every
 // visible fragment. ROW and COLMETADATA have their own variable scanners.
-rule <- verify_reader (do {
+let fixed_tokens flag = verify_yices (do {
     kind <- llvm_fresh_var "kind" (llvm_int 8);
     variant <- llvm_fresh_var "variant" (llvm_int 8);
     len <- llvm_fresh_var "available" (llvm_int 64);
@@ -23,8 +23,68 @@ rule <- verify_reader (do {
     out <- result_buffer 4;
     llvm_execute_func [out, scan, src, llvm_term len, token, decoder, llvm_term {{ 0 : [64] }}, limits];
     result_tag out {{ (if login then 1 else 0) : [8] }};
-    // Error.Protocol and Option.None have tag zero. Only Some carries an end.
-    llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8) (llvm_term {{ (if ready then 1 else 0) : [8] }});
-    llvm_conditional_points_to ready (llvm_elem (llvm_elem out 1) 1) (llvm_term end);
+    let size = {{ if ready then end else 0 }};
+    let boundary = {{ if ready then flag else 2 }};
+    llvm_conditional_points_to_at_type login (llvm_elem out 1) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    llvm_conditional_points_to {{ ~login }} (llvm_elem (llvm_elem out 1) 0) (llvm_term size);
+    llvm_conditional_points_to_at_type {{ ~login }} (llvm_elem (llvm_elem out 1) 1) (llvm_int 8) (llvm_term boundary);
     llvm_points_to scan (llvm_term initial);
 });
+
+// No input bytes or column descriptors are readable. The admission
+// guard still has priority over a complete or short cached projection.
+let cached_span exact delta = verify_yices (do {
+    phase <- llvm_fresh_var "phase" (llvm_int 8);
+    width <- llvm_fresh_var "width" (llvm_int 64);
+    rows <- llvm_fresh_var "rows" (llvm_int 64);
+    cells <- llvm_fresh_var "cells" (llvm_int 64);
+    maxRows <- llvm_fresh_var "maxRows" (llvm_int 64);
+    maxCells <- llvm_fresh_var "maxCells" (llvm_int 64);
+    llvm_precond {{ (phase < 4) && (width <= 4096) }};
+    let rowsFit = {{ ([False] # rows) + 1 <= ([False] # maxRows) }};
+    let cellsFit = {{ ([False] # cells) + ([False] # width) <= ([False] # maxCells) }};
+    let admitted = {{ (phase != 0) && rowsFit && cellsFit }};
+    decoder <- llvm_alloc_readonly (llvm_struct_type [
+        llvm_array 35 (llvm_int 64), llvm_int 64, llvm_int 64, llvm_int 32, llvm_int 8, llvm_int 8,
+        llvm_int 64, llvm_int 64, llvm_array 2 (llvm_int 64)
+    ]);
+    llvm_points_to (llvm_elem decoder 1) (llvm_term width);
+    llvm_points_to (llvm_elem decoder 4) (llvm_term phase);
+    llvm_points_to (llvm_elem decoder 6) (llvm_term rows);
+    llvm_points_to (llvm_elem decoder 7) (llvm_term cells);
+    limits <- llvm_alloc_readonly (llvm_array 2 (llvm_int 64));
+    llvm_points_to limits (llvm_term {{ [maxRows, maxCells] }});
+    extent <- llvm_fresh_var "cachedEnd" (llvm_int 32);
+    available <- llvm_fresh_var "available" (llvm_int 64);
+    initial <- llvm_fresh_var "scan" (llvm_array 5 (llvm_int 64));
+    nbc <- llvm_fresh_var "compressed" (llvm_int 8);
+    layout <- llvm_fresh_var "layout" (llvm_int 8);
+    llvm_precond {{ (extent > 0) && (extent <= 16777216) && (available > 0) && (available <= 16777216 + 32767) }};
+    let bitmap = {{ if nbc == 1 then (width + 7) / 8 else 0 }};
+    let limit = {{ ((zero : [32]) # extent) + bitmap }};
+    if exact then llvm_precond {{ (layout == 1) && (nbc == 0) }}
+    else llvm_precond {{ (initial@4 == 0) && (nbc <= 1) && ((layout == 2) || ((layout == 1) && (nbc == 1)))
+                        && (limit <= available) && (limit <= 16777216) }};
+    llvm_points_to (llvm_elem decoder 3) (llvm_term extent);
+    llvm_points_to (llvm_elem decoder 5) (llvm_term layout);
+    token <- llvm_alloc_readonly (llvm_array 2 (llvm_int 8));
+    llvm_points_to token (llvm_term {{ [1,nbc] }});
+    src <- llvm_symbolic_alloc true 1 available;
+    scan <- llvm_alloc (llvm_array 5 (llvm_int 64));
+    llvm_points_to scan (llvm_term initial);
+    out <- result_buffer 4;
+    llvm_execute_func [out, scan, src, llvm_term available, token, decoder, llvm_term {{ 0 : [64] }}, limits];
+    result_tag out {{ (if admitted then 0 else 1) : [8] }};
+    let ready = {{ limit <= available }};
+    let error = {{ (if phase == 0 then 0 else 2) : [8] }};
+    llvm_conditional_points_to_at_type {{ ~admitted }} (llvm_elem out 1) (llvm_int 8) (llvm_term error);
+    let kind = if exact then {{ 0 : [8] }} else {{ 1 : [8] }};
+    let boundary = {{ if ready then kind else 2 }};
+    let size = {{ if ready then limit + delta else 0 }};
+    llvm_conditional_points_to admitted (llvm_elem (llvm_elem out 1) 0) (llvm_term size);
+    llvm_conditional_points_to_at_type admitted (llvm_elem (llvm_elem out 1) 1) (llvm_int 8) (llvm_term boundary);
+    llvm_points_to scan (llvm_term initial);
+});
+fixed <- fixed_tokens {{ 0 : [8] }};
+fixed_span <- cached_span true {{ 0 : [64] }};
+bounded_span <- cached_span false {{ 0 : [64] }};

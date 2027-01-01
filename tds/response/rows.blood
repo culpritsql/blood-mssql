@@ -3,10 +3,14 @@ namespace tds
 @derive(Copy, Eq)
 priv enum RowPhase { Empty, Metadata, Ordered, Rows }
 
+@derive(Copy)
+priv enum RowLayout { Dynamic, Exact, Bounded }
+
 priv struct PendingRows {
     priv phase: RowPhase = .Empty,
-    // Uncompressed ROW length including its tag. Zero requires scanning.
-    priv fixed_end: u32 = 0,
+    // ROW bytes, including the token tag but excluding any NBCROW bitmap.
+    priv layout: RowLayout = .Dynamic,
+    priv extent: u32 = 0,
     priv wire: Vec<WireType> = [],
     priv set: RowSet = .{ columns: [] },
 }
@@ -32,6 +36,20 @@ priv fn check_column_count(width: u64) fails { Error } {
     if width > MAX_COLUMNS { fail .Limit("result columns") }
 }
 
+// A nullable scalar carries a one-byte length. Include every possible
+// prefix so a malformed value cannot pull an incomplete row past framing.
+priv const MAX_BYTE_PREFIXED_FIELD: u32 = 1 + 0xff
+
+priv fn column_extent(wire: WireType) -> Option<u32> {
+    if wire.width > SHORT_DATA_BYTES || uses_plp(wire) { return .None }
+    if wire.sql_type is .Variant | .Image | .NText | .LegacyText { return .None }
+    match wire.format {
+        .Fixed => .Some(wire.width),
+        .Nullable => .Some(MAX_BYTE_PREFIXED_FIELD),
+        .Data(_) => .Some(2 + wire.width),
+    }
+}
+
 priv fn begin_rows(mut decoder: ReplyDecoder, mut r: std.bytes.Reader) fails { Error } {
     require_metadata(decoder, decoder.reply.result.sets.len())?
     let width = read_u16(mut r)?.to_u64()
@@ -40,18 +58,21 @@ priv fn begin_rows(mut decoder: ReplyDecoder, mut r: std.bytes.Reader) fails { E
     decoder.pending.phase = .Metadata
     decoder.pending.wire.reserve(width)
     decoder.pending.set.columns.reserve(width)
-    // Every admitted fixed descriptor occupies at most eight bytes.
-    // Once a variable field appears, later fixed fields cannot restore
-    // the extent. Publish it only after the entire projection is valid.
-    let fixed = 1u32
+    // The limit includes the tag. A dynamic field makes the whole
+    // projection dynamic, even when later fields have fixed widths.
+    let extent = 1u32
+    let layout: RowLayout = .Exact
     for i in 0..width {
         read_column(mut decoder.pending, mut r, decoder.native)?
-        if fixed != 0 {
-            let wire = decoder.pending.wire[i]
-            fixed = if wire.format == .Fixed { fixed + wire.width } else { 0 }
-        }
+        if layout is .Dynamic { continue }
+        let wire = decoder.pending.wire[i]
+        let .Some(bytes) = column_extent(wire) else { layout = .Dynamic; continue }
+        if bytes.to_u64() > MAX_MESSAGE_BYTES - extent.to_u64() { layout = .Dynamic; continue }
+        extent += bytes
+        if wire.format != .Fixed { layout = .Bounded }
     }
-    decoder.pending.fixed_end = fixed
+    decoder.pending.layout = layout
+    decoder.pending.extent = if layout is .Dynamic { 0 } else { extent }
 }
 
 priv fn check_column_flags(flags: u16) fails { Error } {
@@ -172,19 +193,22 @@ priv fn read_row(
         let replace = retain && row.len() == width
         if !replace { row.clear() }
         for i in 0..width {
-            // A fixed payload needs neither a length prefix nor reusable field storage.
-            // Its scalar reader still validates the value and the available bytes.
+            // A present fixed field cannot encode SQL NULL. Its scalar reader
+            // still validates the complete value and its available bytes.
             let wire = pending.wire[i]
             let omitted = compressed && omitted_column(r.view_of(), bitmap, i)
-            let value: Value = if omitted {
-                .Null(wire.sql_type)
-            } else if wire.format is .Fixed {
+            let value: Value = if !omitted && wire.format is .Fixed {
                 checked_scalar(mut r, wire.sql_type, wire.width.to_u8())?
             } else {
-                read_field(mut r, wire, decoding, mut row, i)?
-            }
-            if value is .Null(_) && (!pending.set.columns[i].nullable || (compressed && !omitted)) {
-                fail .Protocol("unexpected SQL NULL")
+                let field: Value = if omitted {
+                    .Null(wire.sql_type)
+                } else {
+                    read_field(mut r, wire, decoding, mut row, i)?
+                }
+                if field is .Null(_) && (!pending.set.columns[i].nullable || (compressed && !omitted)) {
+                    fail .Protocol("unexpected SQL NULL")
+                }
+                move field
             }
             if replace {
                 row[i] = move value

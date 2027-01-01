@@ -1,18 +1,18 @@
-// The cache counts the ROW tag and the preceding fixed fields. Each
-// admitted fixed representation occupies at most eight bytes. Observe
-// only the descriptor appended by the preceding read_column call.
+// The accumulator includes the ROW tag. Compare widened sums for every
+// incoming extent and descriptor, including a column that would exceed
+// the token budget. Dynamic projections need no readable descriptor.
 set_path_sat_solver "z3";
 enable_what4_eval;
 let fold_extent active = verify_reader (do {
     col <- llvm_fresh_var "index" (llvm_int 64);
-    initial <- llvm_fresh_var "prior" (llvm_int 32);
-    let extent = if active then initial else {{ 0 : [32] }};
-    let maximum = {{ 1 + 8 * (drop col : [32]) }};
-    llvm_precond {{ (col < 4096) && (initial > 0) && (initial <= maximum) }};
+    extent <- llvm_fresh_var "prior" (llvm_int 32);
+    layout <- llvm_fresh_var "layout" (llvm_int 8);
+    llvm_precond {{ (col < 4096) && (extent > 0) && (extent <= 16777216) }};
+    llvm_precond (if active then {{ (layout == 1) || (layout == 2) }} else {{ layout == 0 }});
     let word = llvm_int 64;
     let vec = llvm_struct_type [llvm_pointer (llvm_int 8),word,word];
     decoder <- llvm_alloc_readonly (llvm_struct_type [llvm_array 34 word,vec,llvm_array 5 word]);
-    expected <- if active then do {
+    (expected,mode) <- if active then do {
         let size = {{ 16 * (col + 1) }};
         wire <- llvm_symbolic_alloc true 8 size;
         bytes <- llvm_fresh_cryptol_var "descriptors" {| Array [64] [8] |};
@@ -20,16 +20,27 @@ let fold_extent active = verify_reader (do {
         let record = {{ arrayRangeLookup bytes (16 * col) : [16][8] }};
         let width = {{ join (reverse (take record : [4][8])) }};
         let format = {{ record@13 }};
-        llvm_precond {{ (format <= 21) && ((format != 20) || ((width > 0) && (width <= 8))) }};
+        let kind = {{ record@10 }};
+        llvm_precond {{ (format <= 21) && (kind < 27) }};
         let used = llvm_term {{ col + 1 }};
         llvm_points_to (llvm_elem decoder 1) (llvm_struct_value [wire,used,used]);
-        return {{ if format == 20 then extent + width else 0 }};
-    } else return extent;
+        let fixed = {{ format == 20 }};
+        let demand = {{ if fixed then width else if format == 21 then 256 else width + 2 }};
+        let supported = {{ (width <= 8000) && ((kind < 19) || (kind == 26)) }};
+        let fits = {{ (([False] # extent) + ([False] # demand)) <= 16777216 }};
+        let keep = {{ supported && fits }};
+        let total = {{ if keep then extent + demand else extent }};
+        let updated = {{ (if ~keep then 0 else if fixed then layout else 2) : [8] }};
+        return (total,updated);
+    } else return (extent,layout);
     result <- result_buffer 4;
+    nextLayout <- llvm_alloc (llvm_int 8);
     next <- llvm_alloc (llvm_int 32);
-    llvm_execute_func [result,llvm_term extent,decoder,llvm_term col,next];
+    llvm_execute_func [result,llvm_term layout,decoder,llvm_term col,llvm_term extent,nextLayout,next];
     llvm_points_to next (llvm_term expected);
-    llvm_postcond {{ (expected <= maximum + 8) && (maximum + 8 <= 32769) }};
+    llvm_points_to nextLayout (llvm_term mode);
+    llvm_postcond {{ (expected >= extent) && (expected <= 16777216) }};
+    llvm_postcond {{ (mode == 0) || (mode >= layout) }};
 });
 appended <- fold_extent true;
 disabled <- fold_extent false;

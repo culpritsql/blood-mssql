@@ -16,15 +16,27 @@ priv fn token_end(offset: u64, length: u64) -> u64 fails { Error } {
     offset + length
 }
 
+@derive(Copy)
+priv enum TokenBoundary { Exact, RowLimit, Pending }
+
+@derive(Copy)
+priv struct TokenSpan {
+    priv end: u64,
+    priv boundary: TokenBoundary = .Exact,
+}
+
 priv fn token_window(
     mut scan: TokenScan, data: [u8], token: ReplyToken, decoder: ReplyDecoder, sets: u64, limits: RowLimits,
-) -> Option<u64> fails { Error } {
+) -> TokenSpan fails { Error } {
+    // Even a short frame has a defined end and boundary. Both fields
+    // are safe to load before a caller checks for pending input.
+    let pending = TokenSpan { end: 0, boundary: .Pending }
     let size: Option<u64> = match token {
         .ReturnStatus => .Some(5),
         .Done(_) => .Some(13),
         .Sized(.Login) => fail .Protocol("unexpected LOGINACK"),
         .Sized(_) => {
-            if data.len() < 3 { return .None }
+            if data.len() < 3 { return pending }
             .Some(3 + std.bytes.load_u16_le(data, 1).to_u64())
         },
         .Metadata => {
@@ -33,12 +45,40 @@ priv fn token_window(
         },
         .Row(compressed) => {
             check_row_budget(decoder, limits)?
+            let layout = decoder.pending.layout
+            if !compressed && layout is .Exact {
+                let end = decoder.pending.extent.to_u64()
+                if end > data.len() { return pending }
+                return .{ end }
+            }
+            // Resume a partial scan even if enough bytes have since arrived.
+            // For a fresh bounded row the field reader can find the actual end.
+            if scan.offset == 0 && !(layout is .Dynamic) {
+                let bitmap = if compressed { (decoder.pending.wire.len() + 7) / 8 } else { 0 }
+                let maximum = decoder.pending.extent.to_u64() + bitmap
+                if maximum <= data.len() && maximum <= MAX_MESSAGE_BYTES {
+                    return .{ end: maximum, boundary: .RowLimit }
+                }
+            }
             row_window(mut scan, data, decoder.pending, compressed)?
         },
     }
-    if size is .Some(end) && end <= data.len() { return .Some(end) }
+    if size is .Some(end) && end <= data.len() { return .{ end } }
     if data.len() >= MAX_MESSAGE_BYTES { fail .Limit("response token") }
-    .None
+    pending
+}
+
+// When a row has multiple faults, framing errors precede value errors
+// regardless of how its bytes were split across packets. A successful
+// bounded read never needs this second pass.
+priv fn window_failure(
+    pending: PendingRows, data: [u8], token: ReplyToken, boundary: TokenBoundary, move cause: Error,
+) -> Error from {} {
+    if boundary is .RowLimit && token is .Row(compressed) {
+        let scan = TokenScan {}
+        if (try row_window(mut scan, data, pending, compressed)) is .Err(framing) { return move framing }
+    }
+    move cause
 }
 
 priv fn metadata_window(mut scan: TokenScan, data: [u8]) -> Option<u64> fails { Error } {
@@ -74,7 +114,6 @@ priv fn scan_value(mut scan: TokenScan, data: [u8], wire: WireType) -> bool fail
 priv fn row_window(
     mut scan: TokenScan, data: [u8], pending: PendingRows, compressed: bool,
 ) -> Option<u64> fails { Error } {
-    if !compressed && pending.fixed_end > 0 { return .Some(pending.fixed_end.to_u64()) }
     let width = pending.wire.len()
     if scan.offset == 0 { scan.offset = if compressed { 1 + (width + 7) / 8 } else { 1 } }
     while scan.column < width {

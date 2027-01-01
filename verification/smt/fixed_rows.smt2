@@ -1,6 +1,8 @@
 ; The compiled begin_rows, row_window and accept_done proofs cover local
 ; transitions. Here a mathematical cursor relates the cached end to the
 ; ordinary repeated field scan. Sizes include the one-byte ROW indicator.
+; "cached" projects only the Exact layout's end. It is zero for both
+; Bounded and Dynamic. The envelope fold is checked in bounded_rows.smt2.
 (set-logic QF_LIA)
 (define-fun scalar-width ((n Int)) Bool (or (= n 1) (= n 2) (= n 4) (= n 8)))
 (define-fun prefix ((i Int) (bytes Int) (fixed Bool) (cached Int)) Bool
@@ -35,7 +37,7 @@
 (check-sat)
 (pop 1)
 (push 1)
-; Re-enabling the cache after a variable column loses its length prefix.
+; Restoring an exact end after a variable column loses its length prefix.
 (assert (and (not fixed) (> i 0) scalar (distinct (+ cached n) next-end)))
 (check-sat)
 (pop 1)

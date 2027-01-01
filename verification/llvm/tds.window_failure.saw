@@ -1,0 +1,65 @@
+// Exact windows and non-row tokens preserve every bit of the moved
+// error record. Neither the source bytes nor the projection are readable.
+let preserved_error mask = verify_yices (do {
+    kind <- llvm_fresh_var "kind" (llvm_int 8);
+    variant <- llvm_fresh_var "variant" (llvm_int 8);
+    mode <- llvm_fresh_var "mode" (llvm_int 8);
+    prior <- llvm_fresh_var "error" (llvm_array 4 (llvm_int 64));
+    len <- llvm_fresh_var "fieldSize" (llvm_int 64);
+    llvm_precond {{ (kind < 5) && (mode < 3) && ((kind != 1) || (mode != 1)) }};
+    llvm_precond {{ (len > 0) && (len <= 16777216 + 32767) }};
+    src <- llvm_symbolic_alloc true 1 len;
+    token <- llvm_alloc_readonly (llvm_array 2 (llvm_int 8));
+    llvm_points_to token (llvm_term {{ [kind, variant] }});
+    pending <- llvm_alloc_readonly (llvm_array 12 (llvm_int 64));
+    cause <- llvm_alloc (llvm_array 4 (llvm_int 64));
+    llvm_points_to cause (llvm_term prior);
+    out <- llvm_alloc (llvm_array 4 (llvm_int 64));
+    llvm_execute_func [out, pending, src, llvm_term len, token, llvm_term mode, cause];
+    llvm_points_to out (llvm_term {{ prior ^ mask }});
+});
+
+// A scalar failure precedes a two-byte length prefix. Replaying only the
+// framing must prefer an oversize field and preserve the original error
+// for every legal field size, including the NULL sentinel. Both diagnostics
+// have static storage. No channel or application memory is writable.
+let framed_error replacement = verify_yices (do {
+    width <- llvm_fresh_var "capacity" (llvm_int 32);
+    memory <- llvm_fresh_cryptol_var "memory" {| Array [64] [8] |};
+    llvm_precond {{ width <= 8000 }};
+    let len = {{ ((zero : [32]) # width) + 4 }};
+    let fieldSize = {{ (zero : [16]) # (arrayLookup memory 3) # (arrayLookup memory 2) }};
+    let invalid = {{ (fieldSize != 65535) && (fieldSize > width) }};
+    src <- llvm_symbolic_alloc true 1 len;
+    llvm_points_to_array_prefix src memory len;
+    token <- llvm_alloc_readonly (llvm_array 2 (llvm_int 8));
+    llvm_points_to token (llvm_term {{ [1,0] : [2][8] }});
+    wire <- llvm_alloc_readonly (llvm_array 4 (llvm_int 64));
+    let bit = {{ [1,0,0,0,0,0,0,0,0,0,0,0,0,20,0,50] : [16][8] }};
+    let field = {{ reverse (split width : [4][8]) # ([0,0,0,0,0,0,8,0,0,0,0,165] : [12][8]) }};
+    llvm_points_to_at_type wire (llvm_array 32 (llvm_int 8)) (llvm_term {{ bit # field }});
+    let ptr = llvm_pointer (llvm_int 8);
+    let n = llvm_int 64;
+    pending <- llvm_alloc_readonly (llvm_struct_type [llvm_array 8 n, ptr, n, n, n]);
+    llvm_points_to (llvm_elem pending 1) (llvm_cast_pointer wire (llvm_int 8));
+    llvm_points_to (llvm_elem pending 2) (llvm_term {{ 2 : [64] }});
+    cause <- llvm_alloc (llvm_struct_type [n, ptr, n, n]);
+    llvm_points_to (llvm_elem cause 0) (llvm_term {{ 3 : [64] }});
+    llvm_points_to (llvm_elem cause 1) src;
+    llvm_points_to (llvm_elem cause 2) (llvm_term {{ 1 : [64] }});
+    llvm_points_to (llvm_elem cause 3) (llvm_term {{ 0 : [64] }});
+    out <- llvm_alloc (llvm_struct_type [n, ptr, n, n]);
+    llvm_execute_func [out, pending, src, llvm_term len, token, llvm_term {{ 1 : [8] }}, cause];
+    llvm_points_to_at_type out (llvm_int 8) (llvm_term {{ (if invalid then replacement else 3) : [8] }});
+    text <- llvm_fresh_pointer (llvm_int 8);
+    llvm_conditional_points_to invalid (llvm_elem out 1) text;
+    llvm_conditional_points_to_at_type invalid text (llvm_array 25 (llvm_int 8))
+        (llvm_term {{ "data exceeds column width" }});
+    llvm_conditional_points_to {{ ~invalid }} (llvm_elem out 1) src;
+    llvm_points_to (llvm_elem out 2) (llvm_term {{ (if invalid then 25 else 1) : [64] }});
+    llvm_points_to (llvm_elem out 3) (llvm_term {{ 0 : [64] }});
+    llvm_points_to_array_prefix src memory len;
+});
+
+passthrough <- preserved_error {{ zero : [4][64] }};
+oversize <- framed_error {{ 0 : [8] }};

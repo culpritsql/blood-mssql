@@ -1,0 +1,173 @@
+/// A BIT followed by a nullable VARBINARY(2). The bound includes both
+/// length bytes even for NULL. NBCROW may omit either field altogether.
+namespace tds
+
+priv const BOUNDED_PAIR: str = "8102000000000001003200000000000100a5020000"
+
+test "partial and bounded rows keep the following tag at every split in both projections" {
+    let body = reply_bytes([
+        BOUNDED_PAIR, "d1010000", "d1010200fd81", "d203", "d200000000", "d100ffff", FIXTURE_FINAL,
+    ])?
+    agree_at_each_cut(body, .Query)?
+    for cut in 0..=body.len() {
+        let stream = ReplyStream.new(.Query)?
+        let events = Vec.new<BatchEvent>()
+        batch_chunk(mut stream, mut events, body[0..cut])?
+        batch_chunk(mut stream, mut events, body[cut..])?
+        assert events.len() == 7 && events[0] is .Metadata(_)
+        assert events[1] == .Row([.Bit(true), .Binary([])])
+        assert events[2] == .Row([.Bit(true), .Binary([0xfd, 0x81])])
+        assert events[3] == .Row([.Null(.Bit), .Null(.Binary)])
+        assert events[4] == .Row([.Bit(false), .Binary([])])
+        assert events[5] == .Row([.Bit(false), .Null(.Binary)])
+        assert events[6] is .Done(done) && done.closes_set
+        assert stream.decoder.rows == 5 && stream.decoder.cells == 10
+        assert stream.scan == TokenScan {} && !stream.finish()?.failed
+    }
+}
+
+priv fn check_bounded_refusal(body: [u8], expected: Error)
+    needs { std.test.Asserts } fails { ReplyFailure }
+{
+    for cut in 0..=body.len() {
+        for batch in [false, true] {
+            let stream = ReplyStream.new(.Query)?
+            let result = try {
+                if batch {
+                    let events = Vec.new<BatchEvent>()
+                    batch_chunk(mut stream, mut events, body[0..cut])?
+                    batch_chunk(mut stream, mut events, body[cut..])?
+                } else {
+                    let events = Vec.new<ReplyEvent>()
+                    collect_events(mut stream, mut events, body[0..cut])?
+                    collect_events(mut stream, mut events, body[cut..])?
+                }
+            }
+            let assert .Err(error) = result
+            assert error.cause == expected && error.server.is_none()
+            assert stream.decoder.rows == 0 && stream.decoder.cells == 0
+            stopped_batch(move stream, error)
+        }
+    }
+}
+
+test "a framing error wins over an earlier value error at every split" {
+    for row in ["d1020300000000", "d200020300000000"] {
+        let body = reply_bytes([BOUNDED_PAIR, row.clone(), FIXTURE_FINAL])?
+        check_bounded_refusal(body, .Protocol("data exceeds column width"))?
+    }
+    let body = reply_bytes([BOUNDED_PAIR, "d1020200fd81", FIXTURE_FINAL])?
+    check_bounded_refusal(body, .Protocol("invalid BIT value"))?
+}
+
+test "only rows may leave a suffix and exact frames must be exhausted" {
+    let stream = ReplyStream.new(.Query)?
+    let bytes = reply_bytes(["d1fd"])?
+    let reader = std.bytes.Reader.new(bytes)
+    let _ = read_u8(mut reader)?
+    let assert .Err(nonrow) = try commit_token(mut stream, .Metadata, .RowLimit, reader)
+    let assert .Err(exact) = try commit_token(mut stream, .Row(false), .Exact, reader)
+    assert nonrow == .Protocol("incorrect response token length") && exact == nonrow
+    let _ = read_u8(mut reader)?
+    let assert .Err(short) = try commit_token(mut stream, .Row(false), .Pending, reader)
+    assert short == .Protocol("incomplete response token")
+    assert stream.head == 0
+    let prefix = std.bytes.Reader.new(bytes)
+    let _ = read_u8(mut prefix)?
+    commit_token(mut stream, .Row(false), .RowLimit, prefix)?
+    assert stream.head == 2 && !prefix.is_empty()
+}
+
+test "one dynamic field or a projection beyond the token budget disables the shortcut" {
+    for sql_type in [SqlType.Variant, .Image, .LegacyText, .NText, .Udt, .Json, .Xml] {
+        assert column_extent(.{ sql_type, width: 4, tag: 0, format: .Data(.Binary) }).is_none()
+    }
+    for width in [8001u32, 65535u32] {
+        assert column_extent(.{ sql_type: .Binary, width, tag: 0xa5, format: .Data(.Binary) }).is_none()
+    }
+    let metadata: Vec<u8> = [0x81, 0, 0x10]
+    for _ in 0..4096 {
+        let descriptor: [u8; 10] = [0, 0, 0, 0, 1, 0, 0xa5, 0x40, 0x1f, 0]
+        metadata.push_bytes(descriptor)
+    }
+    let stream = ReplyStream.new(.Query)?
+    stream.push(metadata)?
+    assert stream.next()? is .Some(.Metadata(_))
+    assert stream.decoder.pending.layout is .Dynamic && stream.decoder.pending.extent == 0
+}
+
+test "the shortcut respects the row budget and never replaces an active scan" {
+    let stream = ReplyStream.new(.Query)?
+    stream.push(reply_bytes([BOUNDED_PAIR])?)?
+    assert stream.next()? is .Some(.Metadata(_))
+    assert stream.decoder.pending.layout is .Bounded && stream.decoder.pending.extent == 6
+    let row = reply_bytes(["d1010000fd0000"])?
+    let scan = TokenScan {}
+    let row_limit = RowLimits { rows: 0 }
+    let assert .Err(full) = try token_window(mut scan, row, .Row(false), stream.decoder, 0, row_limit)
+    assert full == .Limit("result rows")
+    let cell_limit = RowLimits { cells: 1 }
+    let assert .Err(cells) = try token_window(mut scan, row, .Row(false), stream.decoder, 0, cell_limit)
+    assert cells == .Limit("result cells")
+    let limits = RowLimits { rows: 1, cells: 2 }
+    let bound = token_window(mut scan, row, .Row(false), stream.decoder, 0, limits)?
+    assert bound.boundary is .RowLimit && bound.end == 6 && scan == TokenScan {}
+    let short = token_window(mut scan, row[0..3], .Row(false), stream.decoder, 0, limits)?
+    assert short.boundary is .Pending && short.end == 0
+    assert scan.column == 1 && scan.offset == 2
+    let exact = token_window(mut scan, row, .Row(false), stream.decoder, 0, limits)?
+    assert exact.boundary is .Exact && exact.end == 4 && scan.column == 2
+}
+
+// INTN(4), VARBINARY(2). The prefix is not trusted until the field
+// decoder has checked it. Every byte value must fit in the lookahead.
+priv fn nullable_pair_stream() -> ReplyStream needs { std.test.Asserts } fails { ReplyFailure } {
+    let stream = ReplyStream.new(.Query)?
+    let metadata: [u8; 22] = [
+        0x81, 2, 0,
+        0, 0, 0, 0, 1, 0, 0x26, 4, 0,
+        0, 0, 0, 0, 1, 0, 0xa5, 2, 0, 0,
+    ]
+    stream.push(metadata)?
+    assert stream.next()? is .Some(.Metadata(_))
+    assert stream.decoder.pending.layout is .Bounded && stream.decoder.pending.extent == 261
+    move stream
+}
+
+priv fn check_nullable_window(compressed: bool, length: u64, binary: u8)
+    needs { std.test.Asserts } fails { ReplyFailure }
+{
+    let prefix = if compressed { 2u64 } else { 1u64 }
+    let bytes = Vec.filled<u8>(prefix + 260, 0)
+    bytes[0] = if compressed { 0xd2 } else { 0xd1 }
+    bytes[prefix] = length.to_u8()
+    bytes[prefix + 1 + length] = binary
+
+    let resumed = nullable_pair_stream()?
+    resumed.push(bytes[0..prefix])?
+    assert resumed.next()?.is_none() && resumed.scan.offset == prefix
+    resumed.push(bytes[prefix..])?
+    let whole = nullable_pair_stream()?
+    whole.push(bytes)?
+    let result = try whole.next()
+    assert result == (try resumed.next())
+    assert whole.head == resumed.head && whole.decoder.rows == resumed.decoder.rows
+    if binary > 2 {
+        let assert .Err(failure) = result
+        assert failure.cause == .Protocol("data exceeds column width")
+    } else if length == 4 || (length == 0 && !compressed) {
+        assert result is .Ok(.Some(.Row(_)))
+        assert whole.head == prefix + 1 + length + 2 + binary.to_u64()
+    } else {
+        assert result is .Err(_) && whole.decoder.rows == 0
+    }
+}
+
+test "every nullable scalar length agrees with resumed framing and the first structural error" {
+    for compressed in [false, true] {
+        for length in 0..=255 {
+            check_nullable_window(compressed, length, 2)?
+            check_nullable_window(compressed, length, 3)?
+        }
+    }
+}
