@@ -8,6 +8,7 @@ priv fn packing_example(input: PackingSource) -> str from {} {
     let last = if dense { DENSE_LAST_TABLE } else { PACK_TABLE }
     let literal = if dense { "${dense_literal(true)}\n${dense_literal(false)}" } else { selection_literal() }
     let ir = "\ntarget triple = \"aarch64-apple-darwin\"\n$literal\n"
+    if !dense { ir.push("${width_literal()}\n") }
     ir.push("${pack_entry(input)}2 {\n")
     ir.push("  %p = getelementptr inbounds nuw i8, ptr @$table, i64 %first\n")
     if input != .Half {
@@ -16,6 +17,11 @@ priv fn packing_example(input: PackingSource) -> str from {} {
     if input == .DenseWindow {
         ir.push("  %r = getelementptr inbounds nuw i8, ptr @$table, i64 %third\n")
         ir.push("  %s = getelementptr inbounds nuw i8, ptr @$last, i64 %fourth\n")
+    }
+    if !dense {
+        let row = "getelementptr inbounds nuw [256 x i8], ptr @$PACK_WIDTH_TABLE, i64 0, i64"
+        ir.push("  %n = $row %low\n")
+        if input != .Half { ir.push("  %m = $row %high\n") }
     }
     let pairs = if input is .EncodedPairs | .PairWindow { 1u64 } else if input == .DenseWindow { 2u64 } else { 0u64 }
     for i in 0..pairs {
@@ -32,6 +38,7 @@ priv fn packing_example(input: PackingSource) -> str from {} {
         ir.push("uselistorder ptr @$last, { 1, 0 }\n")
     } else if !(input is .Half | .DenseHalf) {
         ir.push("uselistorder ptr @$table, { 1, 0 }\n")
+        ir.push("uselistorder ptr @$PACK_WIDTH_TABLE, { 1, 0 }\n")
     }
     move ir
 }
@@ -60,14 +67,14 @@ test "packed lanes reject changed live selectors, dead lanes, ownership and extr
         ("7f555e28", "8f555e28"),
         ("dereferenceable(16)", "dereferenceable(8)"),
         ("aarch64-apple-darwin", "other"),
-        ("internal constant", "internal global"),
+        ("internal constant [4096", "internal global [4096"),
         ("c\"\\00\\02", "c\"\\FF\\02"),
         ("\\0D\\0E\\0F\"", "\\0D\\0E\\0E\""),
         ("\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\00", "\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\0F\\00"),
         ("i32 0, i32 1", "i32 16, i32 1"),
         ("i32 14, i32 15", "i32 14, i32 16"),
         ("i64 %first", "i64 32"),
-        ("{ 1, 0 }", "{ 0, 0 }"),
+        ("@$PACK_TABLE, { 1, 0 }", "@$PACK_TABLE, { 0, 0 }"),
     ] {
         let changed = replace_once(ir, before, after)?
         assert (try require_selection_table(changed, .EncodedPairs)).is_err()
@@ -120,7 +127,7 @@ test "dynamic TBL pairs bind declaration order and both use positions" {
     let order = "uselistorder ptr $name, { 1, 0 }\n"
     let attrs = "attributes #6 = { nocallback nofree nosync nounwind willreturn memory(none) }\n"
     let binding = VectorBinding { operation: .TableLookup, calls: 2 }
-    for input in [PackingSource.Adjacent, .EncodedPairs, .PairWindow, .Indices] {
+    for input in [PackingSource.Adjacent, .PairWindow, .Indices] {
         let owner = pack_owner(input)
         let before = bind_vector_operations("$declaration$calls$order$attrs", owner, [binding])?
         let after = bind_vector_operations("$calls$declaration$attrs", owner, [binding])?
@@ -182,5 +189,55 @@ test "dense TBL lookups bind their declarations and both permutations" {
         for changed in ["$declaration$calls", "$calls$declaration$order", "$declaration$calls$altered"] {
             assert (try bind_vector_operations("$changed$attrs", owner, [binding])).is_err()
         }
+    }
+}
+
+test "packed widths bind all mask counts and every narrow reference" {
+    let literal = width_literal()
+    assert literal.contains("c\"\\08\\09\\09\\0A")
+    assert literal.ends_with("\\0E\\0F\\0F\\10\", align 1")
+    let ir = packing_example(.EncodedPairs)
+    for (before, after) in [
+        ("internal constant [256", "internal global [256"),
+        ("c\"\\08\\09", "c\"\\09\\09"),
+        ("\\0F\\0F\\10\"", "\\0F\\0F\\0F\""),
+        ("i64 0, i64 %low", "i64 1, i64 %low"),
+        ("i64 0, i64 %high", "i64 0, i64 255"),
+        ("@$PACK_WIDTH_TABLE, { 1, 0 }", "@$PACK_WIDTH_TABLE, { 0, 1 }"),
+    ] {
+        let changed = replace_once(ir, before, after)?
+        assert (try require_selection_table(changed, .EncodedPairs)).is_err()
+    }
+    let extra = "\n@extra = alias @$PACK_WIDTH_TABLE"
+    assert (try require_selection_table("$ir$extra", .EncodedPairs)).is_err()
+    let dense = packing_example(.DenseHalf)
+    assert (try require_selection_table("$dense$extra", .DenseHalf)).is_err()
+}
+
+test "UTF-16 block binds two fixed ASCII selectors followed by two dynamic masks" {
+    let owner = pack_owner(.EncodedPairs)
+    let name = "@llvm.aarch64.neon.tbl1.v16i8"
+    let bytes = "<16 x i8>"
+    let declaration = "declare $bytes ${name}($bytes, $bytes) #6\n"
+    let left = "  %p = call $bytes ${name}($bytes %lo, $bytes $EVEN_BYTES_TWICE)\n"
+    let right = "  %q = call $bytes ${name}($bytes %hi, $bytes $EVEN_BYTES_TWICE)\n"
+    let low = "  %u = call $bytes ${name}($bytes %first, $bytes %indices)\n"
+    let high = "  %v = call $bytes ${name}($bytes %second, $bytes %rest)\n"
+    let order = "uselistorder ptr $name, { 1, 0, 2, 3 }\n"
+    let attrs = "attributes #6 = { nocallback nofree nosync nounwind willreturn memory(none) }\n"
+    let binding = VectorBinding { operation: .TableLookup, calls: 4 }
+    let ir = "$declaration$left$right$low$high$order$attrs"
+    let bound = bind_vector_operations(ir, owner, [binding])?
+    assert bound.contains("uselistorder ptr @blood.neon.tbl1.v16i8.$owner, { 1, 0, 2, 3 }")
+    for (before, after) in [
+        ("$left$right", "$left$low"),
+        ("$right$low", "$low$right"),
+        ("$low$high", "$low$right"),
+        ("$declaration$left", "$left$declaration"),
+        (order.clone(), ""),
+        ("1, 0, 2, 3", "3, 2, 1, 0"),
+    ] {
+        let changed = replace_once(ir, before, after)?
+        assert (try bind_vector_operations(changed, owner, [binding])).is_err()
     }
 }

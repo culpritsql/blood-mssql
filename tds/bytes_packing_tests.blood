@@ -82,7 +82,7 @@ test "UTF-16 byte writer initializes the compacted prefix across every tail widt
     let source = Vec.with_capacity<u8>(128)
     let expected = Vec.with_capacity<u8>(128)
     let empty: Vec<u8> = []
-    assert write_narrow_utf16(source, mut empty, false) == 0
+    assert write_narrow_utf16(source, mut empty, .Variable) == 0
     let samples: [u16; 8] = [0,0x7f,0x80,0x7ff,0x3bb,0x7a,0x400,0x41]
     for count in 0u64..64 {
         for unit in samples {
@@ -91,7 +91,7 @@ test "UTF-16 byte writer initializes the compacted prefix across every tail widt
             append_reference_utf8(mut expected, unit.to_u64())
             let len = source.len()
             let dst = Vec.filled<u8>(len + 2, 0xee)
-            let written = write_narrow_utf16(source, mut dst[1..len+1], false)
+            let written = write_narrow_utf16(source, mut dst[1..len+1], .Variable)
             assert written == expected.len()
             assert std.bytes.eq(expected.view_of(), dst[1..written+1])
             assert dst[0] == 0xee && dst[len+1] == 0xee
@@ -122,7 +122,7 @@ test "UTF-16 repeated lanes and suffixes preserve compacted bytes and both guard
             let input = source[1..]
             assert classify_utf16(input) is .Repeated
             let dst = [0xeeu8; 162]
-            let count = write_narrow_utf16(input, mut dst[1..input.len()+1], true)
+            let count = write_narrow_utf16(input, mut dst[1..input.len()+1], .Repeated)
             assert count == expected.len()
             assert std.bytes.eq(expected.view_of(), dst[1..count+1])
             assert dst[0] == 0xee && dst[input.len()+1] == 0xee
@@ -248,5 +248,90 @@ test "UTF-16 ASCII narrowing needs only the returned text beyond local storage" 
         let expected = std.text.repeat("A", n)
         assert one_allocation_utf16(wire, .Reject)? == expected
         assert one_allocation_utf16(wire, .Replace)? == expected
+    }
+}
+
+// The caller provides enough initialized, exclusive storage even when
+// the only non-ASCII unit falls beyond the first full block.
+@budget(max_heap_allocs: 0, runtime: true)
+priv fn reused_narrow_text(wire: [u8], move prior: Vec<u8>) -> str from {} fails { Error } {
+    decode_utf16(wire, .Replace, move prior)?
+}
+
+test "UTF-16 sparse narrow words reuse storage before and after each window boundary" {
+    for count in [24u64, 31, 32, 33, 47, 48, 49, 63, 64, 65, 79, 129, 257] {
+        let wire: Vec<u8> = [0xfa]
+        let words = Vec.filled<u16>(count, 0)
+        for i in 0..count {
+            words[i] = (i % 128).to_u16()
+            wire.push_u16_le(words[i])
+        }
+        for i in 0..count {
+            let saved = words[i]
+            words[i] = if i % 2 == 0 { 0x80 } else { 0x7ff }
+            std.bytes.store_u16_le_slice(mut wire, 1 + 2 * i, words[i])
+            let expected = decode_utf16(wire[1..])?
+            let prior = Vec.filled<u8>(2 * count, 0xff)
+            assert reused_narrow_text(wire[1..], move prior)? == expected
+            let assert .Ok(reference) = try std.utf16.utf16_to_utf8_strict(words)
+            assert expected == reference
+            words[i] = saved
+            std.bytes.store_u16_le_slice(mut wire, 1 + 2 * i, saved)
+        }
+    }
+}
+
+test "UTF-16 identical blocks preserve every encoded width with an unrelated suffix" {
+    for wide in 0u64..17 {
+        let source: Vec<u8> = [0xfa]
+        let expected: Vec<u8> = []
+        for i in 0u64..79 {
+            let lane = i % 16
+            let word = if i >= 64 { i * 5 } else if lane < wide { 0x7ff - lane } else { lane }
+            source.push_u16_le(word.to_u16())
+            append_reference_utf8(mut expected, word)
+            if i < 63 { continue }
+            let input = source[1..]
+            assert classify_utf16(input) is .Identical
+            let dst = [0xffu8; 160]
+            let written = write_narrow_utf16(input, mut dst[1..input.len()+1], .Identical)
+            assert written == expected.len() && std.bytes.eq(expected, dst[1..written+1])
+            assert dst[0] == 0xff && dst[input.len()+1] == 0xff
+            let actual = decode_utf16(input)?
+            assert std.bytes.eq(expected, actual)
+        }
+        // A different value of the same width must be encoded afresh.
+        source[1 + 2 * 32] ^= 1
+        assert classify_utf16(source[1..]) is .Repeated
+    }
+}
+
+// Irregular ASCII runs exercise a failed ASCII probe after any number
+// of complete blocks. Move a wide word or a surrogate through each
+// run, including across the boundary with the scalar suffix.
+@tag("large")
+test "UTF-16 sparse edits preserve both policies across uneven narrow and wide runs" {
+    for count in [23u64, 24, 31, 32, 33, 47, 48, 49, 63, 64, 65, 79, 80, 127, 128, 129, 263, 509] {
+        let words = Vec.filled<u16>(count, 0)
+        for i in 0..count {
+            let code = if i % 37 == 23 { 0x80 + (i * 43) % 1920 } else { (i * 29) % 128 }
+            words[i] = code.to_u16()
+        }
+        check_utf16_units(words)?
+        for i in 0..count {
+            let saved = words[i]
+            for word in [0x0800u16, 0x6771, 0xffff, 0xd800, 0xdc00] {
+                words[i] = word
+                check_utf16_units(words)?
+            }
+            if i + 1 < count {
+                let next = words[i + 1]
+                words[i] = 0xdbff
+                words[i + 1] = 0xdfff
+                check_utf16_units(words)?
+                words[i + 1] = next
+            }
+            words[i] = saved
+        }
     }
 }

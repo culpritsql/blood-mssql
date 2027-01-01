@@ -4,6 +4,7 @@ namespace checks
 
 priv const PAIR_SELECTOR: str = "--rfunc=^blood[$$]tds_tds[.]utf8_pairs[$$]"
 priv const PACK_TABLE: str = "qconst_val_457e0b8d7a24cc523401ba484e14aa9c"
+priv const PACK_WIDTH_TABLE: str = "qconst_val_818f5f357c51b6e433fd41d8e5c1e28c"
 priv const DENSE_FIRST_TABLE: str = "qconst_val_c1cc48d2f42f647bf910bf87c3f9b16f"
 priv const DENSE_LAST_TABLE: str = "qconst_val_9f4d49a1ee2c3c7536324e3d4213b9a0"
 priv const PACK_LAW: str = "tds.utf16_overlap"
@@ -47,12 +48,16 @@ priv fn packing_contract(input: PackingSource, before: str, after: str) -> Contr
             pack_owner(input), .AggregateReader, 1, before, after, move helpers, .Standard, [], move law,
         ))
     }
-    let helpers: Vec<str> = ["--rglob=^${PACK_TABLE}$$"]
+    let helpers: Vec<str> = ["--rglob=^(${PACK_TABLE}|${PACK_WIDTH_TABLE})$$"]
     let calls: Vec<VectorBinding> = []
     let law: Option<str> = .None
     if input is .EncodedPairs | .PairWindow | .Indices {
         helpers.push("--rfunc=^blood[$$]tds_tds[.]pack_utf16_(half|octets)[$$]")
         if input != .Indices { helpers.push(PAIR_SELECTOR.clone()) }
+        if input == .EncodedPairs {
+            helpers.push("--rfunc=^blood[$$]tds_tds[.]pack_ascii_utf16[$$]")
+            helpers.push("--rfunc=^blood[$$]std[.]simd[.]boolx16[.]any[$$]")
+        }
         if input == .PairWindow {
             helpers.push("--rfunc=^blood[$$]tds_tds[.](pack_surrogates|supplementary_pairs|surrogate_octets|preceding_utf16)[$$]")
             helpers.push("--rfunc=^blood[$$]std[.]simd[.]boolx16[.]all[$$]")
@@ -62,7 +67,8 @@ priv fn packing_contract(input: PackingSource, before: str, after: str) -> Contr
         helpers.push("--rfunc=^blood[$$]tds_tds[.]pack_utf16_half[$$]")
     }
     if input != .Half { calls.push(.{ operation: .PairwiseAdd, calls: 3 }) }
-    calls.push(.{ operation: .TableLookup, calls: if input == .Half { 1 } else { 2 } })
+    let lookups = if input == .Half { 1u64 } else if input == .EncodedPairs { 4u64 } else { 2u64 }
+    calls.push(.{ operation: .TableLookup, calls: lookups })
     vector_reader(move calls, contract(
         pack_owner(input), .AggregateReader, 1, before, after, move helpers, .Standard, [], move law,
     ))
@@ -97,6 +103,23 @@ priv fn selection_literal() -> str from {} {
             }
         }
         for _ in used..16 { literal.push("\\FF") }
+    }
+    literal.push("\", align 1")
+    move literal
+}
+
+// Sum each selected width independently of the compiler's popcount.
+priv fn width_literal() -> str from {} {
+    let literal = "@$PACK_WIDTH_TABLE = internal constant [256 x i8] c\""
+    let hex = "0123456789ABCDEF"
+    for mask in 0u64..256 {
+        let total = 0u64
+        for lane in 0u64..8 {
+            total += if (mask & (1u64 << lane)) == 0 { 1u64 } else { 2u64 }
+        }
+        let hi = total / 16
+        let lo = total % 16
+        literal.push("\\${hex[hi..hi+1]}${hex[lo..lo+1]}")
     }
     literal.push("\", align 1")
     move literal
@@ -196,17 +219,26 @@ priv fn require_source_lanes(ir: str, input: PackingSource) fails { Failure } {
 }
 
 @derive(Copy, Eq)
-priv enum SelectorTable { Narrow, DenseFirst, DenseLast }
+priv enum SelectorTable { Narrow, Width, DenseFirst, DenseLast }
 
 priv fn require_selectors(ir: str, kind: SelectorTable, rows: u64) fails { Failure } {
     let table = match kind {
         .Narrow => PACK_TABLE,
+        .Width => PACK_WIDTH_TABLE,
         .DenseFirst => DENSE_FIRST_TABLE,
         .DenseLast => DENSE_LAST_TABLE,
     }
-    let literal = if kind == .Narrow { selection_literal() } else { dense_literal(kind == .DenseFirst) }
+    let literal = match kind {
+        .Narrow => selection_literal(),
+        .Width => width_literal(),
+        .DenseFirst | .DenseLast => dense_literal(kind == .DenseFirst),
+    }
     let uses = if rows == 1 { 2u64 } else { 4u64 }
-    let reference = "getelementptr inbounds nuw i8, ptr @$table, i64 %"
+    let reference = if kind == .Width {
+        "getelementptr inbounds nuw [256 x i8], ptr @$table, i64 0, i64 %"
+    } else {
+        "getelementptr inbounds nuw i8, ptr @$table, i64 %"
+    }
     if !ir.contains("\n$literal\n") || ir.split("@$table").len() != uses + 1 ||
         ir.split(reference).len() != rows + 1 {
         fail .Evidence("wrong UTF-16 selection table")
@@ -223,12 +255,13 @@ priv fn require_selection_table(ir: str, input: PackingSource) fails { Failure }
     }
     let rows = if input is .Half | .DenseHalf { 1u64 } else { 2u64 }
     if input is .DenseHalf | .DenseWindow {
-        if ir.contains(PACK_TABLE) { fail .Evidence("unexpected narrow selector") }
+        if ir.contains(PACK_TABLE) || ir.contains(PACK_WIDTH_TABLE) { fail .Evidence("unexpected narrow selector") }
         require_selectors(ir, .DenseFirst, rows)?
         require_selectors(ir, .DenseLast, rows)?
     } else {
         if ir.contains(DENSE_FIRST_TABLE) || ir.contains(DENSE_LAST_TABLE) { fail .Evidence("unexpected dense selector") }
         require_selectors(ir, .Narrow, rows)?
+        require_selectors(ir, .Width, rows)?
     }
     require_source_lanes(ir, input)?
 }

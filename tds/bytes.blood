@@ -42,8 +42,6 @@ priv fn read_utf16(mut r: std.bytes.Reader, units: u64) -> str from {} fails { E
 // conversion of short text may also fit in Blood's inline string.
 priv const LOCAL_UTF16_UNITS: u64 = 128
 priv const INLINE_UTF8_BYTES: u64 = 23
-// Four full blocks amortize the cost of constructing a shared order.
-priv const MIN_REPEATED_BLOCKS: u64 = 4
 
 // A field replacing a prior cell may reserve up to half its output
 // budget for the next row. No spare space is added beyond the declared
@@ -60,9 +58,9 @@ priv fn decode_utf16(
     if bytes.len() % 2 != 0 { fail .Protocol("odd UTF-16 byte length") }
     if bytes.len() > MAX_MESSAGE_BYTES { fail .Limit("UTF-16 field") }
     let count = bytes.len() / 2
-    let packing = if count > INLINE_UTF8_BYTES { classify_utf16(bytes) } else { Utf16Layout.Standard }
-    // The wide probe already excludes ASCII.
-    let ascii = bytes.len() > ASCII_WINDOW_BYTES && packing is .Standard && ascii_utf16(bytes)
+    // A failed ASCII probe may still have a long ASCII prefix.
+    let ascii = bytes.len() >= ASCII_WINDOW_BYTES && ascii_utf16(bytes)
+    let packing = if count > INLINE_UTF8_BYTES && !ascii { classify_utf16(bytes) } else { Utf16Layout.Standard }
     if packing is .Wide { packing = classify_wide_utf16(bytes) }
     // Packed writers borrow initialized storage. They return a byte
     // count and leave validation and ownership transfer here.
@@ -78,8 +76,8 @@ priv fn decode_utf16(
         if ascii {
             write_ascii_utf16(bytes, mut output)
         } else {
-            let used = if packing is .Variable | .Repeated {
-                write_narrow_utf16(bytes, mut output, packing is .Repeated)
+            let used = if packing is .Variable | .Repeated | .Identical {
+                write_narrow_utf16(bytes, mut output, packing)
             } else if packing is .Bmp {
                 write_bmp_utf16(bytes, mut output)
             } else {
@@ -128,32 +126,43 @@ priv fn stage_local_utf16(bytes: [u8], mut units: [u16]) -> u64 {
 }
 
 @derive(Copy)
-priv enum Utf16Layout { Standard, Variable, Repeated, Wide, Bmp, Paired, Supplementary, Dense }
+priv enum Utf16Layout { Standard, Variable, Repeated, Wide, Bmp, Paired, Supplementary, Dense, Identical }
 
-// The first complete block must benefit from packing. Reject any word
-// wider than two UTF-8 bytes as soon as its block arrives. A lane varies
-// in width if its minimum is ASCII and its maximum is not. The scalar tail does
-// not participate in the comparison.
+// Four complete blocks amortize sharing an order. Equal lane minima
+// and maxima imply identical words, so even the encoded bytes can
+// be shared. Validate the tail without including it in either test.
 priv fn classify_utf16(bytes: [u8]) -> Utf16Layout {
     let first = std.simd.u16x16.load(bytes, 0)
     let upper = std.simd.u16x16.splat(128)
     let wide = std.simd.u16x16.splat(0x0800)
-    if !(first >= upper).any() { return .Standard }
-    if (first >= wide).any() { return .Wide }
     let count = bytes.len() / 2
     let last = count - UTF16_LANES
+    if count < ASCII_WINDOW_UNITS {
+        // Cover up to four blocks from the ends. OR preserves both
+        // power-of-two thresholds even when these windows overlap.
+        let combined = first | std.simd.u16x16.load(bytes, last * 2)
+        if count > 2 * UTF16_LANES {
+            let left = std.simd.u16x16.load(bytes, 2 * UTF16_LANES)
+            let right = std.simd.u16x16.load(bytes, 2 * (last - UTF16_LANES))
+            combined |= left | right
+        }
+        if !(combined >= upper).any() { return .Standard }
+        if (first >= wide).any() { return .Wide }
+        return if (combined >= wide).any() { .Standard } else { .Variable }
+    }
+    if (first >= wide).any() { return .Wide }
     let at = UTF16_LANES
     let low = first
     let high = first
     while at <= last {
         let words = std.simd.u16x16.load(bytes, at * 2)
-        if (words >= wide).any() { return .Standard }
         low = std.simd.u16x16.select(words < low, words, low)
         high = std.simd.u16x16.select(words > high, words, high)
         at += UTF16_LANES
     }
-    if at < count && (std.simd.u16x16.load(bytes, last * 2) >= wide).any() { return .Standard }
-    if count < MIN_REPEATED_BLOCKS * UTF16_LANES { return .Variable }
+    let combined = if at < count { high | std.simd.u16x16.load(bytes, last * 2) } else { high }
+    if (combined >= wide).any() { return .Standard }
+    if (low == high).all() { return .Identical }
     let varying = std.simd.u16x16.select(low < upper, high, std.simd.u16x16.splat(0))
     if (varying >= upper).any() { return .Variable }
     .Repeated
@@ -244,11 +253,17 @@ priv const UTF16_SELECTIONS: [u8; 4096] = {
     offsets
 }
 
+priv const UTF16_WIDTHS: [u8; 256] = {
+    let widths = [0u8; 256]
+    for mask in 0u64..256 { widths[mask] = 8 + mask.popcount().to_u8() }
+    widths
+}
+
 @inline(always)
 priv fn pack_utf16_half(pairs: simd<u8, 16>, mask: u8, mut dst: [u8], at: u64) -> u64 {
     let selection = std.simd.u8x16.load(UTF16_SELECTIONS, mask.to_u64() * 16)
     std.simd.u8x16.store(std.simd.u8x16.swizzle(pairs, selection), mut dst, at)
-    8 + mask.popcount().to_u64()
+    UTF16_WIDTHS[mask.to_u64()].to_u64()
 }
 
 // Only padding in the first half can be overwritten by the second.
@@ -265,6 +280,10 @@ priv fn pack_utf16_octets(pairs: [u8], wide: simd<bool, 16>, mut dst: [u8], at: 
 priv fn pack_utf16_block(bytes: [u8], start: u64, mut dst: [u8], at: u64) -> u64 {
     let words = std.simd.u16x16.load(bytes, start)
     let wide = words >= std.simd.u16x16.splat(128)
+    if !wide.any() {
+        pack_ascii_utf16(bytes[start..], mut dst[at..], 0)
+        return UTF16_LANES
+    }
     let tmp = [0u8; 32]
     std.simd.u16x16.store(utf8_pairs(words, wide), mut tmp, 0)
     pack_utf16_octets(tmp, wide, mut dst, at)
@@ -312,6 +331,13 @@ priv fn pack_double_utf16(bytes: [u8], start: u64, mut dst: [u8], at: u64) {
     std.simd.u16x16.store(pairs, mut dst, at)
 }
 
+// Only the live prefix of this initialized block becomes output.
+// A following block or the suffix may overwrite its padding.
+@inline
+priv fn copy_utf16_block(encoded: [u8], mut dst: [u8], at: u64) {
+    std.simd.u8x32.store(std.simd.u8x32.load(encoded, 0), mut dst, at)
+}
+
 // Count the bytes already written for the prefix of a final window.
 @inline
 priv fn utf16_prefix_width(bytes: [u8], start: u64, prefix: u64) -> u64 {
@@ -326,19 +352,26 @@ priv const MIN_PACKED_SUFFIX: u64 = 4
 
 // Each block has at least its input width available. The next store
 // may overwrite padding but never the preceding initialized prefix.
-priv fn write_narrow_utf16(bytes: [u8], mut dst: [u8], repeated: bool) -> u64 {
-    let order = [0u8; 32]
-    let width = if repeated { utf16_order(bytes, mut order) } else { 0 }
+priv fn write_narrow_utf16(bytes: [u8], mut dst: [u8], layout: Utf16Layout) -> u64 {
+    // Share either a complete encoded block or its byte indices.
+    let pattern = [0u8; 32]
+    let width = if layout is .Identical {
+        pack_utf16_block(bytes, 0, mut pattern, 0)
+    } else if layout is .Repeated {
+        utf16_order(bytes, mut pattern)
+    } else { 0 }
     let count = bytes.len() / 2
     let full = count / UTF16_LANES
     let used = 0u64
     for block in 0..full {
         let start = block * (2 * UTF16_LANES)
-        if repeated {
-            if width == 2 * UTF16_LANES {
+        if layout is .Repeated | .Identical {
+            if layout is .Identical {
+                copy_utf16_block(pattern, mut dst, used)
+            } else if width == 2 * UTF16_LANES {
                 pack_double_utf16(bytes, start, mut dst, used)
             } else {
-                pack_ordered_utf16(bytes, start, mut dst, used, order)
+                pack_ordered_utf16(bytes, start, mut dst, used, pattern)
             }
             used += width
         } else {
