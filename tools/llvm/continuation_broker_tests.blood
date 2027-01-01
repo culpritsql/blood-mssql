@@ -1,0 +1,97 @@
+namespace checks
+
+test "broker continuations require both preparation and execution with a shared reply transfer" {
+    let spec = broker_handoff()
+    let names = opaque_calls(spec)
+    assert reported_effects(spec) == ["mssql.prepare_request", EXECUTE_REQUEST.clone(), "output drop", "query result drop"]
+    assert names == ["mssql.prepare_request", EXECUTE_REQUEST.clone()]
+    let checked = Map.new<str, bool>()
+    for name in names {
+        let partial = Map.new<str, bool>()
+        partial.insert(name.clone(), true)
+        assert (try require_continuation_sources(spec, partial)).is_err()
+        checked.insert(name.clone(), true)
+    }
+    require_continuation_sources(spec, checked)?
+    for part in spec.regions {
+        let shared = part.name is "prepare" | "response"
+        let owner = if shared { RUN_STATEMENT.clone() } else { BROKER_STATEMENT.clone() }
+        assert continuation_fragment(spec, part.name) == owner
+    }
+}
+
+@tag("host")
+test "broker operations preserve the strict policy caller deadline and request lifetime" {
+    provide { std.sys.Host } {
+        let spec = broker_handoff()
+        let cfg = read_text("../verification/continuation/${spec.subject}.cfg")?
+        require_broker_abi(cfg)?
+        for (original, changed) in [
+            ("i64 noundef %arg16,", "i32 noundef %arg16,"),
+            ("dereferenceable(1016)", "dereferenceable(1008)"),
+            ("%4 = type { i8, i8 }", "%4 = type { i8 }"),
+            ("%7 = type { %8, %10 }", "%7 = type { %10, %8 }"),
+            ("[1 x i32]", "[1 x i16]"),
+        ] {
+            let altered = replace_once(cfg, original, changed)?
+            assert (try require_broker_abi(altered)).is_err()
+        }
+        reject_channel_edits(spec, [
+            ("sgt i64 %arg15, -1", "sgt i64 %arg15, 0"),
+            ("llvm.assume(i1 %i24)", "llvm.assume(i1 true)"),
+            ("ptr %arg14, i64 %arg15", "ptr %arg14, i64 %arg16"),
+            ("<policy.call>\"(ptr %i20)", "<policy.call>\"(ptr %i21)"),
+            ("ptr %i19, i64 %arg16, ptr %i20", "ptr %i19, i64 %arg15, ptr %i20"),
+            ("ptr %i22, ptr %i, ptr %arg", "ptr %i23, ptr %i, ptr %arg"),
+            ("label %verified.execute, label %UnifiedReturnBlock", "label %UnifiedReturnBlock, label %verified.execute"),
+            ("end.p0(i64 216, ptr nonnull %i22)", "end.p0(i64 216, ptr nonnull %i23)"),
+            ("ptr %arg12, ptr %i, ptr %arg17", "ptr %arg12, ptr %i19, ptr %arg17"),
+            ("label %codeRepl5, label %UnifiedReturnBlock", "label %UnifiedReturnBlock, label %codeRepl5"),
+        ])?
+    }
+}
+
+@tag("host")
+test "broker status routes only the query owner after exactly one output disposal" {
+    provide { std.sys.Host } {
+        let outputs = dispose_outputs("%i77")
+        let query = query_drop()
+        reject_channel_edits(broker_handoff(), [
+            ("ptr %i23, ptr %i18, ptr %i77.loc", "ptr %i22, ptr %i18, ptr %i77.loc"),
+            ("load ptr, ptr %i77.loc", "load ptr, ptr %i18"),
+            (outputs.clone(), ""),
+            (outputs.clone(), "$outputs\n  $outputs"),
+            ("ptr nonnull %i77.reload", "ptr nonnull %i18"),
+            ("ptr %i77.reload, ptr %i21, ptr %i18", "ptr %i77.reload, ptr %i18, ptr %i21"),
+            ("label %codeRepl8, label %bb85", "label %bb85, label %codeRepl8"),
+            ("ptr %arg, i64 8", "ptr %arg, i64 16"),
+            (query.clone(), ""),
+            (query.clone(), "$query\n  $query"),
+            (query.clone(), query_drop("%i77.reload")),
+            ("ptr %i18, ptr %i86, ptr %arg", "ptr %i18, ptr %arg, ptr %arg"),
+            ("<accept.call>\"(ptr %arg, ptr %i18)", "<accept.call>\"(ptr %arg, ptr %i23)"),
+        ])?
+    }
+}
+
+test "broker branch insertion refuses missing or repeated ownership transfers" {
+    let count = "  store i64 %arg15, ptr %i64, align 8"
+    let mode = "  store i8 0, ptr %i65, align 1"
+    let take = "  %i77 = getelementptr inbounds nuw i8, ptr %i18, i64 80"
+    let outputs = "  call void @$DROP_OUTPUTS(ptr nonnull %i77)"
+    let drop = "  ${query_drop()}"
+    let ir = "$count\nop\nword\n$mode\nslot\nprepare\nexecute\nresponse\n$take\n$outputs\n$drop\n"
+    let marked = broker_entries(ir, ir.split("\n"), 5, 6)?
+    assert marked.contains("$outputs\n${entry_branch(.PublishResult)}")
+    assert marked.contains("$drop\n${entry_branch(.BeforeErrorPublication)}")
+    for changed in [
+        ir.replace(count, "  store i64 %arg16, ptr %i64, align 8"),
+        ir.replace(mode, "  store i8 1, ptr %i65, align 1"),
+        ir.replace("i64 80", "i64 72"),
+        ir.replace(outputs, ""), ir.replace(drop, ""),
+        ir.replace(outputs, "$outputs\n$outputs"), ir.replace(drop, "$drop\n$drop"),
+        move marked,
+    ] {
+        assert (try broker_entries(changed, changed.split("\n"), 5, 6)).is_err()
+    }
+}

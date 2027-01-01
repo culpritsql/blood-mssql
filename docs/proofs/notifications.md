@@ -212,6 +212,23 @@ a client-side XML parser with network or file access.
   bounded waits and, at dispatch, live or null-empty value slices.
   Only the SQL boundary byte is supplied for nonempty external text.
   These checks leave command execution and settlement outside their scope.
+* The [Broker continuation](../../verification/continuation/mssql.broker_statement.cfg)
+  verifies the caller around preparation and execution. Eight regions
+  cover the same three string layouts and value-slice authorities, the
+  strict two-byte policy, the 96-byte request, the 208-byte diagnostic
+  from either refusal, and the 104-byte response. The checked caller
+  passes through its deadline. It drops the final output vector once
+  before examining the status. The actual optional-integer equality
+  accepts only a present zero across the full signed 32-bit domain.
+  The absent case leaves the status payload unreadable. On acceptance,
+  the result keeps its three vector identities and status. Rejection
+  drops the query first and reports the exact completed shape error.
+  Both exits clear the response slot. Separate opaque-byte and typed
+  descriptor checks cover the moves. The typed vector cases assume
+  disjoint storage with positive capacity below 2^48 and bounded
+  length. These are checks of ownership transfer, including destructor
+  identities and operands. They assume the two commands return valid
+  outcomes and the destructors honor their ownership contracts.
 * The [receipt model](../../verification/smt/receipt.smt2) checks shape,
   settlement, deadlines, ownership and cleanup decisions. The compiled
   [column check](../../verification/llvm/mssql.notification_columns.saw)
