@@ -1,0 +1,109 @@
+// Both runtime release entries test the base address before disposal.
+// Keep the original trap edges and prove a zero, aligned guard word at
+// that point. Short and non-owning strings do not reach the load.
+namespace checks
+
+priv const METADATA_QUERY: str = "blood$$mssql_mssql.metadata_query$$0695c4f0137a2f5572129d9d761630ce"
+priv const METADATA_LAW: str = "mssql.metadata_address"
+priv const METADATA_BUFFER: str = "%r_2.i450.i.pn.reg2mem1415.0"
+priv const STRING_FREE: str = "blood$$std.rt.str_free_val$$a33ad74bf3df0b1d99e95b1e8d6d1070"
+priv const STRING_FREE_SLOW: str = "blood$$std.rt.str_free_slow$$6ecb8df5ba3f04142b9b706cd0f830a2"
+
+priv fn metadata_thread() -> ThreadBindings {
+    .{ runtime: 13, allocations: 1, bytes: 1, deadline: 1 }
+}
+
+priv fn require_string_trap(ir: str) fails { Failure } {
+    let name = "@\"$STRING_FREE.cold.1\"()"
+    let prefix = "define internal void $name #"
+    require_declaration(ir, prefix, " {")?
+    let .Ok(start) = try std.text.split_once(ir, prefix) else { fail .Evidence("missing string release trap") }
+    let .Ok(body) = try std.text.split_once(start.after, "\n}") else { fail .Evidence("unterminated release trap") }
+    let lines = body.before.split("\n")
+    if lines.len() != 4 || lines[1] != "newFuncRoot:" || lines[3] != "  unreachable" {
+        fail .Evidence("changed string release trap")
+    }
+    require_declaration(lines[2], "  call void @__blood_rt_trap(i8 19, i64 0) #", "")?
+}
+
+priv fn string_alignment_operand(body: str) -> str from {} fails { Failure } {
+    let mask = "and i64 %arg_0, 7"
+    let lines = growth_sequence(body, mask, 7)?
+    let low = release_value(lines[0], mask)?
+    require_private_value(body, low)?
+    let valid = release_value(lines[1], "icmp eq i64 $low, 0")?
+    require_private_value(body, valid)?
+    let guard = "  %r_3 = icmp slt i64 %arg_1, 1\n  br i1 %r_3, label %entry_alloca.common.ret_crit_edge, label %bb_4\n"
+    let empty = "  %r_6 = icmp eq i64 %arg_0, 0\n  br i1 %r_6, label %bb_4.common.ret_crit_edge, label %bb_10\n"
+    let _ = replace_once(body, guard, "<active capacity>")?
+    let _ = replace_once(body, empty, "<non-null address>")?
+    let block = "bb_10:                                            ; preds = %bb_4\n"
+    let _ = replace_once(body, "$block${lines[0]}\n", "<guarded release>")?
+    if lines[2] != "  br i1 $valid, label %bb_18, label %codeRepl" ||
+        !lines[3].is_empty() || !has_block_label(lines[4], "codeRepl") ||
+        !lines[4].trim().ends_with("; preds = %bb_10") || lines[6] != "  unreachable" {
+        fail .Evidence("wrong string alignment failure edge")
+    }
+    require_declaration(lines[5], "  call void @\"$STRING_FREE.cold.1\"() #", "")?
+    move low
+}
+
+priv fn checked_string_release(ir: str, symbol: str) -> str from {} fails { Failure } {
+    let slow = symbol == STRING_FREE_SLOW
+    if !slow && symbol != STRING_FREE { fail .Evidence("unreviewed string release") }
+    let body = growth_body(ir, symbol, "i8")?
+    let head = "define internal fastcc i8 @\"$symbol\"(i64 noundef %arg_0, i64 noundef %arg_1) #"
+    require_declaration(ir, head, if slow { " {" } else { " align 64 {" })?
+    if body.contains(ROW_ALIGNMENT) || body.contains("%\"blood.rows.align.") {
+        fail .Evidence("preexisting alignment probe")
+    }
+    let low = if slow { alignment_operand(body, "bb_8")? } else { string_alignment_operand(body)? }
+    let original = "  $low = and i64 %arg_0, 7\n"
+    // The slow helper acquires an additional use at entry. The fast
+    // helper already tests the capacity and has no explicit permutation.
+    let ordered = if slow {
+        let _ = replace_once(body, " {\nentry_alloca:\n$original", "<first release effect>")?
+        add_entry_use(body, "%arg_1")?
+    } else {
+        if body.contains("uselistorder i64 %arg_1,") { fail .Evidence("unexpected capacity use order") }
+        require_string_trap(ir)?
+        body.clone()
+    }
+    let probe = release_guard_probe(low, .StringCapacity)
+    let checked = replace_once(ordered, original, probe)?
+    if replace_once(checked, probe, original)? != ordered { fail .Evidence("irreversible string release probe") }
+    replace_once(ir, body, checked)?
+}
+
+// Bind the guarded disposal to the suffix descriptor. In particular,
+// replacing the release operand with the returned SELECT is a failure.
+priv fn require_suffix_release(source: str) fails { Failure } {
+    let location = "%areg_7.sroa.3.0.slot_3.sroa_idx"
+    let _ = replace_once(source, "  $location = getelementptr inbounds nuw i8, ptr %slot_3, i64 16\n", "<suffix capacity>")?
+    let start = "  %sdcap_29 = load i64, ptr $location, align 8"
+    let .Ok(tail) = try std.text.split_once(source, start) else { fail .Evidence("missing suffix disposal") }
+    let lines = growth_sequence("$start${tail.after}", "load i64, ptr $location, align 8", 18)?
+    let capacity = release_value(lines[0], "load i64, ptr $location, align 8")?
+    let inactive = release_value(lines[1], "icmp slt i64 $capacity, 1")?
+    require_declaration(lines[2], "  br i1 $inactive, label %sp_done_24.sddn_29_crit_edge, label %sdfr_29, !prof !", "")?
+    require_declaration(lines[8], "  br i1 false, label %sdfr_29.sddn_29_crit_edge, label %free_blk.i, !prof !", "")?
+    if !has_block_label(lines[7], "sdfr_29") || !has_block_label(lines[13], "free_blk.i") ||
+        lines[5] != "  br label %sddn_29" || lines[11] != lines[5] || lines[17] != lines[5] {
+        fail .Evidence("wrong suffix disposal edge")
+    }
+    let pointer = release_value(lines[14], "load ptr, ptr %slot_3, align 8")?
+    let address = release_value(lines[15], "ptrtoint ptr $pointer to i64")?
+    let call = "call fastcc i8 @\"$STRING_FREE\""
+    if source.split(call).len() != 2 { fail .Evidence("ambiguous suffix disposal") }
+    require_declaration(lines[16], "  %0 = $call(i64 $address, i64 $capacity) #", "")?
+}
+
+priv fn checked_metadata_address(ir: str, spec: Contract, symbol: str) -> str from {} fails { Failure } {
+    require_query_scope(spec, symbol, METADATA_QUERY, .AllocatedReturn, METADATA_LAW, metadata_thread())?
+    require_table_entry(ir, spec.name, symbol)?
+    require_suffix_release(observed_loop(ir, symbol, [])?)?
+    let allocated = checked_string_allocation(ir, METADATA_BUFFER)?
+    let released = checked_string_release(allocated, STRING_FREE)?
+    let fallback = checked_string_release(released, STRING_FREE_SLOW)?
+    checked_slab_range(fallback)?
+}

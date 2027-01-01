@@ -1,0 +1,99 @@
+namespace checks
+
+test "metadata allocation binds the exact string entry and catalog filter" {
+    let checked = metadata_query_contract()
+    assert requires_binding_edges(checked)
+    require_query_scope(checked, METADATA_QUERY, METADATA_QUERY, .AllocatedReturn, METADATA_LAW, metadata_thread())?
+    assert (try require_projected_scope(checked, METADATA_QUERY)).is_err()
+    let spec = checked.clone()
+    spec.thread = .Some(projection_thread())
+    assert (try require_query_scope(spec, METADATA_QUERY, METADATA_QUERY, .AllocatedReturn, METADATA_LAW, metadata_thread())).is_err()
+    let view = "ptr noalias nonnull readonly align 8"
+    let entry = "define hidden fastcc { ptr, i64, i64 } @\"$METADATA_QUERY\"($view %arg_0, $view dereferenceable(24) %arg_1) #6 {\n"
+    require_table_entry(entry, checked.name, METADATA_QUERY)?
+    for changed in [
+        entry.replace("readonly ", ""), entry.replace("dereferenceable(24)", "dereferenceable(16)"),
+        entry.replace("%arg_1", "%arg_0"), entry.replace("ptr, i64", "i64, ptr"),
+    ] { assert (try require_table_entry(changed, checked.name, METADATA_QUERY)).is_err() }
+    let writes = table_writes(checked.name)
+    assert writes.len() == 1
+    let filter = writes[0]
+    let name = "@.qstr_5aab4c26ec2a80db217dd55d579cb8f50c9ba0700b6645ba25ac50779902806a"
+    let definition = "$name = hidden unnamed_addr constant [32 x i8] c\" WHERE object_id=OBJECT_ID(@P1)\\00\", align 1\n"
+    let call = "ptr align 1 %sp_tail_17, ptr align 1 $name, i64 31"
+    let (value, length) = name_literal(definition, call, filter)?
+    assert value == name && length == 31
+    assert (try name_literal(definition.replace("P1", "P2"), call, filter)).is_err()
+    assert table_write_inputs(filter, true, false) ==
+        "ptr nonnull %slot_3, i64 %sp_n_17.reg2mem131.0, i64 %sp_sum_17, ptr nonnull %areg_7.sroa.2.0.slot_3.sroa_idx"
+}
+
+priv fn string_release_fixture() -> str {
+    let input = "\ndefine internal fastcc i8 @\"$STRING_FREE\"(i64 noundef %arg_0, i64 noundef %arg_1) #6 align 64 {\nentry_alloca:\n"
+    input.push("  %r_3 = icmp slt i64 %arg_1, 1\n  br i1 %r_3, label %entry_alloca.common.ret_crit_edge, label %bb_4\n")
+    input.push("bb_4:\n  %r_6 = icmp eq i64 %arg_0, 0\n  br i1 %r_6, label %bb_4.common.ret_crit_edge, label %bb_10\n")
+    input.push("bb_10:                                            ; preds = %bb_4\n")
+    input.push("  %masked = and i64 %arg_0, 7\n  %valid = icmp eq i64 %masked, 0\n")
+    input.push("  br i1 %valid, label %bb_18, label %codeRepl\n\ncodeRepl:    ; preds = %bb_10\n")
+    input.push("  call void @\"$STRING_FREE.cold.1\"() #20\n  unreachable\n\nbb_18:\n  ret i8 0\n}\n")
+    input.push("define internal void @\"$STRING_FREE.cold.1\"() #19 {\nnewFuncRoot:\n")
+    input.push("  call void @__blood_rt_trap(i8 19, i64 0) #21\n  unreachable\n}\n")
+    move input
+}
+
+test "metadata allocation retains both string guards and the cold trap" {
+    let input = string_release_fixture()
+    let result = checked_string_release(input, STRING_FREE)?
+    assert result.contains("  ${ROW_ALIGNMENT}offset = and i64 %arg_1, -8\n")
+    assert result.contains("  %masked = load i64, ptr ${ROW_ALIGNMENT}guard, align 8\n")
+    assert (try checked_string_release(result, STRING_FREE)).is_err()
+    for changed in [
+        input.replace("%arg_1, 1", "%arg_1, 0"), input.replace("%arg_0, 0", "%arg_1, 0"),
+        input.replace("%arg_0, 7", "%arg_0, 3"), input.replace("icmp eq i64 %masked", "icmp ne i64 %masked"),
+        input.replace("label %bb_18", "label %bb_4"), input.replace("i8 19,", "i8 18,"),
+        input.replace("newFuncRoot:", "newFuncRoot:\n  call void @other()"), input.replace("unreachable", "ret i8 1"),
+        input.replace("  %masked =", "  %used = add i64 %masked, 1\n  %masked ="),
+    ] { assert (try checked_string_release(changed, STRING_FREE)).is_err() }
+}
+
+test "metadata allocation distinguishes sized buffers and slow string disposal" {
+    let signature = "\ndefine internal fastcc i8 @\"$STRING_FREE_SLOW\"("
+    let entry = release_entry_example().replace(", i64 noundef %arg_2", "").replace(" align 64 {", " {").replace("bb_12", "bb_8")
+    let input = "$signature$entry\n}\n"
+    let result = checked_string_release(input, STRING_FREE_SLOW)?
+    assert result.contains("  ${ROW_ALIGNMENT}offset = and i64 %arg_1, -8\n")
+    assert !result.contains("%arg_2")
+    for changed in [
+        input.replace("bb_8", "bb_12"), input.replace("i8 19,", "i8 18,"), input.replace("i64 %arg_0, 7", "i64 %arg_1, 7"),
+        input.replace("entry_alloca:\n", "entry_alloca:\n  call void @other()\n"),
+    ] { assert (try checked_string_release(changed, STRING_FREE_SLOW)).is_err() }
+}
+
+test "metadata allocation releases the suffix pointer and capacity under the positive tag" {
+    let source = "  %areg_7.sroa.3.0.slot_3.sroa_idx = getelementptr inbounds nuw i8, ptr %slot_3, i64 16\n"
+    source.push("  %sdcap_29 = load i64, ptr %areg_7.sroa.3.0.slot_3.sroa_idx, align 8\n")
+    source.push("  %sdst_29 = icmp slt i64 %sdcap_29, 1\n")
+    source.push("  br i1 %sdst_29, label %sp_done_24.sddn_29_crit_edge, label %sdfr_29, !prof !26\n")
+    source.push("\n")
+    source.push("sp_done_24.sddn_29_crit_edge:                     ; preds = %sp_done_24\n")
+    source.push("  br label %sddn_29\n")
+    source.push("\n")
+    source.push("sdfr_29:                                          ; preds = %sp_done_24\n")
+    source.push("  br i1 false, label %sdfr_29.sddn_29_crit_edge, label %free_blk.i, !prof !26\n")
+    source.push("\n")
+    source.push("sdfr_29.sddn_29_crit_edge:                        ; preds = %sdfr_29\n")
+    source.push("  br label %sddn_29\n")
+    source.push("\n")
+    source.push("free_blk.i:                                       ; preds = %sdfr_29\n")
+    source.push("  %dp.i = load ptr, ptr %slot_3, align 8\n")
+    source.push("  %di.i = ptrtoint ptr %dp.i to i64\n")
+    source.push("  %0 = call fastcc i8 @\"$STRING_FREE\"(i64 %di.i, i64 %sdcap_29) #20\n")
+    source.push("  br label %sddn_29\n")
+    require_suffix_release(source)?
+    for changed in [
+        source.replace("i64 16", "i64 8"), source.replace("icmp slt", "icmp ult"),
+        source.replace("br i1 false", "br i1 true"), source.replace("load ptr, ptr %slot_3", "load ptr, ptr %slot_2"),
+        source.replace("i64 %di.i,", "i64 0,"), source.replace("i64 %sdcap_29)", "i64 0)"),
+        source.replace(STRING_FREE, STRING_FREE_SLOW),
+    ] { assert (try require_suffix_release(changed)).is_err() }
+}

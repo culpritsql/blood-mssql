@@ -225,6 +225,45 @@ models memory movement only and grants no right to drop an aliased
 allocation. Arbitrary interior overlap, allocation failure, and a
 complete end-to-end rendering for arbitrary inputs remain open.
 
+### Rendering complete metadata queries
+
+A separate [direct proof](../../verification/llvm/mssql.metadata_query.saw)
+executes the compiled projection, catalog formatter, growth runtime and
+temporary string disposal together. The projection and rendered table
+bytes are symbolic at the five lengths below. Catalog padding is arbitrary.
+The separate RPC value in the table address remains unreadable.
+
+| Projection | Table | Catalog | Returned bytes |
+| ---: | ---: | --- | ---: |
+| 498 | 3 | `sys.columns` | 701 |
+| 520 | 23 | `sys.columns` | 743 |
+| 544 | 24 | `sys.columns` | 768 |
+| 520 | 4 | `tempdb.sys.columns` | 731 |
+| 537 | 24 | `tempdb.sys.columns` | 768 |
+
+Each result must match both SQL statements byte for byte, including the
+`OBJECT_ID(@P1)` predicate. The proof checks a returned 768-byte capacity,
+zero guard, two allocations charging 840 bytes in total, the unchanged
+limit, disabled cache and inert root. The charge includes the 56-byte
+temporary capacity and two eight-byte guards. Negative controls change
+the parameter marker and reduce the charge by eight.
+
+The temporary `FROM ` fragment fits inline before the 31-byte predicate.
+[One isolated call](../../tools/llvm/binding_table.blood) makes its
+in-place heap append unreachable. The compiled growth path runs instead.
+The [release checks](../../tools/llvm/metadata_address.blood) bind the
+disposal call to the temporary pointer and capacity under the positive
+tag. They replace the base-alignment tests in the two string disposal routines with aligned
+eight-byte loads at a multiple of eight. Passing the original zero test
+also requires an initialized zero guard. Both trap edges stay intact.
+The `mssql.metadata_address` law covers the address sum, alignment,
+the empty slab comparison and the listed length bounds.
+
+The checks assume fresh successful allocations and a single thread.
+Allocation accounting alone does not establish leak freedom. Arbitrary
+lengths, additional growth, failure and later disposal by the caller
+remain outside this direct proof.
+
 ### Rendering a single-declaration insert
 
 The [compiled insert writer](../../verification/llvm/mssql.insert_bulk.saw)
