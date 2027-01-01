@@ -672,8 +672,15 @@ bytes are read-only and only the first `24n` bytes are initialized.
   and first-in-place-of-last claims must produce counterexamples.
 
 Three [reversible splits](../../tools/llvm/materialized_cut.blood)
-expose the initial transfer and both return paths. Nine checks cover
-the captured vector descriptor, all 88 bytes of the success payload
+expose the initial transfer and both return paths. The four [row
+transfers](../../verification/continuation/mssql.Conn.bulk_insert.rows.saw)
+cover arbitrary words, an allocated address with arbitrary counts,
+private storage for all legal lengths within a positive capacity below
+2^48 and a null empty vector. The callee must capture the same address,
+length and capacity without reading the rows. Replacing the length with
+capacity must yield a counterexample.
+
+Seven more checks cover all 88 bytes of the success payload
 including a separate projection of its three owned vectors, and all
 208 bytes of the driver failure including separate nested error address
 checks. The [caller](../../tools/llvm/materialized_control.blood) must
