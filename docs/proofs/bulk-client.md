@@ -714,8 +714,27 @@ bytes of the success payload or all 208 bytes of the error, with
 separate checks for their owned pointers. Each of the ten regions
 must reject a changed postcondition.
 
-The control-flow checks validate destructor dispatch. They assume the
-call returns and leave the behavior of recursive disposal open.
+The [direct refusal](../../verification/llvm/mssql.Tx.bulk_insert.saw)
+executes the busy claim and the real destructor together. No target,
+options or service fields are readable. The transaction pin stays
+empty and unlocked, the cancellation mask survives, and the result
+is the local transaction-busy diagnostic at Transaction with NotSent.
+
+* A zero-capacity vector carries an arbitrary address word. No release
+  queue is initialized.
+* A retained empty vector has capacity from 1 through 2⁴³−1 in 24-byte
+  units. With an idle disposer, the queue must still be empty after
+  immediate release.
+* During an active drain, the row count can be any value up to the same
+  capacity. Exactly one inline record must hold the original address,
+  count, capacity and row disposal callback. Every byte of the backing
+  allocation and its trailing guard must survive.
+
+The [release profile](../../tools/llvm/allocated_reader.blood) uses one
+non-migrating thread, uncached private storage, an empty slab and an
+initially empty worklist. Its controls substitute a different error kind
+or an empty queue for the deferred record. These checks leave shared
+storage, spill to the heap and eventual execution of queued work open.
 
 ### Row order and disposal
 
