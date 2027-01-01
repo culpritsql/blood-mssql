@@ -1,0 +1,64 @@
+// Check the branches against independently specified postconditions.
+// In particular an accepted cursor is the only route to channel.take.
+namespace checks
+
+priv fn delivery_entry() -> Vec<str> from {} {
+    let locals: Vec<str> = ["%i25.loc = alloca i8, align 1"]
+    for (name, layout) in [
+        ("%i", "%2"), ("%i11", "%0"), ("%i12", "%19"), ("%i13", "%16"),
+        ("%i14", "%31"), ("%i16", "%31"), ("%i17", "%31"), ("%i18", "{ %19, %2 }"),
+        ("%i19", "%0"), ("%i20", "%19"), ("%i21", CURSOR_RETURN), ("%i22", SEND_RETURN),
+    ] { locals.push("$name = alloca $layout, align 8") }
+    let open = open_effect("<${OPEN_CURSOR}.effect>", CURSOR_RETURN, "%i25.reload")
+    locals.append_move([
+        "call void @llvm.lifetime.start.p0(i64 -1, ptr %i25.loc)",
+        "call void @llvm.lifetime.start.p0(i64 -1, ptr %i13)",
+        "call void @\"<outputs.call>\"(ptr %i13, ptr %arg8, ptr %i25.loc)",
+        "%i25.reload = load i8, ptr %i25.loc, align 1",
+        "call void @llvm.lifetime.end.p0(i64 -1, ptr %i25.loc)",
+        "call void @llvm.lifetime.start.p0(i64 496, ptr nonnull %i21)",
+        "%i26 = getelementptr inbounds nuw i8, ptr %arg8, i64 40",
+        "%i27 = getelementptr inbounds nuw i8, ptr %arg8, i64 42",
+        std.text.trim_view(open).to_owned(),
+        "call void @llvm.lifetime.end.p0(i64 40, ptr nonnull %i13)",
+    ])
+    move locals
+}
+
+priv fn require_channel_take(block: str, label: str) -> str from {} fails { Failure } {
+    let body = continuation_arm(block, label)?
+    let .Ok(split) = try std.text.split_once(body, "\n") else { fail .Evidence("missing optional channel") }
+    if split.before != "  call void @llvm.lifetime.start.p0(i64 -1, ptr %i19)" {
+        fail .Evidence("wrong channel temporary")
+    }
+    let slots = "ptr %i21, ptr %i, ptr %i11, ptr %arg7, ptr %i19, ptr %i12"
+    let (absent, live) = pull_branch(split.after, "call i1 @\"<ready.call>\"($slots)")?
+    let (dispose, close) = pull_branch(continuation_arm(block, absent)?, "call i1 @\"<offline.call>\"(ptr %i19)")?
+    require_stream_arm(block, dispose, [
+        "call void @$DROP_TAKEN_CHANNEL(ptr nonnull %i19)", "br label %$close",
+    ])?
+    require_start_exit(block, close, .Closed)?
+    move live
+}
+
+priv fn require_start_edges(block: str, reviewed: str) fails { Failure } {
+    if block.split("\n\n").len() != 10 { fail .Evidence("unexpected delivery start graph") }
+    require_stream_layout(reviewed, [
+        "%0 = type { i8, [72 x i64] }", "%1 = type { i8, [133 x i64] }",
+        "%16 = type { i8, [4 x i64] }", "$CURSOR_RETURN = type { i8, [61 x i64] }",
+        "$SEND_RETURN = type { i8, [26 x i64] }", "!0 = !{i8 0, i8 2}", "!1 = !{}",
+    ])?
+    let .Ok(entry) = try std.text.split_once(block, "\n\n") else { fail .Evidence("missing delivery start") }
+    let (ready, refused) = channel_arms(entry.before, delivery_entry(), "%i21", 0)?
+    require_start_exit(block, refused, .Refused)?
+    let live = require_channel_take(block, ready)?
+    let send = send_effect("<${SEND_REQUEST}.effect>", SEND_RETURN)
+    let (complete, failed) = channel_arms(continuation_arm(block, live)?, [
+        "call void @llvm.lifetime.start.p0(i64 216, ptr nonnull %i22)",
+        "%i62 = getelementptr inbounds nuw i8, ptr %arg7, i64 800",
+        std.text.trim_view(send).to_owned(),
+    ], "%i22", 0)?
+    require_start_exit(block, failed, .Failed)?
+    require_start_exit(block, complete, .Sent)?
+    require_stream_arm(block, "UnifiedReturnBlock", ["ret void"])?
+}

@@ -44,6 +44,23 @@ Each proof checks the failure tag, Timeout, the original 96 diagnostic bytes, ab
 
 The [recovery decoder](../../verification/llvm/mssql.next_event.pull.saw) separately runs the six [pull_reply](../../verification/llvm/mssql.pull_reply.saw) cases without the clock assumption. They cover first-byte decisions, a stopped decoder, diagnostic retention, delivered and suppressed rows, and an end-of-set event. The controls change sticky failure precedence and the end-of-set tag. This one adapter cannot establish unconditional coverage of `next_event`. Neither the sampled paths nor these six cases establish execution of an arbitrary callback, progress on a live socket or expiry after a refill.
 
+## Cursor and channel acquisition
+
+The [start_delivery wrapper](../../verification/continuation/mssql.start_delivery.cfg) links the checked cursor constructor to request transmission. Eleven regions prove 22 postconditions. Each region has a separate counterexample to an altered result. The [two splits](../../tools/llvm/delivery_cut.blood) preserve the original constructor, send, release and destructor calls. The verifier binds the result allocations to 61 and 26 payload words by layout before extracting those regions.
+
+The [output handoff](../../verification/continuation/mssql.start_delivery.outputs.saw) takes the first 40 bytes of a request and reads its reply kind. It clears only the option tag. It checks a complete 96-byte image for all five reply kinds and separately follows an output vector and a disjoint frame allocation. The [branch checks](../../tools/llvm/continuation_start_control.blood) preserve the decoding policy, mode and negotiated types. They route a cursor refusal directly to cleanup without taking the channel.
+
+| Returned effect | Ownership at the return |
+| --- | --- |
+| Cursor refused | Preserve the error, leave the channel in the connection. |
+| Cursor accepted, channel absent | Dispose of the cursor and report Closed at Send. The absent tag cannot reach the channel destructor. |
+| Send failed | Save the diagnostic, dispose of the cursor and give the current channel to the shielded release exactly once. |
+| Send succeeded | Publish the current 576-byte channel followed by the 488-byte cursor without calling release. |
+
+The [channel transfer](../../verification/continuation/mssql.start_delivery.ready.saw), [assembly](../../verification/continuation/mssql.start_delivery.sent.saw) and [publication](../../verification/continuation/mssql.start_delivery.owned.saw) use both full word images and real addresses for three channel buffers and three cursor vectors. A send may update the channel. The proofs use its returned state. For failures the diagnostic checks cover 208 arbitrary bytes and a separate active message pointer. No other variant payload is required.
+
+All four exits [wipe and release the frame](../../tools/llvm/continuation_start_cleanup.blood) before publishing. The exact calls address byte 48 of the original request, restore an empty descriptor and restore the saved unwind depth. The continuation requires the [send](../../verification/continuation/mssql.send_request.cfg) and [release](../../verification/continuation/mssql.release_exchange.cfg) proofs. It assumes well-typed disjoint owners, valid discriminants, a fixed runtime thread during each shield and returning effects that respect ownership. It checks which code runs and which data crosses each boundary. Socket progress, allocator behavior, actual deallocation and physical erasure remain outside this result.
+
 ## Delivery and release
 
 The [visitor loop](../../mssql/connection/stream.blood) has separate compiled callers for [typed events](../../verification/continuation/mssql.stream_delivery.typed.cfg), [batch events](../../verification/continuation/mssql.stream_delivery.batch.cfg) and [raw fragments](../../verification/continuation/mssql.stream_delivery.raw.cfg). Each event caller has 11 outlined regions with 19 symbolic postconditions. The raw caller has 10 regions with 17. Each of the 32 regions also requires a witnessed rejection of one altered postcondition.
@@ -62,7 +79,7 @@ The [wrapper checks](../../tools/llvm/continuation_delivery_control.blood) valid
 
 On all four exits after acquisition, the [return checks](../../tools/llvm/continuation_delivery_exit.blood) bind the exact request drop, generated cancellation shield, one handoff of the same channel to [release_exchange](../../verification/continuation/mssql.release_exchange.cfg) and result publication in that order. On success, the proof preserves all four vector addresses independently, including procedure outputs. On both terminal driver-error exits, a separate case keeps a real diagnostic pointer. The start refusal copy and raw visitor tuple are checked structurally in the original caller.
 
-These are continuation proofs with the matching cursor and channel release as prerequisites. They require returning, correctly typed decoder and visitor effects, valid disjoint ownership and the direct checks of start, interruption, finish and discard within their own domains. They establish caller decisions at those boundaries. They make no claim of arbitrary callback termination, allocator or destructor behavior, a successful recovery or wire completion.
+These are continuation proofs with the checked acquisition, matching cursor and channel release as prerequisites. They require returning, correctly typed decoder and visitor effects, valid disjoint ownership and the direct checks of start, interruption, finish and discard within their own domains. They establish caller decisions at those boundaries. They make no claim of arbitrary callback termination, allocator or destructor behavior, a successful recovery or wire completion.
 
 The [visitor induction](../../verification/smt/pull.smt2) follows each finite sequence of returned effects from either a failed start or a live cursor. At a loop head the numbers of acquired items and calls agree. Only a successful callback can reach the backedge. The model splits the 64-bit visitor result into status and action bytes, permits any remaining bits, and requires a valid action only on success. A decoder honoring `discard_events` cannot return another item after a drain. Under that explicit assumption the next step finishes or fails. Cancel bypasses the next pull. The terminal ownership equations count the caller's release even when that release retires the channel.
 
