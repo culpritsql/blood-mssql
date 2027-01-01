@@ -3,34 +3,48 @@ namespace checks
 // Only the entry, constant and its references are needed at this gate.
 // The instruction binder independently validates each call and its ABI.
 priv fn packing_example(input: PackingSource) -> str from {} {
-    let ir = "\ntarget triple = \"aarch64-apple-darwin\"\n${selection_literal()}\n"
+    let dense = input is .DenseHalf | .DenseWindow
+    let table = if dense { DENSE_FIRST_TABLE } else { PACK_TABLE }
+    let last = if dense { DENSE_LAST_TABLE } else { PACK_TABLE }
+    let literal = if dense { "${dense_literal(true)}\n${dense_literal(false)}" } else { selection_literal() }
+    let ir = "\ntarget triple = \"aarch64-apple-darwin\"\n$literal\n"
     ir.push("${pack_entry(input)}2 {\n")
-    ir.push("  %p = getelementptr inbounds nuw i8, ptr @$PACK_TABLE, i64 %first\n")
+    ir.push("  %p = getelementptr inbounds nuw i8, ptr @$table, i64 %first\n")
     if input != .Half {
-        ir.push("  %q = getelementptr inbounds nuw i8, ptr @$PACK_TABLE, i64 %second\n")
+        ir.push("  %q = getelementptr inbounds nuw i8, ptr @$last, i64 %second\n")
     }
-    if input is .EncodedPairs | .PairWindow {
-        ir.push("  %a = shufflevector <16 x i16> %v, <16 x i16> poison, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>\n")
-        ir.push("  %b = shufflevector <16 x i16> %v, <16 x i16> poison, <8 x i32> <i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>\n")
+    if input == .DenseWindow {
+        ir.push("  %r = getelementptr inbounds nuw i8, ptr @$table, i64 %third\n")
+        ir.push("  %s = getelementptr inbounds nuw i8, ptr @$last, i64 %fourth\n")
+    }
+    let pairs = if input is .EncodedPairs | .PairWindow { 1u64 } else if input == .DenseWindow { 2u64 } else { 0u64 }
+    for i in 0..pairs {
+        ir.push("  %a$i = shufflevector <16 x i16> %v, <16 x i16> poison, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>\n")
+        ir.push("  %b$i = shufflevector <16 x i16> %v, <16 x i16> poison, <8 x i32> <i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>\n")
     }
     if input == .Indices {
         ir.push("  <16 x i8> <i8 0, i8 1, i8 2, i8 3, i8 4, i8 5, i8 6, i8 7, i8 8, i8 9, i8 10, i8 11, i8 12, i8 13, i8 14, i8 15>\n")
         ir.push("  <16 x i8> <i8 16, i8 17, i8 18, i8 19, i8 20, i8 21, i8 22, i8 23, i8 24, i8 25, i8 26, i8 27, i8 28, i8 29, i8 30, i8 31>\n")
     }
     ir.push("}\n")
-    if input != .Half { ir.push("uselistorder ptr @$PACK_TABLE, { 1, 0 }\n") }
+    if input == .DenseWindow {
+        ir.push("uselistorder ptr @$table, { 1, 0 }\n")
+        ir.push("uselistorder ptr @$last, { 1, 0 }\n")
+    } else if !(input is .Half | .DenseHalf) {
+        ir.push("uselistorder ptr @$table, { 1, 0 }\n")
+    }
     move ir
 }
 
-test "packed lanes bind every selector and all five compiled readers" {
+test "packed lanes bind every selector and all seven compiled readers" {
     let table = selection_literal()
     assert table.contains("c\"\\00\\02\\04\\06\\08\\0A\\0C\\0E\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF")
     assert table.ends_with("\\00\\01\\02\\03\\04\\05\\06\\07\\08\\09\\0A\\0B\\0C\\0D\\0E\\0F\", align 1")
-    for input in [PackingSource.Half, .Adjacent, .EncodedPairs, .PairWindow, .Indices] {
+    for input in [PackingSource.Half, .Adjacent, .EncodedPairs, .PairWindow, .Indices, .DenseHalf, .DenseWindow] {
         let ir = packing_example(input)
         require_selection_table(ir, input)?
         assert packing_source(pack_owner(input)) == .Some(input)
-        for other in [PackingSource.Half, .Adjacent, .EncodedPairs, .PairWindow, .Indices] {
+        for other in [PackingSource.Half, .Adjacent, .EncodedPairs, .PairWindow, .Indices, .DenseHalf, .DenseWindow] {
             if other != input { assert (try require_selection_table(ir, other)).is_err() }
         }
         let other_entry = replace_once(ir, pack_entry(input), "define i64 @other() #")?
@@ -64,13 +78,13 @@ test "packed lanes reject changed live selectors, dead lanes, ownership and extr
 }
 
 test "packed lanes require their operation inventory, selector and overlap law" {
-    for input in [PackingSource.Half, .Adjacent, .EncodedPairs, .PairWindow, .Indices] {
+    for input in [PackingSource.Half, .Adjacent, .EncodedPairs, .PairWindow, .Indices, .DenseHalf, .DenseWindow] {
         let spec = packing_contract(input, "before", "after")
         require_pack_profile(spec, input)?
         spec.instructions[0].calls += 1
         assert (try require_pack_profile(spec, input)).is_err()
         spec = packing_contract(input, "before", "after")
-        spec.instructions[0].operation = if input == .Half { .PairwiseAdd } else { .TableLookup }
+        spec.instructions[0].operation = if input is .Half | .DenseHalf { .PairwiseAdd } else { .TableLookup }
         assert (try require_pack_profile(spec, input)).is_err()
         spec = packing_contract(input, "before", "after")
         spec.partition_law = if spec.partition_law.is_some() { .None } else { .Some("other") }
@@ -118,6 +132,54 @@ test "dynamic TBL pairs bind declaration order and both use positions" {
             "$declaration${calls}uselistorder ptr $name, { 0, 1 }\n",
             "$declaration$left$order", "$calls$right$declaration",
         ] {
+            assert (try bind_vector_operations("$changed$attrs", owner, [binding])).is_err()
+        }
+    }
+}
+
+test "dense lanes bind both overlapping windows and every table reference" {
+    let half = packing_example(.DenseHalf)
+    require_selection_table(half, .DenseHalf)?
+    for table in [DENSE_FIRST_TABLE,DENSE_LAST_TABLE] {
+        let extra = "${half}uselistorder ptr @$table, { 1, 0 }\n"
+        assert (try require_selection_table(extra, .DenseHalf)).is_err()
+    }
+    let ir = packing_example(.DenseWindow)
+    require_selection_table(ir, .DenseWindow)?
+    for (before, after) in [
+        ("\\1A\\0A\\0B\\1C\\0C\\0D\\1E\\0E\\0F\"", "\\1A\\0A\\0B\\1C\\0C\\0D\\1C\\0E\\0F\""),
+        ("\\18\\08\\09\\1A\"", "\\18\\08\\09\\18\""),
+        ("i64 %fourth", "i64 16"),
+        ("@$DENSE_FIRST_TABLE, { 1, 0 }", "@$DENSE_FIRST_TABLE, { 0, 1 }"),
+        ("@$DENSE_LAST_TABLE = internal constant", "@$DENSE_LAST_TABLE = internal global"),
+        ("dae67542", "dae67543"),
+    ] {
+        let changed = replace_once(ir, before, after)?
+        assert (try require_selection_table(changed, .DenseWindow)).is_err()
+    }
+    assert (try require_selection_table("$ir@$PACK_TABLE", .DenseWindow)).is_err()
+    assert (try require_selection_table("$ir@$DENSE_LAST_TABLE", .DenseWindow)).is_err()
+}
+
+test "dense TBL lookups bind their declarations and both permutations" {
+    let name = "@llvm.aarch64.neon.tbl1.v16i8"
+    let bytes = "<16 x i8>"
+    let declaration = "declare $bytes ${name}($bytes, $bytes) #6\n"
+    let attrs = "attributes #6 = { nocallback nofree nosync nounwind willreturn memory(none) }\n"
+    for input in [PackingSource.DenseHalf, .DenseWindow] {
+        let owner = pack_owner(input)
+        let count = if input == .DenseHalf { 4u64 } else { 8u64 }
+        let binding = VectorBinding { operation: .TableLookup, calls: count }
+        let calls = ""
+        for i in 0..count {
+            calls.push("  %p$i = call $bytes ${name}($bytes %first, $bytes %indices)\n")
+        }
+        let indices = if count == 4 { "2, 3, 0, 1" } else { "2, 3, 0, 1, 6, 7, 4, 5" }
+        let order = "uselistorder ptr $name, { $indices }\n"
+        let altered = replace_once(order, "2, 3", "3, 2")?
+        let result = bind_vector_operations("$declaration$calls$order$attrs", owner, [binding])?
+        assert result.contains("uselistorder ptr @blood.neon.tbl1.v16i8.$owner, { $indices }")
+        for changed in ["$declaration$calls", "$calls$declaration$order", "$declaration$calls$altered"] {
             assert (try bind_vector_operations("$changed$attrs", owner, [binding])).is_err()
         }
     }

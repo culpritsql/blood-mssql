@@ -14,20 +14,23 @@ priv fn check_wide_text(wire: [u8], expected: [u8]) needs { std.test.Asserts } f
     for byte in retained { assert byte == 0xff }
 }
 
+// Cross the full short-field width before checking the last overlap.
+priv const LONG_WIDE_UNITS: u64 = 4096
+
 priv fn is_wide_boundary(count: u64) -> bool {
     (count >= 23 && count < 41) || (count >= 63 && count <= 80) ||
-        (count >= 127 && count <= 129) || (count >= 255 && count <= 256)
+        (count >= 127 && count <= 129) || (count >= 255 && count <= 258)
 }
 
 test "UTF-16 BMP windows cover all widths and preserve overlapped suffix bytes" {
     let mixed: [u64; 8] = [0,0x7f,0x80,0x7ff,0x800,0xd7ff,0xe000,0xffff]
-    let wire = Vec.with_capacity<u8>(515)
-    let expected = Vec.with_capacity<u8>(771)
+    let wire = Vec.with_capacity<u8>(2 * LONG_WIDE_UNITS + 3)
+    let expected = Vec.with_capacity<u8>(3 * (LONG_WIDE_UNITS + 1))
     for homogeneous in [false,true] {
         wire.clear()
         expected.clear()
         wire.push(0xfa)
-        for i in 0u64..257 {
+        for i in 0u64..(LONG_WIDE_UNITS + 1) {
             let code = if homogeneous || i / 16 % 4 == 0 {
                 let cp = 0x800 + i * 15013 % 0xf000
                 if cp < 0xd800 { cp } else { cp + 0x800 }
@@ -41,13 +44,13 @@ test "UTF-16 BMP windows cover all widths and preserve overlapped suffix bytes" 
 }
 
 test "UTF-16 supplementary values straddle every lane and retain embedded zeros" {
-    let wire = Vec.with_capacity<u8>(519)
-    let expected = Vec.with_capacity<u8>(774)
+    let wire = Vec.with_capacity<u8>(2 * LONG_WIDE_UNITS + 5)
+    let expected = Vec.with_capacity<u8>(3 * (LONG_WIDE_UNITS + 2))
     for homogeneous in [false,true] {
         wire.clear()
         expected.clear()
         wire.push(0xfd)
-        for i in 0u64..258 {
+        for i in 0u64..(LONG_WIDE_UNITS + 2) {
             // Eight scalars contain nine units. The first pair moves
             // through all possible positions modulo sixteen.
             let cp = if homogeneous || i % 8 == 0 {
@@ -57,7 +60,7 @@ test "UTF-16 supplementary values straddle every lane and retain embedded zeros"
             append_reference_utf16(mut wire, cp)
             append_reference_utf8(mut expected, cp)
             let count = wire.len() / 2
-            if count > 256 { break }
+            if count > LONG_WIDE_UNITS { break }
             if is_wide_boundary(count) { check_wide_text(wire[1..], expected)? }
         }
         check_wide_text(wire[1..], expected)?
@@ -101,7 +104,7 @@ test "UTF-16 wide validation distinguishes malformed input from valid replacemen
 test "UTF-16 wide classifiers and writers preserve guard bytes on overlapping tails" {
     let source = Vec.with_capacity<u8>(153)
     let expected = Vec.with_capacity<u8>(228)
-    for shape in [Utf16Layout.Bmp, .Supplementary, .Paired] {
+    for shape in [Utf16Layout.Bmp, .Supplementary, .Paired, .Dense] {
         source.clear()
         source.push(0xfa)
         expected.clear()
@@ -109,6 +112,7 @@ test "UTF-16 wide classifiers and writers preserve guard bytes on overlapping ta
             let code = if shape is .Bmp {
                 if i < 16 || i >= 58 { 0x800 + i } else if i < 32 { i } else { i * 31 }
             } else if shape is .Supplementary || i % 8 == 3 { 0x10000 + (i * 19753) % 0x100000 }
+            else if shape is .Dense { 0xe000 + i }
             else if i % 2 == 0 { 0x7ff } else { i }
             append_reference_utf16(mut source, code)
             append_reference_utf8(mut expected, code)
@@ -118,18 +122,134 @@ test "UTF-16 wide classifiers and writers preserve guard bytes on overlapping ta
         assert wire.len() == 148
         assert classify_utf16(wire) is .Wide
         let layout = classify_wide_utf16(wire)
-        let room = if shape is .Bmp { 222u64 } else { 148u64 }
+        let room = if shape is .Bmp | .Dense { 222u64 } else { 148u64 }
         let dst = Vec.filled<u8>(room + 2, 0xff)
         let size = if shape is .Bmp {
             assert layout is .Bmp
             write_bmp_utf16(wire, mut dst[1..room+1])
         } else {
             if shape is .Supplementary { assert layout is .Supplementary }
+            else if shape is .Dense { assert layout is .Dense }
             else { assert layout is .Paired }
-            write_utf16_pairs(wire, mut dst[1..room+1], shape is .Supplementary)
+            write_utf16_pairs(wire, mut dst[1..room+1], layout)
         }
         assert size == expected.len()
         assert std.bytes.eq(expected, dst[1..size+1])
         assert dst[0] == 0xff && dst[room+1] == 0xff
     }
+}
+
+// Test the two overlapping stores independently of the scalar classifier.
+// Payload zeroes, including a zero lead, still occupy a byte.
+test "UTF-16 dense ordering covers every lead mask and preserves both guards" {
+    let heads = [0u8; 16]
+    let pairs = [0u8; 16]
+    for lane in 0u64..16 {
+        heads[lane] = (2 * lane).to_u8()
+        pairs[lane] = (31 - 2 * lane).to_u8()
+    }
+    let lead = std.simd.u8x16.load(heads, 0)
+    let rest = std.simd.u8x16.load(pairs, 0)
+    for mask in 0u64..256 {
+        let expected = Vec.with_capacity<u8>(24)
+        for i in 0u64..8 {
+            if (mask & (1u64 << i)) != 0 { expected.push(heads[2 * i]) }
+            expected.push(pairs[2 * i])
+            expected.push(pairs[2 * i + 1])
+        }
+        let dst = Vec.filled<u8>(expected.len() + 2, 0xff)
+        let used = pack_dense_half(lead, rest, mask.to_u8(), mut dst, 1)
+        assert used == expected.len() && std.bytes.eq(expected, dst[1..used+1])
+        assert dst[0] == 0xff && dst[used+1] == 0xff
+    }
+}
+
+// One pair in each nine units moves the high and low halves through all
+// positions, including a low surrogate at the start of the final window.
+test "UTF-16 long dense fields preserve every final overlap and reuse prior capacity" {
+    let wire = Vec.with_capacity<u8>(20001)
+    let expected = Vec.with_capacity<u8>(30000)
+    wire.push(0xfa)
+    for i in 0u64..8192 {
+        let cp = if i % 8 == 3 { 0x10000 + (i * 19753) % 0x100000 }
+            else if i % 2 == 0 { 0x800 + i * 15013 % 0xd000 }
+            else { 0xe000 + i % 0x2000 }
+        append_reference_utf16(mut wire, cp)
+        append_reference_utf8(mut expected, cp)
+        let n = wire.len() / 2
+        if (n >= 255 && n <= 290) || (n >= 8180 && n <= 8216) {
+            assert classify_wide_utf16(wire[1..]) is .Dense
+            check_wide_text(wire[1..], expected)?
+        }
+    }
+    assert classify_wide_utf16(wire[1..]) is .Dense
+    let text = one_allocation_utf16(wire[1..], .Reject)?
+    let encoded: [u8] = text
+    assert std.bytes.eq(encoded, expected)
+    assert one_allocation_utf16(wire[1..], .Replace)? == text
+}
+
+priv fn check_long_dense_edits(positions: [u64]) needs { std.test.Asserts } fails { Error } {
+    let words = Vec.filled<u16>(4101, 0x800)
+    for i in 0..words.len() / 8 {
+        words[8 * i + 3] = 0xdbff
+        words[8 * i + 4] = 0xdfff
+    }
+    let wire = Vec.with_capacity<u8>(2 * words.len() + 1)
+    wire.push(0xfa)
+    for word in words { wire.push_u16_le(word) }
+    for i in positions {
+        let saved = words[i]
+        let offset = 1 + 2 * i
+        for word in [0u16,0x7ff,0xd7ff,0xd800,0xdbff,0xdc00,0xdfff,0xe000,0xffff] {
+            words[i] = word
+            std.bytes.store_u16_le_slice(mut wire, offset, word)
+            compare_utf16_field(words, wire[1..])?
+        }
+        words[i] = saved
+        std.bytes.store_u16_le_slice(mut wire, offset, saved)
+    }
+}
+
+test "UTF-16 dense probe handles changes to the first scalar, first pair and following lane" {
+    check_long_dense_edits([0,1,3,4,15,16])?
+}
+
+test "UTF-16 long mixed runs preserve both text policies across interior and final boundaries" {
+    check_long_dense_edits([255,256,257,4095,4096,4099,4100])?
+}
+
+test "UTF-16 homogeneous prefixes allow valid changes and reject late isolated halves" {
+    let units = Vec.filled<u16>(274, 0x800)
+    // A valid pair starts at the last unit of a BMP block.
+    units[255] = 0xd800
+    units[256] = 0xdc00
+    check_utf16_units(units)?
+    units[256] = 0xe000
+    check_utf16_units(units)?
+    // Conversely, replace a complete pair with two BMP scalars.
+    for i in 0..units.len() / 2 {
+        units[2 * i] = 0xdbff
+        units[2 * i + 1] = 0xdfff
+    }
+    units[256] = 0xd7ff
+    units[257] = 0xe000
+    check_utf16_units(units)?
+    units[256] = 0xdc00
+    check_utf16_units(units)?
+}
+
+@tag("large")
+test "UTF-16 mixed widths use the exact message limit and reject an excess unit" {
+    let bytes = Vec.filled<u8>(MAX_MESSAGE_BYTES + 2, 0x80)
+    std.bytes.store_u16_le_slice(mut bytes, 2, 0xd800)
+    std.bytes.store_u16_le_slice(mut bytes, 4, 0xdc00)
+    std.bytes.store_u16_le_slice(mut bytes, MAX_MESSAGE_BYTES - 4, 0xdbff)
+    std.bytes.store_u16_le_slice(mut bytes, MAX_MESSAGE_BYTES - 2, 0xdfff)
+    let text = decode_utf16(bytes[..MAX_MESSAGE_BYTES])?
+    let encoded: [u8] = text
+    assert encoded.len() == 3 * (MAX_MESSAGE_BYTES / 2) - 4
+    assert std.bytes.eq(encoded[..7], [0xe8,0x82,0x80,0xf0,0x90,0x80,0x80])
+    assert std.bytes.eq(encoded[encoded.len()-4..], [0xf4,0x8f,0xbf,0xbf])
+    assert (try decode_utf16(bytes)) is .Err(.Limit("UTF-16 field"))
 }

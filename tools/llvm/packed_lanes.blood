@@ -4,10 +4,12 @@ namespace checks
 
 priv const PAIR_SELECTOR: str = "--rfunc=^blood[$$]tds_tds[.]utf8_pairs[$$]"
 priv const PACK_TABLE: str = "qconst_val_457e0b8d7a24cc523401ba484e14aa9c"
+priv const DENSE_FIRST_TABLE: str = "qconst_val_c1cc48d2f42f647bf910bf87c3f9b16f"
+priv const DENSE_LAST_TABLE: str = "qconst_val_9f4d49a1ee2c3c7536324e3d4213b9a0"
 priv const PACK_LAW: str = "tds.utf16_overlap"
 
 @derive(Copy, Eq)
-priv enum PackingSource { Half, Adjacent, EncodedPairs, PairWindow, Indices }
+priv enum PackingSource { Half, Adjacent, EncodedPairs, PairWindow, Indices, DenseHalf, DenseWindow }
 
 priv fn pack_owner(input: PackingSource) -> str from {} {
     match input {
@@ -16,17 +18,35 @@ priv fn pack_owner(input: PackingSource) -> str from {} {
         .EncodedPairs => "tds.pack_utf16_block",
         .PairWindow => "tds.write_pair_window",
         .Indices => "tds.utf16_order",
+        .DenseHalf => "tds.pack_dense_half",
+        .DenseWindow => "tds.write_dense_window",
     }
 }
 
 priv fn packing_source(name: str) -> Option<PackingSource> {
-    for input in [PackingSource.Half, .Adjacent, .EncodedPairs, .PairWindow, .Indices] {
+    for input in [PackingSource.Half, .Adjacent, .EncodedPairs, .PairWindow, .Indices, .DenseHalf, .DenseWindow] {
         if pack_owner(input) == name { return .Some(input) }
     }
     .None
 }
 
 priv fn packing_contract(input: PackingSource, before: str, after: str) -> Contract from {} {
+    if input is .DenseHalf | .DenseWindow {
+        let helpers: Vec<str> = [
+            "--rglob=^(${DENSE_FIRST_TABLE}|${DENSE_LAST_TABLE})$$",
+            "--rfunc=^blood[$$]tds_tds[.]dense_order[$$]",
+        ]
+        let calls: Vec<VectorBinding> = []
+        if input == .DenseWindow {
+            helpers.push("--rfunc=^blood[$$]tds_tds[.](pack_dense_half|preceding_utf16|dense_bmp|triple_tails|triple_leads|surrogate_octets)[$$]")
+            calls.push(.{ operation: .PairwiseAdd, calls: 3 })
+        }
+        calls.push(.{ operation: .TableLookup, calls: if input == .DenseHalf { 4 } else { 8 } })
+        let law: Option<str> = if input == .DenseWindow { .Some("tds.dense_overlap") } else { .None }
+        return vector_reader(move calls, contract(
+            pack_owner(input), .AggregateReader, 1, before, after, move helpers, .Standard, [], move law,
+        ))
+    }
     let helpers: Vec<str> = ["--rglob=^${PACK_TABLE}$$"]
     let calls: Vec<VectorBinding> = []
     let law: Option<str> = .None
@@ -34,7 +54,7 @@ priv fn packing_contract(input: PackingSource, before: str, after: str) -> Contr
         helpers.push("--rfunc=^blood[$$]tds_tds[.]pack_utf16_(half|octets)[$$]")
         if input != .Indices { helpers.push(PAIR_SELECTOR.clone()) }
         if input == .PairWindow {
-            helpers.push("--rfunc=^blood[$$]tds_tds[.](pack_surrogates|supplementary_pairs)[$$]")
+            helpers.push("--rfunc=^blood[$$]tds_tds[.](pack_surrogates|supplementary_pairs|surrogate_octets|preceding_utf16)[$$]")
             helpers.push("--rfunc=^blood[$$]std[.]simd[.]boolx16[.]all[$$]")
         }
         law = .Some(PACK_LAW.clone())
@@ -82,8 +102,33 @@ priv fn selection_literal() -> str from {} {
     move literal
 }
 
+// Filter positions in eight three-byte encodings. Each BMP lead is
+// present exactly when its bit is set. Both pair bytes are always
+// present. Check the first and last sixteen indices independently.
+priv fn dense_literal(first: bool) -> str from {} {
+    let table = if first { DENSE_FIRST_TABLE } else { DENSE_LAST_TABLE }
+    let literal = "@$table = internal constant [4096 x i8] c\""
+    let hex = "0123456789ABCDEF"
+    for mask in 0u64..256 {
+        let row = ""
+        for pos in 0u64..24 {
+            let lane = pos / 3
+            if pos % 3 == 0 && (mask & (1u64 << lane)) == 0 { continue }
+            let index = 2 * lane + (if pos % 3 == 0 { 16 } else { pos % 3 - 1 })
+            let lo = index % 16
+            let hi = index / 16
+            row.push("\\${hex[hi..hi+1]}${hex[lo..lo+1]}")
+        }
+        // LLVM renders each selector as a backslash and two hex digits.
+        let width = 3u64 * 16
+        literal.push(if first { row[..width] } else { row[row.len()-width..] })
+    }
+    literal.push("\", align 1")
+    move literal
+}
+
 priv fn pack_entry(input: PackingSource) -> str from {} {
-    let captures = if input is .Half | .Adjacent { " captures(none)" } else { "" }
+    let captures = if input is .Half | .Adjacent | .DenseHalf { " captures(none)" } else { "" }
     let bytes = "ptr noalias readonly align 1$captures %arg_0_ptr, i64 noundef %arg_0_len"
     let view = "ptr noalias nonnull align 8$captures dereferenceable(16)"
     let start = "define hidden fastcc noundef i64"
@@ -92,6 +137,15 @@ priv fn pack_entry(input: PackingSource) -> str from {} {
             let owner = "blood$$tds_tds.pack_utf16_half$$9786a323d32440ae8efffd5b81fbc7ea"
             let data = "ptr noalias nonnull readonly align 16$captures dereferenceable(16)"
             "$start @\"$owner\"($data %arg_0, i8 noundef %arg_1, $view %arg_2, i64 noundef %arg_3) #"
+        },
+        .DenseHalf => {
+            let owner = "blood$$tds_tds.pack_dense_half$$b7dc7c704fbc56ccc571eb05780da00e"
+            let data = "ptr noalias nonnull readonly align 16$captures dereferenceable(16)"
+            "$start @\"$owner\"($data %arg_0, $data %arg_1, i8 noundef %arg_2, $view %arg_3, i64 noundef %arg_4) #"
+        },
+        .DenseWindow => {
+            let owner = "blood$$tds_tds.write_dense_window$$dae675421fe35e78865aa43f5cbf60f7"
+            "$start @\"$owner\"($bytes, i64 noundef %arg_1, $view %arg_2, i64 noundef %arg_3) #"
         },
         .Adjacent => {
             let owner = "blood$$tds_tds.pack_utf16_octets$$b8b3dc0ab5e7ffdfdfa42b12d1851b71"
@@ -134,25 +188,47 @@ priv fn require_split_lanes(ir: str, pairs: u64) fails { Failure } {
 
 priv fn require_source_lanes(ir: str, input: PackingSource) fails { Failure } {
     let split = input is .EncodedPairs | .PairWindow
-    require_split_lanes(ir, if split { 1 } else { 0 })?
+    require_split_lanes(ir, if split { 1 } else if input == .DenseWindow { 2 } else { 0 })?
     if input == .Indices {
         require_ordinal_vector(ir, 0)?
         require_ordinal_vector(ir, 16)?
     }
 }
 
-priv fn require_selection_table(ir: str, input: PackingSource) fails { Failure } {
-    let rows = if input == .Half { 1u64 } else { 2u64 }
-    let uses = if input == .Half { 2u64 } else { 4u64 }
-    let reference = "getelementptr inbounds nuw i8, ptr @$PACK_TABLE, i64 %"
-    if ir.split("\ndefine ").len() != 2 || !ir.contains("\n${pack_entry(input)}") ||
-        !ir.contains("\ntarget triple = \"aarch64-apple-darwin\"\n") ||
-        !ir.contains("\n${selection_literal()}\n") || ir.split("@$PACK_TABLE").len() != uses + 1 ||
-        ir.split(reference).len() != rows + 1 {
-        fail .Evidence("wrong UTF-16 packing entry or selection table")
+@derive(Copy, Eq)
+priv enum SelectorTable { Narrow, DenseFirst, DenseLast }
+
+priv fn require_selectors(ir: str, kind: SelectorTable, rows: u64) fails { Failure } {
+    let table = match kind {
+        .Narrow => PACK_TABLE,
+        .DenseFirst => DENSE_FIRST_TABLE,
+        .DenseLast => DENSE_LAST_TABLE,
     }
-    if rows == 2 && !ir.contains("\nuselistorder ptr @$PACK_TABLE, { 1, 0 }\n") {
+    let literal = if kind == .Narrow { selection_literal() } else { dense_literal(kind == .DenseFirst) }
+    let uses = if rows == 1 { 2u64 } else { 4u64 }
+    let reference = "getelementptr inbounds nuw i8, ptr @$table, i64 %"
+    if !ir.contains("\n$literal\n") || ir.split("@$table").len() != uses + 1 ||
+        ir.split(reference).len() != rows + 1 {
+        fail .Evidence("wrong UTF-16 selection table")
+    }
+    if rows == 2 && !ir.contains("\nuselistorder ptr @$table, { 1, 0 }\n") {
         fail .Evidence("unexpected UTF-16 table uses")
+    }
+}
+
+priv fn require_selection_table(ir: str, input: PackingSource) fails { Failure } {
+    if ir.split("\ndefine ").len() != 2 || !ir.contains("\n${pack_entry(input)}") ||
+        !ir.contains("\ntarget triple = \"aarch64-apple-darwin\"\n") {
+        fail .Evidence("wrong UTF-16 packing entry")
+    }
+    let rows = if input is .Half | .DenseHalf { 1u64 } else { 2u64 }
+    if input is .DenseHalf | .DenseWindow {
+        if ir.contains(PACK_TABLE) { fail .Evidence("unexpected narrow selector") }
+        require_selectors(ir, .DenseFirst, rows)?
+        require_selectors(ir, .DenseLast, rows)?
+    } else {
+        if ir.contains(DENSE_FIRST_TABLE) || ir.contains(DENSE_LAST_TABLE) { fail .Evidence("unexpected dense selector") }
+        require_selectors(ir, .Narrow, rows)?
     }
     require_source_lanes(ir, input)?
 }

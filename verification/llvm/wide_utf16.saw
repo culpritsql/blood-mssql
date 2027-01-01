@@ -4,6 +4,9 @@ let utf16_low = {{ \(u:[16]) -> (u >= 0xdc00) && (u <= 0xdfff) }};
 let utf16_bmp = {{ \(u:[16]) -> (u < 0xd800) || (u >= 0xe000) }};
 let utf16_links = {{ \(before:[16]) (u:[16]) ->
     ((u < 2048) || ~(utf16_bmp u)) && ((utf16_low u) == (utf16_high before)) }};
+let utf16_mixed_links = {{ \(dense:Bit) (before:[16]) (u:[16]) ->
+    if dense then (u >= 2048) && ((utf16_low u) == (utf16_high before))
+             else utf16_links before u }};
 let utf16_triple = {{ \(u:[16]) -> [224 + drop (u / 4096), 128 + drop ((u / 64) % 64), 128 + drop (u % 64)] : [3][8] }};
 let utf16_scalar = {{ \(h:[16]) (l:[16]) ->
     (65536 : [32]) + ((zero : [16]) # (h - 0xd800)) * 1024 + ((zero : [16]) # (l - 0xdc00)) }};
@@ -22,7 +25,7 @@ let wide_utf16_block words = do {
     size <- llvm_fresh_var "size" (llvm_int 64);
     start <- llvm_fresh_var "begin" (llvm_int 64);
     let extent = {{ length bytes : [64] }};
-    llvm_precond {{ (size >= extent) && (size <= 512) && (start <= size - extent) }};
+    llvm_precond {{ (size >= extent) && (size <= 16777216) && (start <= size - extent) }};
     raw <- llvm_fresh_cryptol_var "raw" {| Array [64] [8] |};
     let memory = {{ arrayRangeUpdate raw start bytes }};
     source <- llvm_symbolic_alloc true 1 size;
@@ -35,6 +38,18 @@ let vector_words full = do {
     llvm_points_to_at_type source (llvm_array 16 (llvm_int 16)) (llvm_term full);
     return source;
 };
+
+// Both partial triple encoders receive all sixteen words, including
+// lanes subsequently discarded by the paired writer.
+let verify_triple_vector octets = verify_yices (do {
+    words <- llvm_fresh_var "units" (llvm_array 16 (llvm_int 16));
+    let expected = {{ [ octets u | u <- words ] }};
+    source <- vector_words words;
+    result <- llvm_symbolic_alloc false 16 {{ 32 : [64] }};
+    llvm_execute_func [result,source];
+    llvm_points_to_at_type result (llvm_array 16 (llvm_int 16)) (llvm_term expected);
+    llvm_points_to_at_type source (llvm_array 16 (llvm_int 16)) (llvm_term words);
+});
 
 let fixed_utf16_store state view at encoded = do {
     let (n,watched,prior,dest,desc) = state;
@@ -52,7 +67,7 @@ let wide_utf16_step origin minimum = do {
     count <- llvm_fresh_var "units" (llvm_int 64);
     i <- llvm_fresh_var "index" (llvm_int 64);
     let stop = {{ (count - (1 + origin)) / 16 }};
-    llvm_precond {{ (count >= minimum) && (count <= 256) && (i <= stop) }};
+    llvm_precond {{ (count >= minimum) && (count <= 8388608) && (i <= stop) }};
     let at = {{ origin + 16 * i }};
     llvm_execute_func [llvm_term i,llvm_term stop];
     llvm_postcond {{ (at < count) && (origin <= at) && (origin + 16*stop >= count - 16) }};
@@ -62,23 +77,24 @@ let wide_utf16_step origin minimum = do {
 
 // A complete window consumes 16 units. The joined result in each
 // writer is a checked-add tuple. All three size bounds are preserved.
-let wide_utf16_advance width = do {
+let wide_utf16_advance minimum width = do {
     count <- llvm_fresh_var "units" (llvm_int 64);
     i <- llvm_fresh_var "block" (llvm_int 64);
     used <- llvm_fresh_var "prior" (llvm_int 64);
     amount <- llvm_fresh_var "bytes" (llvm_int 64);
     let full = {{ count / 16 }};
     let cap = {{ width * count }};
+    let minimum_window = {{ 16 * minimum }};
     let room = {{ 16 * width }};
-    llvm_precond {{ (count >= 24) && (count <= 256) && (i < full) }};
-    llvm_precond {{ (used >= 16*i) && (used <= room*i) && (amount >= 16) && (amount <= room) }};
+    llvm_precond {{ (count >= 24) && (count <= 8388608) && (i < full) }};
+    llvm_precond {{ (used >= minimum_window*i) && (used <= room*i) && (amount >= minimum_window) && (amount <= room) }};
     let after = {{ used + amount }};
     let next = {{ i + 1 }};
     let sum = llvm_struct_value [llvm_term after,llvm_term {{ 0 : [1] }}];
     result <- llvm_alloc (llvm_int 64);
     llvm_execute_func [sum,llvm_term next,llvm_term full,result];
     llvm_points_to result (llvm_term after);
-    llvm_postcond {{ (used + room <= cap) && (after > used) && (after >= next*16) && (after <= next*room) }};
+    llvm_postcond {{ (used + room <= cap) && (after > used) && (after >= next*minimum_window) && (after <= next*room) }};
     llvm_postcond {{ (after <= cap) && (next <= full) && (next*32 <= count*2) }};
     return (next,full,i);
 };
