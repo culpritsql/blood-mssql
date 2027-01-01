@@ -163,6 +163,24 @@ let returned_scalar input kind = do {
     return (scalar_result out reader source len, len, pos, memory);
 };
 
+let replacing_scalar kind = do {
+    inactive <- llvm_fresh_var "inactive" (llvm_int 8);
+    (out, reader, source, len, pos, memory, sql, width) <- scalar_read_arguments kind inactive;
+    cell <- llvm_alloc (llvm_array 4 (llvm_int 64));
+    prior <- llvm_fresh_var "old cell" (llvm_array 4 (llvm_int 64));
+    let tag = {{ drop `{56} (prior@0) }};
+    llvm_precond {{ ((tag >= 2) && (tag <= 5)) || (tag == 10) || (tag == 16) || (tag == 17) }};
+    llvm_points_to cell (llvm_term prior);
+    llvm_execute_func [out, reader, sql, llvm_term width, cell];
+    let committed end ok selected = do {
+        reader_outcome reader source len end out ok;
+        llvm_conditional_points_to {{ ~ok }} cell (llvm_term prior);
+        llvm_conditional_points_to_at_type ok cell (llvm_int 8) (llvm_term {{ selected + 1 }});
+        return cell;
+    };
+    return (committed, len, pos, memory);
+};
+
 // These fixed selectors are concrete. Choose the active payload width
 // before matching memory. A failed result can hold a diagnostic pointer
 // in the same word, even when a wider payload assertion is disabled.
@@ -357,6 +375,60 @@ let decimal_started = {{ \(p:[8]) (n:[64]) (span:[64]) ->
     decimal_width_allowed p n && (span > 0) }};
 let decimal_complete = {{ \(p:[8]) (n:[64]) (span:[64]) (sign:[8]) ->
     decimal_started p n span && (sign < 2) && (span >= n) }};
+
+// An occupied binary, IMAGE or UDT slot has a distinct allocation. Bind
+// the descriptor and every byte, including any unused capacity. Replacing
+// it before a rejected read would call the real drop and lose this owner.
+let retained_scalar kind first = do {
+    (out, reader, source, len, pos, memory, sql, width) <- scalar_read_arguments kind first;
+    tag <- llvm_fresh_var "old tag" (llvm_int 8);
+    pad <- llvm_fresh_var "old padding" (llvm_int 56);
+    llvm_precond {{ (tag == 9) || (tag == 23) || (tag == 24) }};
+    used <- llvm_fresh_var "old length" (llvm_int 64);
+    room <- llvm_fresh_var "old capacity" (llvm_int 64);
+    llvm_precond {{ (room > 0) && (room <= 16777216) && (used <= room) }};
+    data <- llvm_symbolic_alloc false 1 room;
+    bytes <- llvm_fresh_cryptol_var "old contents" {| Array [64] [8] |};
+    llvm_points_to_array_prefix data bytes room;
+    cell <- llvm_alloc (llvm_struct_type [llvm_int 64, bytes_buffer_type]);
+    let descriptor size = llvm_struct_value [llvm_term {{pad # tag}}, bytes_buffer data room size];
+    llvm_points_to cell (descriptor used);
+    let unchanged end size = do {
+        llvm_execute_func [out, reader, sql, llvm_term width, cell];
+        reader_outcome reader source len end out {{False}};
+        llvm_points_to cell (descriptor size);
+        llvm_points_to_array_prefix data bytes room;
+    };
+    return (len, pos, memory, width, used, room, unchanged);
+};
+
+// Unsupported families and illegal clock scales are rejected before
+// touching the source. Both assignment entry points reach these checks.
+let rejected_scalar_kind = verify_reader (do {
+    kind <- llvm_fresh_var "kind" (llvm_int 8);
+    first <- llvm_fresh_var "attribute" (llvm_int 8);
+    let unsupported = {{ (kind == 7) || (kind == 8) || ((kind >= 19) && (kind < 27)) }};
+    llvm_precond {{ unsupported || ((kind >= 12) && (kind <= 14) && (first > 7)) }};
+    (_, pos, _, _, used, _, unchanged) <- retained_scalar kind first;
+    unchanged pos used;
+});
+
+// The sign and complete lower limb stay consumed when an upper limb is
+// cut. A complete nine-byte negative zero is likewise rejected after consuming it.
+let rejected_scalar_decimal = verify_reader (do {
+    p <- llvm_fresh_var "precision" (llvm_int 8);
+    (len, pos, memory, width, used, _, unchanged) <- retained_scalar {{10 : [8]}} p;
+    let size = {{ (zero : [56]) # width }};
+    let span = {{ len - pos }};
+    let sign = {{ arrayLookup memory pos }};
+    let started = {{ decimal_started p size span }};
+    let complete = {{ decimal_complete p size span sign }};
+    let negative_zero = {{ (width == 9) && (arrayRangeLookup memory pos == (zero : [9][8])) }};
+    llvm_precond {{ ~complete || negative_zero }};
+    let lower = {{ started && (sign < 2) && (span >= 9) }};
+    let end = {{ if lower then pos + 9 else if started then pos + 1 else pos }};
+    unchanged end used;
+});
 
 // Independent eligibility checks. A sign byte precedes one to four
 // complete 32-bit limbs. The maximum width also gives a witness for
