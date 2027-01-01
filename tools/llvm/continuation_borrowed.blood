@@ -8,6 +8,7 @@ priv enum CommandBorrower { Session, Transaction }
 @derive(Copy, Eq, Show)
 priv enum BorrowedCommand {
     Batch(CommandBorrower), Query(CommandBorrower), Exec(CommandBorrower), Procedure,
+    Save, RollbackTo, Commit, Ping,
 }
 
 priv fn command_issuer(command: BorrowedCommand) -> CommandBorrower {
@@ -15,7 +16,7 @@ priv fn command_issuer(command: BorrowedCommand) -> CommandBorrower {
         .Batch(owner) => owner,
         .Query(owner) => owner,
         .Exec(owner) => owner,
-        .Procedure => .Transaction,
+        .Procedure | .Save | .RollbackTo | .Commit | .Ping => .Transaction,
     }
 }
 
@@ -26,6 +27,10 @@ priv fn command_borrower(command: BorrowedCommand) -> str from {} {
         .Query(_) => "query",
         .Exec(_) => "exec",
         .Procedure => "call",
+        .Save => "save",
+        .RollbackTo => "rollback_to",
+        .Commit => return TX_COMMIT.clone(),
+        .Ping => "ping",
     }
     "mssql.$owner.$method"
 }
@@ -36,6 +41,10 @@ priv fn command_receiver(command: BorrowedCommand) -> str {
         .Query(_) => query_owner(.Rpc),
         .Exec(_) => EXEC_WRAPPER.clone(),
         .Procedure => CALL_PROCEDURE.clone(),
+        .Save => transaction_owner(.Save),
+        .RollbackTo => transaction_owner(.RollbackTo),
+        .Commit => transaction_owner(.Commit),
+        .Ping => PING_OWNER.clone(),
     }
 }
 
@@ -46,37 +55,63 @@ priv fn borrowed_command_effects(command: BorrowedCommand, report: bool = false)
     move calls
 }
 
+@derive(Copy, Eq)
+priv enum CommandArguments { Services, Text, Parameters }
+
+priv fn command_arguments(command: BorrowedCommand) -> CommandArguments {
+    match command {
+        .Commit | .Ping => .Services,
+        .Save | .RollbackTo | .Batch(_) => .Text,
+        .Query(_) | .Exec(_) | .Procedure => .Parameters,
+    }
+}
+
+priv struct CommandValue {
+    priv stage: str,
+    priv value: str,
+    priv publication: str,
+}
+
 priv struct CommandFrame {
     priv pin: BorrowedPin,
     priv scratch: str,
     priv claim: str,
     priv reply: str,
-    priv stage: str,
-    priv value: str,
     priv diagnostic: str,
     priv publish_error: str,
-    priv publish_value: str,
+    priv payload: Option<CommandValue> = .None,
 }
 
-priv fn command_frame(request: BorrowedCommand) -> CommandFrame {
-    if request is .Batch(_) {
-        .{
+priv fn command_frame(command: BorrowedCommand) -> CommandFrame {
+    match command {
+        .Batch(_) => .{
             pin: .{ current: "%i6", reference: "%i28", services: "%arg4" },
-            scratch: "%i5", claim: "%i14", reply: "%i15", stage: "%i9", value: "%i11",
-            diagnostic: "%i8", publish_error: "%i10", publish_value: "%i7",
-        }
-    } else {
-        .{
+            scratch: "%i5", claim: "%i14", reply: "%i15", diagnostic: "%i8", publish_error: "%i10",
+            payload: .Some(.{ stage: "%i9", value: "%i11", publication: "%i7" }),
+        },
+        .Query(_) | .Exec(_) | .Procedure => .{
             pin: .{ current: "%i8", reference: "%i31", services: "%arg6" },
-            scratch: "%i7", claim: "%i16", reply: "%i17", stage: "%i11", value: "%i13",
-            diagnostic: "%i10", publish_error: "%i12", publish_value: "%i9",
-        }
+            scratch: "%i7", claim: "%i16", reply: "%i17", diagnostic: "%i10", publish_error: "%i12",
+            payload: .Some(.{ stage: "%i11", value: "%i13", publication: "%i9" }),
+        },
+        .Save | .RollbackTo => .{
+            pin: .{ current: "%i6", reference: "%i24", services: "%arg4" },
+            scratch: "%i5", claim: "%i11", reply: "%i12", diagnostic: "%i7", publish_error: "%i8",
+        },
+        .Commit | .Ping => .{
+            pin: .{ current: "%i5", reference: "%i23", services: "%arg3" },
+            scratch: "%i4", claim: "%i10", reply: "%i11", diagnostic: "%i6", publish_error: "%i7",
+        },
     }
 }
 
-priv fn command_returns(request: BorrowedCommand) -> Vec<PinReturn> {
-    if request is .Batch(_) { outcome_returns("%i12", "%i13") }
-    else { outcome_returns("%i14", "%i15") }
+priv fn command_returns(command: BorrowedCommand) -> Vec<PinReturn> {
+    match command {
+        .Batch(_) => outcome_returns("%i12", "%i13"),
+        .Query(_) | .Exec(_) | .Procedure => outcome_returns("%i14", "%i15"),
+        .Save | .RollbackTo => outcome_returns("%i9", "%i10"),
+        .Commit | .Ping => outcome_returns("%i8", "%i9"),
+    }
 }
 
 priv fn claim_regions(borrower: CommandBorrower, issue: str, busy: str, owner: str) -> Vec<LoopRegion> from {} {
@@ -96,18 +131,52 @@ priv fn claim_regions(borrower: CommandBorrower, issue: str, busy: str, owner: s
     ]
 }
 
+priv struct CommandBlocks {
+    priv issue: str,
+    priv busy: str,
+    priv transfer: str,
+    priv response: str,
+    priv driver: str,
+    priv value: str,
+}
+
+priv fn command_blocks(command: BorrowedCommand) -> CommandBlocks {
+    match command {
+        .Batch(_) => .{
+            issue: "bb16", busy: "bb30", transfer: "bb26;bb32", response: "bb79;bb33;bb81;bb34",
+            driver: "bb75;bb21", value: "bb56;bb19",
+        },
+        .Query(_) | .Exec(_) | .Procedure => .{
+            issue: "bb19", busy: "bb33", transfer: "bb29;bb35", response: "bb82;bb36;bb84;bb37",
+            driver: "bb78;bb24", value: "bb59;bb22",
+        },
+        .Save | .RollbackTo => .{
+            issue: "bb13", busy: "bb26", transfer: "bb22;bb28", response: "bb75;bb29;bb76;bb30",
+            driver: "bb71;bb17", value: "bb16",
+        },
+        .Commit | .Ping => .{
+            issue: "bb12", busy: "bb25", transfer: "bb21;bb27", response: "bb74;bb28;bb75;bb29",
+            driver: "bb70;bb16", value: "bb15",
+        },
+    }
+}
+
 priv fn borrowed_command(command: BorrowedCommand) -> ContinuationProof from {} {
-    let batch = command is .Batch(_)
-    let regions = if batch { claim_regions(command_issuer(command), "bb16", "bb30", "bb26;bb32") }
-        else { claim_regions(command_issuer(command), "bb19", "bb33", "bb29;bb35") }
-    let response = if batch { "bb79;bb33;bb81;bb34" } else { "bb82;bb36;bb84;bb37" }
+    let blocks = command_blocks(command)
+    let regions = claim_regions(command_issuer(command), blocks.issue, blocks.busy, blocks.transfer)
+    let unit = command_frame(command).payload.is_none()
     regions.push(.{
-        name: "response", blocks: "verified.visited;$response", goals: 4,
+        name: "response", blocks: "verified.visited;${blocks.response}", goals: if unit { 3 } else { 4 },
         transition: .{ expected: "1 : [1]", incorrect: "0 : [1]" },
     })
     add_pin_returns(mut regions, command_returns(command))
-    regions.push(tx_publication("drivererror", if batch { "bb75;bb21" } else { "bb78;bb24" }, true))
-    regions.push(tx_publication("success", if batch { "bb56;bb19" } else { "bb59;bb22" }, false))
+    regions.push(tx_publication("drivererror", blocks.driver, true))
+    if unit {
+        regions.push(.{
+            name: "success", blocks: blocks.value.clone(),
+            transition: .{ expected: "0 : [8]", incorrect: "1 : [8]" },
+        })
+    } else { regions.push(tx_publication("success", blocks.value, false)) }
     .{ subject: command_borrower(command), boundary: .BorrowedCommand(command), regions: move regions, helpers: [] }
 }
 
@@ -115,6 +184,7 @@ priv fn borrowed_commands() -> Vec<ContinuationProof> {
     [
         borrowed_command(.Batch(.Session)), borrowed_command(.Query(.Session)), borrowed_command(.Exec(.Session)),
         borrowed_command(.Batch(.Transaction)), borrowed_command(.Query(.Transaction)), borrowed_command(.Exec(.Transaction)),
-        borrowed_command(.Procedure),
+        borrowed_command(.Procedure), borrowed_command(.Save), borrowed_command(.RollbackTo),
+        borrowed_command(.Commit), borrowed_command(.Ping),
     ]
 }

@@ -29,6 +29,20 @@ The [Tx.check_idle contract](../../verification/llvm/mssql.Tx.check_idle.saw) fo
 
 A Ready connection with an admissible transaction, masked cancellation and no channel instead returns Closed at Receive. The channel stays absent and the remaining fields survive. Its inactive payload is unspecified after the take. Every case checks the pin mutex and the thread state. The controls change the transaction cause or remove the returned owner. No probe reaches a transport service.
 
+## Returning a transaction pin after a command
+
+[Tx.save](../../verification/continuation/mssql.Tx.save.cfg) and [Tx.rollback_to](../../verification/continuation/mssql.Tx.rollback_to.cfg) must forward the original marker name. [Tx.ping](../../verification/continuation/mssql.Tx.ping.cfg) and [commit_pinned](../../verification/continuation/mssql.commit_pinned.cfg) take only the owner and services. The [command profiles](../../tools/llvm/continuation_borrowed.blood) require the busy guard, both pin operations and the matching connection continuation for each caller. Each has eight regions, 19 symbolic checks and eight altered postconditions.
+
+A refused claim publishes its own diagnostic without issuing the command or returning a pin. Otherwise the caller issues the command on the claimed connection. Its success and failure paths each return a fresh current owner exactly once to the claimed pin. The checks trace the cancellation shield around that transfer and restoration of the saved depth before publication. Each transfer covers an arbitrary 1,016-byte image, a retained rollback message and the three channel buffers separately. A failure moves the complete diagnostic, including the message pointer in the typed case. Success changes only the tag, leaving 215 other bytes intact.
+
+These obligations assume that the opaque command returns. They do not model simultaneous pin use, host I/O or abrupt termination.
+
+```sh
+cd tools
+blood run --frozen -- symbolic --jobs 1 --subject mssql.Tx.save --subject mssql.Tx.rollback_to \
+  --subject mssql.Tx.ping --subject mssql.commit_pinned
+```
+
 ## Transactions and statements on a borrowed session
 
 The [pooled transaction](../../verification/continuation/mssql.PooledSession.tx.cfg) and [pooled prepare](../../verification/continuation/mssql.PooledSession.prepare.cfg) callers each have nine checked regions, 25 transfer checks and nine altered postconditions. These checks cover the emitted QueryResult instances. Both require the direct busy guard, claim and pin return contracts and the matching inner scope continuation.
