@@ -16,27 +16,27 @@ waiting for the peer.
 
 ## Hosted Linux x86-64
 
-### Six clients on [`5893245`](https://github.com/culpritsql/blood-mssql/commit/5893245a9032b54e6082086c37be58302f17ca77)
+### Six clients on [`87a3688`](https://github.com/culpritsql/blood-mssql/commit/87a368889f1deb30b5c1c677ef06df140852a893)
 
 These are millions of validated rows per second, averaged over the two
-client orders in [this replay](https://github.com/culpritsql/blood-mssql/actions/runs/53147858116/job/164580087466).
+client orders in [this replay](https://github.com/culpritsql/blood-mssql/actions/runs/53153246073/job/164596987605).
 Each pass times 25 queries. Blood also used the least client CPU per row
 and had the lowest p95 query time in all eight passes.
 
 | Client | Numeric | Nullable | Unicode | Mixed text |
 | --- | ---: | ---: | ---: | ---: |
-| Blood mssql | **7.95** | **7.66** | **1.61** | **3.33** |
-| Rust mssql-rs | 7.21 | 6.89 | 1.23 | 2.41 |
-| Rust Tiberius | 4.47 | 3.75 | 0.46 | 1.03 |
-| .NET SqlClient | 4.83 | 4.64 | 0.55 | 1.02 |
-| Go go-mssqldb | 2.63 | 2.53 | 0.36 | 1.07 |
-| Node.js Tedious | 3.45 | 3.20 | 0.96 | 1.54 |
+| Blood mssql | **8.57** | **7.74** | **1.87** | **3.02** |
+| Rust mssql-rs | 5.65 | 5.28 | 1.24 | 2.50 |
+| Rust Tiberius | 3.23 | 2.82 | 0.38 | 0.82 |
+| .NET SqlClient | 5.05 | 4.08 | 0.31 | 0.89 |
+| Go go-mssqldb | 1.83 | 1.74 | 0.28 | 0.81 |
+| Node.js Tedious | 3.03 | 2.79 | 0.96 | 1.41 |
 
 ### Results across builds
 
 Each pair shows Blood’s throughput relative to the fastest other client,
 first in forward order and then in reverse. Rust mssql-rs was the closest
-in all 32 passes. A negative percentage means it finished ahead of Blood.
+in all 48 passes. A negative percentage means it finished ahead of Blood.
 
 | Revision | Numeric | Nullable | Unicode | Mixed text |
 | --- | ---: | ---: | ---: | ---: |
@@ -44,6 +44,8 @@ in all 32 passes. A negative percentage means it finished ahead of Blood.
 | [`e7d056d`](https://github.com/culpritsql/blood-mssql/commit/e7d056dad54d98f788ecb23a92023bf7e6744468) | -6.4% / -4.7% | +1.9% / +7.1% | +67.2% / +40.8% | +23.0% / +28.1% |
 | [`fcdb6f0`](https://github.com/culpritsql/blood-mssql/commit/fcdb6f05999ab227f11d06107df46d01fbac7608) | +24.3% / +30.0% | +24.6% / +24.8% | +38.2% / +29.3% | +23.2% / +3.6% |
 | [`5893245`](https://github.com/culpritsql/blood-mssql/commit/5893245a9032b54e6082086c37be58302f17ca77) | +9.9% / +10.7% | +14.1% / +8.5% | +21.4% / +42.3% | +43.9% / +33.2% |
+| [`5216d78`](https://github.com/culpritsql/blood-mssql/commit/5216d78455a320933e065d8b6227557fd02a572a) | +37.9% / +43.7% | +31.5% / +33.7% | +38.5% / +41.3% | +18.9% / +16.4% |
+| [`87a3688`](https://github.com/culpritsql/blood-mssql/commit/87a368889f1deb30b5c1c677ef06df140852a893) | +55.8% / +47.6% | +47.4% / +46.1% | +46.4% / +56.4% | +17.5% / +24.1% |
 
 The three counts below are the number of passes out of eight in which
 Blood led that metric. A hosted runner can be faster or slower than
@@ -56,11 +58,21 @@ alone cannot tell us how much a code change improved throughput.
 | [`e7d056d`](https://github.com/culpritsql/blood-mssql/commit/e7d056dad54d98f788ecb23a92023bf7e6744468) | 6 | 6 | 6 | [Job 164566507758](https://github.com/culpritsql/blood-mssql/actions/runs/53143547851/job/164566507758) · [Both orders](../benchmarks/clients/results/x86-64/job-164566507758.txt) |
 | [`fcdb6f0`](https://github.com/culpritsql/blood-mssql/commit/fcdb6f05999ab227f11d06107df46d01fbac7608) | 8 | 8 | 8 | [Job 164570840655](https://github.com/culpritsql/blood-mssql/actions/runs/53144924559/job/164570840655) · [Both orders](../benchmarks/clients/results/x86-64/job-164570840655.txt) |
 | [`5893245`](https://github.com/culpritsql/blood-mssql/commit/5893245a9032b54e6082086c37be58302f17ca77) | 8 | 8 | 8 | [Job 164580087466](https://github.com/culpritsql/blood-mssql/actions/runs/53147858116/job/164580087466) · [Both orders](../benchmarks/clients/results/x86-64/job-164580087466.txt) |
+| [`5216d78`](https://github.com/culpritsql/blood-mssql/commit/5216d78455a320933e065d8b6227557fd02a572a) | 8 | 8 | 8 | [Job 164589746856](https://github.com/culpritsql/blood-mssql/actions/runs/53150944350/job/164589746856) · [Both orders](../benchmarks/clients/results/x86-64/job-164589746856.txt) |
+| [`87a3688`](https://github.com/culpritsql/blood-mssql/commit/87a368889f1deb30b5c1c677ef06df140852a893) | 8 | 8 | 8 | [Job 164596987605](https://github.com/culpritsql/blood-mssql/actions/runs/53153246073/job/164596987605) · [Both orders](../benchmarks/clients/results/x86-64/job-164596987605.txt) |
 
-All four replays passed the value and error checks. The separate
+The latest two builds use identical driver sources. Across these
+16 passes Blood had the highest throughput, lowest client CPU per row
+and lowest p95. The margin over mssql-rs was smallest on mixed text
+at 16–24%. All six replays passed the value and error checks.
+
+The separate
 [compiled proof job for `e7d056d`](https://github.com/culpritsql/blood-mssql/actions/runs/53143547851/job/164566508028)
 rejected a renumbered LLVM layout for the bulk packet constructor.
-The next build added an exact layout comparison.
+The next build added an exact layout comparison. The
+[proof job for `5216d78`](https://github.com/culpritsql/blood-mssql/actions/runs/53150944350/job/164589746841)
+found a duplicate SAW binding. `87a3688` disambiguated the name and
+extended the same scope check to focused proof runs.
 
 ### Earlier runs with the same driver sources
 
