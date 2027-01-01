@@ -29,6 +29,21 @@ The [Tx.check_idle contract](../../verification/llvm/mssql.Tx.check_idle.saw) fo
 
 A Ready connection with an admissible transaction, masked cancellation and no channel instead returns Closed at Receive. The channel stays absent and the remaining fields survive. Its inactive payload is unspecified after the take. Every case checks the pin mutex and the thread state. The controls change the transaction cause or remove the returned owner. No probe reaches a transport service.
 
+## Transactions and statements on a borrowed session
+
+The [pooled transaction](../../verification/continuation/mssql.PooledSession.tx.cfg) and [pooled prepare](../../verification/continuation/mssql.PooledSession.prepare.cfg) callers each have nine checked regions, 25 transfer checks and nine altered postconditions. These checks cover the emitted QueryResult instances. Both require the direct busy guard, claim and pin return contracts and the matching inner scope continuation.
+
+* A failed claim returns its 208-byte diagnostic and skips the inner scope and pin return. A successful claim moves the connection to the borrower, clears the temporary and saves the returned pin pointer. The transaction receives the original isolation and callback. Prepare receives the original SQL, type slice and callback.
+* On every normal exit from the inner scope the caller passes the **current** connection to the returned pin exactly once. The wrapper checks cover the cancellation mask across this call. Publication follows restoration. Success preserves the three query vector owners. Driver failure preserves the diagnostic. Callback failure changes only the tag.
+* The [transfer checks](../../verification/llvm/exchanges.saw) use an arbitrary byte image, a retained rollback diagnostic and three distinct channel allocations with no readable payload. The [edge checks](../../tools/llvm/continuation_nested_edges.blood) verify the argument order and destination slots independently of the recorded wrapper.
+
+The proof assumes the inner scope and pin operations return under their contracts. It does not execute arbitrary callbacks, concurrent use of the pin, network operations or exceptional unwinding.
+
+~~~sh
+cd tools
+blood run --frozen -- symbolic --jobs 1 --subject mssql.PooledSession.tx --subject mssql.PooledSession.prepare
+~~~
+
 ## Compiled owner restoration
 
 The [pinning and rollback checks](opening-ownership.md) describe the retired placeholder and the branch that skips rollback. [restore_transaction](../../verification/llvm/mssql.restore_transaction.saw) starts from that placeholder and a quiescent, unlocked mutex holding a 1,016-byte connection. The stored session is either Retired with arbitrary transaction bits or idle in any of the seven valid phases. The placeholder has no channel or error, its four string capacities are zero and its phase is Retired. Other placeholder fields are uninitialized. The services are unreadable. The runtime lock tracking word is arbitrary, and the mutex has no registered tracking ID.
