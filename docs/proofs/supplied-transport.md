@@ -55,27 +55,30 @@ Each requires the existing `after_ms` clock handoff. The checked wrapper
 loads the connect budget once and sends the resulting deadline unchanged
 through target selection, opening and the matching login helper.
 
-For system roots, five regions per caller check the selected descriptor and
-name, early rejection, the successful trust store, the failed lookup and
-the opening error. Both trust outcomes reach `open_supplied` so that the
+For system roots, seven regions per caller check the descriptor and name,
+[the saved identity](../../verification/continuation/mssql.connect_with_stream.name.saw)
+across root lookup, early rejection, both trust outcomes and the opening result. Both trust outcomes reach `open_supplied` so that the
 socket still has an owner when lookup fails. Both require the compiled
 `system_roots` handoff. Its two regions and four checks move a complete
 120-byte store or wrap a 40-byte TLS error as a Trust-stage failure.
 Separate ownership cases preserve both trust vectors and the original I/O
 detail pointer. The TLS package call and host lookup stay opaque.
 
-For explicit roots, two regions per caller check the descriptor and name
-and the opening error. The wrapper checks the move of all 120 store bytes
-on acceptance. On early rejection it checks the returned error and one
-store destructor call. No system lookup is admitted.
+For explicit roots, five regions per caller check the descriptor and name,
+[the accepted trust store](../../verification/continuation/mssql.connect_with_stream_roots.anchors.saw),
+early refusal and the opening result. The success case moves all 120 bytes
+and keeps both vector identities. On [early failure](../../verification/continuation/mssql.connect_with_stream_roots.early.saw)
+the caller copies the diagnostic before dropping the unused store and
+publishes the error tag after that destructor. No system lookup is admitted.
 
-The 28 region checks include arbitrary complete images and separate cases
-with allocated owners. They cover the name, its cleared staging copy, the
-two trust vectors and distinct primary and cleanup diagnostics. Each of the
-14 regions must reject a changed descriptor or result tag. The success
-wrapper checks the 584-byte opened endpoint and its destination before the
-already checked login handoff. Host clock, destructor and TLS effects
-retain their existing boundaries.
+The [standard](../../verification/continuation/mssql.connect_with_stream.channel.saw)
+and [integrated](../../verification/continuation/mssql.connect_integrated_with_stream_roots.channel.saw)
+cases each check the complete 584-byte opened endpoint. A second case tracks
+the queue and scratch allocations, the port and the federated-authentication
+flag. The login helper receives that endpoint and the original deadline.
+Across the four callers, 48 checks cover 24 regions, each paired with a
+changed descriptor, payload or result tag. The host clock, destructor and
+TLS effects retain their existing boundaries.
 
 ## Checked cases
 
