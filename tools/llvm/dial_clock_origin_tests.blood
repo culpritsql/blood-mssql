@@ -1,41 +1,80 @@
 namespace checks
 
+priv fn dial_fixture_body(index: u64, site: DialSample, limit: str) -> str from {} {
+    let exit = "\"clock_owner${site.exit}\""
+    let metadata = ", !noalias !${site.alias}"
+    std.text.join([
+        "  %now$index = call i64 @clock_gettime_nsec_np(i32 8)$metadata",
+        "  %scope$index = call fastcc i8 @\"$CANCELLATION_STATE\"()$metadata",
+        "  %cancelled$index = icmp eq i8 %scope$index, 2",
+        "  br i1 %cancelled$index, label %$exit, label %${site.compare}",
+        "", "${site.compare}:",
+        "  %positive$index = icmp ult i64 %now$index, $limit",
+        "  br i1 %positive$index, label %${site.remaining}, label %$exit",
+        "", "${site.remaining}:",
+        "  %duration$index = sub nuw i64 $limit, %now$index",
+        "  br label %$exit",
+        "", "$exit:", "",
+    ], "\n")
+}
+
 priv fn resolution_clock_fixture(name: str) -> str {
-    let ir = clock_fixture("  %tick = call i64 @clock_gettime_nsec_np(i32 8)")
-    let call = "  call fastcc void @\"clock_owner\"(ptr sret(%E_aabedffcbbc633af455675dc0495885a) align 8"
-    let limit = if name == BROWSER_TARGETS { "%arg_1" } else { "%arg_2" }
-    let alias = if name == DIAL_ENDPOINT { "3" } else { "0" }
+    let ir = "target datalayout = \"$DARWIN_VERIFIED_LAYOUT\"\ntarget triple = \"$DARWIN_ARM64\"\n"
+    ir.push("declare i64 @clock_gettime_nsec_np(i32) #3\nattributes #3 = { nounwind }\n")
+    ir.push("define internal fastcc noundef i8 @\"$CANCELLATION_STATE\"() #6 align 64 {\n  ret i8 0\n}\n")
     ir.push("define internal fastcc void @\"resolver\"() {\nentry_alloca:\n")
-    ir.push("$call %areg_4.i, i64 $limit), !noalias !$alias\n")
-    ir.push("  call void @resolve()\n")
-    if name != BROWSER_TARGETS {
-        ir.push("$call %areg_79, i64 %arg_2)\n")
-        ir.push("$call %areg_4.i11, i64 %arg_2), !noalias !19\n")
+    let waiting = name == WAIT_FOR_ATTEMPT
+    let alias = if name == DIAL_ENDPOINT { 3u64 } else { 0u64 }
+    let limit = if name == BROWSER_TARGETS { "%arg_1" } else { "%arg_2" }
+    let checkpoint = DialSample { alias, compare: "bb_3.i.i.i", remaining: "bb_7.i.i.i", exit: ".exit.i" }
+    let duration = DialSample { alias: 14, compare: "bb_3.i.i", remaining: "bb_7.i.i", exit: ".exit" }
+    if waiting {
+        duration.alias = 0
+        checkpoint.alias = 9
+        ir.push(dial_fixture_body(0, duration, limit))
+        ir.push(dial_fixture_body(1, checkpoint, limit))
+    } else {
+        ir.push(dial_fixture_body(0, checkpoint, limit))
+        if name != BROWSER_TARGETS {
+            ir.push(dial_fixture_body(1, duration, limit))
+            let final = DialSample { alias: 23, compare: "bb_3.i.i.i41", remaining: "bb_7.i.i.i45", exit: ".exit.i50" }
+            ir.push(dial_fixture_body(2, final, limit))
+        }
     }
     ir.push("  ret void\n}\n")
-    if name != BROWSER_TARGETS { ir.push("uselistorder ptr @\"clock_owner\", { 1, 2, 0 }\n") }
+    if name != BROWSER_TARGETS {
+        let order = if waiting { "{ 1, 0 }" } else { "{ 2, 1, 0 }" }
+        ir.push("uselistorder ptr @clock_gettime_nsec_np, $order\n")
+        ir.push("uselistorder ptr @\"$CANCELLATION_STATE\", $order\n")
+    }
     move ir
 }
 
 test "dial clock requires the initial resolution check and unchanged retry deadlines" {
     let modules = Modules { directory: "", triple: DARWIN_ARM64 }
     modules.primary.insert("mssql.time_left", .{ shard: "", symbol: "clock_owner" })
-    for name in [OPEN_SOCKET, BROWSER_TARGETS] {
+    for name in [OPEN_SOCKET, BROWSER_TARGETS, WAIT_FOR_ATTEMPT] {
         let ir = resolution_clock_fixture(name)
         check_clock_origin(ir, modules, name, "resolver")?
         let changes: Vec<(str, str)> = [
-            ("%areg_4.i, i64", "%other, i64"), ("!noalias !0", "!noalias !9"),
-            ("entry_alloca:\n  call fastcc", "entry_alloca:\n  call void @resolve()\n  call fastcc"),
+            ("entry_alloca:", "entry_alloca:\n  call void @resolve()"),
+            ("(i32 8), !noalias !0", "(i32 7), !noalias !0"),
+            ("(), !noalias !0", "(), !noalias !9"),
+            ("icmp eq i8 %scope0, 2", "icmp eq i8 %scope0, 1"),
+            ("br i1 %cancelled0", "br i1 false"),
+            ("br i1 %positive0", "br i1 true"),
+            ("  ret void", "  %again = call i64 @clock_gettime_nsec_np(i32 8)\n  ret void"),
         ]
-        if name == BROWSER_TARGETS {
-            changes.push(("i64 %arg_1", "i64 0"))
-        } else {
-            changes.append_move([
-                ("%areg_4.i, i64 %arg_2", "%areg_4.i, i64 0"),
-                ("%areg_79, i64 %arg_2", "%areg_79, i64 0"),
-                ("%areg_4.i11, i64 %arg_2", "%areg_4.i11, i64 0"),
-                ("{ 1, 2, 0 }", "{ 2, 0, 1 }"),
-            ])
+        let count = if name == BROWSER_TARGETS { 1u64 } else if name == WAIT_FOR_ATTEMPT { 2u64 } else { 3u64 }
+        let limit = if name == BROWSER_TARGETS { "%arg_1" } else { "%arg_2" }
+        for i in 0..count {
+            changes.push(("icmp ult i64 %now$i, $limit", "icmp ult i64 %now$i, 0"))
+            changes.push(("sub nuw i64 $limit, %now$i", "sub nuw i64 0, %now$i"))
+            changes.push(("%now$i = call i64", "%now$i = tail call i64"))
+        }
+        if count > 1 {
+            changes.push(("uselistorder ptr @clock_gettime_nsec_np, { ", "uselistorder ptr @clock_gettime_nsec_np, { 0, "))
+            changes.push(("uselistorder ptr @\"$CANCELLATION_STATE\"", "uselistorder ptr @\"other\""))
         }
         for (before, after) in changes {
             let altered = replace_once(ir, before, after)?
@@ -116,31 +155,9 @@ test "dial clock binds the explicit port, serial policy and selected host to the
         ("i16 %r_1, 0", "i16 %r_1, 1"), ("i64 233", "i64 232"),
         ("label %bb_8, label %bb_9", "label %bb_9, label %bb_8"),
         ("i64 56", "i64 152"), ("i16 %r_17", "i16 0"),
-        ("i64 %arg_1)", "i64 0)"), ("!noalias !3", "!noalias !0"),
+        ("i64 %arg_1)", "i64 0)"), ("(i32 8), !noalias !3", "(i32 8), !noalias !0"),
     ] {
         let altered = replace_once(ir, before, after)?
         assert (try check_clock_origin(altered, modules, DIAL_ENDPOINT, "choose")).is_err()
-    }
-}
-
-test "dial clock requires the original deadline before poll and at the final checkpoint" {
-    let modules = Modules { directory: "", triple: DARWIN_ARM64 }
-    modules.primary.insert("mssql.time_left", .{ shard: "", symbol: "clock_owner" })
-    let ir = clock_fixture("  %tick = call i64 @clock_gettime_nsec_np(i32 8)")
-    let call = "  call fastcc void @\"clock_owner\"(ptr sret(%E_aabedffcbbc633af455675dc0495885a) align 8"
-    ir.push("define internal fastcc void @\"attempt\"() {\nentry_alloca:\n")
-    ir.push("$call %areg_33, i64 %arg_2)\n  call void @poll()\n")
-    ir.push("$call %areg_4.i, i64 %arg_2), !noalias !3\n  ret void\n}\n")
-    ir.push("uselistorder ptr @\"clock_owner\", { 1, 0 }\n")
-    check_clock_origin(ir, modules, WAIT_FOR_ATTEMPT, "attempt")?
-    for (before, after) in [
-        ("entry_alloca:\n  call fastcc", "entry_alloca:\n  call void @poll()\n  call fastcc"),
-        ("%areg_33, i64 %arg_2", "%areg_33, i64 0"),
-        ("%areg_4.i, i64 %arg_2", "%areg_4.i, i64 0"),
-        ("!noalias !3", "!noalias !5"),
-        ("{ 1, 0 }", "{ 0, 1 }"),
-    ] {
-        let changed = replace_once(ir, before, after)?
-        assert (try check_clock_origin(changed, modules, WAIT_FOR_ATTEMPT, "attempt")).is_err()
     }
 }

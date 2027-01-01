@@ -7,6 +7,7 @@ priv const SCOPE_ADDRESS_LAW: str = "mssql.scope_address"
 priv const SCOPE_LOCALS: str = "%blood.scope."
 priv const TASK_TOKEN_CELL: u64 = 72
 priv const TASK_TOKEN_PARENT: u64 = 80
+priv const CANCELLATION_STATE: str = "blood$$std.rt.cancel_scope_state$$e2abcadca14f8b701d95df87490028d4"
 
 priv fn select_idle_scope(mut helpers: Vec<str>) {
     select_mask_check(mut helpers)
@@ -21,47 +22,63 @@ priv fn idle_scope_contract(move proof: Contract) -> Contract {
 
 priv fn scope_reader(spec: Contract, symbol: str) -> Option<str> from {} fails { Failure } {
     let checked = spec.partition_law == .Some(SCOPE_ADDRESS_LAW)
-    let sampled = sampled_scope_reader(spec.name)
+    let sampled = samples_idle_scope(spec.name)
     let selected = sampled || spec.name == "mssql.io_failure" || spec.name == "mssql.tls_failure" || spec.name == RETRY_DATAGRAM
     if !selected && !checked { return .None }
+    let nested = dial_budget(spec.name)
+    let profile = if nested { Extraction.Packet } else { Extraction.LoopReader }
     if !selected || !checked || !contract_body(spec, symbol) || spec.host_clock != sampled ||
-        (sampled && spec.helpers != sampled_budget_helpers(spec.name)) ||
-        !allocation_scope(spec, .LoopReader, .{ runtime: 3 }) || spec.inlining != .Standard ||
+        !allocation_scope(spec, profile, .{ runtime: 3 }) || spec.inlining != .Standard ||
         spec.secondary_control.is_none() || spec.specialization.is_some() {
         fail .Evidence("unreviewed task scope reader")
     }
+    if nested {
+        if spec.helpers != dial_helpers(spec.name) { fail .Evidence("wrong dial helpers") }
+        return .Some(CANCELLATION_STATE.clone())
+    }
+    if sampled && spec.helpers != sampled_budget_helpers(spec.name) { fail .Evidence("wrong budget helpers") }
     .Some(symbol.clone())
 }
 
-priv fn require_scope_load(body: str, lines: [str], at: u64, pair: str) fails { Failure } {
+// Loop extraction spills the intrinsic result across the trap edge.
+// The packet profile keeps the pair in SSA and the trap in this body.
+@derive(Copy, Eq)
+priv enum ScopeRead { Spilled, Direct }
+
+priv fn require_scope_load(body: str, lines: [str], at: u64, pair: str, storage: ScopeRead) fails { Failure } {
     let saved = "$pair.reg2mem"
-    if lines[at + 1] != "  store { i64, i1 } $pair, ptr $saved, align 8" {
-        fail .Evidence("changed task scope overflow guard")
+    if storage == .Spilled {
+        if lines[at + 1] != "  store { i64, i1 } $pair, ptr $saved, align 8" {
+            fail .Evidence("changed task scope overflow guard")
+        }
+        require_local_count(body, saved, 3)?
     }
-    let flag = release_value(lines[at + 2], "extractvalue { i64, i1 } $pair, 1")?
-    require_scope_guard(lines, at, flag)?
-    let sum = release_value(lines[at + 10], "load i64, ptr $saved, align 8")?
-    let address = release_value(lines[at + 11], "inttoptr i64 $sum to ptr")?
+    let guard = if storage == .Spilled { at + 2 } else { at + 1 }
+    let flag = require_address_guard(lines[guard..], pair)?
+    if storage == .Direct { require_task_trap_site(lines[guard + 4])? }
+    let read = if storage == .Spilled { "load i64, ptr $saved, align 8" } else { "extractvalue { i64, i1 } $pair, 0" }
+    let sum = release_value(lines[guard + 8], read)?
+    let address = release_value(lines[guard + 9], "inttoptr i64 $sum to ptr")?
     let load = " = load atomic i64, ptr $address monotonic, align 8, !noalias !"
-    let .Ok(read) = try std.text.split_once(lines[at + 12], load) else { fail .Evidence("missing atomic task scope read") }
-    if !thread_attribute(read.after) { fail .Evidence("unexpected task scope read attribute") }
-    require_local_count(body, saved, 3)?
+    let .Ok(atomic) = try std.text.split_once(lines[guard + 10], load) else { fail .Evidence("missing atomic task scope read") }
+    if !thread_attribute(atomic.after) { fail .Evidence("unexpected task scope read attribute") }
     for value in [flag, sum, address] { require_private_value(body, value)? }
 }
 
-priv fn expand_scope_offset(body: str, lines: [str], at: u64, offset: u64) -> str from {} fails { Failure } {
-    if at < 2 || at + 12 >= lines.len() { fail .Evidence("incomplete task scope read") }
+priv fn expand_scope_offset(body: str, lines: [str], at: u64, offset: u64, storage: ScopeRead) -> str from {} fails { Failure } {
+    let last = if storage == .Spilled { at + 12 } else { at + 11 }
+    if at < 2 || last >= lines.len() { fail .Evidence("incomplete task scope read") }
     let slot = release_value(lines[at - 2], "getelementptr i8, ptr @__blood_rt_tls, i64 0")?
     let base = release_value(lines[at - 1], "ptrtoint ptr $slot to i64")?
     let pair = release_value(lines[at], "call { i64, i1 } $UNSIGNED_ADD(i64 $base, i64 $offset)")?
     require_private_value(body, slot)?
     require_private_value(body, base)?
     require_local_count(body, pair, 3)?
-    require_scope_load(body, lines, at, pair)?
+    require_scope_load(body, lines, at, pair, storage)?
     expanded_address_sum(body, .{ pair, base, offset: "$offset" }, "$SCOPE_LOCALS$offset.")?
 }
 
-priv fn scope_offsets(body: str) -> str from {} fails { Failure } {
+priv fn scope_offsets(body: str, storage: ScopeRead = .Spilled) -> str from {} fails { Failure } {
     if body.contains("blood.scope.") { fail .Evidence("task scope local collision") }
     let lines = body.split("\n")
     let offsets = [TASK_TOKEN_CELL, TASK_TOKEN_PARENT]
@@ -70,7 +87,7 @@ priv fn scope_offsets(body: str) -> str from {} fails { Failure } {
     for i in 0..lines.len() {
         if !lines[i].contains(UNSIGNED_ADD) { continue }
         if next == offsets.len() { fail .Evidence("additional task scope addition") }
-        expanded = expand_scope_offset(expanded, lines, i, offsets[next])?
+        expanded = expand_scope_offset(expanded, lines, i, offsets[next], storage)?
         next += 1
     }
     if next != offsets.len() { fail .Evidence("missing task scope addition") }
@@ -80,6 +97,10 @@ priv fn scope_offsets(body: str) -> str from {} fails { Failure } {
 priv fn checked_scope_addresses(ir: str, symbol: str) -> str from {} fails { Failure } {
     require_declaration(ir, "declare { i64, i1 } $UNSIGNED_ADD(i64, i64) #", "")?
     if ir.split(UNSIGNED_ADD).len() != 4 { fail .Evidence("unexpected task address uses") }
+    if symbol == CANCELLATION_STATE {
+        let local = storage_definition(ir, "define internal fastcc noundef i8 @\"$symbol\"()", true)?
+        return replace_once(ir, local, scope_offsets(local, .Direct)?)?
+    }
     let signature = "\ndefine hidden fastcc void @\"$symbol\"("
     let .Ok(entry) = try std.text.split_once(ir, signature) else { fail .Evidence("missing task scope reader") }
     let .Ok(body) = try std.text.split_once(entry.after, "\n}") else { fail .Evidence("missing task scope exit") }

@@ -1,0 +1,77 @@
+// LLVM inlines time_left into these packet owners. Preserve the
+// original deadline at every static site. Only the first site can run
+// on the admitted timeout paths, enforced by the host binding.
+namespace checks
+
+priv struct DialSample {
+    alias: u64,
+    compare: str,
+    remaining: str,
+    exit: str,
+}
+
+priv fn checkpoint_site(alias: u64) -> DialSample from {} {
+    .{ alias, compare: "bb_3.i.i.i", remaining: "bb_7.i.i.i", exit: ".exit.i" }
+}
+
+priv fn duration_site(alias: u64) -> DialSample from {} {
+    .{ alias, compare: "bb_3.i.i", remaining: "bb_7.i.i", exit: ".exit" }
+}
+
+priv fn dial_samples(subject: str) -> Vec<DialSample> from {} {
+    if subject == BROWSER_TARGETS { return [checkpoint_site(0)] }
+    if subject == WAIT_FOR_ATTEMPT { return [duration_site(0), checkpoint_site(9)] }
+    let initial = if subject == DIAL_ENDPOINT { 3u64 } else { 0u64 }
+    [
+        checkpoint_site(initial), duration_site(14),
+        .{ alias: 23, compare: "bb_3.i.i.i41", remaining: "bb_7.i.i.i45", exit: ".exit.i50" },
+    ]
+}
+
+priv fn require_dial_duration(body: str, sample: DialSample, now: str, limit: str, exit: str) fails { Failure } {
+    let compared = continuation_arm(body, sample.compare)?.split("\n")
+    if compared.len() != 2 { fail .Evidence("wrong dial duration decision") }
+    let positive = release_value(compared[0], "icmp ult i64 $now, $limit")?
+    if compared[1] != "  br i1 $positive, label %${sample.remaining}, label %$exit" {
+        fail .Evidence("changed dial timeout comparison")
+    }
+    let active = continuation_arm(body, sample.remaining)?.split("\n")
+    let _ = release_value(active[0], "sub nuw i64 $limit, $now")?
+    if active[active.len() - 1] != "  br label %$exit" { fail .Evidence("changed dial duration transfer") }
+    require_private_value(body, positive)?
+    require_local_count(body, now, 3)?
+}
+
+priv fn require_dial_sample(
+    body: str, lines: [str], at: u64, sample: DialSample, symbol: str, limit: str,
+) fails { Failure } {
+    if at + 3 >= lines.len() { fail .Evidence("missing dial cancellation branch") }
+    let suffix = ", !noalias !${sample.alias}"
+    let now = release_value(lines[at], "call i64 @$CLOCK_PRIMITIVE(i32 8)$suffix")?
+    let state = release_value(lines[at + 1], "call fastcc i8 @\"$CANCELLATION_STATE\"()$suffix")?
+    let cancelled = release_value(lines[at + 2], "icmp eq i8 $state, 2")?
+    let exit = "\"$symbol${sample.exit}\""
+    if lines[at + 3] != "  br i1 $cancelled, label %$exit, label %${sample.compare}" {
+        fail .Evidence("wrong dial cancellation dispatch")
+    }
+    require_private_value(body, state)?
+    require_private_value(body, cancelled)?
+    require_dial_duration(body, sample, now, limit, exit)?
+}
+
+priv fn require_dial_samples(ir: str, body: str, clock: Definition, subject: str) fails { Failure } {
+    let expected = dial_samples(subject)
+    require_clock_read(body, ", !noalias !${expected[0].alias}")?
+    require_sample_uses(ir, CANCELLATION_STATE, expected.len(), true)?
+    require_declaration(ir, "define internal fastcc noundef i8 @\"$CANCELLATION_STATE\"() #", " align 64 {")?
+    let limit = if subject == BROWSER_TARGETS { "%arg_1" } else { "%arg_2" }
+    let lines = body.split("\n")
+    let seen = 0u64
+    for i in 0..lines.len() {
+        if !lines[i].contains(CLOCK_PRIMITIVE) { continue }
+        if seen == expected.len() { fail .Evidence("extra dial sample") }
+        require_dial_sample(body, lines, i, expected[seen], clock.symbol, limit)?
+        seen += 1
+    }
+    if seen != expected.len() || ir.contains("@\"${clock.symbol}\"") { fail .Evidence("missing inlined dial clock") }
+}
