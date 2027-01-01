@@ -1,0 +1,69 @@
+namespace checks
+
+// Exercise the checked control skeleton separately from the real compiled
+// bodies. Keep the forwarding call and register names explicit here.
+priv fn sql_clock_fixture(form: QueryForm, slot: u64) -> str from {} fails { Failure } {
+    let source = "define hidden fastcc void @\"query\"() {\nentry_alloca:\n"
+    if form == .Rpc { source.push("  %slen_2 = icmp sgt i64 %arg_2_len, -1\n") }
+    for line in sql_clock_route(form)? { source.push("$line\n") }
+    source.push("  call fastcc void @\"prep\"(ptr sret(%E_9d5f0a0959b82025a95d938e0b4bc374) align 8 %areg_8.i, ")
+    source.push("ptr nonnull align 8 dereferenceable(1016) %arg_0, ptr nonnull readonly align 8 ")
+    source.push("dereferenceable(48) %slot_$slot), !noalias !8\n  br label %bb_3.i\nbb_3.i:\n  ret void\n}\n")
+    move source
+}
+
+test "batch and parameterized SQL cannot bypass preparation through a UTF-8 guard" {
+    for (form, slot) in [(QueryForm.Batch, 3u64), (QueryForm.Rpc, 4u64)] {
+        let source = sql_clock_fixture(form, slot)?
+        require_sql_clock(source, "prep", form)?
+        for (old, bad) in [
+            ("i1 %uend_2", "i1 %uend_3"), ("label %ubad_2", "label %uok_3"),
+            ("label %uchk_3", "label %bb_3.i"), ("ubad_3:", "ubad_3:\n  ret void"),
+            ("dereferenceable(1016)", "dereferenceable(1008)"), ("dereferenceable(48)", "dereferenceable(40)"),
+            ("%arg_0", "%arg_1"), ("%slot_$slot", "%slot_0"), ("%areg_8.i", "%areg_9.i"),
+            ("br label %bb_3.i", "br i1 %ready, label %bb_3.i, label %uchk_2"),
+        ] {
+            let changed = replace_once(source, old, bad)?
+            assert (try require_sql_clock(changed, "prep", form)).is_err()
+        }
+    }
+}
+
+test "notification option arms both check their SQL boundary and join at the sole clock caller" {
+    let source = sql_clock_fixture(.Notification, 7)?
+    require_sql_clock(source, "prep", .Notification)?
+    for (old, bad) in [
+        ("i1 false, label %bb_3", "i1 false, label %bb_4"),
+        ("i1 true, label %bb_4", "i1 true, label %sw_unr_2"),
+        ("i1 %uc_6", "i1 %uc_13"), ("i1 %uc_12", "i1 %uc_5"),
+        ("i1 %uend_13", "i1 %uend_12"), ("br label %bb_3.i", "br label %bb_3"),
+    ] {
+        let changed = replace_once(source, old, bad)?
+        assert (try require_sql_clock(changed, "prep", .Notification)).is_err()
+    }
+    assert (try require_sql_clock(source, "prep", .Batch)).is_err()
+    assert (try require_sql_clock(source, "prep", .Stream)).is_err()
+}
+
+test "statement counts require a unique parameterized query with the original borrowed slice" {
+    let modules = Modules { directory: "", triple: DARWIN_ARM64 }
+    let body = "define hidden fastcc void @\"counts\"() {\nentry_alloca:\n"
+    body.push("  %slen_2 = icmp sgt i64 %arg_2_len, -1\n  call void @llvm.assume(i1 %slen_2)\n")
+    body.push("  call fastcc void @\"query\"(ptr sret(%E_9d5f0a0959b82025a95d938e0b4bc374) align 8 %areg_7, ")
+    body.push("ptr %arg_0, ptr %arg_1, ptr %arg_2_ptr, i64 %arg_2_len, ptr %arg_3)\n  ret void\n}\n")
+    let query = sql_clock_fixture(.Rpc, 4)?
+    let ir = "$body$query"
+    assert (try exec_clock_target(ir, modules, body)).is_err()
+    modules.primary.insert("mssql.Conn.query", .{ symbol: "query", shard: "" })
+    require_sql_clock(exec_clock_target(ir, modules, body)?, "prep", .Rpc)?
+    assert (try exec_clock_target("$ir$query", modules, body)).is_err()
+    for (old, bad) in [
+        ("i64 %arg_2_len, -1", "i64 %arg_2_len, 0"),
+        ("@llvm.assume(i1 %slen_2)", "@llvm.assume(i1 true)"),
+        ("%arg_2_ptr", "%arg_1"), ("%arg_0", "%arg_1"), ("%arg_3", "%arg_0"),
+        ("i64 %arg_2_len, ptr", "i64 0, ptr"), ("ret void", "br label %entry_alloca"),
+    ] {
+        let changed = replace_once(body, old, bad)?
+        assert (try exec_clock_target("$changed$query", modules, changed)).is_err()
+    }
+}

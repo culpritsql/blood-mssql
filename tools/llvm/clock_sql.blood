@@ -1,0 +1,55 @@
+// Direct SQL entry points retain the runtime's string-boundary checks.
+// Verify both edges of each check. Every returning path enters the
+// statement gate, and the trap arms end in unreachable.
+namespace checks
+
+priv const EXEC_WRAPPER: str = "mssql.Conn.exec"
+priv const SQL_RESULT_SLOT: str = "ptr sret(%E_9d5f0a0959b82025a95d938e0b4bc374) align 8"
+priv const QUERY_RANGE: str = "  call void @llvm.assume(i1 %slen_2)"
+
+priv fn clocked_query(name: str) -> Option<QueryForm> {
+    if name == EXEC_WRAPPER { return .Some(.Rpc) }
+    for form in [QueryForm.Batch, .Rpc, .Notification] {
+        if query_owner(form) == name { return .Some(form) }
+    }
+    .None
+}
+
+priv fn require_query_range(prefix: str) fails { Failure } {
+    let count = "  %slen_2 = icmp sgt i64 %arg_2_len, -1"
+    if !prefix.contains("$count\n$QUERY_RANGE\n") { fail .Evidence("wrong query argument bound") }
+}
+
+// The exec façade forwards the exact text, borrowed slice and service
+// table to Conn.query. Check the sole dynamic instance and original ABI.
+priv fn exec_clock_target(ir: str, modules: Modules, body: str) -> str from {} fails { Failure } {
+    let .Ok(query) = try modules.primary.get(query_owner(.Rpc)) else { fail .Evidence("missing count query") }
+    if ir.split(query.symbol).len() != 3 { fail .Evidence("wrong count query use count") }
+    let inputs = "ptr %arg_0, ptr %arg_1, ptr %arg_2_ptr, i64 %arg_2_len, ptr %arg_3"
+    let dispatch = "  call fastcc void @\"${query.symbol}\"($SQL_RESULT_SLOT %areg_7, $inputs)\n"
+    let prefix = entry_prefix(body, dispatch, ["entry_alloca"])?
+    require_query_range(prefix)?
+    if clock_route(prefix)? != [QUERY_RANGE.clone()] { fail .Evidence("count query can bypass the clock") }
+    anonymous_body(ir, "@\"${query.symbol}\"")?
+}
+
+priv fn require_sql_clock(body: str, preparation: str, form: QueryForm) fails { Failure } {
+    let slot: u64 = match form {
+        .Batch => 3,
+        .Rpc => 4,
+        .Notification => 7,
+        .Stream => fail Failure.Evidence("unexpected stream clock path"),
+    }
+    let owner = "ptr nonnull align 8 dereferenceable(1016) %arg_0"
+    let operation = "ptr nonnull readonly align 8 dereferenceable(48) %slot_$slot"
+    let args = "$SQL_RESULT_SLOT %areg_8.i, $owner, $operation"
+    let dispatch = "  call fastcc void @\"$preparation\"($args), !noalias !8\n"
+    let route = sql_clock_route(form)?
+    let blocks: Vec<str> = ["entry_alloca"]
+    for step in route {
+        if step.ends_with(":") { blocks.push(step[..(step.len() - 1)].clone()) }
+    }
+    let prefix = entry_prefix(body, dispatch, blocks)?
+    if form == .Rpc { require_query_range(prefix)? }
+    if clock_route(prefix)? != route { fail .Evidence("SQL query can bypass its clock dispatch") }
+}

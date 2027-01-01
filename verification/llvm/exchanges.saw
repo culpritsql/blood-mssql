@@ -795,10 +795,13 @@ let verify_query_text check = do {
     null_empty <- check false true;
     return ();
 };
-let query_text compact absent = do {
-    let word = llvm_int 64;
-    input <- llvm_alloc_readonly (llvm_array 3 word);
+let sql_input compact absent = do {
+    input <- llvm_alloc_readonly (llvm_array 3 (llvm_int 64));
     (p,n) <- command_text input compact absent;
+    return (input,p,n);
+};
+let query_text compact absent = do {
+    (input,p,n) <- sql_input compact absent;
     operation <- llvm_alloc operation_layout;
     return (input,operation,\tag -> do {
         llvm_points_to_at_type (llvm_elem operation 0) (llvm_int 8) (llvm_term tag);
@@ -812,6 +815,61 @@ let query_values last null_empty = if null_empty then return (llvm_null,{{ 0 : [
     n <- llvm_fresh_var "arguments" (llvm_int 64);
     llvm_precond {{ n <= last }};
     return (values,n);
+};
+
+// Admission consumes the same string and slice layouts as the operation
+// construction checks. Only the two authority fields and timeout are
+// readable in the connection. The service table stays uninitialized.
+let refused_sql clock inspect arguments kind compact absent = clock (\_ -> do {
+    (out,c,phase) <- refused_connection 124 kind {{ 0 : [8] }};
+    (sql,_,_) <- sql_input compact absent;
+    services <- llvm_alloc_readonly (llvm_int 64);
+    arguments out c sql services;
+    inspect out phase;
+});
+
+let batch_borrows out c sql services = llvm_execute_func [out,c,sql,services];
+
+let rpc_borrows null_empty out c sql services = do {
+    (values,n) <- query_values {{ 0x7fffffffffffffff : [64] }} null_empty;
+    llvm_execute_func [out,c,sql,values,llvm_term n,services];
+};
+let refused_rpc clock inspect = do {
+    let dispatch null_empty = refused_sql clock inspect (rpc_borrows null_empty) {{ 1 : [8] }};
+    verify_query_text (dispatch false);
+    verify_query_text (dispatch true);
+};
+
+// Notification RPC is selected by a present slice, even when empty.
+// The absent descriptor's pointer and all notification bytes stay opaque.
+let notification_views batch null_empty = do {
+    let word = llvm_int 64;
+    notification <- llvm_alloc_readonly (llvm_array 7 word);
+    args <- llvm_alloc_readonly (llvm_struct_type [llvm_pointer word,word]);
+    let notify op index = llvm_points_to_at_type (llvm_elem op index) (llvm_pointer word) notification;
+    if batch then do {
+        llvm_points_to (llvm_elem args 1) (llvm_term {{ ~zero : [64] }});
+        return (notification,args,\op -> notify op 3);
+    } else do {
+        (values,n) <- query_values {{ 0xfffffffffffffffe : [64] }} null_empty;
+        llvm_points_to args (llvm_struct_value [values,llvm_term n]);
+        return (notification,args,\op -> do {
+            query_slice op 3 values n;
+            notify op 5;
+        });
+    };
+};
+
+let notified_borrows batch null_empty out c sql services = do {
+    (notification,args,_) <- notification_views batch null_empty;
+    llvm_execute_func [out,c,sql,notification,args,services];
+};
+
+let refused_notifications clock inspect = do {
+    let dispatch = refused_sql clock inspect;
+    verify_query_text (dispatch (notified_borrows true false) {{ 7 : [8] }});
+    verify_query_text (dispatch (notified_borrows false false) {{ 8 : [8] }});
+    verify_query_text (dispatch (notified_borrows false true) {{ 8 : [8] }});
 };
 
 // Check every bit pattern of the twelve-word Request. In a separate
