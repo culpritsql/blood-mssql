@@ -69,7 +69,8 @@ func prepare(id string, control rowControl) (exchange, error) {
 		return exchange{}, errors.New("missing comparison batch")
 	}
 	script := exchange{
-		query: wide(query), probe: wide(probe), rows: reply, status: probeReply(),
+		profile: profileFor(id, shape),
+		query:   wide(query), probe: wide(probe), rows: reply, status: probeReply(),
 		connectionIDs:   id == "tiberius",
 		initialSettings: id == "tedious",
 	}

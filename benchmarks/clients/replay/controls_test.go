@@ -49,15 +49,18 @@ func TestNullableEncodingOverOneCompleteCycle(t *testing.T) {
 	}
 }
 
-func TestRowControls(t *testing.T) {
-	// Independent wire values for the last field, the final SELECT DONE
-	// and the complete ERROR body. These do not use the fixture writers.
-	errorTail := []byte{
+// The complete ERROR and final DONE_ERROR, independent of the writers.
+func expectedErrorTail() []byte {
+	return []byte{
 		0xaa, 46, 0, 0x51, 0xc3, 0, 0, 1, 16, 10, 0,
 		'l', 0, 'a', 0, 't', 0, 'e', 0, ' ', 0, 'e', 0, 'r', 0, 'r', 0, 'o', 0, 'r', 0,
 		6, 'R', 0, 'e', 0, 'p', 0, 'l', 0, 'a', 0, 'y', 0, 0, 1, 0, 0, 0,
 		0xfd, 2, 0, 0xc1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 	}
+}
+
+func TestRowControls(t *testing.T) {
+	// Independent wire values for the last field and final SELECT DONE.
 	cases := []struct {
 		shape               string
 		last, changed, done []byte
@@ -92,7 +95,7 @@ func TestRowControls(t *testing.T) {
 			data, err = controlReply(tc.shape, lateError)
 			failed := controlPayload(t, data, err)
 			rest, ok := bytes.CutPrefix(failed, rows)
-			if !ok || !bytes.Equal(rest, errorTail) {
+			if !ok || !bytes.Equal(rest, expectedErrorTail()) {
 				t.Fatal("expected every valid row, ERROR and final DONE_ERROR")
 			}
 		})

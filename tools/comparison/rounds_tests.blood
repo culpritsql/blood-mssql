@@ -26,7 +26,7 @@ priv layer ReplayPeer(controls: u64, receipts: u64): std.sys.Process needs { std
         }
         if cmd.args.len() != 1 { fail std.sys.io(.Invalid, "") }
         if call > controls + receipts { return std.sys.Output { status: .Code(0), stdout: "", stderr: "" } }
-        for shape in replay_shapes() {
+        for shape in selected_shapes(.Types) {
             if !env.contains("BLOOD_TEST_ROW_CASE=$shape") { continue }
             let .Ok(job) = try replay_workload(shape) else { fail std.sys.io(.Invalid, "") }
             let receipt = client_fixture(job)
@@ -42,14 +42,16 @@ priv layer ReplayPeer(controls: u64, receipts: u64): std.sys.Process needs { std
 priv fn fixture_pair(clients: [str]) -> Vec<Vec<ClientPass>> from {}
     needs { std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Failure }
 {
+    let plan = comparison_plan(clients, .Standard)?
     provide { ReplayPeer(0, 16 * clients.len()) } {
-        [measure_round("peer", clients, 0)?.runs, measure_round("peer", clients, 1)?.runs]
+        [measure_round("peer", plan.groups, 0)?.runs, measure_round("peer", plan.groups, 1)?.runs]
     }
 }
 
 @tag("host")
 test "comparison summary pools all query times and counts one process CPU total per direction" {
     let clients: Vec<str> = ["blood", "go"]
+    let plan = comparison_plan(clients, .Standard)?
     let rounds = provide { std.sys.Process.Test, std.sys.Env.Empty, std.sys.Stdio.Null } {
         fixture_pair(clients)?
     }
@@ -67,8 +69,8 @@ test "comparison summary pools all query times and counts one process CPU total 
         }
     }
     rounds[0][0].receipt.client.samples[24].duration_ns = 10_000_000
-    let summary = comparison_summary(clients, 2, rounds)?
-    let lines = summary.trim().split("\n")
+    let summary = comparison_summary(plan.groups, 2, rounds)?
+    let lines = summary.aggregate.trim().split("\n")
     assert lines.len() == 9
     let columns = lines[0].split("\t")
     assert columns == ["shape", "driver", "rounds", "processes", "queries", "rows", "elapsed_ns", "cpu_ns",
@@ -85,39 +87,40 @@ test "comparison summary pools all query times and counts one process CPU total 
 @tag("host")
 test "comparison summary refuses lost processes, repeated directions and overflowing totals" {
     let clients: Vec<str> = ["blood"]
+    let plan = comparison_plan(clients, .Standard)?
     let rounds = provide { std.sys.Process.Test, std.sys.Env.Empty, std.sys.Stdio.Null } {
         fixture_pair(clients)?
     }
-    assert (try comparison_summary(clients, 3, rounds)) is .Err(.Evidence(_))
-    assert (try comparison_summary(clients, 1, rounds[..1])) is .Err(.Evidence(_))
+    assert (try comparison_summary(plan.groups, 3, rounds)) is .Err(.Evidence(_))
+    assert (try comparison_summary(plan.groups, 0, rounds[..0])) is .Err(.Evidence(_))
     rounds[1][0].direction = "Reverse"
-    assert (try comparison_summary(clients, 2, rounds)) is .Err(.Evidence(_))
+    assert (try comparison_summary(plan.groups, 2, rounds)) is .Err(.Evidence(_))
     rounds[1][0].direction = "Forward"
     rounds[1][0].driver = "go"
-    assert (try comparison_summary(clients, 2, rounds)) is .Err(.Evidence(_))
+    assert (try comparison_summary(plan.groups, 2, rounds)) is .Err(.Evidence(_))
     rounds[1][0].driver = "blood"
     rounds[1][0].receipt.client.cpu_ns = std.u64.MAX
-    assert (try comparison_summary(clients, 2, rounds)) is .Err(.Evidence(_))
+    assert (try comparison_summary(plan.groups, 2, rounds)) is .Err(.Evidence(_))
     rounds[1][0].receipt.client.cpu_ns = 1
     rounds[1][0].receipt.client.samples[24].duration_ns = std.u64.MAX - 400_000
-    assert (try comparison_summary(clients, 2, rounds)) is .Err(.Evidence(_))
+    assert (try comparison_summary(plan.groups, 2, rounds)) is .Err(.Evidence(_))
     let _ = rounds[1][0].receipt.client.samples.try_pop()
-    assert (try comparison_summary(clients, 2, rounds)) is .Err(.Evidence(_))
+    assert (try comparison_summary(plan.groups, 2, rounds)) is .Err(.Evidence(_))
     let _ = rounds[1].try_pop()
-    assert (try comparison_summary(clients, 2, rounds)) is .Err(.Evidence(_))
+    assert (try comparison_summary(plan.groups, 2, rounds)) is .Err(.Evidence(_))
 }
 
 @tag("host")
 test "replay publishes one leading control phase and complete receipts in each rotated order" {
     provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Null } {
         create_dir("one")?
-        provide { ReplayPeer(8, 8) } { measure_clients("one", "peer", ["blood"], 1)? }
+        provide { ReplayPeer(8, 8) } { measure_clients("one", "peer", comparison_plan(["blood"], .Standard)?.groups, 1)? }
         assert read_text("one/client-summary.tsv")?.trim().split("\n").len() == 9
         assert std.json.decode<Vec<ClientPass>>(read_text("one/client-samples.json")?)?.len() == 8
         assert !std.sys.Fs.exists("one/round-1")? && !std.sys.Fs.exists("one/client-aggregate.tsv")?
 
         create_dir("two")?
-        provide { ReplayPeer(48, 96) } { measure_clients("two", "peer", client_catalog(), 2)? }
+        provide { ReplayPeer(48, 96) } { measure_clients("two", "peer", comparison_plan(client_catalog(), .Standard)?.groups, 2)? }
         assert read_text("two/client-controls.tsv")?.trim().split("\n").len() == 49
         assert read_text("two/client-aggregate.tsv")?.trim().split("\n").len() == 25
         assert !std.sys.Fs.exists("two/client-samples.json")?
@@ -147,13 +150,13 @@ test "replay failure and cancellation keep partial evidence out of the aggregate
         let dir = std.r#test.TempDir.with_prefix("blood-replay")?
         let root = dir.path()
         try {
-            let result = provide { ReplayPeer(8, 15) } { try measure_clients(root, "peer", ["blood"], 2) }
+            let result = provide { ReplayPeer(8, 15) } { try measure_clients(root, "peer", comparison_plan(["blood"], .Standard)?.groups, 2) }
             assert result == .Err(.Evidence("malformed replay receipt"))
             assert std.sys.Fs.exists("$root/round-1/client-samples.json")?
             assert !std.sys.Fs.exists("$root/round-2")? && !std.sys.Fs.exists("$root/client-aggregate.tsv")?
             scope {
                 std.tasks.scope_token().cancel()
-                let cancelled = try measure_clients(root, "peer", ["blood"], 2)
+                let cancelled = try measure_clients(root, "peer", comparison_plan(["blood"], .Standard)?.groups, 2)
                 assert cancelled == .Err(.Action("benchmark cancelled"))
                 let empty = ClientRound { table: client_table(), runs: [] }
                 assert (try save_round(root, 2, 1, empty)) == .Err(.Action("benchmark cancelled"))

@@ -1,13 +1,15 @@
 use crate::Result;
+use crate::typed::{Fixture, Layout, TypedRow};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
     Probe,
     Numeric,
     Unicode,
+    Typed(Layout),
 }
 
-pub trait Fields {
+pub trait Fields: TypedRow {
     fn int(&self, index: usize) -> Result<i32>;
     fn bigint(&self, index: usize) -> Result<Option<i64>>;
     fn text(&self, index: usize) -> Result<&str>;
@@ -82,6 +84,7 @@ pub enum Workload {
     Nullable,
     Unicode(TextField),
     MixedText(Box<[TextField; 8]>),
+    Typed(Box<Fixture>),
 }
 
 impl Workload {
@@ -103,7 +106,7 @@ impl Workload {
                 ]
                 .map(TextField::new),
             ))),
-            _ => Err("unknown workload"),
+            _ => Ok(Self::Typed(Box::new(Fixture::parse(name)?))),
         }
     }
 
@@ -111,6 +114,7 @@ impl Workload {
         match self {
             Self::Numeric | Self::Nullable => 65_536,
             Self::Unicode(_) | Self::MixedText(_) => 8192,
+            Self::Typed(fixture) => fixture.rows(),
         }
     }
 
@@ -140,6 +144,7 @@ impl Batch for RowCheck<'_> {
         match self.workload {
             Workload::Numeric | Workload::Nullable => Shape::Numeric,
             Workload::Unicode(_) | Workload::MixedText(_) => Shape::Unicode,
+            Workload::Typed(fixture) => Shape::Typed(fixture.layout()),
         }
     }
 
@@ -168,6 +173,7 @@ impl Batch for RowCheck<'_> {
                 actual.unwrap_or(0) as u64
             }
             Workload::Unicode(field) => field.check(row.text(1)?, "unicode value")?,
+            Workload::Typed(fixture) => fixture.check(row, next)?,
             Workload::MixedText(fields) => {
                 let field = &fields[n as usize % fields.len()];
                 field.check(row.text(1)?, "mixedtext value")?

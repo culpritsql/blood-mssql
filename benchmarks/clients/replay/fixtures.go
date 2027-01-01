@@ -4,7 +4,6 @@ package main
 
 import (
 	"encoding/binary"
-	"errors"
 	"strconv"
 	"strings"
 	"unicode/utf16"
@@ -103,7 +102,7 @@ func dataRows(shape string) ([]byte, uint64, error) {
 			strings.Repeat("e\u0301|ß", 24), strings.Repeat("q", 255),
 		), textCount, nil
 	default:
-		return nil, 0, errors.New("unknown shape")
+		return typedRows(shape)
 	}
 }
 
@@ -180,7 +179,7 @@ func environment(data, change []byte) []byte {
 	return append(binary.LittleEndian.AppendUint16(append(data, 0xe3), uint16(len(change))), change...)
 }
 
-func loginReply() []byte {
+func loginReply(features []byte) []byte {
 	env := shortName([]byte{4}, strconv.Itoa(packetSize))
 	env = shortName(env, "4096")
 	database := shortName(shortName([]byte{1}, "blood_lab"), "master")
@@ -191,5 +190,6 @@ func loginReply() []byte {
 	ack := shortName([]byte{1, 0x74, 0, 0, 4}, "Replay")
 	ack = append(ack, 17, 0, 0, 1)
 	data = append(binary.LittleEndian.AppendUint16(append(data, 0xad), uint16(len(ack))), ack...)
+	data = append(data, features...)
 	return packets(append(data, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
 }

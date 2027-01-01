@@ -1,5 +1,6 @@
 mod driver;
 mod stream;
+mod typed;
 mod workload;
 
 use driver::{Connection, Driver};

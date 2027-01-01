@@ -45,6 +45,18 @@ test('connection options enforce a single local strict connection and bounded pa
   assert.throws(() => settings({ ...env, NODE_TLS_REJECT_UNAUTHORIZED: '0' }));
 });
 
+test('native vector negotiation is enabled only for the float32 workload', () => {
+  for (const name of ['Numeric', 'Unicode', 'Nullable', 'MixedText', 'MixedRow', 'Vector']) {
+    const { config } = settings({ ...env, BLOOD_TEST_ROW_CASE: name });
+    const connection = new Connection(config);
+    try {
+      assert.equal(connection.config.options.vectorTypeSupport, name === 'Vector' ? 'v1' : 'off');
+    } finally {
+      connection.close();
+    }
+  }
+});
+
 const options = { tdsVersion: '7_4' };
 function metadata(type, colName) {
   const descriptor = Buffer.from('000000000000' + type, 'hex');

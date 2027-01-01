@@ -1,3 +1,5 @@
+import { typedWorkload } from './typed.js';
+
 // Tedious reports the nullable TDS integer form as IntN with a byte width.
 function integer(column, bytes) {
   const name = column?.type?.name;
@@ -37,13 +39,14 @@ function expectedText(name) {
       ];
       break;
     default:
-      throw new Error();
+      return undefined;
   }
   return values.map(text => ({ text, bytes: Buffer.byteLength(text, 'utf8') }));
 }
 
 export function workload(name) {
   const values = expectedText(name);
+  if (values === undefined) return typedWorkload(name);
   const nullable = name === 'Nullable';
   return () => ({
     count: values ? 8_192 : 65_536,

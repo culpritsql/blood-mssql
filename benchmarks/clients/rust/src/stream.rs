@@ -104,7 +104,14 @@ macro_rules! typed_events {
             fn deliver(self, result: &mut OneSet<impl Batch>) -> Result<()> {
                 match self {
                     Self::Metadata(meta) => {
-                        result.start(meta.result_index(), meta.columns().shape()?)
+                        let shape = match result.check.shape() {
+                            Shape::Typed(layout) => {
+                                layout.check(meta.columns())?;
+                                Shape::Typed(layout)
+                            }
+                            _ => meta.columns().shape()?,
+                        };
+                        result.start(meta.result_index(), shape)
                     }
                     Self::Row(row) => result.row(row.result_index(), &row),
                 }

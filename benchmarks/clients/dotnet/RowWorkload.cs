@@ -1,3 +1,4 @@
+using System.Data;
 using System.Data.Common;
 using System.Text;
 
@@ -7,8 +8,16 @@ internal sealed class RowWorkload
 
     private readonly bool nullable;
     private readonly TextField[]? texts;
+    private readonly TypedRows? typed;
 
     public int Rows { get; }
+    internal CommandBehavior Behavior => typed?.Behavior ?? CommandBehavior.Default;
+
+    private RowWorkload(TypedRows typed)
+    {
+        this.typed = typed;
+        Rows = typed.Rows;
+    }
 
     private RowWorkload(bool nullable)
     {
@@ -22,7 +31,7 @@ internal sealed class RowWorkload
         texts = values.Select(value => new TextField(value, Encoding.UTF8.GetByteCount(value))).ToArray();
     }
 
-    private static string Repeat(string text, int count) => string.Concat(Enumerable.Repeat(text, count));
+    internal static string Repeat(string text, int count) => string.Concat(Enumerable.Repeat(text, count));
 
     internal static RowWorkload For(string name) => name switch
     {
@@ -31,11 +40,14 @@ internal sealed class RowWorkload
         "Unicode" => new(Repeat("λz", 128)),
         "MixedText" => new(Repeat("North ", 24), "", "café", "A\0B", Repeat("東京港", 24),
             Repeat("orbit 🌍/", 16), Repeat("e\u0301|ß", 24), new string('q', 255)),
-        _ => throw new InvalidDataException()
+        _ => new(TypedRows.For(name))
     };
 
     internal long Consume(DbDataReader reader)
     {
+        if (typed is not null)
+            return typed.Consume(reader);
+
         var type = texts is null ? typeof(long) : typeof(string);
         if (reader.FieldCount != 2 || reader.GetName(0) != "n" || reader.GetName(1) != "v" ||
             reader.GetFieldType(0) != typeof(int) || reader.GetFieldType(1) != type)

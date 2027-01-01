@@ -112,8 +112,8 @@ internal static class Program
 
     private static long Execute(SqlCommand batch, RowWorkload workload)
     {
-        // A default SqlDataReader streams forward and exposes any additional sets.
-        using var reader = batch.ExecuteReader();
+        // Sequential access streams MAX fields and still exposes additional sets.
+        using var reader = batch.ExecuteReader(workload.Behavior);
         return workload.Consume(reader);
     }
 

@@ -3,7 +3,7 @@ using System.Diagnostics;
 using Microsoft.Data.SqlClient;
 
 // A separate build entry point using only synthetic in-memory results.
-internal static class ContractChecks
+internal static partial class ContractChecks
 {
     internal static void Main()
     {
@@ -13,6 +13,7 @@ internal static class ContractChecks
         Nullable();
         Unicode();
         MixedText();
+        TypedMatrix();
         Output();
     }
 

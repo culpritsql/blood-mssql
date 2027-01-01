@@ -5,7 +5,7 @@ namespace mssql.sql
 @derive(Copy, Eq)
 priv enum RowForm { Buffered, Callback, Pull }
 
-priv enum RowValues { Squares, NullableSquares, Uniform(str), Mixed([str; 8]) }
+priv enum RowValues { Squares, NullableSquares, Uniform(str), Mixed([str; 8]), Typed(Vec<ReplayField>) }
 
 priv struct RowWorkload {
     priv name: str,
@@ -40,7 +40,7 @@ priv fn row_workload(name: str, query: str) -> RowWorkload from {} fails { RowTi
         "Unicode" => RowWorkload { name: name.clone(), form, query: query.clone(), count: 8192, values: .Uniform(row_text()) },
         "Nullable" => RowWorkload { name: name.clone(), form, query: query.clone(), count: 65536, values: .NullableSquares },
         "MixedText" => RowWorkload { name: name.clone(), form, query: query.clone(), count: 8192, values: .Mixed(mixed_text()) },
-        _ => fail .Workload,
+        shape => typed_workload(shape, name, form, query)?,
     }
 }
 
@@ -50,13 +50,18 @@ priv enum RowStage { Columns, Values, Ended, Rejected }
 @derive(Copy)
 priv struct RowObservation {
     priv stage: RowStage = .Columns,
+    priv width: u64 = 0,
     priv rows: u64 = 0,
     priv digest: u64 = 0,
 }
 
-priv fn observe_header(mut seen: RowObservation, columns: [tds.Column]) {
-    let valid = seen.stage == .Columns && columns.len() == 2 && columns[0].name == "n" && columns[1].name == "v"
+priv fn observe_header(job: RowWorkload, mut seen: RowObservation, columns: [tds.Column]) {
+    let valid = seen.stage == .Columns && match job.values {
+        .Typed(fields) => typed_header(fields, columns),
+        _ => columns.len() == 2 && columns[0].name == "n" && columns[1].name == "v",
+    }
     seen.stage = if valid { RowStage.Values } else { RowStage.Rejected }
+    seen.width = columns.len()
 }
 
 priv fn verified_text(expected: str, field: tds.Value) -> Option<u64> {
@@ -64,8 +69,10 @@ priv fn verified_text(expected: str, field: tds.Value) -> Option<u64> {
     .None
 }
 
-priv fn verified_field(job: RowWorkload, n: u64, field: tds.Value) -> Option<u64> {
+priv fn verified_fields(job: RowWorkload, n: u64, fields: [tds.Value]) -> Option<u64> {
+    let field = fields[1]
     match job.values {
+        .Typed(expected) => return typed_digest(expected, n, fields),
         .Uniform(text) => return verified_text(text, field),
         .Mixed(texts) => return verified_text(texts[n % 8], field),
         .NullableSquares => {
@@ -81,14 +88,14 @@ priv fn verified_field(job: RowWorkload, n: u64, field: tds.Value) -> Option<u64
 }
 
 priv fn observe_values(job: RowWorkload, mut seen: RowObservation, fields: [tds.Value]) {
-    if seen.stage != .Values || seen.rows >= job.count || fields.len() != 2 {
+    if seen.stage != .Values || seen.rows >= job.count || fields.len() != seen.width {
         seen.stage = .Rejected
         return
     }
     let next = seen.rows + 1
     let .Int(ordinal) = fields[0] else { seen.stage = .Rejected; return }
     if ordinal != next.to_i32() { seen.stage = .Rejected; return }
-    let .Some(value) = verified_field(job, next, fields[1]) else { seen.stage = .Rejected; return }
+    let .Some(value) = verified_fields(job, next, fields) else { seen.stage = .Rejected; return }
     seen.digest += ordinal.to_u64() + value
     seen.rows = next
 }
@@ -100,7 +107,7 @@ priv fn observe_end(job: RowWorkload, mut seen: RowObservation, count: Option<u6
 
 priv fn observe_event(job: RowWorkload, mut seen: RowObservation, event: tds.ReplyEvent) {
     match event {
-        .Metadata(columns) => observe_header(mut seen, columns),
+        .Metadata(columns) => observe_header(job, mut seen, columns),
         .Row(fields) => observe_values(job, mut seen, fields),
         .EndSet(count) => observe_end(job, mut seen, count),
     }
@@ -110,7 +117,7 @@ priv fn observe_buffered(job: RowWorkload, result: tds.QueryResult) -> RowObserv
     let seen = RowObservation {}
     if result.sets.len() != 1 { return seen }
     let rows = result.sets[0]
-    observe_header(mut seen, rows.columns)
+    observe_header(job, mut seen, rows.columns)
     for row in rows.rows { observe_values(job, mut seen, row) }
     observe_end(job, mut seen, rows.row_count)
     seen

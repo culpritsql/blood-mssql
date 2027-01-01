@@ -11,7 +11,7 @@ priv fn setting(key: str) -> str from {} needs { std.sys.Env } fails { Stage } {
     move value
 }
 
-priv fn open_session() -> mssql.Conn
+priv fn open_session(native: tds.NativeTypes) -> mssql.Conn
     needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { Stage }
 {
@@ -23,7 +23,7 @@ priv fn open_session() -> mssql.Conn
     let config = mssql.Config {
         host: "127.0.0.1", port: endpoint, packet_size: size,
         auth: .Sql { user: "blood_app", password: std.Redacted.new<str>(setting("PASSWORD")?) },
-        database: "blood_lab", application_name: "blood-compare",
+        database: "blood_lab", application_name: "blood-compare", native,
         connect_timeout_ms: 10_000, request_timeout_ms: 120_000,
     }
     let path = setting("ROOT")?
@@ -39,9 +39,11 @@ priv struct Session {
     packet: i32,
 }
 
-priv fn probe(mut c: mssql.Conn, sql: str) -> Session
+priv fn probe(mut c: mssql.Conn, sql: str, native: tds.NativeTypes, require_utf8: bool) -> Session
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Stage }
 {
+    // A UTF-8 collation alone cannot establish that the peer accepted UTF8_SUPPORT.
+    if c.native_types() != native || (require_utf8 && !c.utf8_enabled()) { fail .Probe }
     let .Ok(result) = try c.simple_query(sql) else { fail .Probe }
     if result.sets.len() != 1 || result.sets[0].rows.len() != 1 { fail .Probe }
     let row = result.sets[0].rows[0]
@@ -61,8 +63,10 @@ priv fn run() -> str from {}
     let sql = setting("ROW_SQL")?
     let .Ok(job) = try row_workload("${name}.Pull", sql) else { fail .Configuration }
     let check = setting("ROW_PROBE")?
-    let conn = open_session()?
-    let .Ok(first) = try probe(mut conn, check) else {
+    let native = tds.NativeTypes { json: name == "Json", vector: name == "Vector" }
+    let require_utf8 = name == "Utf8" || native.json || native.vector
+    let conn = open_session(native)?
+    let .Ok(first) = try probe(mut conn, check, native, require_utf8) else {
         if conn.close_checked().is_some() { fail .Close }
         fail .Probe
     }
@@ -75,7 +79,7 @@ priv fn run() -> str from {}
         },
     }
     let ready = !returned.is_closed() && returned.tx_status() == .Idle
-    let final_query = try probe(mut returned, check)
+    let final_query = try probe(mut returned, check, native, require_utf8)
     let shutdown = returned.close_checked()
     if shutdown.is_some() { fail .Close }
     let .Ok(last) = final_query else { fail .Probe }

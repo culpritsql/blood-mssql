@@ -1,0 +1,195 @@
+/// Alternating typed values for the replay peer. Construct the complete
+/// expected columns and both variants once before starting measurements.
+namespace mssql.sql
+
+priv const REPLAY_ROWS: u64 = 16_384
+priv const LOB_ROWS: u64 = 1_024
+priv const LARGE_FIELD_ROWS: u64 = 256
+priv const WESTERN: [u8; 5] = [9, 4, 0xd0, 0, 52]
+priv const UTF8_COLLATION: [u8; 5] = [9, 4, 0xd0, 36, 0]
+
+priv struct ReplayField {
+    priv column: tds.Column,
+    priv references: [tds.Value; 2],
+}
+
+priv fn row_pair(
+    sql_type: tds.SqlType, descriptor: tds.ColumnDescriptor, move odd: tds.Value, move even: tds.Value,
+    move extra: Option<std.Box<tds.ColumnMetadata>> = .None,
+) -> ReplayField from {} {
+    let column = tds.Column { name: "v", sql_type, nullable: false, descriptor, extra: move extra }
+    .{ column: move column, references: [move odd, move even] }
+}
+
+// Exact base-ten coefficients. The 38-digit values use separate u64
+// limbs, with no intermediate conversion to floating point.
+priv fn decimal_pair(wide: bool) -> ReplayField {
+    if wide {
+        return row_pair(.Decimal { precision: 38, scale: 8 }, .{ tag: 0x6c, max_bytes: 17 },
+            .Decimal(.{ precision: 38, scale: 8, negative: true, hi: 669260594276348691, lo: 14143994781733811022 }),
+            .Decimal(.{ precision: 38, scale: 8, hi: 1271595080335964747, lo: 11625339749970575637 }))
+    }
+    row_pair(.Decimal { precision: 18, scale: 4 }, .{ tag: 0x6a, max_bytes: 9 },
+        .Decimal(.{ precision: 18, scale: 4, negative: true, lo: 123_456_250 }),
+        .Decimal(.{ precision: 18, scale: 4, lo: 987_651_250 }))
+}
+
+priv fn scalar_pair(shape: str) -> ReplayField from {} fails { RowTimingFailure } {
+    match shape {
+        "Bit" => row_pair(.Bit, .{ tag: 0x32, max_bytes: 1 }, .Bit(true), .Bit(false)),
+        "TinyInt" => row_pair(.TinyInt, .{ tag: 0x30, max_bytes: 1 }, .TinyInt(7), .TinyInt(251)),
+        "SmallInt" => row_pair(.SmallInt, .{ tag: 0x34, max_bytes: 2 }, .SmallInt(-12345), .SmallInt(23456)),
+        "Int" => row_pair(.Int, .{ tag: 0x38, max_bytes: 4 }, .Int(-123456789), .Int(1234567890)),
+        "BigInt" => row_pair(.BigInt, .{ tag: 0x7f, max_bytes: 8 }, .BigInt(-1234567890123), .BigInt(4567890123456)),
+        "Real" => row_pair(.Real, .{ tag: 0x3b, max_bytes: 4 }, .Real(-123.125), .Real(456.5)),
+        "Float" => row_pair(.Float, .{ tag: 0x3e, max_bytes: 8 }, .Float(-1234567.625), .Float(987654.125)),
+        "Decimal" | "Decimal38" => decimal_pair(shape == "Decimal38"),
+        "SmallMoney" => row_pair(.SmallMoney, .{ tag: 0x7a, max_bytes: 4 }, .SmallMoney(-1_231_250), .SmallMoney(54_328_750)),
+        "Money" => row_pair(.Money, .{ tag: 0x3c, max_bytes: 8 }, .Money(-12_345_676_250), .Money(9_876_541_250)),
+        "Guid" => row_pair(.Guid, .{ tag: 0x24, max_bytes: 16 },
+            .Guid(.{ hi: 0x0011223344556677, lo: 0x8899aabbccddeeff }),
+            .Guid(.{ hi: 0xfedcba9876543210, lo: 0x0123456789abcdef })),
+        _ => fail .Workload,
+    }
+}
+
+priv fn temporal_pair(shape: str) -> ReplayField from {} fails { RowTimingFailure } {
+    // 2000-02-29 and 2024-12-31. Modern days start at 0001-01-01,
+    // legacy days at 1900-01-01. The two offsets cross UTC midnight.
+    match shape {
+        "Date" => row_pair(.Date, .{ tag: 0x28, max_bytes: 3 }, .Date(730178), .Date(739250)),
+        "Time" => row_pair(.Time(7), .{ tag: 0x29, max_bytes: 5 },
+            .Time { ticks: 37_231_250_000, scale: 7 }, .Time { ticks: 769_438_750_000, scale: 7 }),
+        "DateTime2" => row_pair(.DateTime2(7), .{ tag: 0x2a, max_bytes: 8 },
+            .DateTime2 { days: 730178, ticks: 37_231_250_000, scale: 7 },
+            .DateTime2 { days: 739250, ticks: 769_438_750_000, scale: 7 }),
+        "DateTimeOffset" => row_pair(.DateTimeOffset(7), .{ tag: 0x2b, max_bytes: 10 },
+            .DateTimeOffset { days: 730177, ticks: 703_231_250_000, scale: 7, offset_minutes: 330 },
+            .DateTimeOffset { days: 739251, ticks: 31_438_750_000, scale: 7, offset_minutes: -210 }),
+        "SmallDateTime" => row_pair(.SmallDateTime, .{ tag: 0x3a, max_bytes: 4 },
+            .SmallDateTime { days: 36583, minutes: 62 }, .SmallDateTime { days: 45655, minutes: 1282 }),
+        "DateTime" => row_pair(.DateTime, .{ tag: 0x3d, max_bytes: 8 },
+            .DateTime { days: 36583, ticks: 1_116_936 }, .DateTime { days: 45655, ticks: 23_083_044 }),
+        _ => fail .Workload,
+    }
+}
+
+priv fn payload_pattern(repeats: u64, reversed: bool) -> Vec<u8> {
+    let pattern: [u8; 4] = if reversed { [255, 128, 127, 0] } else { [0, 127, 128, 255] }
+    let bytes = Vec.with_capacity<u8>(repeats * 4)
+    for _ in 0..repeats {
+        for byte in pattern { bytes.push(byte) }
+    }
+    move bytes
+}
+
+priv fn binary_pair(tag: u8, width: u32, odd: u64, even: u64) -> ReplayField {
+    row_pair(.Binary, .{ tag, max_bytes: width },
+        .Binary(payload_pattern(odd, false)), .Binary(payload_pattern(even, true)))
+}
+
+priv fn legacy_pair(shape: str) -> ReplayField from {} fails { RowTimingFailure } {
+    let extra = std.Box.new(tds.ColumnMetadata.Legacy { table: [] })
+    match shape {
+        "LegacyText" => row_pair(.LegacyText, .{ tag: 0x23, max_bytes: 0x7fff_ffff, collation: .Some(WESTERN) },
+            .LegacyText(std.text.repeat("café £", 32)), .LegacyText(std.text.repeat("naïve €", 48)), .Some(move extra)),
+        "NText" => row_pair(.NText, .{ tag: 0x63, max_bytes: 0x7fff_fffe, collation: .Some(WESTERN) },
+            .NText(std.text.repeat("λz", 96)), .NText(std.text.repeat("東京🌍", 64)), .Some(move extra)),
+        "Image" => row_pair(.Image, .{ tag: 0x22, max_bytes: 0x7fff_ffff },
+            .Image(payload_pattern(64, false)), .Image(payload_pattern(128, true)), .Some(move extra)),
+        _ => fail .Workload,
+    }
+}
+
+priv fn int_variant(n: i32) -> tds.Value {
+    .Variant { base: std.Box.new(tds.Value.Int(n)), tag: 0x38, max_bytes: 0, collation: .None }
+}
+
+priv fn replay_field(shape: str) -> ReplayField from {} fails { RowTimingFailure } {
+    match shape {
+        "Date" | "Time" | "DateTime2" | "DateTimeOffset" | "SmallDateTime" | "DateTime" => temporal_pair(shape)?,
+        "LegacyText" | "NText" | "Image" => legacy_pair(shape)?,
+        "Binary" => binary_pair(0xad, 32, 8, 8),
+        "VarBinary" => binary_pair(0xa5, 256, 32, 48),
+        "BinaryMax" => binary_pair(0xa5, 65535, 2500, 3500),
+        "VarChar" => row_pair(.Text, .{ tag: 0xa7, max_bytes: 256, collation: .Some(WESTERN) },
+            .Text(std.text.repeat("café £", 16)), .Text(std.text.repeat("naïve €", 24))),
+        "Utf8" => row_pair(.Text, .{ tag: 0xa7, max_bytes: 512, collation: .Some(UTF8_COLLATION) },
+            .Text(std.text.repeat("café λ", 16)), .Text(std.text.repeat("東京🌍", 24))),
+        "UnicodeMax" => row_pair(.Text, .{ tag: 0xe7, max_bytes: 65535, collation: .Some(WESTERN) },
+            .Text(std.text.repeat("λz", 2500)), .Text(std.text.repeat("東京🌍", 1750))),
+        "Variant" => row_pair(.Variant, .{ tag: 0x62, max_bytes: 8009 }, int_variant(-123456789), int_variant(1234567890)),
+        "Udt" => row_pair(.Udt, .{ tag: 0xf0, max_bytes: 32 },
+            .Udt(payload_pattern(8, false)), .Udt(payload_pattern(8, true)),
+            .Some(std.Box.new(tds.ColumnMetadata.Udt { database: "blood_lab", schema: "dbo", name: "PacketBytes", assembly: "" }))),
+        "Xml" => row_pair(.Xml, .{ tag: 0xf1, max_bytes: 65535 }, .Xml("<r id=\"1\">café</r>"), .Xml("<r id=\"2\">東京</r>")),
+        "Json" => row_pair(.Json, .{ tag: 0xf4, max_bytes: 65535 },
+            .Json("{\"id\":1,\"s\":\"café\"}"), .Json("{\"id\":2,\"s\":\"東京\"}")),
+        "Vector" => {
+            let .Ok(vector) = try tds.SqlType.vector(4) else { fail .Workload }
+            row_pair(vector, .{ tag: 0xf5, max_bytes: 24, user_type: 255 },
+                .Vector([1.0, -2.0, 3.5, 0.0]), .Vector([-0.125, 8.0, 2.0, 4.25]))
+        },
+        _ => scalar_pair(shape)?,
+    }
+}
+
+priv fn named_field(move name: str, move field: ReplayField) -> ReplayField from {} {
+    field.column.name = move name
+    move field
+}
+
+priv fn mixed_replay() -> Vec<ReplayField> fails { RowTimingFailure } {
+    let label = row_pair(.Text, .{ tag: 0xe7, max_bytes: 128, collation: .Some(WESTERN) },
+        .Text("café λ"), .Text("東京🌍"))
+    [
+        named_field("k", replay_field("BigInt")?), named_field("enabled", replay_field("Bit")?),
+        named_field("amount", replay_field("Decimal")?), named_field("changed", replay_field("DateTime2")?),
+        named_field("id", replay_field("Guid")?), named_field("payload", replay_field("VarBinary")?),
+        named_field("label", move label),
+    ]
+}
+
+priv fn typed_workload(shape: str, name: str, form: RowForm, query: str) -> RowWorkload from {} fails { RowTimingFailure } {
+    let fields: Vec<ReplayField> = if shape == "MixedRow" { mixed_replay()? } else { [replay_field(shape)?] }
+    let count = match shape {
+        "LegacyText" | "NText" | "Image" | "Xml" => LOB_ROWS,
+        "BinaryMax" | "UnicodeMax" => LARGE_FIELD_ROWS,
+        _ => REPLAY_ROWS,
+    }
+    .{ name: name.clone(), form, query: query.clone(), count, values: .Typed(move fields) }
+}
+
+priv fn typed_header(expected: [ReplayField], columns: [tds.Column]) -> bool {
+    if expected.is_empty() || columns.len() != expected.len() + 1 { return false }
+    let ordinal = tds.Column { name: "n", sql_type: .Int, nullable: false, descriptor: .{ tag: 0x38, max_bytes: 4 } }
+    if columns[0] != ordinal { return false }
+    for i in 0..expected.len() {
+        if columns[i + 1] != expected[i].column { return false }
+    }
+    true
+}
+
+priv fn same_replay_value(actual: tds.Value, expected: tds.Value) -> bool {
+    // All scalar references are finite and nonzero. The vector also
+    // contains positive zero, so compare its IEEE representation.
+    if expected is .Vector(reference) {
+        let .Vector(elements) = actual else { return false }
+        if elements.len() != reference.len() { return false }
+        for i in 0..elements.len() {
+            if elements[i].to_bits() != reference[i].to_bits() { return false }
+        }
+        return true
+    }
+    actual == expected
+}
+
+priv fn typed_digest(expected: [ReplayField], n: u64, fields: [tds.Value]) -> Option<u64> {
+    // Index the stored value directly. Selecting an owned Value with an
+    // if expression would copy every string and byte buffer on each row.
+    let index = if n % 2 == 1 { 0u64 } else { 1u64 }
+    for i in 0..expected.len() {
+        if !same_replay_value(fields[i + 1], expected[i].references[index]) { return .None }
+    }
+    .Some(index + 1)
+}

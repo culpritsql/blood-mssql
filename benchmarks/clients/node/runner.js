@@ -31,6 +31,7 @@ export function settings(env) {
         port: boundedDecimal(env.BLOOD_TEST_PORT, 1, 65535),
         packetSize: boundedDecimal(env.BLOOD_TEST_PACKET_SIZE, 512, 16383),
         encrypt: 'strict',
+        vectorTypeSupport: env.BLOOD_TEST_ROW_CASE === 'Vector' ? 'v1' : 'off',
         serverName: 'localhost',
         trustServerCertificate: false,
         cryptoCredentialsDetails: { ca: readFileSync(root) },

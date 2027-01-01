@@ -26,6 +26,7 @@ type workload struct {
 	rows     int64
 	nullable bool
 	texts    []expectedText
+	fields   []typedField
 }
 
 func textWorkload(values ...string) workload {
@@ -51,7 +52,7 @@ func selectWorkload(name string) (workload, error) {
 			strings.Repeat("e\u0301|ß", 24), strings.Repeat("q", 255),
 		), nil
 	default:
-		return workload{}, errors.New("unknown workload")
+		return selectTypedWorkload(name)
 	}
 }
 
@@ -155,6 +156,11 @@ func query(conn *sql.Conn, statement string, job workload) (sample, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
 	defer cancel()
 	start := time.Now()
+	if len(job.fields) > 0 {
+		result, err := job.queryTyped(ctx, conn, statement)
+		result.Duration = time.Since(start).Nanoseconds()
+		return result, err
+	}
 	rows, err := conn.QueryContext(ctx, statement)
 	if err != nil {
 		return sample{}, err

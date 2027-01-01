@@ -1,0 +1,101 @@
+namespace checks
+
+test "type replay selection is explicit and admits only one registered shape or the full catalog" {
+    let defaults = parse_options(["compare"])?
+    assert selected_shapes(defaults.replay) == replay_shapes()
+    let all = parse_options(["compare", "--types", "--rounds", "2", "--client", "go"])?
+    assert all.rounds == .Some(2) && all.focus == ["go"] && selected_shapes(all.replay).len() == 37
+    for shape in selected_shapes(all.replay) {
+        let focused = parse_options(["compare", "--shape", shape.clone()])?
+        assert selected_shapes(focused.replay) == [shape.clone()]
+    }
+    let invalid: Vec<Vec<str>> = [
+        ["compare", "--shape"], ["compare", "--types", "--types"], ["compare", "--shape", "Blob"],
+        ["compare", "--shape", "int"], ["compare", "--shape", "Json", "--shape", "Json"],
+        ["compare", "--types", "--shape", "Json"], ["compare", "--shape", "Json", "--types"],
+        ["live", "--shape", "Int"], ["bench", "--types"], ["verify", "--shape", "Decimal"],
+    ]
+    for args in invalid {
+        assert (try parse_options(args)) is .Err(.Usage(_))
+    }
+    assert (try replay_query("Int]")) is .Err(.Usage(_))
+}
+
+test "all typed workloads have distinct complete wire pins and the alternating row checksum" {
+    let names = replay_shapes()
+    let digests: Vec<str> = []
+    let rows = 0u64
+    for job in typed_workloads() {
+        assert !names.contains(job.shape) && !digests.contains(job.digest)
+        assert job.result.name == "${job.shape}.Pull" && job.digest.len() == 64
+        assert job.bytes > job.result.rows * 5 && job.result.rows % 2 == 0
+        assert replay_query(job.shape)?.contains("[blood_replay].[${job.shape}]")
+        let sum = 0u64
+        for n in 1..(job.result.rows + 1) { sum += n + if n % 2 == 1 { 1u64 } else { 2u64 } }
+        assert sum == job.result.digest
+        rows += job.result.rows
+        names.push(job.shape.clone())
+        digests.push(job.digest.clone())
+    }
+    assert rows == 446_976 && digests.len() == 33
+}
+
+test "capability planning excludes only the nine incompatible client and field combinations" {
+    let plan = comparison_plan(client_catalog(), .Types)?
+    let drivers = 0u64
+    for group in plan.groups {
+        let shape = group.job.shape
+        let expected: Vec<str> = match shape {
+            "Json" => ["blood", "sqlclient", "mssql-rs"],
+            "Vector" | "Utf8" => ["blood", "sqlclient", "mssql-rs", "tedious"],
+            "Decimal38" | "DateTimeOffset" => ["blood", "sqlclient", "go", "tiberius", "mssql-rs"],
+            _ => client_catalog(),
+        }
+        assert group.drivers == expected
+        drivers += group.drivers.len()
+    }
+    assert drivers == 213 && plan.capabilities.trim().split("\n").len() == 223
+    assert (try comparison_plan(["go"], .Only("Vector"))) is .Err(.Evidence(_))
+    assert (try comparison_plan([], .Standard)) is .Err(.Evidence(_))
+}
+
+@tag("host")
+test "a typed workload binds both rejection controls and all samples to each eligible driver" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Null } {
+        create_dir("json")?
+        let plan = comparison_plan(client_catalog(), .Only("Json"))?
+        provide { ReplayPeer(6, 12) } { measure_clients("json", "peer", plan.groups, 2)? }
+        assert read_text("json/client-controls.tsv")?.trim().split("\n").len() == 7
+        let aggregate = read_text("json/client-aggregate.tsv")?
+        assert aggregate.trim().split("\n").len() == 4 && !aggregate.contains("tiberius")
+        let result = read_text("json/client-rust.tsv")?
+        assert result.contains("Json\tmssql-rs\t1\t1\t") && result.ends_with("\tbelow\n")
+        create_dir("partial")?
+        provide { ReplayPeer(6, 11) } {
+            assert (try measure_clients("partial", "peer", plan.groups, 2)).is_err()
+        }
+        assert !std.sys.Fs.exists("partial/client-rust.tsv")?
+        assert !std.sys.Fs.exists("partial/client-aggregate.tsv")?
+    }
+}
+
+test "the target uses exact elapsed times and never credits a missing faster Rust competitor" {
+    let result = RustComparison {}
+    let table = rust_table()
+    assert (try append_rust_comparison(mut table, "Int", result)).is_err()
+    record_driver(mut result, .{ name: "blood", elapsed_ns: 100, cpu_ns: 70 })
+    append_rust_comparison(mut table, "Int", result)?
+    assert table == rust_table()
+    record_driver(mut result, .{ name: "tiberius", elapsed_ns: 201, cpu_ns: 80 })
+    append_rust_comparison(mut table, "Int", result)?
+    assert table.ends_with("\tpartial\n")
+    record_driver(mut result, .{ name: "mssql-rs", elapsed_ns: 200, cpu_ns: 90 })
+    record_driver(mut result, .{ name: "go", elapsed_ns: 120, cpu_ns: 50 })
+    append_rust_comparison(mut table, "Int", result)?
+    assert table.contains("Int\tmssql-rs\t2\t2\t100\t200\t70\t90\t") && table.ends_with("\tmet\n")
+    let close = RustComparison {}
+    record_driver(mut close, .{ name: "mssql-rs", elapsed_ns: std.u64.MAX, cpu_ns: 80 })
+    record_driver(mut close, .{ name: "blood", elapsed_ns: std.u64.MAX / 2 + 1, cpu_ns: 70 })
+    append_rust_comparison(mut table, "Json", close)?
+    assert table.ends_with("\tbelow\n")
+}

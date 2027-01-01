@@ -78,17 +78,11 @@ func (e exchange) openSession(conn io.ReadWriter) error {
 	if err != nil {
 		return errors.New("login envelope")
 	}
-	// The client uses a disposable fixture identity. Read only the size fields.
-	valid := len(login) >= 94 && int(binary.LittleEndian.Uint32(login)) == len(login)
-	packetOK := valid && binary.LittleEndian.Uint32(login[8:]) == packetSize
-	clear(login)
-	if !valid {
-		return errors.New("login size")
+	ack, err := e.profile.negotiate(login)
+	if err != nil {
+		return err
 	}
-	if !packetOK {
-		return errors.New("packet size")
-	}
-	return send(conn, loginReply())
+	return send(conn, loginReply(ack))
 }
 
 func batchText(data []byte) ([]byte, error) {
@@ -104,6 +98,7 @@ func batchText(data []byte) ([]byte, error) {
 }
 
 type exchange struct {
+	profile          loginProfile
 	query, probe     []byte
 	rows, status     []byte
 	fault            []byte
