@@ -66,6 +66,16 @@ The [compiled preparation check](../../tools/llvm/continuation_socket_setup.bloo
 
 Both failures pass the descriptor once to the [checked raw close](supplied-transport.md#compiled-descriptor-handoff). Only after close does preparation publish the updated diagnostic. [Success](../../verification/continuation/mssql.prepare_socket.ready.saw) transfers the original descriptor with the full 320-byte watch, including a pointer in the poller. These proofs quantify over configuration and registration results. The separate deadline check below covers refusal before configuration performs I/O.
 
+## Recording a handshake close
+
+The [recorder](../../verification/llvm/mssql.record_handshake_close.saw) compares all 32 descriptor bits. A different descriptor returns without reading the shared handle or fault. A match with an empty slot or a previous fault stores a complete copy while preserving the original 32-byte I/O error. Copied messages use static or inline storage. The discarded message requires no deallocation. Negative checks omit the report or change the copied detail.
+
+The [release check](../../verification/llvm/mssql.handshake_release.saw) executes the take on both an empty slot and one with an arbitrary initialized I/O error. An absent value has no readable payload. A present value becomes an I/O cause containing the original message and detail. The source must be empty afterwards. The two controls change the empty tag or the resulting cause.
+
+Both calls use the actual uncontended mutex on one thread. A 64-byte [shared allocation](../../verification/llvm/handshake.saw) starts with a positive reference count, followed by the error option and two mutex words. Both calls must preserve the handle, reference count, caller state and thread identity and leave the mutex unlocked. Lock tracking is disabled. Neither contract covers races, a poisoned lock, an allocation during cloning or the host close operation.
+
+The [address check](../../tools/llvm/handshake_address.blood) isolates the generated checked addition of the payload offset. SAW represents the allocation address as a pointer. The runner replaces that one intrinsic with a wrapping sum and a carry comparison, preserving the pair store, cold overflow trap and pointer load. Each contract proves both outputs against a 65-bit sum for all inputs and checks that all 56 payload bytes fit at offset eight in a non-wrapping block.
+
 ## TLS to PRELOGIN
 
 The [secure_endpoint control check](../../tools/llvm/continuation_secure.blood) follows the descriptor, identity, trust store, deadline and service reference into `secure_socket`. It checks the handoff around the handshake and PRELOGIN calls for both results.

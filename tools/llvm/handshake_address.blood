@@ -1,0 +1,125 @@
+// SAW tracks the first Shared word as an allocation pointer, which
+// llvm.uadd.with.overflow does not accept. Expand that pair producer
+// alone. The emitted carry test, cold trap and pointer load remain live.
+namespace checks
+
+priv const RELEASE_REPORT_SYMBOL: str = "blood$$mssql_mssql.handshake_release$$316579ad72a0bc3dbc8f9d5b5bc5adda"
+priv const RECORD_REPORT_SYMBOL: str = "blood$$mssql_mssql.record_handshake_close$$db8b536fbbf8d054075e44ff6481c515"
+
+priv fn report_symbol(access: ReportAccess) -> str {
+    match access { .Record => RECORD_REPORT_SYMBOL, .Release => RELEASE_REPORT_SYMBOL }
+}
+
+priv fn require_report_scope(spec: Contract, access: ReportAccess, symbol: str) fails { Failure } {
+    if report_access(spec.name) != .Some(access) || symbol != report_symbol(access) ||
+        !allocation_scope(spec, .LoopReader, report_thread()) || spec.inlining != .Standard ||
+        spec.helpers != report_helpers(access) || spec.partition_law != .Some(REPORT_OFFSET_LAW.clone()) ||
+        spec.secondary_control.is_none() || spec.observes.is_some() || spec.specialization.is_some() ||
+        spec.host_clock || spec.callback.is_some() || !spec.instructions.is_empty() {
+        fail .Evidence("unreviewed handshake report storage")
+    }
+}
+
+priv fn report_signature(access: ReportAccess) -> str from {} {
+    let owned = "ptr noalias nonnull readonly align 8 dereferenceable"
+    let shared = "$owned(8) %arg_0"
+    let symbol = report_symbol(access)
+    let prefix = "define hidden fastcc"
+    match access {
+        .Record => "$prefix i8 @\"$symbol\"($shared, i32 noundef %arg_1, i32 noundef %arg_2, $owned(32) %arg_3)",
+        .Release => {
+            let option = "sret(%E_aabedffcbbc633af455675dc0495885a) align 8 dereferenceable(56) %__sret"
+            "$prefix void @\"$symbol\"(ptr noalias nonnull $option, $shared)"
+        },
+    }
+}
+
+priv fn report_cold_call(access: ReportAccess) -> str from {} {
+    "@\"${report_symbol(access)}.cold.9\"()"
+}
+
+priv fn require_report_trap(ir: str, access: ReportAccess) fails { Failure } {
+    let body = storage_definition(ir, "define internal void ${report_cold_call(access)}")?
+    let (label, site) = match access {
+        .Record => ("ov_trap_2", "@.site_.fn_db8b536fbbf8d054075e44ff6481c515_8"),
+        .Release => ("ov_trap_7", "@.site_.fn_316579ad72a0bc3dbc8f9d5b5bc5adda_1"),
+    }
+    require_disposal_blocks(body, 2)?
+    require_stream_arm(body, "newFuncRoot", ["br label %$label"])?
+    let lines = storage_arm(body, label, 2)?
+    require_declaration(lines[0], "  call void @__blood_trap_integer_overflow(ptr nonnull $site) #", "")?
+    if lines[1] != "  unreachable" { fail .Evidence("returning shared address trap") }
+}
+
+// Only the argument can supply the base. The sole offset store
+// places the payload just beyond the reference count.
+priv fn require_report_inputs(body: str) fails { Failure } {
+    for instruction in [
+        "%slot_5 = alloca ptr, align 8",
+        "store ptr %arg_0, ptr %slot_5, align 8",
+        "%slot_1.i = alloca i64, align 8",
+        "call void @llvm.lifetime.start.p0(i64 8, ptr nonnull %slot_1.i)",
+        "store i64 8, ptr %slot_1.i, align 8",
+    ] {
+        if !body.contains("\n  $instruction\n") { fail .Evidence("wrong shared report input") }
+    }
+    require_local_count(body, "%slot_5", 3)?
+    // Ignore the use-list annotation when counting executable uses.
+    let uses = if body.contains("\n  uselistorder ptr %slot_1.i, { ") { 6u64 } else { 5u64 }
+    require_local_count(body, "%slot_1.i", uses)?
+}
+
+priv fn report_offset(body: str, access: ReportAccess) -> AddressAddition from {} fails { Failure } {
+    require_report_inputs(body)?
+    let load = "load i64, ptr %slot_1.i, align 8"
+    let lines = growth_sequence(body, load, 5)?
+    let offset = release_value(lines[0], load)?
+    let handle = if access == .Record { "%r_14" } else { "%r_15" }
+    if lines[1] != "  call void @llvm.lifetime.end.p0(i64 8, ptr nonnull %slot_1.i)" ||
+        !lines[2].starts_with("  $handle = load ptr, ptr %slot_5, align 8, !nonnull !") {
+        fail .Evidence("wrong shared report handle")
+    }
+    let base = release_value(lines[3], "load i64, ptr $handle, align 8")?
+    let pair = release_value(lines[4], "call { i64, i1 } $UNSIGNED_ADD(i64 $base, i64 $offset)")?
+    require_private_value(body, offset)?
+    require_private_value(body, base)?
+    require_local_count(body, pair, 3)?
+    .{ pair, base, offset }
+}
+
+priv fn expand_report_offset(body: str, access: ReportAccess) -> str from {} fails { Failure } {
+    let addition = report_offset(body, access)?
+    let pair = addition.pair
+    let slot = "$pair.reg2mem"
+    let lines = growth_sequence(body, "call { i64, i1 } $UNSIGNED_ADD(i64 ${addition.base}, i64 ${addition.offset})", 12)?
+    require_local_count(body, slot, 3)?
+    if !body.contains("\n  $slot = alloca { i64, i1 }, align 8\n") ||
+        lines[1] != "  store { i64, i1 } $pair, ptr $slot, align 8" {
+        fail .Evidence("wrong report address capture")
+    }
+    let carry = release_value(lines[2], "extractvalue { i64, i1 } $pair, 1")?
+    require_private_value(body, carry)?
+    require_scope_guard(lines, 0, carry)?
+    require_declaration(lines[6], "  call void ${report_cold_call(access)} #", "")?
+    let sum = release_value(lines[10], "load i64, ptr $slot, align 8")?
+    let _ = release_value(lines[11], "inttoptr i64 $sum to ptr")?
+    expanded_address_sum(body, move addition, GROWTH_LOCALS)?
+}
+
+priv fn checked_report_address(ir: str, access: ReportAccess) -> str from {} fails { Failure } {
+    require_declaration(ir, "declare { i64, i1 } $UNSIGNED_ADD(i64, i64) #", "")?
+    if ir.split(UNSIGNED_ADD).len() != 3 || ir.contains(GROWTH_LOCALS) || ir.contains("%\"blood.growth.") {
+        fail .Evidence("unreviewed shared address references")
+    }
+    let body = storage_definition(ir, report_signature(access), true)?
+    require_report_trap(ir, access)?
+    replace_once(ir, body, expand_report_offset(body, access)?)?
+}
+
+priv fn prepare_report_address(dir: str, spec: Contract, symbol: str, access: ReportAccess)
+    needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    require_report_scope(spec, access, symbol)?
+    let ir = verified_ir(dir, spec.name, .Aggregate)?
+    write_verified_ir(dir, spec.name, .Aggregate, checked_report_address(ir, access)?)?
+}
