@@ -1,0 +1,86 @@
+// The transaction manager sends one control action. A successful response
+// transfers the whole procedure result to its destructor, including outputs.
+namespace checks
+
+priv const CONTROL_REQUEST: str = "mssql.control"
+
+priv fn control_submission() -> str {
+    "ptr sret(%0) align 8 %i9, ptr %arg2, ptr %i7, i64 %arg4, ptr %i8"
+}
+
+priv fn control_receiver() -> str {
+    "ptr sret(%0) align 8 %i10, ptr %arg2, ptr %i, ptr %arg5"
+}
+
+priv fn control_disposal() -> str {
+    "call void @$DROP_COMMAND_RESPONSE(ptr nonnull %i6)"
+}
+
+priv fn control_handoff() -> ContinuationProof {
+    .{
+        subject: CONTROL_REQUEST.clone(), boundary: .CommandReply(.Control), helpers: [],
+        regions: [
+            preparation_part("operation", "bb11", 6, "3 : [8]", "2 : [8]"),
+            receive_request("verified.prepare;bb16;bb20"),
+            preparation_part("response", "verified.response;bb23;bb25", 4, "payload owned;",
+                "llvm_points_to owned (llvm_term {{ zero : [13][64] }});"),
+            preparation_part("settled", "bb28", 1, "0 : [8]", "1 : [8]"),
+        ],
+    }
+}
+
+priv fn control_entries(
+    ir: str, lines: [str], prepare: u64, execute: u64,
+) -> str from {} fails { Failure } {
+    let dispose = result_site(lines, "  ${control_disposal()}")?
+    if prepare < 2 || lines[prepare - 2] != "  store i8 0, ptr %i13, align 1" ||
+        lines[prepare - 1] != "  call void @llvm.lifetime.start.p0(i64 216, ptr nonnull %i9)" ||
+        execute + 2 >= dispose || lines[dispose - 2] != pool_copy("memcpy", "%i6", "%i24", 104) ||
+        lines[dispose - 1] != "  call void @llvm.lifetime.end.p0(i64 216, ptr nonnull %i10)" {
+        fail .Evidence("wrong transaction action or disposal transfer")
+    }
+    let inputs = split_after(ir, lines[prepare - 2], .BeforeSubmit)?
+    let observed = split_after(inputs, lines[execute], .AfterExecution)?
+    split_after(observed, received_payload("%i6", "%i24", 104, "%i10"), .BeforeOutputs)?
+}
+
+priv fn require_control_entry(reviewed: str) fails { Failure } {
+    let output = "ptr noalias nonnull sret(%0) align 8 dereferenceable(216) %arg"
+    let owner = "ptr noalias nonnull align 8 dereferenceable(1016) %arg2"
+    let view = "ptr noalias nonnull readonly align 8 dereferenceable"
+    let inputs = "$view(24) %arg3, i64 noundef %arg4, $view(8) %arg5"
+    let entry = "define hidden fastcc void @\"<SUBJECT>\"($output, $owner, $inputs)"
+    require_declaration(reviewed, "$entry #", " {")?
+    require_command_layout(reviewed)?
+}
+
+priv fn prepared_control(entry: str) -> (str, str) from {} fails { Failure } {
+    command_branch(entry, [
+        "  %i = alloca %1, align 8",
+        "  %i6 = alloca %7, align 8",
+        "  %i7 = alloca %11, align 8",
+        "  %i8 = alloca %4, align 1",
+        "  %i9 = alloca %0, align 8",
+        "  %i10 = alloca %0, align 8",
+        "  call void @\"<operation.call>\"(ptr %i7, ptr %arg3, ptr %i8)",
+        "  call void @llvm.lifetime.start.p0(i64 216, ptr nonnull %i9)",
+        preparation_call("<mssql.prepare_request.effect>", control_submission()),
+    ], "call i1 @\"<prepare.call>\"(ptr %i9, ptr %i, ptr %arg)")?
+}
+
+priv fn require_control_reply(block: str, reviewed: str) fails { Failure } {
+    require_control_entry(reviewed)?
+    let arms = block.split("\n\n")
+    if arms.len() != 4 { fail .Evidence("unexpected transaction command branches") }
+    let (execute, done) = prepared_control(arms[0])?
+    let (dispose, failed) = command_branch(continuation_arm(block, execute)?, [
+        "  call void @llvm.lifetime.end.p0(i64 216, ptr nonnull %i9)",
+        "  call void @llvm.lifetime.start.p0(i64 216, ptr nonnull %i10)",
+        preparation_call("<$EXECUTE_REQUEST.effect>", control_receiver()),
+    ], "call i1 @\"<response.call>\"(ptr %i10, ptr %i6, ptr %arg)")?
+    if failed != done { fail .Evidence("failed transaction reached disposal") }
+    require_stream_arm(block, dispose, [
+        control_disposal(), "call void @\"<settled.call>\"(ptr %arg)", "br label %$done",
+    ])?
+    require_stream_arm(block, done, ["ret void"])?
+}

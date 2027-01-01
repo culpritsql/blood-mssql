@@ -1,0 +1,105 @@
+namespace checks
+
+test "a control command needs both effect contracts and each wrapper requires the command continuation" {
+    let checked = Map.new<str, bool>()
+    let spec = control_handoff()
+    assert continuation_sources(spec) == ["mssql.prepare_request", "mssql.execute_request"]
+    for source in command_effects() {
+        let partial = Map.new<str, bool>()
+        partial.insert(source.clone(), true)
+        assert (try require_continuation_sources(spec, partial)).is_err()
+        checked.insert(source.clone(), true)
+    }
+    require_continuation_sources(spec, checked)?
+    for caller in transaction_proofs() {
+        assert (try require_prior_continuations(caller, ["mssql.after_ms"])).is_err()
+        assert (try require_prior_continuations(caller, [CONTROL_REQUEST.clone()])).is_err()
+        require_prior_continuations(caller, ["mssql.after_ms", CONTROL_REQUEST.clone()])?
+        assert (try require_continuation_sources(caller, checked)).is_err()
+    }
+    checked.insert(CONTROL_REQUEST.clone(), true)
+    for caller in transaction_proofs() { require_continuation_sources(caller, checked)? }
+}
+
+test "the transaction cuts preserve the prepared move and the response lifetime" {
+    let entry = "define void @\"caller\"() {\nbb:\n  store i8 0, ptr %i13, align 1\n"
+    let slot = "  call void @llvm.lifetime.start.p0(i64 216, ptr nonnull %i9)\n"
+    let start = "${preparation_call("prepare", control_submission())}\n"
+    let request = "${pool_copy("memcpy", "%i", "%i17", 96)}\n"
+    let end = "  call void @llvm.lifetime.end.p0(i64 216, ptr nonnull %i9)\n"
+    let next = "  call void @llvm.lifetime.start.p0(i64 216, ptr nonnull %i10)\n"
+    let receive = "${preparation_call("submit", control_receiver())}\n"
+    let response = "${received_payload("%i6", "%i24", 104, "%i10")}\n"
+    let finish = "  ${control_disposal()}\n  ret void\n}"
+    let ir = "$entry$slot$start$request$end$next$receive$response$finish"
+    let calls = ReplyCalls { produce: "prepare", consume: "submit" }
+    let cut = mark_reply_entries(ir, "caller", calls, .Control)?
+    let before = "$entry${entry_branch(.BeforeSubmit)}$slot$start${entry_branch(.AfterPreparation)}"
+    let effects = "$request${entry_branch(.BeforeExecution)}$end$next$receive${entry_branch(.AfterExecution)}"
+    assert cut == "$before$effects$response${entry_branch(.BeforeOutputs)}$finish"
+    for altered in [
+        ir.replace("store i8 0", "store i8 1"),
+        ir.replace(start, "$start$start"), ir.replace("i64 %arg4", "i64 0"),
+        ir.replace(request, ""), ir.replace("i64 96,", "i64 95,"),
+        ir.replace(end, ""), ir.replace(next, ""), ir.replace(receive, "$receive$receive"),
+        ir.replace("i64 104,", "i64 103,"), ir.replace("%i24", "%i23"),
+        ir.replace("ptr nonnull %i6", "ptr nonnull %i7"),
+        ir.replace(finish, "  ${control_disposal()}\n$finish"), move cut,
+    ] {
+        assert (try mark_reply_entries(altered, "caller", calls, .Control)).is_err()
+    }
+}
+
+@tag("host")
+test "a transaction must submit its own prepared action on the same connection and deadline" {
+    provide { std.sys.Host } {
+        let cfg = read_text("../verification/continuation/$CONTROL_REQUEST.cfg")?
+        require_control_entry(cfg)?
+        for (before, after) in [
+            ("(216)", "(208)"), ("(1016)", "(1008)"), ("(24)", "(16)"),
+            ("i64 noundef %arg4", "i32 noundef %arg4"), ("(8) %arg5", "(16) %arg5"),
+            ("[26 x i64]", "[25 x i64]"), ("[5 x i64]", "[4 x i64]"),
+            ("%7 = type { %8, %10 }", "%7 = type { %10, %8 }"),
+        ] {
+            let changed = replace_once(cfg, before, after)?
+            assert (try require_control_entry(changed)).is_err()
+        }
+        reject_channel_edits(control_handoff(), [
+            ("ptr %i7, ptr %arg3, ptr %i8", "ptr %i7, ptr %arg2, ptr %i8"),
+            ("ptr %i7, i64 %arg4", "ptr %i7, i64 0"),
+            ("ptr %i9, ptr %i, ptr %arg", "ptr %i9, ptr %i6, ptr %arg"),
+            ("label %verified.execute, label %UnifiedReturnBlock", "label %UnifiedReturnBlock, label %verified.execute"),
+            ("ptr %arg2, ptr %i, ptr %arg5", "ptr %arg2, ptr %i6, ptr %arg5"),
+            ("ptr %arg2, ptr %i, ptr %arg5", "ptr %arg3, ptr %i, ptr %arg5"),
+            ("i64 216, ptr nonnull %i10", "i64 208, ptr nonnull %i10"),
+        ])?
+    }
+}
+
+@tag("host")
+test "success must dispose the complete procedure result exactly once before returning" {
+    provide { std.sys.Host } {
+        let drop = control_disposal()
+        let success = "call void @\"<settled.call>\"(ptr %arg)"
+        reject_channel_edits(control_handoff(), [
+            ("ptr %i10, ptr %i6, ptr %arg", "ptr %i10, ptr %i, ptr %arg"),
+            ("label %verified.outputs, label %UnifiedReturnBlock", "label %UnifiedReturnBlock, label %verified.outputs"),
+            (drop.clone(), ""), (drop.clone(), "$drop\n  $drop"),
+            ("$drop\n  $success", "$success\n  $drop"),
+            ("ptr nonnull %i6", "ptr nonnull %i"),
+            (success.clone(), "call void @\"<settled.call>\"(ptr %i6)"),
+        ])?
+    }
+}
+
+test "the transaction and statement use one preparation script but separate reviewed owners" {
+    let files = Vec.new<str>()
+    register_continuation_files(mut files, execution_handoff())?
+    register_continuation_files(mut files, control_handoff())?
+    assert files.contains("mssql.control.cfg")
+    assert files.contains("mssql.run_statement.cfg")
+    assert files.contains("mssql.run_statement.prepare.saw")
+    assert !files.contains("mssql.control.prepare.saw")
+    assert files.contains("mssql.control.response.saw")
+    assert (try register_continuation_files(mut files, control_handoff())).is_err()
+}
