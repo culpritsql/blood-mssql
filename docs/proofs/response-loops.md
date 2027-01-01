@@ -2,7 +2,7 @@
 
 [Evidence index](index.md) · [Compiled loop method](compiled-loops.md) · [Direct response contracts](symbolic-response.md)
 
-The [direct contracts](symbolic-response.md) check complete calls on stated input classes. The loop proofs cover arbitrary admissible positions inside the repeated work. Across the twelve loops below, 70 reviewed regions have 83 positive partitions and 82 witnessed controls. The number of iterations follows from the protocol bounds and the decreasing quantity in each case.
+The [direct contracts](symbolic-response.md) check complete calls on stated input classes. The loop proofs cover arbitrary admissible positions inside the repeated work. Across the twelve loops below, 75 reviewed regions have 88 positive partitions and 87 witnessed controls. The number of iterations follows from the protocol bounds and the decreasing quantity in each case.
 
 ## How to read the evidence
 
@@ -18,7 +18,7 @@ SAW verifies each extracted region with path satisfiability and vacuity checks. 
 | [Metadata extent](../../verification/loops/tds.metadata_window.cfg) | 7 | 7 | 8 | Columns left to size |
 | [Row extent](../../verification/loops/tds.row_window.cfg) | 7 | 8 | 8 | Columns left to size |
 | [Column records](../../verification/loops/tds.begin_rows.cfg) | 9 | 10 | 10 | Columns left to decode |
-| [Row values](../../verification/loops/tds.read_row.cfg) | 9 | 16 | 10 | Previous cells left to release, then columns left to read |
+| [Row values](../../verification/loops/tds.read_row.cfg) | 12 | 19 | 13 | Previous cells left to release, then columns left to read |
 | [Buffered reply](../../verification/loops/tds.decode_reply_detailed.cfg) | 9 | 10 | 10 | Unread body bytes |
 | [Stream advancement](../../verification/loops/tds.advance_reply.cfg) | 6 | 6 | 7 | Unread queue bytes |
 | [Receipt preparation](../../verification/loops/tds.empty_returns.cfg) | 3 | 4 | 4 | Uninitialized ordinals |
@@ -67,28 +67,31 @@ The [normalizer](../../tools/llvm/loop_normalization.blood) applies LLVM jump th
 
 For checked DECIMAL, each legal precision still checks both coefficient limbs, sign, precision and scale whenever decoding succeeds. The separate malformed partition requires a protocol error and exact cursor progress. Its inactive success payload has no defined fields to inspect. This follows the same [split used for clocks](../../verification/llvm/scalars.saw).
 
-The [capacity check](../../verification/loops/tds.read_row.capacity.saw) transfers an existing vector when it has room or the caller suppresses output. A [reset](../../verification/loops/tds.read_row.reset.saw) with no live elements skips element disposal. A shared descriptor detaches before any write. The [release step](../../verification/loops/tds.read_row.release.saw) checks progress and the final length reset for a scalar with no nested allocation. Disposal of prior nested values and its interaction with the allocator remain outside this step. [Slot tests](../../tds/response/stream/slot_tests.blood) exercise shared and nested values separately.
+The caller owns one mutable row descriptor. Suppression skips the [capacity check](../../verification/loops/tds.read_row.capacity.saw). For a retained row, that check decides when to grow without changing the existing vector. A full row of the same width can [reuse](../../verification/loops/tds.read_row.reuse.saw) its cells. A [reset](../../verification/loops/tds.read_row.reset.saw) with no live elements skips element disposal. A shared descriptor detaches before any write. The [release step](../../verification/loops/tds.read_row.release.saw) checks progress and the final length reset for a scalar with no nested allocation. Disposal of prior nested values and its interaction with the allocator remain outside this step. [Slot tests](../../tds/response/stream/slot_tests.blood) exercise shared and nested values separately.
 
-The [column step](../../verification/loops/tds.read_row.step.saw) covers any mixture of fixed and length-prefixed BIT, TINYINT, SMALLINT, INT, BIGINT, SMALLMONEY and MONEY. Both text-policy fields are arbitrary legal selectors. The cursor is past the initial bitmap and within the input. The prefix of accepted columns determines the loop index. The suppressed row starts with an empty vector. A successful retained step starts with its vector length equal to the index and capacity at least the width. Both success cases preserve that descriptor until append. The step checks the return branch, cursor, tag, typed NULL and each numeric payload, including the swapped money words. It advances the index by one and leaves the original bytes intact. Missing or malformed lengths, truncation, invalid BIT, a NULL in a required column and transmitted NULL in NBCROW are checked with the empty suppressed vector. The saved successor is initialized even on failure, but only the success branch can use it to continue.
+The [column step](../../verification/loops/tds.read_row.step.saw) covers any mixture of fixed and length-prefixed BIT, TINYINT, SMALLINT, INT, BIGINT, SMALLMONEY and MONEY. Both text-policy fields are arbitrary legal selectors. The cursor is past the initial bitmap and within the input. The prefix of accepted columns determines the loop index. The suppressed row starts with an empty vector. A retained step has room for the entire row. The length equals the current index when appending, or the full width when replacing a prior row. The step checks the return branch, cursor, tag, typed NULL and each numeric payload, including the swapped money words. It advances the index by one and leaves the original bytes intact. Missing or malformed lengths, truncation, invalid BIT, a NULL in a required column and transmitted NULL in NBCROW are checked for both descriptor shapes. The saved successor is initialized even on failure, but only the success branch can use it to continue.
 
 The step also checks omitted NBCROW cells for all 27 logical types. The first three bytes of the NULL payload must preserve the type tag and its two argument bytes. The one-byte length form includes missing prefixes and explicit NULLs for every nullable scalar family. A set bitmap bit consumes no field bytes. An explicit NULL in NBCROW or any NULL in a non-nullable column fails.
 
-The literal empty descriptor with a null base is checked separately for omitted cells and one-byte NULL prefixes. The two general cell checks each quantify over both retention choices. A fresh 64-bit capacity produces the empty descriptor at zero and the retained descriptor at every capacity at least as large as the row width on success. The postcondition checks both membership rules. The storage pointer ranges freely, including the null base of an empty vector. Errors always use zero length and zero capacity, so the step must avoid releasing any storage. The step checks descriptor preservation on success. The append proof below checks writes to retained storage.
+The literal empty descriptor with a null base is checked separately for omitted cells and one-byte NULL prefixes. The two general cell checks each quantify over both retention choices. A fresh 64-bit capacity produces the empty descriptor at zero and the retained descriptor at every capacity at least as large as the row width. The postcondition checks both membership rules. The storage pointer ranges freely, including the null base of an empty vector. The step preserves the descriptor on success and failure for these scalar types. The compiled error path copies a full word around a one-byte tag. The proof checks that tag for arbitrary initial bits in the word.
 
-The [append check](../../verification/loops/tds.read_row.append.saw) proves the 32-byte slot copy and the unchanged storage before and after the slot at any valid index of a pre-reserved vector. This byte-level theorem assumes initialized source and destination arrays. A separate safety check requires no initialized slot bytes and proves the pointer and capacity stay fixed and the length advances once. For an external string or vector in the first slot, pointer identity, both storage words and the tag transfer even with unknown padding after the tag. Suppression leaves the empty descriptor unchanged for every variant without an owning field. The [finish gate](../../verification/loops/tds.read_row.finish.saw) transfers the vector descriptor to the result. This leaves allocation of a nonempty vector and reclamation of retained values after a later error outside the argument. For non-NULL values the step covers only the integer and money families listed above.
+The [append check](../../verification/loops/tds.read_row.append.saw) proves the 32-byte slot copy and the unchanged storage before and after the slot at any valid index of a pre-reserved vector. This byte-level theorem assumes initialized source and destination arrays. A separate safety check requires no initialized slot bytes and proves the pointer and capacity stay fixed and the length advances once. For an external string or vector in the first slot, pointer identity, both storage words and the tag transfer even with unknown padding after the tag. Suppression leaves the empty descriptor unchanged for every variant without an owning field. For a full row, the [replacement check](../../verification/loops/tds.read_row.replace.saw) writes one slot and preserves the descriptor and neighboring cells. It covers an old NULL or a scalar with no nested allocation. The [finish gate](../../verification/loops/tds.read_row.finish.saw) sets the success tag without reading the caller’s row.
+
+The [failure gate](../../verification/loops/tds.read_row.failure.saw) checks all four diagnostic words and the empty descriptor after cleanup. This region starts with an empty vector. The direct caller contracts below cover selected occupied rows and pending disposal. General allocation and reclamation of arbitrary nested values remain open.
 
 ## Committing one decoded row
 
-Both [typed](../../tds/response/rows.blood) and [ordered](../../tds/response/stream/batch.blood) consumers call `consume_row` after checking their [budget](../../verification/llvm/tds.check_row_budget.saw). This acyclic handoff has two regions, four positive partitions and two counterexamples, counted separately from the loops. The [binding](../../tools/llvm/composition_result_control.blood) requires the exact [wrapper](../../verification/composition/tds.consume_row.cfg), the real `read_row` declaration, its direct proof and the completed loop proof. It checks which pending set and decoding options are read, which flags and cursor are forwarded, and which result tag selects each arm.
+Both [typed](../../tds/response/rows.blood) and [ordered](../../tds/response/stream/batch.blood) consumers call `consume_row` after checking their [budget](../../verification/llvm/tds.check_row_budget.saw). This acyclic handoff has two regions, three positive partitions and two counterexamples, counted separately from the loops. The [binding](../../tools/llvm/composition_result_control.blood) requires the exact [wrapper](../../verification/composition/tds.consume_row.cfg), the real `read_row` declaration, its direct proof and the completed loop proof. It checks which pending set and decoding options are read, which flags and cursor are forwarded and which result tag selects each arm. The wrapper must lend the non-aliasing, mutable 24-byte row descriptor only to `read_row`. Neither arm can access it after the call.
 
 A separate [direct contract](../../verification/llvm/tds.consume_row.saw)
 executes the reader inside the caller. Three goals cover every prefix
 and start position in a message of at most 16 MiB for a fixed INT and
 an INTN of width four. Both nullability flags, the two row encodings,
 all bitmap bits, the INTN prefix and the payload bytes vary independently.
-These calls validate rows with retention disabled. Success returns an
-empty vector, advances the row phase and adds exactly one row and two
-cells. Failure in the first or the second column leaves the entire
+These calls validate rows with retention disabled. Success leaves the initially
+empty vector empty, advances the row phase and adds exactly one row and
+two cells. Failure in the first or the second column resets the row to
+the null, zero-length and zero-capacity descriptor and leaves the entire
 decoder unchanged, even after consuming the first value. Each case
 checks the precise reader position. The control charges one cell on
 success.
@@ -103,7 +106,7 @@ unrelated pointers.
 A fifth goal retains every valid row from that two-column domain. It
 runs the allocator with an [uncached thread](../../verification/llvm/reservations.saw),
 no earlier heap charges and a budget of one allocation. It binds the
-returned pointer to a fresh two-slot vector, checks the length and
+borrowed descriptor to a fresh two-slot allocation, checks the length and
 capacity, both active INT or typed NULL payloads, the zero guard word
 and the 72-byte charge. Both successful paths check the same reader
 position and decoder state. A second control changes the retained INT
@@ -127,7 +130,11 @@ initial state checks that an owner reaches the queue even though an
 immediate release leaves the queue empty. It does not assert that a
 particular application enters the decoder recursively.
 
-A ninth goal repeats the retained success case with a [previous row](../../verification/llvm/reservations.saw) of one or two arbitrary INT values in a two-slot allocation. Both input lengths must yield the correct two fields at the supplied address with an intact guard word and zero new worker charges. The fresh and reused contracts cover different initial owners.
+A ninth goal repeats the retained success case with a [previous row](../../verification/llvm/reservations.saw) of one or two arbitrary INT values in a two-slot allocation. Both input lengths must yield the correct two fields at the supplied address with an intact guard word and zero new worker charges. Three further goals exercise suppression, replacement and rejection with caller-owned storage.
+
+* Suppression sets the previous length of one or two to zero while retaining the same allocation. The check covers the guard and zero new charges. It makes no claim about bytes outside the new length.
+* A previous row of one INT with capacity one must reach the active disposer with the original pointer, payload and guard. The caller receives a fresh two-slot allocation with both validated fields and the expected 72-byte charge.
+* An incomplete NBC bitmap at any tested width and either retention setting must transfer the occupied two-slot allocation to the disposer unchanged. The caller receives an empty descriptor. No column data needs to be read.
 
 The [reader profile](../../tools/llvm/allocated_reader.blood) names
 both internal allocator functions and checks their full argument lists.
@@ -146,9 +153,9 @@ at the trailing guard also requires the guard to equal zero. The
 proofs exclude cache reuse, nonempty pending work at entry, worklist
 spill, wider rows, nested cell allocations and host memory reclamation.
 
-The [success arm](../../verification/composition/tds.consume_row.commit.saw) starts from any width 1 through 4,096 and any live set phase. The row and cell counters must have room for one more row and its width. The reader supplies either the null, zero-capacity descriptor for a suppressed row or a full-width descriptor with sufficient capacity. The result preserves pointer, length and capacity. The only decoder changes are one additional row, the full width in additional cells and the phase `Rows`. The control charges one cell regardless of width.
+The [success arm](../../verification/composition/tds.consume_row.commit.saw) starts from any width 1 through 4,096 and any live set phase. The row and cell counters must have room for one more row and its width. The reader supplies a success tag. This one check applies to all retention and capacity choices since the arm has no row argument. The only decoder changes are one additional row, the full width in additional cells and the phase `Rows`. The control charges one cell regardless of width.
 
-The [failure arm](../../verification/composition/tds.consume_row.failed.saw) receives neither decoder nor cursor. It forwards the error tag and all 32 payload bytes, with a second partition checking external string pointer identity. The control alters the first error word. These local claims assume the reader handed back a valid result. They leave allocation, reclamation and the cursor's progress inside the reader to separate arguments.
+The [failure arm](../../verification/composition/tds.consume_row.failed.saw) receives only the input status and result destination. It forwards the error tag and all 32 payload bytes, with a second partition checking external string pointer identity. The control alters the first error word. These local claims assume the reader handed back a valid result. They leave allocation, reclamation and the cursor's progress inside the reader to separate arguments.
 
 ## Buffered replies
 
