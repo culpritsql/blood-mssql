@@ -1,0 +1,72 @@
+set_path_sat_solver "z3";
+enable_what4_eval;
+
+// Match the issuing pool by its actual address and ID. Check both lock
+// words, every ledger field, and all bytes of the calling-thread state.
+let publish_owner keep occupied = with_clock (\now -> do {
+    (mask, marker) <- pool_lock_ready;
+    p <- llvm_alloc (llvm_array 71 (llvm_int 64));
+    settings <- llvm_fresh_var "settings" (llvm_array 5 (llvm_int 64));
+    ledger <- llvm_fresh_var "retired vector and counters" (llvm_array 12 (llvm_int 64));
+    born <- llvm_fresh_var "birth" (llvm_int 64);
+    let closed = {{ drop `{56} (ledger@11) }};
+    let overdue = slot_expired born {{ settings@3 }} now;
+    let expired = {{ (closed == 0) && overdue }};
+    llvm_precond {{ (ledger@4 > 0) && (closed < 2) && (keep == ((closed == 0) && ~overdue)) }};
+    llvm_precond {{ ~expired || (ledger@8 != ~zero) }};
+    let used = {{ if occupied then 1 else 0 : [64] }};
+    let room = {{ if keep || occupied then 2 else 0 : [64] }};
+    slots <- if keep then llvm_alloc (llvm_array 258 (llvm_int 64))
+        else if occupied then llvm_alloc_readonly (llvm_array 258 (llvm_int 64)) else return llvm_null;
+    let accounting count loans evicted = do {
+        llvm_points_to_at_type (llvm_elem p 30) (llvm_array 5 (llvm_int 64)) (llvm_term settings);
+        retain_vector p 35 36 37 slots count room;
+        let totals = {{ take `{4} ledger # [loans] # take `{3} (drop `{5} ledger) #
+                        [evicted] # drop `{9} ledger # [0,0] }};
+        llvm_points_to_at_type (llvm_elem p 38) (llvm_array 14 (llvm_int 64)) (llvm_term totals);
+    };
+    accounting used {{ ledger@4 }} {{ ledger@8 }};
+    services <- llvm_alloc_readonly (llvm_int 64);
+    out <- llvm_alloc (llvm_array 62 (llvm_int 64));
+    let ticket = llvm_struct_value [llvm_term {{ ledger@3 }},llvm_term born,p];
+    let publish owner = do {
+        llvm_execute_func [out, ticket, owner, services];
+        pool_unlock mask marker;
+        accounting {{ if keep then used + 1 else used }} {{ ledger@4 - 1 }}
+            {{ if expired then ledger@8 + 1 else ledger@8 }};
+        llvm_points_to_at_type (llvm_elem out 0) (llvm_int 8)
+            (llvm_term {{ if keep then 0 else 1 : [8] }});
+    };
+    let permits = pool_permits p;
+    if keep then do {
+        available <- llvm_fresh_var "semaphore" (llvm_array 4 (llvm_int 64));
+        let unchanged = llvm_points_to permits (llvm_term available);
+        owner <- llvm_fresh_var "connection" connection_layout;
+        c <- llvm_alloc_readonly connection_layout;
+        llvm_points_to c (llvm_term owner);
+        let entry = llvm_array 129 (llvm_int 64);
+        prior <- llvm_fresh_var "adjacent entry" entry;
+        let adjacent = if occupied then llvm_elem slots 0 else llvm_elem slots 129;
+        let destination = if occupied then llvm_elem slots 129 else llvm_elem slots 0;
+        let saved = llvm_points_to_at_type adjacent entry (llvm_term prior);
+        unchanged;
+        saved;
+        publish c;
+        unchanged;
+        saved;
+        llvm_points_to_at_type destination entry (llvm_term {{ owner # [born, now] }});
+    } else do {
+        (count, wake) <- pool_held_permit permits;
+        (c, rollback, stored) <- pool_retired_connection copyable_session_string;
+        publish c;
+        llvm_points_to permits (pool_semaphore {{ count + 1 }} wake);
+        llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+        llvm_points_to_at_type (llvm_elem out 28) (llvm_array 34 (llvm_int 64))
+            (llvm_term {{ rollback # stored }});
+    };
+});
+
+first <- publish_owner true false;
+second <- publish_owner true true;
+vacant <- publish_owner false false;
+retained <- publish_owner false true;
