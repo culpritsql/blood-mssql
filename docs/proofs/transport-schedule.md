@@ -101,6 +101,15 @@ the original fault before [publishing the timeout](../../verification/continuati
 The other 12 retain all 32 bytes and the original detail pointer in the
 I/O error. Results include all padding bits in initialized input records.
 
+A [direct check](../../verification/llvm/mssql.io_failure.saw) also executes
+the compiled cancellation probe on a single interrupt-masked thread. Its
+three cases preserve every runtime byte. They cover the complete output
+image, the identity of a moved message pointer, and timeout with only the
+capacity and kind words initialized. On timeout, the proof admits inline
+or static text. The [driver test](../../mssql/fault/io_failure_tests.blood)
+includes an allocated message and runs without a task scope. Runtime scope
+traversal and heap reclamation remain outside this direct contract.
+
 The two error owners contribute five LLVM checks in three regions.
 Counterexamples reject routing a different TLS variant to I/O, changing
 the timeout discriminator and returning cancellation after a timeout.
