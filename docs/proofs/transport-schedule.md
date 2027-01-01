@@ -173,6 +173,48 @@ storage for the claimed data, distinct live owners, and valid return tags.
 Poll results and allocator growth remain outside these regions.
 
 
+## Waiting for an established socket
+
+The [direct check](../../verification/llvm/mssql.set_interest.saw) lets
+only the registered mask byte be readable in the watch. For every
+32-bit descriptor and all 256 masks, requesting that same mask succeeds
+without a poll operation. The [two continuations](../../tools/llvm/continuation_poll.blood)
+add 14 symbolic checks in eight regions. Each region and the direct check
+also require a witnessed failure of an altered postcondition.
+
+The [registration wrapper](../../verification/continuation/mssql.set_interest.cfg)
+checks all pairs of current and requested masks. Only a difference can
+reach `Poll.modify_fd`. It receives the borrowed descriptor, token 1 and
+requested mask. On success the [install region](../../verification/continuation/mssql.set_interest.install.saw)
+updates only byte 312 of the 320-byte watch returned by the host. Failure
+bypasses that store and transfers the four I/O words to
+[io_failure](../../verification/continuation/mssql.io_failure.cfg).
+A separate check tracks the original detail pointer.
+
+The [wait wrapper](../../verification/continuation/mssql.wait_ready.cfg)
+requires successful registration before checking the deadline. It
+preserves the registration or deadline failure and never polls on either
+failure. For every unsigned 64-bit budget the
+[timeout region](../../verification/continuation/mssql.wait_ready.timeout.saw)
+limits the wait to the smaller of the remaining duration and 50 ms.
+It clears only the event count. Two pointer checks retain the poller and
+event allocation with length at most capacity below 2⁴⁸, covering empty
+storage and positive capacity even when the previous length was zero.
+
+Every positive count succeeds. A zero count or an interrupted poll
+rechecks the original deadline. The [error decision](../../verification/continuation/mssql.wait_ready.interrupt.saw)
+ranges over all 13 assigned I/O kinds and every 32-bit code. It retries
+only kind 6 with code 4. The wrapper drops this error once and forwards
+every other error to the I/O classifier. [Negative tests](../../tools/llvm/continuation_poll_tests.blood)
+change the call arguments, result tags and retry edges.
+
+The same post-call premises apply after each finite retry prefix. The
+[budget check](../../verification/continuation/mssql.time_left.cfg)
+constrains each separate observation. Each retry gets its own observation.
+Eventual readiness and prompt cancellation remain unproved. The OS operations, actual elapsed time, memory management and the
+availability of a valid watch on return remain external premises.
+
+
 ## Plaintext windows and send retries
 
 Nine [compiled regions](../../tools/llvm/continuation_transfer.blood)
