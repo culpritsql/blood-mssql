@@ -92,6 +92,8 @@ Each wrapper below has eight [returning regions](../../tools/llvm/continuation_b
 | Pooled session | [simple_query](../../verification/continuation/mssql.PooledSession.simple_query.cfg) | [query](../../verification/continuation/mssql.PooledSession.query.cfg) | [exec](../../verification/continuation/mssql.PooledSession.exec.cfg) |
 | Transaction | [simple_query](../../verification/continuation/mssql.Tx.simple_query.cfg) | [query](../../verification/continuation/mssql.Tx.query.cfg) | [exec](../../verification/continuation/mssql.Tx.exec.cfg) |
 
+The [procedure caller](../../verification/continuation/mssql.Tx.call.cfg) also checks the named procedure and the parameter slice. Its 104-byte result includes the three query vectors, the return status and the independently allocated output parameters. The backing values are unreadable.
+
 The claim must carry the original pin pointer and the issuer tag for that borrower. Failure bypasses SQL and restoration. On success, the wrapper clears the transfer slot and invokes the registered connection method with the claimed owner and the original arguments. The [edge checks](../../tools/llvm/continuation_borrowed_edges.blood) require exactly one return to the pin from that claim, under a cancellation shield, before either outcome reaches the caller.
 
 Each SQL call may change the connection. The [transfer checks](../../verification/llvm/exchanges.saw) start both return paths with a fresh current image. They cover all 127 words, a retained rollback message and the three channel buffers separately. Query results, count vectors and diagnostics retain their arbitrary words and, in separate checks, their allocation identities. Inactive slots and backing storage are unreadable. The SQL result and post-call connection are assumed at the returning boundary. These checks do not model server behavior or concurrent pin access.
@@ -101,7 +103,7 @@ Run from the tools directory.
 ```sh
 blood run --frozen -- symbolic --jobs 1 \
   --subject mssql.PooledSession.simple_query --subject mssql.PooledSession.query --subject mssql.PooledSession.exec \
-  --subject mssql.Tx.simple_query --subject mssql.Tx.query --subject mssql.Tx.exec
+  --subject mssql.Tx.simple_query --subject mssql.Tx.query --subject mssql.Tx.exec --subject mssql.Tx.call
 ```
 
 ### Streaming and bulk callbacks

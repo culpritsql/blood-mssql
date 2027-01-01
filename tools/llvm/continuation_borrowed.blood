@@ -6,34 +6,41 @@ namespace checks
 priv enum CommandBorrower { Session, Transaction }
 
 @derive(Copy, Eq, Show)
-priv enum BorrowedRequest { Batch, Query, Exec }
+priv enum BorrowedCommand {
+    Batch(CommandBorrower), Query(CommandBorrower), Exec(CommandBorrower), Procedure,
+}
 
-@derive(Copy, Eq, Show)
-priv struct BorrowedCommand {
-    priv borrower: CommandBorrower,
-    priv request: BorrowedRequest,
+priv fn command_issuer(command: BorrowedCommand) -> CommandBorrower {
+    match command {
+        .Batch(owner) => owner,
+        .Query(owner) => owner,
+        .Exec(owner) => owner,
+        .Procedure => .Transaction,
+    }
 }
 
 priv fn command_borrower(command: BorrowedCommand) -> str from {} {
-    let owner = if command.borrower == .Session { "PooledSession" } else { "Tx" }
-    let method = match command.request {
-        .Batch => "simple_query",
-        .Query => "query",
-        .Exec => "exec",
+    let owner = if command_issuer(command) == .Session { "PooledSession" } else { "Tx" }
+    let method = match command {
+        .Batch(_) => "simple_query",
+        .Query(_) => "query",
+        .Exec(_) => "exec",
+        .Procedure => "call",
     }
     "mssql.$owner.$method"
 }
 
-priv fn command_receiver(request: BorrowedRequest) -> str {
-    match request {
-        .Batch => query_owner(.Batch),
-        .Query => query_owner(.Rpc),
-        .Exec => EXEC_WRAPPER.clone(),
+priv fn command_receiver(command: BorrowedCommand) -> str {
+    match command {
+        .Batch(_) => query_owner(.Batch),
+        .Query(_) => query_owner(.Rpc),
+        .Exec(_) => EXEC_WRAPPER.clone(),
+        .Procedure => CALL_PROCEDURE.clone(),
     }
 }
 
 priv fn borrowed_command_effects(command: BorrowedCommand, report: bool = false) -> Vec<str> {
-    let calls: Vec<str> = [CLAIM_COMMAND.clone(), command_receiver(command.request)]
+    let calls: Vec<str> = [CLAIM_COMMAND.clone(), command_receiver(command)]
     if report { calls.push("thread control") }
     calls.push(RETURN_PINNED.clone())
     move calls
@@ -51,8 +58,8 @@ priv struct CommandFrame {
     priv publish_value: str,
 }
 
-priv fn command_frame(request: BorrowedRequest) -> CommandFrame {
-    if request == .Batch {
+priv fn command_frame(request: BorrowedCommand) -> CommandFrame {
+    if request is .Batch(_) {
         .{
             pin: .{ current: "%i6", reference: "%i28", services: "%arg4" },
             scratch: "%i5", claim: "%i14", reply: "%i15", stage: "%i9", value: "%i11",
@@ -67,8 +74,8 @@ priv fn command_frame(request: BorrowedRequest) -> CommandFrame {
     }
 }
 
-priv fn command_returns(request: BorrowedRequest) -> Vec<PinReturn> {
-    if request == .Batch { outcome_returns("%i12", "%i13") }
+priv fn command_returns(request: BorrowedCommand) -> Vec<PinReturn> {
+    if request is .Batch(_) { outcome_returns("%i12", "%i13") }
     else { outcome_returns("%i14", "%i15") }
 }
 
@@ -90,26 +97,24 @@ priv fn claim_regions(borrower: CommandBorrower, issue: str, busy: str, owner: s
 }
 
 priv fn borrowed_command(command: BorrowedCommand) -> ContinuationProof from {} {
-    let batch = command.request == .Batch
-    let regions = if batch { claim_regions(command.borrower, "bb16", "bb30", "bb26;bb32") }
-        else { claim_regions(command.borrower, "bb19", "bb33", "bb29;bb35") }
+    let batch = command is .Batch(_)
+    let regions = if batch { claim_regions(command_issuer(command), "bb16", "bb30", "bb26;bb32") }
+        else { claim_regions(command_issuer(command), "bb19", "bb33", "bb29;bb35") }
     let response = if batch { "bb79;bb33;bb81;bb34" } else { "bb82;bb36;bb84;bb37" }
     regions.push(.{
         name: "response", blocks: "verified.visited;$response", goals: 4,
         transition: .{ expected: "1 : [1]", incorrect: "0 : [1]" },
     })
-    add_pin_returns(mut regions, command_returns(command.request))
+    add_pin_returns(mut regions, command_returns(command))
     regions.push(tx_publication("drivererror", if batch { "bb75;bb21" } else { "bb78;bb24" }, true))
     regions.push(tx_publication("success", if batch { "bb56;bb19" } else { "bb59;bb22" }, false))
     .{ subject: command_borrower(command), boundary: .BorrowedCommand(command), regions: move regions, helpers: [] }
 }
 
 priv fn borrowed_commands() -> Vec<ContinuationProof> {
-    let proofs: Vec<ContinuationProof> = []
-    for borrower in [CommandBorrower.Session, .Transaction] {
-        for request in [BorrowedRequest.Batch, .Query, .Exec] {
-            proofs.push(borrowed_command(.{ borrower: borrower, request: request }))
-        }
-    }
-    move proofs
+    [
+        borrowed_command(.Batch(.Session)), borrowed_command(.Query(.Session)), borrowed_command(.Exec(.Session)),
+        borrowed_command(.Batch(.Transaction)), borrowed_command(.Query(.Transaction)), borrowed_command(.Exec(.Transaction)),
+        borrowed_command(.Procedure),
+    ]
 }

@@ -2,10 +2,10 @@ namespace checks
 
 test "borrowed command evidence follows both pin transfers and the exact SQL receiver" {
     let profiles = borrowed_commands()
-    assert profiles.len() == 6
+    assert profiles.len() == 7
     for spec in profiles {
         let .BorrowedCommand(command) = spec.boundary else { fail Failure.Evidence("wrong borrowed SQL boundary") }
-        let receiver = command_receiver(command.request)
+        let receiver = command_receiver(command)
         let selected = select_proofs(llvm_contracts(), outlined_proofs(), [spec.subject.clone()])?
         let plan = proof_plan(selected)?
         let job = single_owner_job(selected, plan, spec.subject)?
@@ -13,9 +13,10 @@ test "borrowed command evidence follows both pin transfers and the exact SQL rec
         assert ready.checked.contains(spec.subject) && ready.continuations.contains(receiver)
         assert ready.checked.contains(CLAIM_COMMAND) && ready.checked.contains(RETURN_PINNED)
         assert (try require_prior_continuations(spec, [spec.subject.clone()])).is_err()
-        let other = if command.borrower == .Session { CommandBorrower.Transaction } else { CommandBorrower.Session }
         let sibling = spec.clone()
-        sibling.subject = command_borrower(.{ borrower: other, request: command.request })
+        sibling.subject = if command_issuer(command) == .Session {
+            spec.subject.replace("PooledSession", "Tx")
+        } else { spec.subject.replace("Tx", "PooledSession") }
         assert (try check_continuation_roles(sibling)).is_err()
     }
 }
@@ -24,16 +25,16 @@ test "borrowed command checks both return widths and the read-only parameter vie
     let output = "declare hidden fastcc void @call(ptr noalias nonnull sret"
     let view = "ptr noalias nonnull readonly align 8 dereferenceable"
     let claim = "$output(%12) align 8 dereferenceable(1032), $view(16)) #0 align 64\n"
-    require_borrowed_abi(claim, .Exec, CLAIM_COMMAND, "@call")?
-    assert (try require_borrowed_abi(claim, .Query, CLAIM_COMMAND, "@call")).is_err()
+    require_borrowed_abi(claim, .Exec(.Transaction), CLAIM_COMMAND, "@call")?
+    assert (try require_borrowed_abi(claim, .Query(.Transaction), CLAIM_COMMAND, "@call")).is_err()
     let owner = "ptr noalias nonnull align 8 dereferenceable(1016)"
     let inputs = "$view(24), ptr noalias readonly align 8, i64 noundef, $view(8)"
     let sql = "$output(%0) align 8 dereferenceable(216), $owner, $inputs) #4\n"
-    require_borrowed_abi(sql, .Exec, EXEC_WRAPPER, "@call")?
-    assert (try require_borrowed_abi(sql, .Batch, query_owner(.Batch), "@call")).is_err()
-    assert (try require_borrowed_abi(sql, .Query, EXEC_WRAPPER, "@call")).is_err()
+    require_borrowed_abi(sql, .Exec(.Session), EXEC_WRAPPER, "@call")?
+    assert (try require_borrowed_abi(sql, .Batch(.Session), query_owner(.Batch), "@call")).is_err()
+    assert (try require_borrowed_abi(sql, .Query(.Session), EXEC_WRAPPER, "@call")).is_err()
     for (before, after) in [("216", "208"), ("1016", "1040"), ("readonly align 8,", "align 8,"), ("i64", "i32")] {
-        assert (try require_borrowed_abi(replace_once(sql, before, after)?, .Exec, EXEC_WRAPPER, "@call")).is_err()
+        assert (try require_borrowed_abi(replace_once(sql, before, after)?, .Exec(.Transaction), EXEC_WRAPPER, "@call")).is_err()
     }
 }
 
@@ -41,7 +42,7 @@ test "borrowed command checks both return widths and the read-only parameter vie
 test "borrowed batch refuses without a restore and returns to the claimed pin on either SQL outcome" {
     provide { std.sys.Host } {
         for borrower in [CommandBorrower.Session, .Transaction] {
-            reject_channel_edits(borrowed_command(.{ borrower: borrower, request: .Batch }), [
+            reject_channel_edits(borrowed_command(.Batch(borrower)), [
                 ("<command.call>\"(ptr %arg2", "<command.call>\"(ptr %arg3"),
                 ("align 8 %i14, ptr %i)", "align 8 %i14, ptr %arg2)"),
                 ("label %codeRepl2, label %codeRepl7", "label %codeRepl7, label %codeRepl2"),
@@ -60,21 +61,22 @@ test "borrowed batch refuses without a restore and returns to the claimed pin on
 @tag("host")
 test "borrowed RPC preserves the arguments, current owner, shield depth and published result" {
     provide { std.sys.Host } {
-        for borrower in [CommandBorrower.Session, .Transaction] {
-            for request in [BorrowedRequest.Query, .Exec] {
-                reject_channel_edits(borrowed_command(.{ borrower: borrower, request: request }), [
-                    ("icmp sgt i64 %arg5, -1", "icmp sgt i64 %arg5, 0"),
-                    ("<claim.call>\"(ptr %i16, ptr %i10", "<claim.call>\"(ptr %i16, ptr %i12"),
-                    ("ptr %i8, ptr %arg3, ptr %arg4", "ptr %i7, ptr %arg3, ptr %arg4"),
-                    ("i64 %arg5, ptr %arg6", "i64 0, ptr %arg6"),
-                    ("ptr %i17, ptr %i11, ptr %i13", "ptr %i17, ptr %i13, ptr %i11"),
-                    ("label %bb49, label %bb38", "label %bb38, label %bb49"),
-                    ("ptr %i31.reload, ptr %i14", "ptr %arg2, ptr %i14"),
-                    ("ptr %i31.reload, ptr %i15", "ptr %i31.reload, ptr %i14"),
-                    ("or disjoint i64 %i66, %i67", "or disjoint i64 %i66, 0"),
-                    ("ptr %i9, ptr %i13, ptr %arg", "ptr %i9, ptr %i11, ptr %arg"),
-                ])?
-            }
+        let requests = [
+            BorrowedCommand.Query(.Session), .Exec(.Session), .Query(.Transaction), .Exec(.Transaction), .Procedure,
+        ]
+        for request in requests {
+            reject_channel_edits(borrowed_command(request), [
+                ("icmp sgt i64 %arg5, -1", "icmp sgt i64 %arg5, 0"),
+                ("<claim.call>\"(ptr %i16, ptr %i10", "<claim.call>\"(ptr %i16, ptr %i12"),
+                ("ptr %i8, ptr %arg3, ptr %arg4", "ptr %i7, ptr %arg3, ptr %arg4"),
+                ("i64 %arg5, ptr %arg6", "i64 0, ptr %arg6"),
+                ("ptr %i17, ptr %i11, ptr %i13", "ptr %i17, ptr %i13, ptr %i11"),
+                ("label %bb49, label %bb38", "label %bb38, label %bb49"),
+                ("ptr %i31.reload, ptr %i14", "ptr %arg2, ptr %i14"),
+                ("ptr %i31.reload, ptr %i15", "ptr %i31.reload, ptr %i14"),
+                ("or disjoint i64 %i66, %i67", "or disjoint i64 %i66, 0"),
+                ("ptr %i9, ptr %i13, ptr %arg", "ptr %i9, ptr %i11, ptr %arg"),
+            ])?
         }
     }
 }
