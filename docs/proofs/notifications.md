@@ -215,11 +215,41 @@ a client-side XML parser with network or file access.
 * The [receipt model](../../verification/smt/receipt.smt2) checks shape,
   settlement, deadlines, ownership and cleanup decisions. The compiled
   [column check](../../verification/llvm/mssql.notification_columns.saw)
-  and [settlement classifier](../../verification/llvm/mssql.notification_commit_error.saw)
-  include receipt errors and the transfer of a provisional or confirmed
-  message. The latter covers an unsent COMMIT with no message and
-  the two sent outcomes with arbitrary message bytes. Releasing a present
-  delivery after an unsent COMMIT still needs a compiled ownership proof.
+  checks arity and SQL tags. The [delivery decoder](../../verification/llvm/mssql.read_notification.saw)
+  consumes an owned result with empty counts and diagnostics. It preserves
+  all 128 handle bits. For external names and binary bodies it checks
+  both descriptors, every backing byte and the guard, with disjoint
+  positive 8-byte-multiple capacities below 2^48, length at most capacity
+  and name length at least 24. Immediate disposal and deferred disposal
+  start with empty worklists. The latter must post the original set, row
+  and cell buffers in order, at zero live length with the original
+  capacities and the matching three disposal callbacks.
+* The same decoder distinguishes an empty wait with the declared columns,
+  SQL NULL and present zero-capacity binary. The last two preserve every
+  byte of the inline name descriptor at lengths 0–23. Shape refusals cover
+  zero or two sets, zero through three metadata entries with every invalid
+  tag combination drawn from the 27 represented SQL types, two empty rows,
+  row widths 0–4 except three, all other typed NULL bodies and NULLs in
+  either required field. Each refusal must return the exact shape message
+  at Result with Completed. These are specific owner layouts with empty
+  column names and no extra metadata. They do not prove arbitrary nested
+  cleanup, text validity or arrival over a connection.
+* The [settlement classifier](../../verification/llvm/mssql.notification_commit_error.saw)
+  covers an unsent COMMIT with no message and both sent outcomes with
+  arbitrary carrier bytes. Separate pointer-bearing checks track sent
+  deliveries. The unsent case with a present message covers an inline
+  one-byte type name and an owned body in the capacity range above.
+  The [release gate](../../tools/llvm/notice_release.blood) follows NotSent,
+  presence, field offsets, the optional byte-vector niche and capacity
+  to a unique sized release of the original pointer at unit stride.
+  The [negative tests](../../tools/llvm/notice_release_tests.blood)
+  reject changed decision edges, operands and call counts.
+* Both owners use the [checked release path](response-loops.md) with
+  an empty slab, cache disabled and an aligned zero guard. The decoder
+  also uses LLVM SimplifyCFG to fold the disjoint-storage arm of the
+  metadata view before checking the release. The evidence excludes
+  freeing a heap-backed type name on failure, worklist spill and host
+  memory reclamation.
 * The encrypted peer checks [submission](../../mssql/fault/notification_submission_tests.blood),
   [delivery](../../mssql/fault/notification_read_tests.blood) and
   [cancellation](../../mssql/fault/notification_interrupt_tests.blood).

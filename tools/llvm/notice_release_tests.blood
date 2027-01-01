@@ -1,0 +1,156 @@
+namespace checks
+
+test "notification readers require the exact byte and nested release profiles" {
+    let owned = read_notice()
+    let received = commit_notice()
+    for profile in [owned, received] {
+        assert profile.extraction == .AllocatedReader && allocated_reader(profile)
+        require_reader_allocation(profile)?
+        let .Some(thread) = profile.thread else { assert false; return }
+        assert thread.runtime == 10 && thread.drop_queue == (profile.name == READ_NOTICE)
+        let changed = profile.clone()
+        changed.thread = .Some(.{ runtime: 10, drop_queue: !thread.drop_queue })
+        assert (try require_reader_allocation(changed)).is_err()
+        changed = profile.clone()
+        changed.extraction = .Packet
+        assert allocated_reader(changed) && (try require_reader_allocation(changed)).is_err()
+        changed = profile.clone()
+        changed.helpers.push("--rfunc=^extra")
+        assert (try require_reader_allocation(changed)).is_err()
+    }
+}
+
+// Use distinct SSA names and branch labels. The consume edge must follow
+// outcome 0 and Some, independent of the spelling chosen by the optimizer.
+priv fn unsent_fixture() -> str {
+    let lines: Vec<str> = [
+        "entry_alloca:",
+        "  %state = getelementptr inbounds nuw i8, ptr %arg_0, i64 201",
+        "  %outcome = load i8, ptr %state, align 1, !range !1, !noundef !2",
+        "  %early = icmp eq i8 %outcome, 0",
+        "  br i1 %early, label %unsent, label %late",
+        "",
+        "unsent:",
+        "  %tag = load i8, ptr %arg_1, align 1",
+        "  %present = icmp eq i8 %tag, 1",
+        "  br i1 %present, label %with_lease, label %end",
+        "",
+        "with_lease:",
+        "  call void @$NOTICE_OPTION_DROP(ptr nonnull %arg_1)",
+        "  br label %end",
+    ]
+    std.text.join(lines, "\n")
+}
+
+test "an unsent receipt reaches exactly the pending carrier before returning" {
+    let ir = unsent_fixture()
+    require_abandoned_notice(ir)?
+    for (before, after) in [
+        ("i64 201", "i64 200"), ("i8 %outcome, 0", "i8 %outcome, 2"),
+        ("label %unsent, label %late", "label %late, label %unsent"),
+        ("ptr %arg_1", "ptr %arg_0"), ("i8 %tag, 1", "i8 %tag, 0"),
+        ("ptr nonnull %arg_1", "ptr nonnull %arg_0"), (NOTICE_OPTION_DROP.clone(), NOTICE_DROP.clone()),
+        ("  call void", "  br label %end\n\nskipped:\n  call void"), ("br label %end", "br label %late"),
+    ] {
+        let changed = replace_once(ir, before, after)?
+        assert (try require_abandoned_notice(changed)).is_err()
+    }
+}
+
+priv fn byte_owner_fixture() -> str {
+    let lines: Vec<str> = [
+        "entry:",
+        "  %tag = getelementptr inbounds nuw i8, ptr %p, i64 16",
+        "  %raw = load i64, ptr %tag, align 8",
+        "  %absent = icmp eq i64 %raw, -1",
+        "  br i1 %absent, label %exit, label %present",
+        "",
+        "present:",
+        "  %room = getelementptr inbounds nuw i8, ptr %p, i64 16",
+        "  %cap = load i64, ptr %room, align 8",
+        "  %empty = icmp eq i64 %cap, 0",
+        "  br i1 %empty, label %exit, label %owned",
+        "",
+        "owned:",
+        "  %start = load ptr, ptr %p, align 8",
+        "  %address = ptrtoint ptr %start to i64",
+        "  %0 = call fastcc i8 @\"$FREE_PAYLOAD_SYMBOL\"(i64 %address, i64 %cap, i64 1) #17",
+        "  br label %exit",
+        "",
+        "exit:",
+        "  ret void",
+    ]
+    std.text.join(lines, "\n")
+}
+
+test "present bytes consume the original pointer and capacity once with unit stride" {
+    let body = byte_owner_fixture()
+    require_notice_bytes(body)?
+    let entry = "\ndefine internal void @$NOTICE_BODY_DROP(ptr nonnull captures(none) %p) #9 {\n$body\n}"
+    let use = "\n  call void @$NOTICE_BODY_DROP(ptr nonnull %bytes)"
+    assert notice_destructor("$entry$use", NOTICE_BODY_DROP)? == body
+    for extra in ["", "$use$use", "$use$entry"] {
+        assert (try notice_destructor("$entry$extra", NOTICE_BODY_DROP)).is_err()
+    }
+    for (before, after) in [
+        ("i64 %raw, -1", "i64 %raw, 0"), ("i64 %cap, 0", "i64 %cap, 1"),
+        ("ptr %room", "ptr %tag"), ("label %exit, label %owned", "label %owned, label %exit"),
+        ("ptr %start", "ptr %p"), ("i64 %address", "i64 0"), ("i64 %cap, i64 1", "i64 %raw, i64 1"),
+        ("i64 1)", "i64 8)"), (FREE_PAYLOAD_SYMBOL.clone(), STRING_FREE.clone()),
+        ("  %0 =", "  call void @other()\n  %0 ="), ("br label %exit", "br label %owned"),
+    ] {
+        let changed = replace_once(body, before, after)?
+        assert (try require_notice_bytes(changed)).is_err()
+    }
+}
+
+test "the option, type name and optional body have distinct destructor slots" {
+    let option = std.text.join([
+        "entry:",
+        "  %which = load i8, ptr %p, align 1",
+        "  %some = icmp eq i8 %which, 1",
+        "  br i1 %some, label %payload, label %exit",
+        "",
+        "payload:",
+        "  %selected = getelementptr inbounds nuw i8, ptr %p, i64 8",
+        "  call void @$NOTICE_DROP(ptr nonnull %selected)",
+        "  br label %exit",
+        "",
+        "exit:",
+        "  ret void",
+    ], "\n")
+    require_notice_option(option)?
+    for (before, after) in [
+        ("i64 8", "i64 16"), ("%which, 1", "%which, 0"),
+        ("ptr nonnull %selected", "ptr nonnull %p"), ("label %payload", "label %exit"),
+    ] {
+        let changed = replace_once(option, before, after)?
+        assert (try require_notice_option(changed)).is_err()
+    }
+    let message = std.text.join([
+        "entry:",
+        "  %field = getelementptr inbounds nuw i8, ptr %p, i64 16",
+        "  %cap = load i64, ptr %field, align 8",
+        "  %compact = icmp slt i64 %cap, 1",
+        "  br i1 %compact, label %body, label %text, !prof !4",
+        "",
+        "text:",
+        "  %ptr = load ptr, ptr %p, align 8",
+        "  %word = ptrtoint ptr %ptr to i64",
+        "  %0 = call fastcc i8 @\"$STRING_FREE\"(i64 %word, i64 %cap) #17",
+        "  br label %body",
+        "",
+        "body:",
+        "  %next = getelementptr inbounds nuw i8, ptr %p, i64 24",
+        "  call void @$NOTICE_BODY_DROP(ptr nonnull %next)",
+        "  ret void",
+    ], "\n")
+    require_notice_message(message)?
+    for (before, after) in [
+        ("i64 24", "i64 32"), ("icmp slt", "icmp ult"),
+        ("ptr nonnull %next", "ptr nonnull %p"), ("br label %body", "ret void"),
+    ] {
+        let changed = replace_once(message, before, after)?
+        assert (try require_notice_message(changed)).is_err()
+    }
+}

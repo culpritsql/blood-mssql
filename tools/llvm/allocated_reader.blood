@@ -14,8 +14,16 @@ priv fn finished_query_thread() -> ThreadBindings {
     .{ runtime: 14 }
 }
 
+priv fn notice_release_thread() -> ThreadBindings {
+    .{ runtime: 10 }
+}
+
+priv fn release_only_reader(name: str) -> bool {
+    name == QUERY_FINISH || name == READ_NOTICE || name == COMMIT_NOTICE
+}
+
 priv fn reader_releases_storage(slots: ThreadBindings) -> bool {
-    slots.drop_queue || slots == finished_query_thread()
+    slots.drop_queue || slots == finished_query_thread() || slots == notice_release_thread()
 }
 
 priv fn row_reader_thread() -> ThreadBindings {
@@ -59,7 +67,7 @@ priv fn queued_release_thread() -> ThreadBindings {
 // ComparedLoopReader is normally a pure reader. Its allocating use
 // must pass the same slot, mutation and aggregate gates before execution.
 priv fn allocated_reader(spec: Contract) -> bool {
-    spec.name == POOL_CLOSE || spec.name == QUERY_FINISH || spec.name == "tds.encode_prepared" ||
+    spec.name == POOL_CLOSE || release_only_reader(spec.name) || spec.name == "tds.encode_prepared" ||
         spec.extraction == .AllocatedReader ||
         (spec.extraction == .ComparedLoopReader && spec.thread.is_some())
 }
@@ -73,6 +81,14 @@ priv fn reader_storage_scope(spec: Contract) -> bool {
     if spec.name == POOL_CLOSE {
         return allocation_scope(spec, .AllocatedReader, queued_release_thread(), .Some(.Triple)) &&
             spec.helpers == pool_shutdown_helpers()
+    }
+    if spec.name == READ_NOTICE {
+        return allocation_scope(spec, .AllocatedReader, queued_release_thread()) &&
+            spec.helpers == notification_reader_helpers()
+    }
+    if spec.name == COMMIT_NOTICE {
+        return allocation_scope(spec, .AllocatedReader, notice_release_thread()) &&
+            spec.helpers == notification_commit_helpers()
     }
     if spec.name == QUERY_FINISH {
         return allocation_scope(spec, .AllocatedReader, finished_query_thread()) &&
@@ -115,11 +131,18 @@ priv fn prepare_allocated_reader(dir: str, spec: Contract, symbol: str)
     needs { std.sys.Process, std.sys.Fs } fails { Failure }
 {
     require_reader_allocation(spec)?
+    if spec.name == READ_NOTICE {
+        // The metadata view selects a buffer or the empty sentinel.
+        // Let LLVM fold its disjoint-storage arm before inspecting the release.
+        let file = "${spec.name}.bc"
+        let _ = run(dir, ["opt", "-passes=verify,function(simplifycfg),verify", file.clone(), "-o", move file])?
+    }
     let ir = verified_ir(dir, spec.name, .Aggregate)?
+    if spec.name == COMMIT_NOTICE { require_notice_release(ir, symbol)? }
     let released = if spec.thread is .Some(slots) && reader_releases_storage(slots) {
         checked_sized_release(checked_slab_range(ir)?)?
     } else { move ir }
-    let checked = if spec.name == QUERY_FINISH {
+    let checked = if release_only_reader(spec.name) {
         // This path has no allocator result triple.
         move released
     } else if spec.return_shape is .Some(shape) {
