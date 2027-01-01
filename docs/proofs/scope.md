@@ -83,6 +83,12 @@ The [argument checks](../../verification/llvm/pins.saw) give each slice a symbol
 
 The prepared entry points preserve all four statement words, including the complete signature vector descriptor. The [release check](../../verification/llvm/mssql.release_statement.saw) covers both an empty pin and a retired owner in a quiescent pin. It uses a zero-length, zero-capacity signature and an arbitrary statement handle. A present owner must replace the retired parent exactly. Otherwise the parent remains intact. Both paths must report success before reaching the clock or an UNPREPARE operation. Server-side release of an active statement and heap disposal require separate evidence.
 
+### Returning the owner after a binding failure
+
+[Tx.update](../../verification/llvm/mssql.Tx.update.saw) also starts with an occupied pin. It claims the connection and calls [Conn.update](../../verification/llvm/mssql.Conn.update.saw) with only the clause tag initialized. Missing assignments, a missing predicate and an earlier builder failure all return the exact 48-byte configuration message at Bind with outcome NotSent. The SQL string, values and host services remain unreadable.
+
+Each check executes the real pin return. Separate images cover all 127 arbitrary connection words, a rollback message and the three channel buffers. The caller must restore the occupied slot, mutex and thread state. Changing the stage or leaving the slot empty must produce a counterexample.
+
 ### Returning commands on a borrowed connection
 
 Each wrapper below has eight [returning regions](../../tools/llvm/continuation_borrowed.blood), 21 checks and eight altered postconditions. Each depends on its direct busy guard, the claim and return contracts and the matching connection continuation.
