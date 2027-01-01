@@ -735,6 +735,14 @@ is the local transaction-busy diagnostic at Transaction with NotSent.
   The worklist must end empty. Its vacated slots retain the exact
   allocation, length, capacity and value disposer in insertion order.
 
+A separate [callback check](../../tools/llvm/insert_release.blood)
+follows both generated disposal loops from index zero to the live count.
+Each step drops exactly the current element before advancing by one.
+After the loop, each returning callback must pass the original storage
+pointer and reserved capacity to the sized releaser exactly once,
+using 24 bytes per row or 32 per value. Tests reject a changed starting
+index, stride, count, address, destructor, loop edge or release site.
+
 The [release profile](../../tools/llvm/allocated_reader.blood) uses one
 non-migrating thread, uncached private storage, an empty slab and an
 initially empty worklist. Its controls substitute a different error kind

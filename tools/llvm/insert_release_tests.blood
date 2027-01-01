@@ -1,0 +1,87 @@
+namespace checks
+
+test "row disposal keeps the original allocation and capacity across the live element loop" {
+    let lines: Vec<str> = [
+        "free_blk:",
+        "  %di.reg2mem = alloca i64, align 8",
+        "  %hv.unpack2.reg2mem = alloca i64, align 8",
+        "  %hv.unpack.reg2mem = alloca ptr, align 8",
+        "  %base = load ptr, ptr %node, align 8",
+        "  store ptr %base, ptr %hv.unpack.reg2mem, align 8",
+        "  %count = getelementptr inbounds nuw i8, ptr %node, i64 8",
+        "  %used = load i64, ptr %count, align 8",
+        "  store i64 %used, ptr %hv.unpack2.reg2mem, align 8",
+        "  %room = getelementptr inbounds nuw i8, ptr %node, i64 16",
+        "  %cap = load i64, ptr %room, align 8",
+        "  call void @rows.dloop($VECTOR_LOOP_SLOTS)",
+        "  %data = load ptr, ptr %hv.unpack.reg2mem, align 8",
+        "  %bits = ptrtoint ptr %data to i64",
+        "  %result = call fastcc i8 @\"$FREE_PAYLOAD_SYMBOL\"(i64 %bits, i64 %cap, i64 24) #3",
+        "  ret void",
+    ]
+    let body = std.text.join(lines, "\n")
+    require_disposal_storage(body, "rows", 24)?
+    assert (try require_disposal_storage(body, "rows", 32)).is_err()
+    assert (try require_disposal_storage(body, "cells", 24)).is_err()
+    for (before, after) in [
+        ("store ptr %base", "store ptr %node"), ("i64 16", "i64 8"), ("store i64 %used", "store i64 %cap"),
+        ("i64 %cap, i64", "i64 %used, i64"), ("i64 %bits", "i64 0"),
+        ("load ptr, ptr %hv.unpack.reg2mem", "load ptr, ptr %hv.unpack2.reg2mem"),
+        ("@rows.dloop", "@other"), ("$VECTOR_LOOP_SLOTS", "ptr %di.reg2mem"),
+        ("ret void", "br label %free_blk"), (lines[14].clone(), "  ret void"),
+        ("ret void", "${lines[14]}\n  ret void"),
+    ] {
+        let changed = replace_once(body, before, after)?
+        assert (try require_disposal_storage(changed, "rows", 24)).is_err()
+    }
+}
+
+test "row disposal walks every live element once before finishing" {
+    let lines: Vec<str> = [
+        "newFuncRoot:",
+        "  br label %dloop",
+        "",
+        "dloop:",
+        "  %cursor = phi i64 [ 0, %newFuncRoot ], [ %next, %dbody ]",
+        "  store i64 %cursor, ptr %di.reg2mem, align 8",
+        "  %extent = load i64, ptr %hv.unpack2.reg2mem, align 8",
+        "  %live = icmp ult i64 %cursor, %extent",
+        "  br i1 %live, label %dbody, label %dfree.exitStub",
+        "",
+        "dbody:",
+        "  %index = load i64, ptr %di.reg2mem, align 8",
+        "  %base = load ptr, ptr %hv.unpack.reg2mem, align 8",
+        "  %row = getelementptr inbounds %rowtype, ptr %base, i64 %index",
+        "  call void @drop(ptr nonnull %row)",
+        "  %next = add nuw i64 %index, 1",
+        "  br label %dloop",
+        "",
+        "dfree.exitStub:",
+        "  ret void",
+    ]
+    let body = std.text.join(lines, "\n")
+    require_live_elements(body, "%rowtype", "drop")?
+    for (before, after) in [
+        ("[ 0,", "[ 1,"), ("icmp ult", "icmp ule"), ("i64 %index, 1", "i64 %index, 2"),
+        ("label %dbody, label %dfree.exitStub", "label %dfree.exitStub, label %dbody"),
+        ("ptr %base, i64 %index", "ptr %base, i64 0"), ("%rowtype", "%celltype"),
+        ("@drop", "@wrong"), ("ptr nonnull %row", "ptr nonnull %base"),
+        ("  ret void", "  br label %dbody"),
+    ] {
+        let changed = replace_once(body, before, after)?
+        assert (try require_live_elements(changed, "%rowtype", "drop")).is_err()
+    }
+}
+
+test "disposal distinguishes serialized use order from executable calls and blocks" {
+    let owner = "entry:\n  ret void"
+    let metadata = "; uselistorder directives\n  uselistorder ptr %node, { 1, 0 }"
+    require_disposal_blocks("$owner\n\n$metadata", 1)?
+    assert (try require_disposal_blocks("$owner\n\n$metadata\n  ret void", 1)).is_err()
+    assert (try require_disposal_blocks("$owner\n\nlate:\n  ret void", 1)).is_err()
+    let call = "  %ok = call i8 @\"release\"()"
+    let uses = "define i8 @\"release\"()\n$call\n$call"
+    require_release_uses("$uses\nuselistorder ptr @\"release\", { 1, 0 }", "release", 2)?
+    assert (try require_release_uses(uses, "release", 1)).is_err()
+    assert (try require_release_uses("$uses\n  store ptr @\"release\", ptr %slot", "release", 3)).is_err()
+}
