@@ -100,14 +100,77 @@ the same byte length and digest.
 1. Before the first round, verify that each client rejects a changed last
    value and an error after the last row. Each control injects its fault
    on the final measured request. A startup error, timeout, partial injection
-   or crash fails the check. The full comparison requires all 48 rejections.
+   or crash fails the check. The default comparison requires all 48 rejections.
 2. Run one client at a time in the round’s order, then repeat in reverse.
    Start a fresh process for each client, workload and direction every
    round. Exclude connection setup, a session probe and three warm-up
    queries.
 3. Time 25 complete queries on that connection, then check a final probe.
-   Both probes use synthetic session values. Each full round measures 1,200
+   Both probes use synthetic session values. Each default round measures 1,200
    queries and validates 44,236,800 rows, excluding controls and warm-up.
+
+## Comparing all value families
+
+The default run preserves the original four workloads. Add `--types --reports /reports`
+to the Docker command for all 37. To inspect one shape with the two Rust
+drivers, run the following from `tools` with the native prerequisites.
+
+```sh
+blood run --frozen -- compare --shape Decimal38 --client mssql-rs --client tiberius --rounds 3 --reports ../.blood/evidence
+```
+
+The [extended catalog](../../tools/comparison/types.blood) pins 33 more
+replies. Each has an INT ordinal and alternating typed values. The clients
+check the column names, available type metadata and every value. They add
+the ordinal and a 1 for the first value or 2 for the second to the checksum.
+The wrong-value control changes the last field to a different valid value.
+The late-error control sends an error after all the data.
+
+| Family | Shape names | Rows per query |
+| --- | --- | ---: |
+| Fixed numbers | Bit, TinyInt, SmallInt, Int, BigInt, Real, Float | 16,384 |
+| Exact numbers | Decimal, Decimal38, SmallMoney, Money | 16,384 |
+| Calendar and clock | Date, Time, DateTime2, DateTimeOffset, SmallDateTime, DateTime | 16,384 |
+| Identifiers and bytes | Guid, Binary, VarBinary | 16,384 |
+| Encoded text | VarChar (Windows-1252), Utf8 | 16,384 |
+| Other types | Variant, Udt, Json, Vector | 16,384 |
+| Legacy and XML | LegacyText, NText, Image, Xml | 1,024 |
+| Multi-packet values | BinaryMax, UnicodeMax | 256 |
+| Multiple fields | MixedRow | 16,384 |
+
+MixedRow contains an ordinal, BIGINT, BIT, DECIMAL(18,4), DATETIME2(7),
+UNIQUEIDENTIFIER, VARBINARY and NVARCHAR. Decimal38 uses NUMERIC(38,8).
+Variant wraps INT. Udt carries opaque bytes. Vector has four float32
+elements. These cases exercise every driver value family. Other widths,
+precision and scale combinations, collations, NULL patterns, nested
+values and packet splits still need independent testing.
+
+The [capability table](../../tools/comparison/capabilities.blood) describes
+the exact clients in this repository. Go and Tiberius decoded the UTF-8
+fixture using a legacy code page and did not negotiate native JSON or
+VECTOR. Tedious lost precision on Decimal38, dropped the offset from
+DateTimeOffset and lacked native JSON decoding. These nine pairs have
+no score. A new failure on any included pair stops the run.
+
+SqlClient uses sequential reads for the two MAX cases and checks the UDT
+by qualified SQL type name and bytes without loading a CLR assembly. Go
+uses the public driver interfaces for the typed cases. See the [peer](replay)
+and each client implementation for the exact validation and access path.
+
+Each all-type round covers 213 client/workload pairs, 426 timed processes,
+10,650 timed queries and 170,956,800 rows. The leading 426 rejection
+controls run once. CI checks the counts and saves the measured samples.
+
+### Reading the Rust comparison
+
+For each workload, `client-rust.tsv` divides the fastest measured Rust
+client’s total elapsed time by Blood’s time for the same number of rows.
+The CPU ratio uses those same two clients. The throughput target is 2×.
+The required reduction is the percentage of Blood time per row that would
+have to be removed at the observed Rust rate. A run missing a supported
+Rust driver is marked `partial`. With no Rust samples the file contains
+only its header. A point estimate can change with scheduling and TLS costs.
+Use repeated rounds and inspect both directions before drawing conclusions.
 
 ## Reading the evidence
 
@@ -119,7 +182,9 @@ recorded source tree, host, compiler and `client-tools.tsv` with the data.
 | --- | --- |
 | `client-summary.tsv` | One line per direction, workload and client. Compare both directions. |
 | `client-samples.json` | All timings, row counts, digests, process totals and peer observations. |
-| `client-controls.tsv` | Both rejected responses per client and workload. |
+| `client-controls.tsv` | Both rejected responses per included pair. |
+| `client-capabilities.tsv` | All selected pairs and reasons for exclusions. |
+| `client-rust.tsv` | Pooled throughput, CPU ratios and per-workload target status. |
 
 For two or more rounds, open `round-1/`, `round-2/` and so on for each
 round’s `client-summary.tsv` and `client-samples.json`. The controls and
@@ -147,7 +212,7 @@ and cannot be used to infer allocations per row.
 Compare TLS versions and cipher suites in the report before ranking results.
 Platform defaults vary. Repeat on an idle host and record the hardware,
 CPU limits and architecture. CI checks integrity and completion without
-a speed threshold. These four sequential read workloads say little about
+a speed threshold. These sequential read workloads say little about
 writes, parallel calls, connection setup or real database latency. Use
 [decoder benchmarks](../../docs/performance.md) to isolate parsing and
 [live tests](../../docs/row-performance.md) to include a real server.
