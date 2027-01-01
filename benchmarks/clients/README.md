@@ -205,7 +205,12 @@ The required reduction is the percentage of Blood time per row that would
 have to be removed at the observed Rust rate. A run missing a supported
 Rust driver is marked `partial`. With no Rust samples the file contains
 only its header. A point estimate can change with scheduling and TLS costs.
-Use repeated rounds and inspect both directions before drawing conclusions.
+Use repeated rounds and inspect `client-rust-passes.tsv` before drawing
+conclusions. It selects the fastest Rust client anew in each direction
+of each round. For example, two Rust clients can alternate first place.
+In that case a pooled 2× result may coexist with a smaller margin in
+both individual orders. Check `target` in every matched row for a
+consistent 2× result. Each row still requires every supported Rust client.
 
 ## Reading the evidence
 
@@ -220,6 +225,7 @@ recorded source tree, host, compiler and `client-tools.tsv` with the data.
 | `client-controls.tsv` | Both rejected responses per included pair. |
 | `client-capabilities.tsv` | All selected pairs and reasons for exclusions. |
 | `client-rust.tsv` | Pooled throughput, CPU ratios and per-workload target status. |
+| `client-rust-passes.tsv` | Same comparison for each round and direction, with the fastest Rust client in that order. |
 
 For two or more rounds, open `round-1/`, `round-2/` and so on for each
 round’s `client-summary.tsv` and `client-samples.json`. The controls and
