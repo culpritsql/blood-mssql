@@ -283,6 +283,26 @@ priv fn pack_ordered_utf16(bytes: [u8], start: u64, mut dst: [u8], at: u64, orde
     std.simd.u8x32.store(packed, mut dst, at)
 }
 
+// With two output bytes per lane the packed pairs are already ordered.
+@inline
+priv fn pack_double_utf16(bytes: [u8], start: u64, mut dst: [u8], at: u64) {
+    let words = std.simd.u16x16.load(bytes, start)
+    let pairs = utf8_pairs(words, std.simd.boolx16.splat(true))
+    std.simd.u16x16.store(pairs, mut dst, at)
+}
+
+// Count the bytes already written for the prefix of a final window.
+@inline
+priv fn utf16_prefix_width(bytes: [u8], start: u64, prefix: u64) -> u64 {
+    let words = std.simd.u16x16.load(bytes, start)
+    let wide = words >= std.simd.u16x16.splat(128)
+    let included = wide.bitmask().to_u64() & ((1u64 << prefix) - 1)
+    prefix + included.popcount()
+}
+
+// A shorter suffix costs less to write directly than to repack.
+priv const MIN_PACKED_SUFFIX: u64 = 4
+
 // Each block has at least its input width available. The next store
 // may overwrite padding but never the preceding initialized prefix.
 priv fn write_narrow_utf16(bytes: [u8], mut dst: [u8], repeated: bool) -> u64 {
@@ -294,11 +314,24 @@ priv fn write_narrow_utf16(bytes: [u8], mut dst: [u8], repeated: bool) -> u64 {
     for block in 0..full {
         let start = block * (2 * UTF16_LANES)
         if repeated {
-            pack_ordered_utf16(bytes, start, mut dst, used, order)
+            if width == 2 * UTF16_LANES {
+                pack_double_utf16(bytes, start, mut dst, used)
+            } else {
+                pack_ordered_utf16(bytes, start, mut dst, used, order)
+            }
             used += width
         } else {
             used += pack_utf16_block(bytes, start, mut dst, used)
         }
+    }
+    let remaining = count % UTF16_LANES
+    if full != 0 && remaining >= MIN_PACKED_SUFFIX {
+        // Repack the last full window, including its already written
+        // prefix. The suffix need not follow a repeated width pattern.
+        let start = (count - UTF16_LANES) * 2
+        let prefix = UTF16_LANES - remaining
+        let at = used - utf16_prefix_width(bytes, start, prefix)
+        return at + pack_utf16_block(bytes, start, mut dst, at)
     }
     for i in full * UTF16_LANES..count {
         let unit = std.bytes.load_u16_le(bytes, i * 2)
