@@ -3,7 +3,9 @@
 namespace checks
 
 @derive(Copy, Eq, Show)
-priv enum StreamRoute { SessionQuery, TransactionQuery, TransactionProcedure, TransactionBulkCopy }
+priv enum StreamRoute {
+    SessionQuery, TransactionQuery, TransactionProcedure, TransactionBulkCopy, TransactionBatch, TransactionRaw,
+}
 
 priv const POOLED_STREAM: str = "mssql.PooledSession.stream"
 priv const CLAIM_COMMAND: str = "mssql.claim_command"
@@ -14,6 +16,8 @@ priv fn stream_source(route: StreamRoute) -> str from {} {
         .TransactionQuery => "mssql.Tx.stream",
         .TransactionProcedure => "mssql.Tx.stream_call",
         .TransactionBulkCopy => "mssql.Tx.bulk_copy",
+        .TransactionBatch => "mssql.Tx.simple_batch",
+        .TransactionRaw => "mssql.Tx.stream_raw",
     }
 }
 
@@ -22,8 +26,20 @@ priv fn stream_receiver(route: StreamRoute) -> str from {} {
         .SessionQuery | .TransactionQuery => STREAM_OWNER.clone(),
         .TransactionProcedure => STREAM_PROCEDURE.clone(),
         .TransactionBulkCopy => BULK_COPY.clone(),
+        .TransactionBatch => BATCH_OWNER.clone(),
+        .TransactionRaw => RAW_OWNER.clone(),
     }
 }
+
+// An owned aggregate is staged twice. The raw sink publishes a
+// single count that stays in an SSA register during pin return.
+priv struct StreamTransfer {
+    priv stage: str,
+    priv value: str,
+    priv publication: str,
+}
+
+priv enum StreamProjection { Owned(StreamTransfer), Count(str) }
 
 // A callback needs two extra slots for the closure and its borrowed
 // capture, as well as a third, independent pin return on visitor failure.
@@ -32,11 +48,9 @@ priv struct PinnedStreamFrame {
     priv scratch: str,
     priv claim: str,
     priv reply: str,
-    priv stage: str,
-    priv value: str,
+    priv projection: StreamProjection,
     priv diagnostic: str,
     priv publish_error: str,
-    priv publish_value: str,
     priv visitor: str,
     priv capture: str,
     priv closure: str,
@@ -48,22 +62,29 @@ priv fn stream_frame(route: StreamRoute) -> PinnedStreamFrame {
         .TransactionProcedure => .{
             pin: .{ current: "%i8", reference: "%i35", services: "%arg6" },
             scratch: "%i7", claim: "%i18", reply: "%i19",
-            stage: "%i11", value: "%i14", diagnostic: "%i10",
-            publish_error: "%i13", publish_value: "%i9",
+            projection: .Owned(.{ stage: "%i11", value: "%i14", publication: "%i9" }),
+            diagnostic: "%i10", publish_error: "%i13",
             visitor: "%arg5", capture: "%i20", closure: "%i12", context: "%i84",
         },
         .TransactionBulkCopy => .{
             pin: .{ current: "%i7", reference: "%i33", services: "%arg5" },
             scratch: "%i6", claim: "%i17", reply: "%i18",
-            stage: "%i10", value: "%i13", diagnostic: "%i9",
-            publish_error: "%i12", publish_value: "%i8",
+            projection: .Owned(.{ stage: "%i10", value: "%i13", publication: "%i8" }),
+            diagnostic: "%i9", publish_error: "%i12",
             visitor: "%arg3", capture: "%i19", closure: "%i11", context: "%i82",
         },
-        .SessionQuery | .TransactionQuery => .{
+        .TransactionRaw => .{
+            pin: .{ current: "%i6", reference: "%i29", services: "%arg4" },
+            scratch: "%i5", claim: "%i13", reply: "%i14",
+            projection: .Count("%i82"),
+            diagnostic: "%i7", publish_error: "%i9",
+            visitor: "%arg3", capture: "%i15", closure: "%i8", context: "%i78",
+        },
+        .SessionQuery | .TransactionQuery | .TransactionBatch => .{
             pin: .{ current: "%i6", reference: "%i32", services: "%arg4" },
             scratch: "%i5", claim: "%i16", reply: "%i17",
-            stage: "%i9", value: "%i12", diagnostic: "%i8",
-            publish_error: "%i11", publish_value: "%i7",
+            projection: .Owned(.{ stage: "%i9", value: "%i12", publication: "%i7" }),
+            diagnostic: "%i8", publish_error: "%i11",
             visitor: "%arg3", capture: "%i18", closure: "%i10", context: "%i81",
         },
     }
@@ -71,14 +92,19 @@ priv fn stream_frame(route: StreamRoute) -> PinnedStreamFrame {
 
 priv fn stream_returns(route: StreamRoute) -> Vec<PinReturn> {
     match route {
-        .SessionQuery | .TransactionQuery => pin_returns("%i13", "%i14", "%i15"),
+        .TransactionRaw => pin_returns("%i10", "%i11", "%i12"),
+        .SessionQuery | .TransactionQuery | .TransactionBatch => pin_returns("%i13", "%i14", "%i15"),
         .TransactionProcedure => pin_returns("%i15", "%i16", "%i17"),
         .TransactionBulkCopy => pin_returns("%i14", "%i15", "%i16"),
     }
 }
 
 priv fn stream_claim_type(route: StreamRoute) -> u64 from {} {
-    if route is .TransactionProcedure | .TransactionBulkCopy { 16 } else { 15 }
+    match route {
+        .TransactionProcedure | .TransactionBulkCopy => 16,
+        .SessionQuery | .TransactionQuery | .TransactionBatch => 15,
+        .TransactionRaw => 12,
+    }
 }
 
 priv fn pinned_stream_effects(route: StreamRoute, report: bool = false) -> Vec<str> {
@@ -90,7 +116,11 @@ priv fn pinned_stream_effects(route: StreamRoute, report: bool = false) -> Vec<s
 
 priv fn pinned_stream_blocks(route: StreamRoute) -> (CommandBlocks, str) {
     match route {
-        .SessionQuery | .TransactionQuery => (CommandBlocks {
+        .TransactionRaw => (CommandBlocks {
+            issue: "bb16", busy: "bb31", transfer: "bb27;bb33", response: "bb83;bb35;bb85;bb86",
+            driver: "bb76;bb22", value: "bb57;bb20",
+        }, "bb19"),
+        .SessionQuery | .TransactionQuery | .TransactionBatch => (CommandBlocks {
             issue: "bb19", busy: "bb34", transfer: "bb30;bb36", response: "bb83;bb37;bb85;bb38;bb87;bb88",
             driver: "bb79;bb25", value: "bb60;bb23",
         }, "bb22"),
@@ -110,12 +140,21 @@ priv fn pinned_stream_handoff(route: StreamRoute) -> ContinuationProof {
     let (blocks, body) = pinned_stream_blocks(route)
     let regions = claim_regions(borrower, blocks.issue, blocks.busy, blocks.transfer)
     regions.push(.{
-        name: "response", blocks: "verified.visited;${blocks.response}", goals: 5,
+        name: "response", blocks: "verified.visited;${blocks.response}",
+        goals: if route == .TransactionRaw { 4 } else { 5 },
         transition: .{ expected: "0 : [16]", incorrect: "1 : [16]" },
     })
+    if route == .TransactionRaw {
+        regions.push(.{
+            name: "count", blocks: "bb80;bb34", goals: 1,
+            transition: .{ expected: "output (llvm_term count)", incorrect: "output (llvm_term {{ ~count }})" },
+        })
+    }
     add_pin_returns(mut regions, stream_returns(route))
     regions.push(tx_publication("drivererror", blocks.driver, true))
-    regions.push(tx_publication("success", blocks.value, false))
+    let published = tx_publication("success", blocks.value, false)
+    if route == .TransactionRaw { published.goals = 1 }
+    regions.push(move published)
     regions.push(.{
         name: "bodyerror", blocks: move body, goals: 1,
         transition: .{ expected: "2 : [8]", incorrect: "1 : [8]" },

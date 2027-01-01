@@ -146,6 +146,20 @@ blood run --frozen -- symbolic --jobs 1 --subject mssql.PooledSession.stream \
   --subject mssql.Tx.stream --subject mssql.Tx.stream_call
 ```
 
+## Batch and raw streams inside a transaction
+
+[Tx.simple_batch](../../verification/continuation/mssql.Tx.simple_batch.cfg) has ten regions with 26 checks. [Tx.stream_raw](../../verification/continuation/mssql.Tx.stream_raw.cfg) has eleven regions with 25 checks. Each region has a witnessed incorrect postcondition. Both use the transaction claim tag and require the exact pair of direct entry and visitor contracts, the corresponding `Conn` receiver continuation and its decoder. The [dependency checks](../../tools/llvm/continuation_pinned_adapter_tests.blood) reject substitution of an entry sample or decoder receipt for the receiver. This rule also applies on hosts without the sampled clock checks.
+
+The batch caller forwards the original 24-byte SQL string descriptor. The raw caller forwards the 40-byte query and passes the visitor its byte vector in three words. The busy path skips delivery and restoration. Each returning delivery path restores the latest connection under the cancellation shield before publishing the query, byte count, driver diagnostic or visitor failure.
+
+The [raw status check](../../verification/continuation/mssql.Tx.stream_raw.response.saw) runs with the count bytes unreadable on success. A separate [count transfer](../../verification/continuation/mssql.Tx.stream_raw.count.saw) reads exactly the live 64-bit field, only on that success arm. The wrapper binds the resulting register across pin return to [publication](../../verification/continuation/mssql.Tx.stream_raw.success.saw). For every count and every prior output image the caller writes only the success tag and count. The other 207 bytes must remain unchanged. The same assumptions on valid returned statuses, termination and exclusive ownership apply as for the query visitor.
+
+```sh
+cd tools
+blood run --frozen -- symbolic --jobs 1 --target aarch64-apple-darwin \
+  --subject mssql.Tx.simple_batch --subject mssql.Tx.stream_raw
+```
+
 ## Evidence required
 
 - Compare packet and buffered output under all splits, coalescing, partial headers and alternating modes at boundaries. Check rejected mode changes leave the original reader usable.

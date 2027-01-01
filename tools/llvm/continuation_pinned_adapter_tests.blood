@@ -1,0 +1,80 @@
+namespace checks
+
+test "a pinned adapter resolves only its compiled caller and never its sibling pull" {
+    for route in [StreamRoute.TransactionBatch, .TransactionRaw] {
+        let .Some(adapter) = pinned_adapter(route) else { fail Failure.Evidence("expected a stream adapter") }
+        let modules = Modules { directory: "" }
+        let owner = stream_receiver_instance(route)
+        let source = adapter_source(adapter)
+        let expected = adapter_open(adapter)
+        assert source == stream_receiver(route) && owner == "$source.open"
+        modules.primary.insert(source.clone(), Definition { shard: "", symbol: expected.clone() })
+        assert (try pinned_receiver_target(modules, route)).is_err()
+        for other in [adapter_pull(adapter), STREAM_RECEIVER.clone(), BATCH_OPEN.clone(), RAW_OPEN.clone()] {
+            modules.primary.insert(owner.clone(), Definition { shard: "", symbol: other.clone() })
+            assert (try pinned_receiver_target(modules, route)).is_ok() == (other == expected)
+        }
+    }
+}
+
+priv fn check_pinned_adapter(
+    selected: ProofSelection, route: StreamRoute, adapter: StreamAdapter, sampled: bool,
+) needs { std.test.Asserts } fails { Failure } {
+    let source = adapter_source(adapter)
+    let stream = pinned_stream_handoff(route)
+    let plan = proof_plan(selected)?
+    let entry = single_owner_job(selected, plan, stream.subject)?
+    let receiver = single_owner_job(selected, plan, "$source.open")?
+    let pull = direct_job_index(selected, plan, "$source.pull")?
+    let links = plan[entry].requires_jobs
+    assert pull < receiver && receiver < entry
+    assert links.contains(receiver) && !links.contains(pull)
+    assert plan[receiver].requires_jobs.contains(pull)
+    let ready = completed_parents(selected, plan, entry)?
+    require_prior_continuations(stream, ready.continuations)?
+    assert !ready.checked.contains(source) && !ready.checked.contains("$source.open")
+    assert (try require_prior_continuations(stream, [source.clone()])).is_err()
+    assert (try require_prior_continuations(stream, ["$source.pull"])).is_err()
+    let stale = plan.clone()
+    stale[receiver].job = plan[pull].job
+    assert (try completed_parents(selected, stale, entry)).is_err()
+    if sampled {
+        let opening = direct_job_index(selected, plan, "$source.open")?
+        assert !links.contains(opening)
+        stale[receiver].job = plan[opening].job
+        assert (try completed_parents(selected, stale, entry)).is_err()
+    }
+}
+
+test "transaction callers require the full receiver handoff even on hosts without the sampled entry" {
+    for route in [StreamRoute.TransactionBatch, .TransactionRaw] {
+        let .Some(adapter) = pinned_adapter(route) else { fail Failure.Evidence("missing receiver mapping") }
+        let subjects: Vec<str> = [stream_source(route)]
+        let selected = select_proofs(llvm_contracts(), outlined_proofs(), subjects)?
+        check_pinned_adapter(selected, route, adapter, true)?
+        let _ = restrict_clocks(mut selected, "x86_64-unknown-linux-gnu", subjects)?
+        assert selected.omitted_clock_sources.contains(adapter_source(adapter))
+        check_pinned_adapter(selected, route, adapter, false)?
+    }
+}
+
+@tag("host")
+test "the raw count is read only after successful delivery and published only after restoring the pin" {
+    provide { std.sys.Host } {
+        let visitor = stream_visitor(.TransactionRaw)
+        reject_channel_edits(pinned_stream_handoff(.TransactionRaw), [
+            (visitor_symbol(visitor.adapter)?, visitor_symbol(stream_visitor(.TransactionBatch).adapter)?),
+            ("<mssql.Conn.stream_raw.effect>", "<mssql.Conn.simple_batch.effect>"),
+            ("ptr %i6, ptr %arg2, ptr %i8", "ptr %i6, ptr %arg2, ptr %arg3"),
+            ("i16 0, label %codeRepl5", "i16 0, label %bb36"),
+            ("i16 1, label %bb36", "i16 1, label %codeRepl5"),
+            ("ptr %i14, ptr %i82.loc", "ptr %i13, ptr %i82.loc"),
+            ("load i64, ptr %i82.loc", "load i64, ptr %i14"),
+            ("ptr %i29.reload, ptr %i11", "ptr %i29.reload, ptr %i10"),
+            ("ptr %i29.reload, ptr %i10", "ptr %i29.reload, ptr %i12"),
+            ("ptr %i29.reload, ptr %i12", "ptr %i29.reload, ptr %i11"),
+            ("ptr %arg, i64 %i82.reload", "ptr %arg, i64 0"),
+            ("<bodyerror.call>\"(ptr %arg)", "<bodyerror.call>\"(ptr %i14)"),
+        ])?
+    }
+}
