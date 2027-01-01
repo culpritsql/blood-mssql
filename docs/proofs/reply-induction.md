@@ -79,10 +79,11 @@ The [compiled loop checks](response-loops.md#reading-metadata) cover individual 
 
 ## Checks of the compiled code
 
-The [symbolic runner](../../verification/llvm/README.md) loads the actual compiler output using its normal LLVM extraction passes. The eight contracts below have **13 positive partitions and nine negative controls**. The first partition for each function must give a concrete literal equality counterexample when its expected behavior is changed. The [reader setup](../../verification/llvm/readers.saw) covers arbitrary initialized input bytes, lengths and legal cursor positions through 16 MiB. ORDER uses the smaller token envelope. The streaming scanner can see up to one additional 32,767-byte packet.
+The [symbolic runner](../../verification/llvm/README.md) loads the actual compiler output using its normal LLVM extraction passes. The nine contracts below have **13 positive partitions and nine negative controls**. The first partition for each function must give a concrete literal equality counterexample when its expected behavior is changed. The [reader setup](../../verification/llvm/readers.saw) covers arbitrary initialized input bytes, lengths and legal cursor positions through 16 MiB. ORDER uses the smaller token envelope. The streaming scanner can see up to one additional 32,767-byte packet.
 
 | Contract and partitions | Checked postconditions | Altered expectation |
 | --- | --- | --- |
+| [row_compression](../../verification/llvm/tds.row_compression.saw) × 1 | Every tag byte. The compiled optional Boolean returns 0 for ROW, 1 for NBCROW and 2 for every other tag. | Classify NBCROW as a non-row token |
 | [reply_token](../../verification/llvm/tds.reply_token.saw) × 1 | Every tag byte. Exact token family and subtype for twelve recognized tags, Unsupported for every other ordinary tag. | Treat NBCROW as ROW |
 | [record_count](../../verification/llvm/tds.record_count.saw) × 1 | All completion tags, flag words, 64-bit counts and prior lengths through 4,096. Check error or optional count, length, capacity, pointer and every byte of count storage. | Charge a COUNT whenever its bit is set |
 | [accept_message](../../verification/llvm/tds.accept_message.saw) × 1 | Both token kinds, every severity byte, previous diagnostic count below 256 and any admitted INFO count. Check exact first ERROR and INFO storage, severity escalation and the local increment even on an invalid INFO. | Overwrite the first ERROR with a later one |

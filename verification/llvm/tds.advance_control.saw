@@ -1,0 +1,110 @@
+// One non-row step. The caller has already checked the queue and final
+// phase. The empty procedure slot excludes a named output plan.
+set_path_sat_solver "z3";
+enable_what4_eval;
+enable_what4_hash_consing;
+
+let control_limits = do {
+    quota <- llvm_fresh_var "limits" (llvm_array 2 (llvm_int 64));
+    limits <- llvm_alloc_readonly (llvm_array 2 (llvm_int 64));
+    llvm_points_to limits (llvm_term quota);
+    return limits;
+};
+
+// Probe every RETURNSTATUS, unsupported tag and LOGINACK plus all
+// incomplete completion and sized-token prefixes at any queue position.
+// COLMETADATA reaches through the first column's UserType and Flags.
+let check_header = verify_reader (do {
+    kind <- llvm_fresh_var "kind" (llvm_int 8);
+    phase <- llvm_fresh_var "phase" (llvm_int 8);
+    pending <- llvm_fresh_var "rowPhase" (llvm_int 8);
+    prior <- llvm_fresh_var "priorStatus" (llvm_int 64);
+    pos <- llvm_fresh_var "head" (llvm_int 64);
+    len <- llvm_fresh_var "length" (llvm_int 64);
+    cap <- llvm_fresh_var "capacity" (llvm_int 64);
+    received <- llvm_fresh_var "received" (llvm_int 64);
+    closed <- llvm_fresh_var "sets" (llvm_int 64);
+    bytes <- llvm_fresh_cryptol_var "bytes" {| Array [64] [8] |};
+    let left = {{ len - pos }};
+    llvm_precond {{ (kind >= 1) && (kind <= 4) && (phase < 3) && (pending < 4)
+                 && (drop `{56} prior <= 1) && (closed <= 256) }};
+    llvm_precond {{ (pos < len) && (left <= 16809983) && (len <= received)
+                 && (received <= 2^^30) && (len <= cap) && (cap < 2^^48) }};
+    let data = {{ arrayRangeLookup bytes pos : [5][8] }};
+    let tag = {{ data@0 }};
+    let sized = {{ (tag == 0xa9) || (tag == 0xaa) || (tag == 0xab) || (tag == 0xe3) }};
+    let declared = {{ (zero : [48]) # data@2 # data@1 }};
+    let done = {{ tag >= 0xfd }};
+    let returned = {{ tag == 0x79 }};
+    let metadata = {{ tag == 0x81 }};
+    llvm_precond {{ (tag != 0xd1) && (tag != 0xd2) && (~metadata || (left <= 9))
+                 && (~sized || (left < 3 + declared)) && (~done || (left < 13)) }};
+    let placed = {{ (phase != 2) && (pending == 0) }};
+    let columns = {{ (declared >= 1) && (declared <= 4096) }};
+    let wait = {{ metadata && placed && (closed < 256) && ((left < 3) || columns) }};
+    let limited = {{ metadata && placed
+                && ((closed == 256) || ((left >= 3) && (declared > 4096) && (declared != 65535))) }};
+    let incomplete = {{ wait || sized || done || (returned && (left < 5)) }};
+    let remember = {{ returned && (left >= 5) && placed }};
+    let unsupported = {{ ~metadata && ~sized && ~done && ~returned && (tag != 0xad) }};
+    let value = {{ join (reverse (drop `{1} data)) }};
+
+    source <- llvm_symbolic_alloc true 1 cap;
+    llvm_points_to_array_prefix source bytes cap;
+    let queue = bytes_buffer source cap len;
+    stream <- llvm_alloc queued_stream_type;
+    let word index = llvm_elem (llvm_elem stream 0) index;
+    let control = llvm_cast_pointer (word 41) (llvm_array 8 (llvm_int 8));
+    failed <- llvm_fresh_var "failed" (llvm_int 8);
+    discard <- llvm_fresh_var "discard" (llvm_int 8);
+    llvm_precond {{ (failed <= 1) && (discard <= 1) }};
+    let state cursor mode status offset = do {
+        llvm_points_to (word 25) (llvm_term {{ (zero : [40]) # failed # (zero : [16]) }});
+        llvm_points_to (llvm_elem control 6) (llvm_term discard);
+        llvm_points_to (word 21) (llvm_term status);
+        llvm_points_to (llvm_elem control 4) (llvm_term kind);
+        llvm_points_to (llvm_elem control 5) (llvm_term mode);
+        llvm_points_to_at_type (word 42) (llvm_array 5 (llvm_int 64)) (llvm_term {{ [0,0,0,0,offset] : [5][64] }});
+        llvm_points_to (llvm_elem stream 1) queue;
+        llvm_points_to (llvm_elem stream 2) (llvm_term {{ [0,cursor,received,closed] }});
+    };
+    check_pending <- track_row_state (word 37) pending;
+    state pos phase prior {{ 0 : [64] }};
+    image <- llvm_fresh_var "prior event" (llvm_array 5 (llvm_int 64));
+    slot <- llvm_alloc (llvm_array 5 (llvm_int 64));
+    llvm_points_to slot (llvm_term image);
+    limits <- control_limits;
+    out <- result_buffer 4;
+    llvm_execute_func [out,stream,slot,limits];
+    // Pending and Protocol both have payload zero. Consumed and
+    // Unsupported both have payload one. Check the outer tag too.
+    result_tag out {{ (if incomplete || remember then 0 else 1) : [8] }};
+    llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8)
+        (llvm_term {{ (if limited then 2 else if remember || unsupported then 1 else 0) : [8] }});
+    state {{ if remember then pos + 5 else pos }} {{ if remember then 2 else phase }}
+          {{ if remember then value # (1 : [32]) else prior }} {{ if wait && (left >= 3) then 3 else 0 }};
+    check_pending {{ False }};
+    llvm_points_to slot (llvm_term image);
+    llvm_points_to_array_prefix source bytes cap;
+});
+
+// Closing a pending set replaces an empty slot, an EndSet or an empty
+// vector. A trailing bad token must not withhold the completed event.
+let check_set published = verify_reader (do {
+    raw <- llvm_fresh_var "raw" (llvm_int 8);
+    llvm_precond {{ raw <= 1 }};
+    (stream,reported,_,_,observe) <- completed_set raw;
+    slot <- prior_local_event;
+    limits <- control_limits;
+    out <- result_buffer 4;
+    llvm_execute_func [out,stream,slot,limits];
+    result_tag out {{ 0 : [8] }};
+    llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8) (llvm_term published);
+    result_tag slot {{ 1 : [8] }};
+    llvm_points_to_at_type (llvm_elem (llvm_elem slot 1) 0) (llvm_int 8) (llvm_term {{ 2 : [8] }});
+    llvm_points_to_at_type (llvm_elem (llvm_elem slot 1) 1) (llvm_array 2 (llvm_int 64)) (llvm_term reported);
+    observe {{ 0 : [8] }} {{ 0 : [8] }};
+});
+
+header <- check_header;
+complete <- check_set {{ 2 : [8] }};

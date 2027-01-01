@@ -4,7 +4,7 @@ The [runner](../../tools/llvm/run.blood) checks emitted LLVM for the [response d
 
 The checks use SAW with path satisfiability and vacuity detection, no function overrides and no manual LLVM edits. See the [toolchain and trust boundary](../../verification/llvm/README.md) and [reader setup](symbolic-readers.md). Each function receives a legal memory layout for the fields under observation. Hidden fields are either uninitialized, opaque words or deliberately fixed. Opaque words are useful for checking preservation, but are never a claim that arbitrary pointer bits form valid Blood objects. The [shared specifications](../../verification/llvm/response.saw) state the expected type and value extents independently of the emitted instructions. A short physical fragment can have a known endpoint beyond its length. The field scanner may then wait for more bytes without rereading the prefix.
 
-These tables describe 63 functions, 175 positive partitions and 69 negative controls. The type and value window entries reuse existing coverage with shared expectation code. The totals exclude separate evidence for [reader and message arithmetic](symbolic-readers.md), [stream progress](symbolic-streams.md), [compiled response loops](response-loops.md) and [server state](reply-induction.md).
+These tables describe 69 functions, 189 positive partitions and 78 negative controls. The type and value window entries reuse existing coverage with shared expectation code. The totals exclude separate evidence for [reader and message arithmetic](symbolic-readers.md), [stream progress](symbolic-streams.md), [compiled response loops](response-loops.md) and [server state](reply-induction.md).
 
 ## Reader boundaries and dispatch
 
@@ -138,6 +138,7 @@ LLVM's own output. No helper is replaced with an assumed specification.
 | [token_window](../../verification/llvm/tds.token_window.saw) | 3 | Fixed and length-prefixed dispatch, an exact ROW endpoint including a short packet, and a fresh bounded ROW or NBCROW with sufficient input. Check quotas before consulting field bytes. |
 | [window_failure](../../verification/llvm/tds.window_failure.saw) | 2 | Preserve the error record outside a bounded row. For a failed scalar followed by a short binary field, check which error wins for every length prefix, including the NULL marker. |
 | [commit_token](../../verification/llvm/tds.commit_token.saw) | 2 | Every token family, payload byte, raw bit and reader position up to 16 MiB. Check the exact input boundary, the pending wire descriptor, raw projection for one column and its absence for every other width, and all progress fields. A bounded row may leave an unread suffix and advances only by the tag and consumed payload. A pending span or any other unread suffix rejects before accessing an arbitrary procedure address. Successful commits here assume no procedure. The [outer receipt check](../../verification/llvm/tds.check_outer_outputs.saw) covers all counts and phases separately. |
+| [advance_control](../../verification/llvm/tds.advance_control.saw) | 2 | One non-row step at an arbitrary queue position for RETURNSTATUS, unsupported tags, LOGINACK, incomplete sized tokens and completions, and COLMETADATA through the first nine bytes. Check progress or error, cursor, scan, status, pending rows and all 40 prior event bytes. Separately close a pending set and publish EndSet. |
 | [advance_reply](../../verification/llvm/tds.advance_reply.saw), [ReplyStream.next](../../verification/llvm/tds.ReplyStream.next.saw) | 6 | RETURNSTATUS and every incomplete next completion preserve the cached row end, phase of pending rows and all five words of the prior event slot. Test separately an empty queue or any one-byte prefix at an empty row boundary. Account for every phase and text policy, all incoming type settings, exhausted set quota and retained errors with static or inline strings. Check all 32 bytes of a previously stored error on return. No procedure is active. The retained and suppressed row, diagnostic and stopped-stream checks below also apply. |
 | [ReplyStream.next_into](../../verification/llvm/tds.ReplyStream.next_into.saw) | 6 | Check the same typed boundary, diagnostic, stopped stream and two row cases as `next` with a vacant slot. The Boolean agrees with event presence. Rejection, suppression and incomplete input leave the slot empty. The sixth partition supplies a previously allocated row. |
 | [ReplyStream.poll_into](../../verification/llvm/tds.ReplyStream.poll_into.saw) | 7 | Check the same decoder boundaries, diagnostic and stopped stream with a vacant slot, EndSet or zero-capacity vector. Failure clears the slot. A successful poll without a visible event preserves the prior tag and active payload. Also cover delivered and suppressed rows with both vacant and allocated slots. |
@@ -148,6 +149,17 @@ LLVM's own output. No helper is replaced with an assumed specification.
 | [advance_batch](../../verification/llvm/tds.advance_batch.saw) | 2 | One RETURNSTATUS or DONE family token at the queue head, through 17 arbitrary available bytes including a suffix. Every status value, flag, command, row count and prior failure state. Verify the event payload, cursor, set closure, phase and statement count. The arbitrary cached row end resets only on closing an open set. The vectors have a spare slot and set descriptors own no live row storage. |
 | [batch_event](../../verification/llvm/tds.batch_event.saw) | 1 | Each INFO or ERROR with empty strings, all numeric fields and severities, declared lengths through 15 bytes and all available prefixes through byte 17. Check the distinct event, its fields and the same aggregate state as the typed diagnostic reader, including earlier ERROR identity. |
 | [BatchDone.more](../../verification/llvm/tds.BatchDone.more.saw), [BatchDone.failed](../../verification/llvm/tds.BatchDone.failed.saw) | 2 | All 65,536 DONE flag words. Read MORE independently of the two error bits. |
+
+The control-step checks start before the final DONE and without a named
+procedure output plan. An admissible metadata prefix can record the
+three-byte tag and count without consuming the token. A complete, permitted
+RETURNSTATUS consumes five bytes. The publication case supplies a query
+with spare set and count storage and one pending column. It checks the
+optional row count and replacement of a vacant slot, EndSet or zero-capacity
+vector, even with an invalid next byte. Separate controls shorten the
+status advance and report consumption instead of publication. These direct
+checks leave named RETURNVALUE handling to the [output contracts](#procedure-outputs)
+and the [stream loop](response-loops.md).
 
 All four pulls additionally [decode a retained row](../../verification/llvm/reservations.saw)
 from byte one of a 13-byte queue. The [row oracle](../../verification/llvm/response.saw)
