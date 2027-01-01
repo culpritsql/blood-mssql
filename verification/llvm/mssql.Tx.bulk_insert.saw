@@ -40,12 +40,31 @@ let scalar_tag cells offset = do {
     llvm_precond {{ (tag <= 7) || ((10 <= tag) && (tag <= 19)) }};
     llvm_points_to_at_type (llvm_elem cells offset) (llvm_int 8) (llvm_term tag);
 };
-let scalar_row rows queue index pair = do {
-    let count = if pair then {{ 2 : [64] }} else {{ 1 : [64] }};
+// A byte vector may have a zero used length and positive capacity.
+// Heap strings have at least 24 bytes. Each gets its own guard.
+let owned_cell text cells offset = do {
+    tag <- llvm_fresh_var "cell tag" (llvm_int 8);
+    if text then llvm_precond {{ (tag == 8) || ((20 <= tag) && (tag <= 22)) || (tag == 26) }}
+    else llvm_precond {{ (tag == 9) || (tag == 23) || (tag == 24) }};
+    let minimum = if text then {{ 24 : [64] }} else {{ 0 : [64] }};
+    (payload,n,capacity,_) <- guarded_payload "length" minimum;
+    let slot = llvm_cast_pointer (llvm_elem cells offset) (llvm_array 4 (llvm_int 64));
+    llvm_points_to_at_type (llvm_elem slot 0) (llvm_int 8) (llvm_term tag);
+    retain_vector slot 1 2 3 payload n capacity;
+};
+let one_cell initialize cells = do {
+    initialize cells 0;
+    return {{ 1 : [64] }};
+};
+let two_cells first second cells = do {
+    first cells 0;
+    second cells 4;
+    return {{ 2 : [64] }};
+};
+let insert_row rows queue index initialize = do {
     let room = {{ 2 : [64] }};
     cells <- llvm_alloc (llvm_array 9 (llvm_int 64));
-    scalar_tag cells 0;
-    if pair then scalar_tag cells 4 else return ();
+    count <- initialize cells;
     llvm_points_to (llvm_elem cells 8) (llvm_term {{ 0 : [64] }});
     let base = eval_int {{ `index * 3 : [64] }};
     let row = llvm_cast_pointer (llvm_elem rows base) (llvm_array 3 (llvm_int 64));
@@ -55,11 +74,11 @@ let scalar_row rows queue index pair = do {
 
 // The outer callback enqueues one record per live row. After popping
 // them all, length is zero but the inline slots still hold their images.
-let drained_rows pair = do {
+let drained_rows first_row pair = do {
     (_,state,queue) <- empty_drop_queue {{ 0 : [1] }};
     rows <- llvm_alloc (llvm_array 7 (llvm_int 64));
-    first <- scalar_row rows queue 0 false;
-    second <- if pair then scalar_row rows queue 1 true else return (return ());
+    first <- insert_row rows queue 0 first_row;
+    second <- if pair then insert_row rows queue 1 (two_cells scalar_tag scalar_tag) else return (return ());
     llvm_points_to (llvm_elem rows 6) (llvm_term {{ 0 : [64] }});
     let extent = if pair then {{ 2 : [64] }} else {{ 1 : [64] }};
     let owner = llvm_struct_value [llvm_elem rows 0,llvm_term extent,llvm_term {{ 2 : [64] }}];
@@ -70,8 +89,12 @@ let drained_rows pair = do {
     };
     return (owner,drained);
 };
-single <- rejected_rows (drained_rows false);
-pair <- rejected_rows (drained_rows true);
+let single_scalar = one_cell scalar_tag;
+single <- rejected_rows (drained_rows single_scalar false);
+pair <- rejected_rows (drained_rows single_scalar true);
+binary <- rejected_rows (drained_rows (one_cell (owned_cell false)) false);
+text <- rejected_rows (drained_rows (one_cell (owned_cell true)) false);
+mixed <- rejected_rows (drained_rows (two_cells (owned_cell false) (owned_cell true)) false);
 
 // A zero-capacity row vector carries two zero counters and an opaque
 // address word. Its drop path must not enter the heap releaser.

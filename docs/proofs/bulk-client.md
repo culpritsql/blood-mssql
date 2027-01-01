@@ -734,6 +734,12 @@ is the local transaction-busy diagnostic at Transaction with NotSent.
   0–7 or 10–19 and the guards are initialized in each value allocation.
   The worklist must end empty. Its vacated slots retain the exact
   allocation, length, capacity and value disposer in insertion order.
+* A row can instead hold a byte vector (Binary, Image or Udt), a heap
+  string (Text, Xml, LegacyText, NText or Json), or one of each. The
+  nested drain uses independent allocations. Each capacity is a positive
+  multiple of eight below 2⁴⁸ bytes. Byte lengths range from zero to
+  capacity. Heap strings use at least 24 bytes. These are storage
+  checks and place no constraints on encoding or SQL validity.
 
 A separate [callback check](../../tools/llvm/insert_release.blood)
 follows both generated disposal loops from index zero to the live count.
@@ -742,6 +748,14 @@ After the loop, each returning callback must pass the original storage
 pointer and reserved capacity to the sized releaser exactly once,
 using 24 bytes per row or 32 per value. Tests reject a changed starting
 index, stride, count, address, destructor, loop edge or release site.
+
+The [value destructor](../../tools/llvm/insert_cells.blood) must dispatch
+on the stored tag and load capacity from offset 24. A byte vector
+skips release at zero capacity. A string skips it on a nonpositive
+signed capacity. Every other case in these eight arms must use the
+pointer from offset eight and the same capacity exactly once. The
+checks reject a swapped tag, changed field, wrong releaser or second
+call. Boxed variants and float vectors remain outside this domain.
 
 The [release profile](../../tools/llvm/allocated_reader.blood) uses one
 non-migrating thread, uncached private storage, an empty slab and an
