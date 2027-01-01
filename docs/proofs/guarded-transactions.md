@@ -37,11 +37,13 @@ The [pooled transaction](../../verification/continuation/mssql.PooledSession.tx.
 * On every normal exit from the inner scope the caller passes the **current** connection to the returned pin exactly once. The wrapper checks cover the cancellation mask across this call. Publication follows restoration. Success preserves the three query vector owners. Driver failure preserves the diagnostic. Callback failure changes only the tag.
 * The [transfer checks](../../verification/llvm/exchanges.saw) use an arbitrary byte image, a retained rollback diagnostic and three distinct channel allocations with no readable payload. The [edge checks](../../tools/llvm/continuation_nested_edges.blood) verify the argument order and destination slots independently of the recorded wrapper.
 
+The [transaction prepare caller](../../verification/continuation/mssql.Tx.prepare.cfg) has nine regions, 23 checks and nine controls. It takes the owner directly from the transaction and returns it to the original pin. This specialization returns unit. Both a successful callback and a callback failure publish only a tag, leaving the other 215 bytes untouched. Its prerequisite is the unit specialization of Conn.prepare.
+
 The proof assumes the inner scope and pin operations return under their contracts. It does not execute arbitrary callbacks, concurrent use of the pin, network operations or exceptional unwinding.
 
 ~~~sh
 cd tools
-blood run --frozen -- symbolic --jobs 1 --subject mssql.PooledSession.tx --subject mssql.PooledSession.prepare
+blood run --frozen -- symbolic --jobs 1 --subject mssql.PooledSession.tx --subject mssql.PooledSession.prepare --subject mssql.Tx.prepare
 ~~~
 
 ## Compiled owner restoration
