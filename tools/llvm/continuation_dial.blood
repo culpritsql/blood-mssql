@@ -1,0 +1,107 @@
+// An explicit port bypasses the browser. The failover flag then
+// selects the socket owner. Only a successful owner supplies a handle.
+namespace checks
+
+priv const OPEN_NAMED: str = "mssql.open_named_socket"
+
+priv fn dispatch_dial() -> ContinuationProof {
+    .{
+        subject: DIAL_ENDPOINT.clone(), boundary: .Opening(.Dial), helpers: [],
+        regions: [
+            LoopRegion {
+                name: "port", blocks: "bb9",
+                transition: .{ expected: "port == 0", incorrect: "port == 1433" },
+            },
+            LoopRegion {
+                name: "policy", blocks: "bb18",
+                transition: .{ expected: "flag == 1", incorrect: "flag == 0" },
+            },
+            descriptor_region("parallel", "bb35"),
+            dial_refusal_region("denied", "bb38"),
+            descriptor_region("serial", "bb41"),
+            dial_refusal_region("refused", "bb44"),
+            LoopRegion {
+                name: "endpoint", blocks: "bb47", split_header: true,
+                transition: .{ expected: "6) (llvm_term port)", incorrect: "6) (llvm_term {{ port + 1 }})" },
+            },
+        ],
+    }
+}
+
+priv fn dial_refusal_region(name: str, block: str) -> LoopRegion {
+    .{
+        name: name.clone(), blocks: block.clone(), goals: 2,
+        transition: .{ expected: "26) {{ 1 : [8] }}", incorrect: "26) {{ 0 : [8] }}" },
+    }
+}
+
+priv fn require_dial_abi(ir: str, name: str, target: str) fails { Failure } {
+    let output = "ptr noalias nonnull sret(%0) align 8 dereferenceable(216)"
+    let endpoint = if name == OPEN_NAMED {
+        TEXT_VIEW.clone()
+    } else if name == OPEN_SOCKET || name == OPEN_PARALLEL {
+        "i16 noundef"
+    } else { fail .Evidence("unexpected socket dispatch") }
+    let alignment = if name == OPEN_PARALLEL { "" } else { " align 64" }
+    require_declaration(ir, "declare hidden fastcc void $target($output, $TEXT_VIEW, $endpoint, i64 noundef) #", alignment)?
+}
+
+priv fn require_dial_endpoint(block: str) fails { Failure } {
+    let parts = block.split("\n\n")
+    if parts.len() != 11 { fail .Evidence("unexpected dialing branches") }
+    require_transport_block(std.text.join(row_operations(parts[0])?, "\n"), "port", [
+        "%targetBlock = call i1 @\"<port.call>\"(ptr %arg6)",
+        "br i1 %targetBlock, label %bb14, label %codeRepl53",
+    ])?
+    dial_arm(block, "bb14", [
+        "%i15 = getelementptr inbounds nuw i8, ptr %arg6, i64 56",
+        "%i16 = getelementptr inbounds nuw i8, ptr %arg6, i64 152",
+        "call fastcc void @\"<$OPEN_NAMED.effect>\"(ptr sret(%0) align 8 %arg, ptr %i15, ptr %i16, i64 %arg7)",
+        "br label %common.ret",
+    ])?
+    dial_arm(block, "codeRepl53", [
+        "%targetBlock54 = call i1 @\"<policy.call>\"(ptr %arg6)",
+        "br i1 %targetBlock54, label %bb28, label %bb34",
+    ])?
+    require_fixed_dials(block)?
+    dial_arm(block, "codeRepl59", [
+        "%i48 = phi i32 [ %i37.reload, %codeRepl55 ], [ %i43.reload, %codeRepl57 ]",
+        "call void @\"<endpoint.call>\"(ptr %arg, ptr %arg6, i32 %i48)",
+        "br label %common.ret",
+    ])?
+    dial_arm(block, "common.ret", ["ret void"])?
+}
+
+priv fn require_fixed_dials(block: str) fails { Failure } {
+    let (parallel, denied) = channel_arms(dial_operations(block, "bb28")?, [
+        "%i29 = getelementptr inbounds nuw i8, ptr %arg6, i64 224",
+        "%i30 = load i16, ptr %i29, align 2",
+        "%i31 = getelementptr inbounds nuw i8, ptr %arg6, i64 56",
+        "call fastcc void @\"<$OPEN_PARALLEL.effect>\"(ptr sret(%0) align 8 %i8, ptr %i31, i16 %i30, i64 %arg7)",
+    ], "%i8", 1)?
+    let (serial, refused) = channel_arms(dial_operations(block, "bb34")?, [
+        "%i23 = getelementptr inbounds nuw i8, ptr %arg6, i64 224",
+        "%i24 = load i16, ptr %i23, align 2",
+        "%i25 = getelementptr inbounds nuw i8, ptr %arg6, i64 56",
+        "call fastcc void @\"<$OPEN_SOCKET.effect>\"(ptr sret(%0) align 8 %i, ptr %i25, i16 %i24, i64 %arg7)",
+    ], "%i", 1)?
+    if parallel != "codeRepl55" || serial != "codeRepl57" { fail .Evidence("incorrect accepted socket predecessor") }
+    require_dial_return(block, parallel, denied, true)?
+    require_dial_return(block, serial, refused, false)?
+}
+
+priv fn require_dial_return(block: str, accepted: str, failed: str, parallel: bool) fails { Failure } {
+    let result = if parallel { "%i8" } else { "%i" }
+    let fd = if parallel { "%i37" } else { "%i43" }
+    let success = if parallel { "parallel" } else { "serial" }
+    let failure = if parallel { "denied" } else { "refused" }
+    dial_arm(block, accepted, [
+        "call void @\"<$success.call>\"(ptr $result, ptr $fd.loc)",
+        "$fd.reload = load i32, ptr $fd.loc, align 4",
+        "br label %codeRepl59",
+    ])?
+    dial_arm(block, failed, [
+        "call void @\"<$failure.call>\"(ptr %arg, ptr $result)",
+        "br label %common.ret",
+    ])?
+}
