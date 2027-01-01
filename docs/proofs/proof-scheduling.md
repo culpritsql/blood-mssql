@@ -79,6 +79,17 @@ marker cannot qualify the entire checkout.
 
 Some individual proof groups use a symbolic selector for several wire layouts. Each such group must also prove a separate law over the selectors it actually used. This law checks the stated coverage, exclusivity and mapping of the layouts. The runner requires the exact profile identifier and a valid verdict in the transcript. `proof-jobs.tsv` names the law for each job or records `-` when none was requested. `symbolic.tsv` counts them separately from LLVM goals and negative controls. A lower number of direct goals is acceptable only if the new quantified domain still covers the previous cases.
 
+## Hosted reports
+
+After matching the complete report to the checked-out tree and target, the
+[CI job](../../.github/workflows/ci.yml) includes two tables in the final
+step of **Compiled contracts**. Expand **Compiled contract coverage by
+function** for each source, checked partition count, negative controls and
+clock assumption. A dash in the contract column identifies an open function.
+Expand **Compiled proof timings** to identify expensive individual checks
+and delays between dependent jobs. Compare elapsed times only on similar
+runners with the same worker count, source inventory and proof domains.
+
 ## Timing target
 
 Aim for ten minutes on the 14-core Apple silicon development host for
