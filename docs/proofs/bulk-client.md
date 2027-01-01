@@ -749,6 +749,26 @@ initially empty worklist. Its controls substitute a different error kind
 or an empty queue for the deferred record. These checks leave shared
 storage, spill to the heap and eventual execution of queued work open.
 
+### Bulk copy in a transaction
+
+Run `blood run --frozen -- symbolic --jobs 1 --subject mssql.Tx.bulk_copy`
+in `tools`. The [transaction entry](../../verification/continuation/mssql.Tx.bulk_copy.cfg)
+requires the direct [busy refusal](../../verification/llvm/mssql.Tx.bulk_copy.entry.saw),
+the [producer adapter](../../verification/llvm/mssql.Tx.bulk_copy.visit.saw)
+and the checked `Conn.bulk_copy` caller. The callback takes the original
+column slice and returns a three-word descriptor. Its capture, the
+target, options and services must reach the claimed connection in order.
+
+The [response](../../verification/continuation/mssql.Tx.bulk_copy.response.saw)
+separates producer failure, driver failure and [success](../../verification/continuation/mssql.Tx.bulk_copy.success.saw).
+All three returning paths restore the current connection to its borrowed
+pin before publishing their distinct result. The success checks preserve
+the submitted count, status and all three result vectors. Driver failures
+preserve the complete diagnostic, including owned fields. The ten regions
+reject changed transfers or tags. The producer's behavior is limited to
+the compiled adapter and its fixture. Arbitrary user code, cancellation
+inside the callback and remote effects remain separate obligations.
+
 ### Row order and disposal
 
 The four insert obligations in [bulk.smt2](../../verification/smt/bulk.smt2)
