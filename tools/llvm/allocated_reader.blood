@@ -14,12 +14,16 @@ priv fn finished_query_thread() -> ThreadBindings {
     .{ runtime: 14 }
 }
 
-priv fn notice_release_thread() -> ThreadBindings {
-    .{ runtime: 10 }
+priv fn notice_release_thread(queued: bool = false) -> ThreadBindings {
+    .{ runtime: 27, drop_queue: queued }
+}
+
+priv fn notice_reader(name: str) -> bool {
+    name == READ_NOTICE || name == COMMIT_NOTICE
 }
 
 priv fn release_only_reader(name: str) -> bool {
-    name == QUERY_FINISH || name == READ_NOTICE || name == COMMIT_NOTICE
+    name == QUERY_FINISH || notice_reader(name)
 }
 
 priv fn reader_releases_storage(slots: ThreadBindings) -> bool {
@@ -83,7 +87,7 @@ priv fn reader_storage_scope(spec: Contract) -> bool {
             spec.helpers == pool_shutdown_helpers()
     }
     if spec.name == READ_NOTICE {
-        return allocation_scope(spec, .AllocatedReader, queued_release_thread()) &&
+        return allocation_scope(spec, .AllocatedReader, notice_release_thread(true)) &&
             spec.helpers == notification_reader_helpers()
     }
     if spec.name == COMMIT_NOTICE {
@@ -131,16 +135,12 @@ priv fn prepare_allocated_reader(dir: str, spec: Contract, symbol: str)
     needs { std.sys.Process, std.sys.Fs } fails { Failure }
 {
     require_reader_allocation(spec)?
-    if spec.name == READ_NOTICE {
-        // The metadata view selects a buffer or the empty sentinel.
-        // Let LLVM fold its disjoint-storage arm before inspecting the release.
-        let file = "${spec.name}.bc"
-        let _ = run(dir, ["opt", "-passes=verify,function(simplifycfg),verify", file.clone(), "-o", move file])?
-    }
     let ir = verified_ir(dir, spec.name, .Aggregate)?
     if spec.name == COMMIT_NOTICE { require_notice_release(ir, symbol)? }
+    if spec.name == READ_NOTICE { require_notice_identity(ir, symbol)? }
     let released = if spec.thread is .Some(slots) && reader_releases_storage(slots) {
-        checked_sized_release(checked_slab_range(ir)?)?
+        let owners = if notice_reader(spec.name) { checked_string_releases(ir, .Shared)? } else { checked_slab_range(ir)? }
+        checked_sized_release(owners)?
     } else { move ir }
     let checked = if release_only_reader(spec.name) {
         // This path has no allocator result triple.
@@ -152,4 +152,10 @@ priv fn prepare_allocated_reader(dir: str, spec: Contract, symbol: str)
         normalize_row_grant(released, REGROW_SLOW)?
     } else { checked_reader_allocation(released, fragment_allocator(spec.name))? }
     write_verified_ir(dir, spec.name, .Aggregate, checked)?
+    if spec.name == READ_NOTICE {
+        // The metadata view selects a buffer or the empty sentinel.
+        // Fold its disjoint-storage arm after checking the original release guards.
+        let file = "${spec.name}.bc"
+        let _ = run(dir, ["opt", "-passes=verify,function(simplifycfg),verify", file.clone(), "-o", move file])?
+    }
 }

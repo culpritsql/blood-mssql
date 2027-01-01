@@ -230,26 +230,37 @@ a client-side XML parser with network or file access.
   zero or two sets, zero through three metadata entries with every invalid
   tag combination drawn from the 27 represented SQL types, two empty rows,
   row widths 0–4 except three, all other typed NULL bodies and NULLs in
-  either required field. Each refusal must return the exact shape message
-  at Result with Completed. These are specific owner layouts with empty
+  either required field. The NULL conversation case includes separate
+  type name and body allocations in the same capacity range. The
+  [identity check](../../tools/llvm/notice_identity.blood) follows both
+  name guards and the body presence check to their disposal calls. Their
+  operands must be the same descriptors transferred to the caller on
+  GUID success. Each refusal must return the exact shape message at
+  Result with Completed. These are specific owner layouts with empty
   column names and no extra metadata. They do not prove arbitrary nested
   cleanup, text validity or arrival over a connection.
 * The [settlement classifier](../../verification/llvm/mssql.notification_commit_error.saw)
   covers an unsent COMMIT with no message and both sent outcomes with
   arbitrary carrier bytes. Separate pointer-bearing checks track sent
-  deliveries. The unsent case with a present message covers an inline
-  one-byte type name and an owned body in the capacity range above.
+  deliveries. For a present message with an unsent COMMIT, the classifier
+  must preserve the separate external diagnostic. The rejected message
+  has an owned body and either an inline one-byte name or an owned
+  external name in the capacity range above.
   The [release gate](../../tools/llvm/notice_release.blood) follows NotSent,
   presence, field offsets, the optional byte-vector niche and capacity
   to a unique sized release of the original pointer at unit stride.
   The [negative tests](../../tools/llvm/notice_release_tests.blood)
   reject changed decision edges, operands and call counts.
 * Both owners use the [checked release path](response-loops.md) with
-  an empty slab, cache disabled and an aligned zero guard. The decoder
-  also uses LLVM SimplifyCFG to fold the disjoint-storage arm of the
-  metadata view before checking the release. The evidence excludes
-  freeing a heap-backed type name on failure, worklist spill and host
-  memory reclamation.
+  an empty slab, cache disabled and an aligned zero guard. LLVM promotes
+  the string address before outlining the cold release path. The
+  [string check](../../tools/llvm/metadata_address.blood) requires both
+  fast and slow runtime alignment probes. The fast path must exit before
+  the guard load on nonpositive capacity or a null address. For the
+  decoder, LLVM SimplifyCFG then folds the metadata view's disjoint
+  storage branch. The proofs use one non-migrating thread and check all
+  27 runtime slot uses. They cover the release calls and restoration of
+  worker state, with worklist spill and host reclamation outside scope.
 * The encrypted peer checks [submission](../../mssql/fault/notification_submission_tests.blood),
   [delivery](../../mssql/fault/notification_read_tests.blood) and
   [cancellation](../../mssql/fault/notification_interrupt_tests.blood).
