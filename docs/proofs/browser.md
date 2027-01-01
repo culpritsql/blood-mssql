@@ -82,6 +82,17 @@ deadline. Every other error moves to `io_failure`. Both continuations
 must pass first. The destructor implementation, poll service and
 arbitrary concurrent cancellation remain external.
 
+## Release diagnostics
+
+The [compiled discovery error contract](../../verification/llvm/mssql.discovery_failure.saw)
+checks every error tag for the exchange and the release. A failed
+exchange stays primary. If a valid port arrived, a release failure
+becomes the sole error and prevents publication. Two further checks
+track distinct pointers to unreadable diagnostic text through both
+outcomes. The [driver test](../../mssql/browser/exchange_tests.blood)
+uses long messages to exercise allocated storage. The contract starts
+after a failed release and covers its error construction.
+
 ## Compiled parser contracts
 
 * The [request constructor](../../verification/llvm/mssql.browser_request.saw) rejects every nonportable instance name in each of the two supported string layouts. The contract observes the configuration tag and complete 37-byte diagnostic. The [classifier](../../verification/llvm/mssql.portable_instance.saw) checks valid names separately. Successful request allocation and construction still need their own argument.
