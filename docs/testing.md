@@ -13,10 +13,11 @@
 | Offline verification | Ubuntu ARM64 | `blood run --frozen -- verify --jobs 3` |
 | Function coverage | Ubuntu ARM64 | `blood run --frozen -- coverage` |
 | SQL Server | Ubuntu x86-64 | `ACCEPT_EULA=Y blood run --frozen -- live --with-dialect` |
-| [Client replay](../benchmarks/clients/README.md) | Ubuntu x86-64 | `blood run --frozen -- compare` |
-| Compiled contracts | Ubuntu x86-64 | `blood run --frozen -- symbolic --target aarch64-apple-darwin --jobs 4` |
+| [Client replay](../benchmarks/clients/README.md) | Ubuntu x86-64 | `blood run --frozen -- compare --types` |
+| Compiled proof shards | Ubuntu x86-64 | `blood run --frozen -- symbolic --target aarch64-apple-darwin --jobs 4 --shard I/8` for each I from 1 to 8 |
+| Compiled contracts | Ubuntu x86-64 | `blood run --frozen -- symbolic-merge --target aarch64-apple-darwin --from DIRECTORY` |
 
-The [workflow](../.github/workflows/ci.yml) uses a read-only checkout and a fresh package cache. Each job supplies `--reports` and checks that one complete report matches the event's Git tree. A filtered run, a changed lock file or a result from another tree fails the job. Raw reports stay on the disposable runner.
+The [workflow](../.github/workflows/ci.yml) uses a read-only checkout and a fresh package cache. Each job checks that its report matches the event's Git tree. The [compiled proof workers](proofs/proof-scheduling.md#parallel-ci) produce focused reports. Only the collector can mark their union complete. GitHub keeps their evidence tables for three days and the client replay samples for fourteen days. Other raw reports stay on the disposable runners.
 
 The [toolchain installer](../.github/actions/toolchain/action.yml) reads the compiler version from [the workspace](../workspace.blood). Update the [archive checksums](../.github/actions/toolchain/SHA256SUMS) when changing a pinned release. Linux coverage uses the corresponding Clang profile runtime and `llvm-profdata`. The compiled proofs run on Linux and verify [Apple ARM64 IR](../verification/llvm/README.md#running-the-suite). They check the target in the compiler manifest, each module’s layout and target, and the OS error constants. This evidence covers only the selected compiler target. The [live job](#live-sql-server) accepts the Developer terms for the disposable test container only.
 

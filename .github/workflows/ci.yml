@@ -10,6 +10,13 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+env:
+  BLOOD_NO_VERDICT_CACHE: "1"
+  BLOOD_TOOLCHAIN: local
+
 jobs:
   checks:
     name: ${{ matrix.name }}
@@ -49,18 +56,7 @@ jobs:
             task: compare
             options: --types
             minutes: 25
-          - name: Compiled contracts
-            runner: ubuntu-24.04
-            task: symbolic
-            options: --target aarch64-apple-darwin --jobs 4
-            minutes: 240
 
-    defaults:
-      run:
-        shell: bash
-    env:
-      BLOOD_NO_VERDICT_CACHE: "1"
-      BLOOD_TOOLCHAIN: local
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -69,12 +65,6 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           task: ${{ matrix.task }}
-
-      - name: Fetch locked packages
-        run: |
-          blood --version
-          blood pkg fetch
-          git diff --exit-code -- package.lock
 
       - name: Run ${{ matrix.task }}
         working-directory: tools
@@ -90,15 +80,6 @@ jobs:
           git rev-parse "$GITHUB_SHA^{tree}" | cmp - "${reports[0]}/complete"
           if [[ "${{ matrix.task }}" == published ]]; then
             git rev-parse "$GITHUB_SHA" | cmp - "${reports[0]}/commit"
-          fi
-          if [[ "${{ matrix.task }}" == symbolic ]]; then
-            grep -Fx 'target: aarch64-apple-darwin' "${reports[0]}/llvm-manifest.txt"
-            echo "::group::Compiled contract coverage by function"
-            cat "${reports[0]}/proof-status.tsv"
-            echo "::endgroup::"
-            echo "::group::Compiled proof timings"
-            cat "${reports[0]}/proof-jobs.tsv"
-            echo "::endgroup::"
           fi
           if [[ "${{ matrix.task }}" == compare ]]; then
             result="${reports[0]}"
@@ -120,3 +101,94 @@ jobs:
           path: ${{ runner.temp }}/replay
           if-no-files-found: error
           retention-days: 14
+
+  proof-shards:
+    name: Contracts ${{ matrix.shard }}/${{ strategy.job-total }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/toolchain
+        with:
+          task: symbolic
+
+      - name: Prove selected subjects and their dependencies
+        working-directory: tools
+        run: |
+          blood run --frozen -- symbolic --target aarch64-apple-darwin --jobs 4 \
+            --shard "${{ matrix.shard }}/${{ strategy.job-total }}" --reports "$RUNNER_TEMP/reports"
+
+      - name: Check the focused run and collect its evidence
+        run: |
+          shopt -s nullglob
+          reports=("$RUNNER_TEMP"/reports/.blood-results.*)
+          test "${#reports[@]}" -eq 1
+          result="${reports[0]}"
+          git rev-parse "$GITHUB_SHA^{tree}" | cmp - "$result/focused-complete"
+          test ! -e "$result/complete"
+          grep -Fx 'target: aarch64-apple-darwin' "$result/llvm-manifest.txt"
+          mkdir "$RUNNER_TEMP/receipt"
+          cp "$result"/{tree,compiler,package.lock,llvm-manifest.txt,saw,solver,yices,llvm-extract,llvm-link,opt} \
+            "$result"/{focused-complete,focus.tsv,proof-shard.tsv,duration_ns,proof-jobs.tsv,symbolic.tsv} \
+            "$result"/{reservation-grants,vector-instructions,continuation,composition,loops}.tsv \
+            "$RUNNER_TEMP/receipt/"
+
+      - name: Save proof evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: proof-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/receipt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+  compiled:
+    name: Compiled contracts
+    needs: proof-shards
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/toolchain
+        with:
+          task: symbolic
+
+      - name: Fetch this run's proof evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: proof-shard-*
+          path: ${{ runner.temp }}/shards
+          merge-multiple: false
+          digest-mismatch: error
+
+      - name: Rebuild the catalog and verify the full evidence
+        working-directory: tools
+        run: |
+          blood run --frozen -- symbolic-merge --target aarch64-apple-darwin \
+            --from "$RUNNER_TEMP/shards" --reports "$RUNNER_TEMP/reports"
+
+      - name: Match the complete report to the checked-out revision
+        run: |
+          shopt -s nullglob
+          reports=("$RUNNER_TEMP"/reports/.blood-results.*)
+          test "${#reports[@]}" -eq 1
+          result="${reports[0]}"
+          git rev-parse "$GITHUB_SHA^{tree}" | cmp - "$result/complete"
+          grep -Fx 'target: aarch64-apple-darwin' "$result/llvm-manifest.txt"
+          echo "::group::Compiled contract coverage by function"
+          cat "$result/proof-status.tsv"
+          echo "::endgroup::"
+          echo "::group::Compiled proof timings by shard"
+          cat "$result/proof-shard-jobs.tsv"
+          echo "::endgroup::"
+          cat "$result/phases.tsv"

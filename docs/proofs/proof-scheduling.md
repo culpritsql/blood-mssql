@@ -240,3 +240,31 @@ reported regions with the registry. Run independent and dependent groups
 against real LLVM and SAW. Inspect the positive goal counts and the
 counterexamples. Exercise interruption, incomplete results and cleanup
 failures. Measure the complete run separately from focused checks.
+
+## Parallel CI
+
+Run `blood run --frozen -- symbolic` for a full local check. The CI workflow
+also targets `aarch64-apple-darwin` explicitly. It splits the same catalog
+across eight independent runners. Each invocation of `symbolic --shard I/N`
+selects a deterministic set of root subjects and proves the full dependency
+closure for those roots. Every prerequisite that appears on two workers runs
+twice. The worker records its roots and jobs in `proof-shard.tsv` and writes
+only a `focused-complete` marker.
+
+CI waits for every worker to succeed. A fresh checkout downloads the tables
+from that workflow run into a directory containing only `proof-shard-1` through
+`proof-shard-N`. It runs `symbolic-merge --from DIRECTORY` with the same target.
+The collector rebuilds the catalog and LLVM modules. It checks the source
+tree, lock file, compiler and solver versions, target manifest, selected
+subjects, job identities and dependency order. It also checks direct
+contracts, instruction and reservation records, and loop and continuation
+tables against the compiled symbols. Overlapping records must agree. Each
+job of the full plan must be present before the collector writes coverage
+and the `complete` marker.
+
+A collector relies on the success of the original solver processes and
+trusted worker outputs. It does not rerun the solvers or authenticate files
+copied from outside the workflow. For an independent check, run the full
+command from source. In `proof-shard-jobs.tsv`, each worker's times are
+relative to its own start. Compare durations across workers and use the
+workflow timestamps for elapsed time.
