@@ -1,0 +1,86 @@
+// Trust rejection and a failed dial both consume the name and trust
+// store. Only a connected descriptor can enter the secure endpoint.
+namespace checks
+
+priv fn dialed_endpoint() -> ContinuationProof {
+    .{
+        subject: OPEN_ENDPOINT.clone(), boundary: .Opening(.Endpoint), helpers: [],
+        regions: [
+            endpoint_error("rejected", "bb18", 2),
+            LoopRegion {
+                name: "ready", blocks: "bb25;bb37", goals: 2,
+                transition: .{ expected: "actual (llvm_term port)", incorrect: "actual (llvm_term {{ port + 1 }})" },
+            },
+            endpoint_error("refused", "bb30", 3),
+        ],
+    }
+}
+
+priv fn endpoint_error(role: str, block: str, goals: u64) -> LoopRegion {
+    .{
+        name: role.clone(), blocks: block.clone(), goals: goals,
+        transition: .{ expected: "raw : [26][64]", incorrect: "~raw : [26][64]" },
+    }
+}
+
+// Split immediately after the two diagnostic transfers, before the
+// destructors, and after moving the admitted trust store, before TLS.
+priv fn mark_endpoint(ir: str, owner: str) -> str from {} fails { Failure } {
+    let lines = outline_body(ir, owner)?.split("\n")
+    let untrusted = pool_copy("memcpy", "%i10", "%i19", 208)
+    let refused = pool_copy("memcpy", "%i11", "%i31", 208)
+    let admitted = pool_copy("memcpy", "%i", "%arg5", 120)
+    let failure = result_site(lines, refused)?
+    if result_site(lines, untrusted)? >= failure || failure >= result_site(lines, admitted)? {
+        fail .Evidence("wrong endpoint handoff order")
+    }
+    let first = split_after(ir, untrusted, .AfterRootFailure)?
+    let second = split_after(first, refused, .AfterDialFailure)?
+    split_after(second, admitted, .AfterTrustTransfer)?
+}
+
+priv fn split_endpoint(dir: str, path: str, owner: str)
+    -> str from {} needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    let original = straight_owner(dir, path, before_extraction()?)?
+    verified_outline(dir, path, mark_endpoint(original, owner)?)?
+}
+
+priv fn require_dialed_endpoint(block: str) fails { Failure } {
+    let parts = block.split("\n\n")
+    if parts.len() != 10 { fail .Evidence("unexpected endpoint branches") }
+    let entry = std.text.join(row_operations(parts[0])?, "\n")
+    let (trusted, rejected) = channel_arms(entry, [
+        "%i10 = getelementptr inbounds nuw i8, ptr %arg, i64 8",
+        "%i11 = getelementptr inbounds nuw i8, ptr %arg, i64 8",
+        "call fastcc void @\"<$REQUIRE_ROOTS.effect>\"(ptr sret(%3) align 8 %i8, ptr %arg5)",
+    ], "%i8", 1)?
+    require_endpoint_rejection(block, rejected, "call void @\"<rejected.call>\"(ptr %i8, ptr %i10)")?
+    let (connected, refused) = channel_arms(dial_operations(block, trusted)?, [
+        "call fastcc void @\"<$DIAL_ENDPOINT.effect>\"(ptr sret(%3) align 8 %i9, ptr %arg3, i64 %arg6)",
+    ], "%i9", 1)?
+    require_endpoint_rejection(block, refused, "call void @\"<refused.call>\"(ptr %i9, ptr %i11)")?
+    let args = "ptr %arg3, i32 %i27.reload, i16 %i29.reload, ptr %arg4, ptr %i, i64 %arg6, ptr %arg7"
+    dial_arm(block, connected, [
+        "call void @\"<ready.call>\"(ptr %i9, ptr %i, ptr %arg5, ptr %i27.loc, ptr %i29.loc)",
+        "%i27.reload = load i32, ptr %i27.loc, align 4",
+        "%i29.reload = load i16, ptr %i29.loc, align 2",
+        "call fastcc void @\"<$SECURE_ENDPOINT.effect>\"(ptr sret(%0) align 8 %arg, $args)",
+        "br label %common.ret",
+    ])?
+    dial_arm(block, "common.ret", ["ret void"])?
+}
+
+priv fn require_endpoint_rejection(block: str, label: str, dispatch: str) fails { Failure } {
+    let ops = row_operations(continuation_arm(block, label)?)?
+    if ops.len() != 5 || std.text.trim_view(ops[0]) != dispatch ||
+        ops[1] != "  call void @$DROP_TRUST_STORE(ptr nonnull %arg5)"
+    { fail .Evidence("wrong endpoint rejection transfer") }
+    let tag = release_value(ops[2], "load i8, ptr %arg4, align 1")?
+    let dns = release_value(ops[3], "icmp eq i8 $tag, 0")?
+    let (release, publish) = status_edges(ops[4], dns, false)?
+    dial_arm(block, release, [
+        "call void @$DROP_SERVER_NAME(ptr nonnull %arg4)", "br label %$publish",
+    ])?
+    dial_arm(block, publish, ["store i8 1, ptr %arg, align 1", "br label %common.ret"])?
+}
