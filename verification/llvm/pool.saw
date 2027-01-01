@@ -31,6 +31,60 @@ let pool_retired_connection storage = do {
     return (c, rollback, stored);
 };
 
+// A stored failure is one 48-byte ErrorKind. Its inactive padding
+// travels with the tag, even when the optional cause is absent.
+let shutdown_cause_layout = llvm_array 6 (llvm_int 64);
+let simple_shutdown saved stored = do {
+    let present = {{ drop `{56} (stored@0) }};
+    let cause = {{ drop `{1} stored }};
+    if saved then llvm_precond {{ (present == 1) && (drop `{56} (cause@0) < 19) }}
+        else llvm_precond {{ present == 0 }};
+    let fields slot = llvm_points_to slot (llvm_term cause);
+    return (fields,saved);
+};
+
+// CleanupFailures owns a vector of at least two causes. Its payload
+// is unreadable. Only the exact descriptor can move into the report.
+let grouped_shutdown stored = do {
+    llvm_precond {{ (drop `{56} (stored@0) == 1) && (drop `{56} (stored@1) == 19) }};
+    n <- llvm_fresh_var "causes" (llvm_int 64);
+    room <- llvm_fresh_var "capacity" (llvm_int 64);
+    llvm_precond {{ (2 <= n) && (n <= room) && (room < 2^^42) }};
+    causes <- llvm_symbolic_alloc true 8 {{ room * 48 }};
+    let fields slot = do {
+        llvm_points_to (llvm_elem slot 0) (llvm_term {{ stored@1 }});
+        retain_vector slot 1 2 3 causes n room;
+        llvm_points_to_at_type (llvm_elem slot 4) (llvm_array 2 (llvm_int 64)) (llvm_term {{ drop `{5} stored }});
+    };
+    return (fields,true);
+};
+
+let shutdown_owner shape = do {
+    (owner,_,stored) <- pool_retired_fields pool_droppable;
+    (fields,saved) <- shape stored;
+    let at slot index = fields (llvm_cast_pointer (llvm_elem slot index) shutdown_cause_layout);
+    let place slot = do {
+        llvm_points_to_at_type (llvm_elem slot 0) (llvm_array 118 (llvm_int 64)) (llvm_term {{ take `{118} owner }});
+        at slot 118;
+        llvm_points_to_at_type (llvm_elem slot 124) (llvm_array 3 (llvm_int 64)) (llvm_term {{ drop `{124} owner }});
+    };
+    let report out index = if saved then do {
+        at out index;
+        return (eval_int {{ `index + 6 : [64] }});
+    } else return index;
+    return (place,report);
+};
+
+let shutdown_errors earlier later = do {
+    uncached_counters {{ 1 : [64] }} {{ 200 : [64] }};
+    out <- llvm_alloc (llvm_array 25 (llvm_int 64));
+    llvm_points_to (llvm_elem out 24) (llvm_term {{ 0 : [64] }});
+    next <- earlier out 0;
+    words <- later out next;
+    let failures = {{ (`words : [64]) / 6 }};
+    llvm_return (llvm_struct_value [out,llvm_term failures,llvm_term {{ 4 : [64] }}]);
+};
+
 // One owner is still live. The semaphore has no waiters or active locks.
 let pool_permits p = llvm_cast_pointer (llvm_elem p 67) (llvm_array 4 (llvm_int 64));
 let pool_held_permit permits = do {

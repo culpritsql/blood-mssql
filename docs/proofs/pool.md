@@ -89,6 +89,8 @@ Each nonempty case starts with a healthy semaphore, no waiters and enough space 
 
 Three further cases start with two connections. Either one or both have a stored 48-byte shutdown cause. For every non-group tag the contract checks the complete initialized cause in release order. Saving the first error runs the compiled allocator with a one-allocation budget. The fresh vector must have four slots, one or two live entries and a zero guard. The counters must report exactly one 200-byte charge. Capacity growth beyond those slots and allocator correctness are outside this contract.
 
+Two more cases supply one or two [grouped failures](../../verification/llvm/pool.saw). Each group owns a distinct vector of 48-byte causes with length at least two and capacity below 2⁴². The report must preserve every pointer, length and capacity without reading any cause in a group. The two-group case leaves the consumed connection buffer on the worklist with length zero.
+
 The [callback check](../../tools/llvm/close_entries.blood) requires the connection type in the [compiled disposal loop](../../tools/llvm/vector_disposal.blood), the original data address and capacity, and one sized release at a 1,016-byte stride. The controls retain the original semaphore count or invent shutdown capacity. No live transport, contended release, general bound on the number of owners or later execution of deferred work is covered.
 
 ### Capacity transitions
