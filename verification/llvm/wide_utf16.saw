@@ -75,19 +75,28 @@ let wide_utf16_step origin minimum = do {
     return (i,stop);
 };
 
-// Every full BMP or dense view covers exactly 48 writable bytes.
-// Its start can be any pointer offset in range, including the end
-// of the preceding full block and the start of an overlapping suffix.
-let wide_utf16_room suffix = do {
-    extent <- llvm_fresh_var "destination bytes" (llvm_int 64);
-    at <- llvm_fresh_var "offset" (llvm_int 64);
-    llvm_precond {{ (extent >= 48) && (extent <= 25165824) && (at <= extent - 48) }};
-    let limit = {{ at + 48 }};
+// The writer borrows a checked view for each 16-word block. Its
+// start may be any valid offset after the already encoded prefix.
+let wide_utf16_descriptor extent = do {
     data <- llvm_fresh_pointer (llvm_int 8);
     view <- llvm_alloc_readonly (llvm_struct_type [llvm_pointer (llvm_int 8),llvm_int 64]);
     let desc = llvm_struct_value [data,llvm_term extent];
     llvm_points_to view desc;
+    return (view,desc);
+};
+
+let bounded_utf16_view width = do {
+    extent <- llvm_fresh_var "destination bytes" (llvm_int 64);
+    at <- llvm_fresh_var "offset" (llvm_int 64);
+    llvm_precond {{ (extent >= width) && (extent <= 25165824) && (at <= extent - width) }};
+    let limit = {{ at + width }};
+    (view,desc) <- wide_utf16_descriptor extent;
     finish <- llvm_alloc (llvm_int 64);
+    return (extent,at,limit,view,desc,finish);
+};
+
+let checked_utf16_room width suffix = do {
+    (extent,at,limit,view,desc,finish) <- bounded_utf16_view width;
     if suffix then do {
         let start = llvm_struct_value [llvm_term at,llvm_term {{ 0 : [1] }}];
         position <- llvm_alloc (llvm_int 64);
@@ -95,9 +104,11 @@ let wide_utf16_room suffix = do {
         llvm_points_to position (llvm_term at);
     } else llvm_execute_func [llvm_term at,view,finish];
     llvm_points_to view desc;
-    llvm_postcond {{ (limit <= extent) && (limit - at == 48) }};
+    llvm_postcond {{ (limit <= extent) && (limit - at == width) }};
     return (finish,limit);
 };
+
+let wide_utf16_room = checked_utf16_room {{ 48 : [64] }};
 
 // A complete window consumes sixteen units. In the paired writer the
 // checked sum is projected together with the backedge. The BMP writer
@@ -139,6 +150,63 @@ let bmp_record wide triple focus = do {
     return (widths,position,payload,index,{{ heads @ focus }},{{ tails @ focus }});
 };
 
+// A block contains four groups of four lanes. Count a second byte
+// and an extra leading byte independently, including artificial masks
+// for which only the lead is set.
+let mixed_window_layout tails leads widths = do {
+    let extra = {{ split leads : [4][4] }};
+    let variable = {{ split tails : [4][4] }};
+    let masks = {{ [ reverse a # reverse b | a <- extra | b <- variable ] }};
+    let rows = {{ [ 4 + sum [ if b then (1:[8]) else 0 | b <- mask ] | mask <- masks ] }};
+    let left = {{ rows @ 0 + rows @ 1 }};
+    let right = {{ rows @ 2 + rows @ 3 }};
+    let count = {{ (zero : [56]) # (left + right) }};
+    let starts = {{ [0, rows @ 0, left, left + rows @ 2] }};
+    let stored = {{ (zero : [56]) # (starts @ 3 + 12) }};
+    return (widths,rows,starts,count,stored);
+};
+
+let mixed_window_output layout storage view at = do {
+    let (_,rows,starts,count,stored) = layout;
+    let (size,distance,prior,dest,desc) = storage;
+    llvm_return (llvm_term count);
+    actual <- llvm_fresh_cryptol_var "encoded" {| Array [64] [8] |};
+    llvm_points_to_array_prefix dest actual size;
+    llvm_points_to view desc;
+    llvm_postcond {{ (16 <= count) && (count <= stored) && (stored <= 48) }};
+    // Each offset outside the stores is a distance from an adjacent edge.
+    let leftByte = {{ at - 1 - distance }};
+    let rightByte = {{ at + stored + distance }};
+    llvm_postcond {{ (distance >= at) || (arrayLookup actual leftByte == arrayLookup prior leftByte) }};
+    llvm_postcond {{ (distance >= size - at - stored) ||
+                     (arrayLookup actual rightByte == arrayLookup prior rightByte) }};
+    // Padding belongs to the last group. All earlier padding is overwritten.
+    let last = {{ arrayRangeLookup actual (at + ((zero : [56]) # starts @ 3)) : [12][8] }};
+    llvm_postcond {{ and [ (i < rows @ 3) || (b == 0) | i <- [0..11] | b <- last ] }};
+    return actual;
+};
+
+let mixed_lane layout actual at group lane octet = do {
+    let (widths,rows,starts,count,_) = layout;
+    let start = {{ (zero : [56]) # starts @ group }};
+    let active = {{ (split widths : [4][4][8]) @ group }};
+    let n = {{ rows @ group }};
+    let preceding = {{ sum [ if i < lane then w else 0 | i <- [0..3] | w <- active ] }};
+    let side = {{ if ((zero : [6]) # octet) < active @ lane then octet else 0 }};
+    let position = {{ preceding + ((zero : [6]) # side) }};
+    let block = {{ arrayRangeLookup actual (at + start) : [12][8] }};
+    llvm_postcond {{ (n == sum active) && (n >= 4) && (n <= 12) && (position < n) &&
+                     (start + ((zero : [56]) # n) <= count) }};
+    return (block,position,side);
+};
+
+let all_mixed_groups check_group = do {
+    check_group {{ 0 : [2] }};
+    check_group {{ 1 : [2] }};
+    check_group {{ 2 : [2] }};
+    check_group {{ 3 : [2] }};
+};
+
 // Apply the same four-way partition to every lane within a group and
 // to the four groups within a window. The arbitrary slot is relative
 // to the start of the corresponding span.
@@ -146,7 +214,7 @@ let prove_mixed_overlap label = do {
     wide <- fresh_symbolic "wide" {| [16] |};
     triple <- fresh_symbolic "triple" {| [16] |};
     slot <- fresh_symbolic "slot" {| [6] |};
-    let widths = {{ [ if t then (3:[6]) else if w then 2 else 1 | t <- triple | w <- wide ] }};
+    let widths = {{ [ (if t then (1:[6]) else 0) + (if w then 2 else 1) | t <- triple | w <- wide ] }};
     let groups = {{ split widths : [4][4][6] }};
     let sizes = {{ [ sum ws | ws <- groups ] }};
     let starts = {{ \(ns:[4][6]) -> [0, ns @ 0, sum (take ns : [2][6]), sum (take ns : [3][6])] }};

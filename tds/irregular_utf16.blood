@@ -1,0 +1,100 @@
+/// Remaining UTF-16 layouts can mix all three BMP widths with
+/// supplementary characters in the same window.
+namespace tds
+
+// A wide unit after a narrow prefix, or multiple widths interleaved
+// with pairs, may have no uniform layout. Check the original units
+// before borrowing or allocating the destination.
+@inline(never)
+priv fn classify_irregular_utf16(bytes: [u8]) -> Utf16Layout {
+    let last = bytes.len() - UTF16_BLOCK_BYTES
+    // Estimate density from the two ends before the full scan. A
+    // sparse probe keeps the standard strict or replacement policy.
+    let ends = std.simd.u16x16.load(bytes, 0) | std.simd.u16x16.load(bytes, last)
+    if (ends >= std.simd.u16x16.splat(128)).bitmask().popcount() < 2 * MIN_WIDE_UNITS {
+        return .Standard
+    }
+    if (std.bytes.load_u16_le(bytes, bytes.len() - 2) & 0xfc00) == 0xd800 { return .Standard }
+    let mask = std.simd.u16x16.splat(0xfc00)
+    let zero = std.simd.u16x16.splat(0)
+    let present = std.simd.u16x16.splat(0xffff)
+    let surrogates = zero
+    // A low surrogate must immediately follow a high one, including
+    // at a block boundary. The first predecessor is always zero.
+    let blocks = (bytes.len() + UTF16_BLOCK_BYTES - 1) / UTF16_BLOCK_BYTES
+    for block in 0..blocks {
+        let start = std.num.min(block * UTF16_BLOCK_BYTES, last)
+        let words = std.simd.u16x16.load(bytes, start)
+        let previous = preceding_utf16(bytes, start, words)
+        let expected = std.simd.u16x16.select((previous & mask) == std.simd.u16x16.splat(0xd800), present, zero)
+        let actual = std.simd.u16x16.select((words & mask) == std.simd.u16x16.splat(0xdc00), present, zero)
+        if (expected != actual).any() { return .Standard }
+        surrogates |= actual
+    }
+    if (surrogates == zero).all() { return .Bmp }
+    .Mixed
+}
+
+@inline(always)
+priv fn mixed_triples(words: simd<u16, 16>) -> simd<bool, 16> {
+    let bmp = std.simd.u16x16.select(dense_bmp(words), words, std.simd.u16x16.splat(0))
+    bmp >= std.simd.u16x16.splat(0x800)
+}
+
+// Count the extra lead bytes in a prefix of this window. A pair
+// contributes no leading triple, even when only one half is present.
+@inline(always)
+priv fn mixed_prefix_triples(words: simd<u16, 16>, prefix: u64) -> u64 {
+    let extra = mixed_triples(words).bitmask().to_u64() & ((1u64 << prefix) - 1)
+    extra.popcount()
+}
+
+// A supplementary character occupies two bytes per half. A low
+// surrogate uses two payload bits from its immediate predecessor.
+@inline(always)
+priv fn pack_irregular_block(
+    orders: [u8], words: simd<u16, 16>, previous: simd<u16, 16>, mut dst: [u8],
+) -> u64 {
+    let wide = words >= std.simd.u16x16.splat(128)
+    let triple = mixed_triples(words)
+    let shorter = utf8_pairs(words, wide)
+    let ordinary = std.simd.u16x16.select(triple, triple_tails(words), shorter)
+    let pairs = std.simd.u16x16.select(dense_bmp(words), ordinary, surrogate_octets(words, previous))
+    pack_mixed_octets(orders, words, pairs, wide.bitmask().to_u16(), triple.bitmask().to_u16(), mut dst, 0)
+}
+
+// Runs of ASCII, triples, or one- and two-byte units use their own
+// encoders. The general encoder also handles any partial last block.
+@inline(never)
+priv fn write_mixed_utf16(bytes: [u8], mut dst: [u8]) -> u64 {
+    let orders: [u8] = BMP_QUADS
+    let full = bytes.len() / UTF16_BLOCK_BYTES
+    let used = 0u64
+    for block in 0..full {
+        let start = block * UTF16_BLOCK_BYTES
+        let words = std.simd.u16x16.load(bytes, start)
+        let triple = mixed_triples(words)
+        if !(words >= std.simd.u16x16.splat(128)).any() {
+            pack_ascii_utf16(bytes[start..start + UTF16_BLOCK_BYTES], mut dst[used..used + UTF16_LANES], 0)
+            used += UTF16_LANES
+        } else if triple.all() {
+            pack_utf16_triples(words, mut dst[used..used + UTF16_TRIPLE_BYTES], 0)
+            used += UTF16_TRIPLE_BYTES
+        } else if !triple.any() {
+            used += write_pair_window(bytes, start, mut dst[used..used + UTF16_BLOCK_BYTES], 0, false)
+        } else {
+            let previous = preceding_utf16(bytes, start, words)
+            used += pack_irregular_block(orders, words, previous, mut dst[used..used + UTF16_TRIPLE_BYTES])
+        }
+    }
+    if full * UTF16_BLOCK_BYTES == bytes.len() { return used }
+    let start = bytes.len() - UTF16_BLOCK_BYTES
+    let words = std.simd.u16x16.load(bytes, start)
+    let previous = preceding_utf16(bytes, start, words)
+    // Repack the last full block. Count both halves of a pair as
+    // two bytes each, even if the overlap ends on a high surrogate.
+    let prefix = UTF16_LANES - (bytes.len() / 2) % UTF16_LANES
+    let overlap = utf16_prefix_width(bytes, start, prefix) + mixed_prefix_triples(words, prefix)
+    let at = used - overlap
+    at + pack_irregular_block(orders, words, previous, mut dst[at..at + UTF16_TRIPLE_BYTES])
+}

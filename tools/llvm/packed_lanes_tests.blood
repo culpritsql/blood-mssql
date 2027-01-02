@@ -10,7 +10,7 @@ priv fn example_source_lanes(mut ir: str, pairs: u64) {
 priv fn mixed_example(input: PackingSource) -> str from {} {
     let literal = mixed_literal()
     let ir = "\ntarget triple = \"aarch64-apple-darwin\"\n$literal\n${pack_entry(input)}2 {\n"
-    if input == .MixedBlock { example_source_lanes(mut ir, 2) }
+    if mixed_rows(input) == 4 { example_source_lanes(mut ir, 2) }
     for i in 0..mixed_rows(input) {
         ir.push("  %p$i = getelementptr inbounds nuw i8, ptr %arg_0_ptr, i64 %index$i\n")
         if input != .BmpQuad {
@@ -76,11 +76,11 @@ test "packed lanes bind every selector and all ten compiled readers" {
     let table = selection_literal()
     assert table.contains("c\"\\00\\02\\04\\06\\08\\0A\\0C\\0E\\FF\\FF\\FF\\FF\\FF\\FF\\FF\\FF")
     assert table.ends_with("\\00\\01\\02\\03\\04\\05\\06\\07\\08\\09\\0A\\0B\\0C\\0D\\0E\\0F\", align 1")
-    for input in [PackingSource.Half, .Adjacent, .EncodedPairs, .PairWindow, .Indices, .DenseHalf, .DenseWindow, .BmpQuad, .MixedHalf, .MixedBlock] {
+    for input in PACKING_SOURCES {
         let ir = packing_example(input)
         require_selection_table(ir, input)?
         assert packing_source(pack_owner(input)) == .Some(input)
-        for other in [PackingSource.Half, .Adjacent, .EncodedPairs, .PairWindow, .Indices, .DenseHalf, .DenseWindow, .BmpQuad, .MixedHalf, .MixedBlock] {
+        for other in PACKING_SOURCES {
             if other != input { assert (try require_selection_table(ir, other)).is_err() }
         }
         let other_entry = replace_once(ir, pack_entry(input), "define i64 @other() #")?
@@ -114,7 +114,7 @@ test "packed lanes reject changed live selectors, dead lanes, ownership and extr
 }
 
 test "packed lanes require their operation inventory, selector and overlap law" {
-    for input in [PackingSource.Half, .Adjacent, .EncodedPairs, .PairWindow, .Indices, .DenseHalf, .DenseWindow, .BmpQuad, .MixedHalf, .MixedBlock] {
+    for input in PACKING_SOURCES {
         let spec = packing_contract(input, "before", "after")
         require_pack_profile(spec, input)?
         spec.instructions[0].calls += 1
@@ -208,7 +208,7 @@ test "packed TBL lookups bind their declarations and all three fixed permutation
     let bytes = "<16 x i8>"
     let declaration = "declare $bytes ${name}($bytes, $bytes) #6\n"
     let attrs = "attributes #6 = { nocallback nofree nosync nounwind willreturn memory(none) }\n"
-    for input in [PackingSource.DenseHalf, .DenseWindow, .MixedBlock] {
+    for input in [PackingSource.DenseHalf, .DenseWindow, .MixedBlock, .MixedOctets, .IrregularBlock] {
         let owner = pack_owner(input)
         let count = if input == .DenseWindow { 8u64 } else { 4u64 }
         let binding = VectorBinding { operation: .TableLookup, calls: count }
@@ -216,10 +216,10 @@ test "packed TBL lookups bind their declarations and all three fixed permutation
         for i in 0..count {
             calls.push("  %p$i = call $bytes ${name}($bytes %first, $bytes %indices)\n")
         }
-        let indices = if input == .MixedBlock { "1, 0, 3, 2" }
+        let indices = if mixed_rows(input) == 4 { "1, 0, 3, 2" }
             else if count == 4 { "2, 3, 0, 1" } else { "2, 3, 0, 1, 6, 7, 4, 5" }
         let order = "uselistorder ptr $name, { $indices }\n"
-        let altered = if input == .MixedBlock { replace_once(order, "1, 0", "0, 1")? }
+        let altered = if mixed_rows(input) == 4 { replace_once(order, "1, 0", "0, 1")? }
             else { replace_once(order, "2, 3", "3, 2")? }
         let result = bind_vector_operations("$declaration$calls$order$attrs", owner, [binding])?
         assert result.contains("uselistorder ptr @blood.neon.tbl1.v16i8.$owner, { $indices }")
@@ -280,23 +280,29 @@ test "UTF-16 block binds two fixed ASCII selectors followed by two dynamic masks
 }
 
 test "BMP selector borrowers reject altered bytes, wrong sources and reads from poison" {
-    let ir = mixed_example(.MixedBlock)
-    for (before, after) in [
-        ("c\"\\00\\02\\04\\06", "c\"\\01\\02\\04\\06"),
-        ("\\0E\\06\\07\\FF\\FF\\FF\\FF\"", "\\0E\\06\\07\\00\\FF\\FF\\FF\""),
-        ("= hidden constant", "= hidden global"),
-        ("i64 %index3", "i64 16"),
-        ("%v, <16 x i8> poison", "%v, <16 x i8> undef"),
-        ("<16 x i32> <i32 8", "<16 x i32> <i32 16"),
-        ("<2 x i32> <i32 0, i32 1>", "<2 x i32> <i32 0, i32 4>"),
-    ] {
-        let changed = std.text.replace(ir, before, after)
-        assert changed != ir
-        assert (try require_selection_table(changed, .MixedBlock)).is_err()
+    for input in [PackingSource.MixedBlock, .MixedOctets, .IrregularBlock] {
+        let ir = mixed_example(input)
+        for (before, after) in [
+            ("c\"\\00\\02\\04\\06", "c\"\\01\\02\\04\\06"),
+            ("\\0E\\06\\07\\FF\\FF\\FF\\FF\"", "\\0E\\06\\07\\00\\FF\\FF\\FF\""),
+            ("= hidden constant", "= hidden global"),
+            ("i64 %index3", "i64 16"),
+            ("%v, <16 x i8> poison", "%v, <16 x i8> undef"),
+            ("<16 x i32> <i32 8", "<16 x i32> <i32 16"),
+            ("<2 x i32> <i32 0, i32 1>", "<2 x i32> <i32 0, i32 4>"),
+        ] {
+            let changed = std.text.replace(ir, before, after)
+            assert changed != ir
+            assert (try require_selection_table(changed, input)).is_err()
+        }
+        let linked = "$ir@$BMP_TABLE"
+        require_mixed_literal(linked, 1)?
+        assert (try require_selection_table(linked, input)).is_err()
+        assert (try require_mixed_literal(ir, 1)).is_err()
+        assert (try require_mixed_literal("$linked@$BMP_TABLE", 1)).is_err()
+        let twice = "$linked@$BMP_TABLE"
+        require_mixed_literal(twice, 2)?
+        assert (try require_mixed_literal(linked, 2)).is_err()
+        assert (try require_mixed_literal("$twice@$BMP_TABLE", 2)).is_err()
     }
-    let linked = "$ir@$BMP_TABLE"
-    require_mixed_literal(linked, 1)?
-    assert (try require_selection_table(linked, .MixedBlock)).is_err()
-    assert (try require_mixed_literal(ir, 1)).is_err()
-    assert (try require_mixed_literal("$linked@$BMP_TABLE", 1)).is_err()
 }

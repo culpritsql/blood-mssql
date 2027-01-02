@@ -1,0 +1,124 @@
+namespace tds
+
+// A narrow prefix, a complete ASCII block, a complete triple block,
+// and mixed blocks with the pair crossing all possible boundaries.
+priv fn irregular_scalar(index: u64, high: u64) -> u64 {
+    if index == high { return 0x10000 + (index * 19753) % 0x100000 }
+    if index < 16 { return 0x80 + index }
+    if index < 32 { return index - 16 }
+    if index < 48 { return 0x4e00 + index }
+    let edges: [u64; 8] = [0,0x7f,0x80,0x7ff,0x800,0xd7ff,0xe000,0xffff]
+    edges[index % 8]
+}
+
+test "UTF-16 irregular windows preserve all tail widths and prior bytes across a pair" {
+    let source = Vec.with_capacity<u8>(192)
+    let expected = Vec.with_capacity<u8>(288)
+    for count in 80u64..96 {
+        for high in 63u64..79 {
+            source.clear()
+            source.push(0xfa)
+            expected.clear()
+            while source.len() / 2 < count {
+                let code = irregular_scalar(source.len() / 2, high)
+                append_reference_utf16(mut source, code)
+                append_reference_utf8(mut expected, code)
+            }
+            let wire = source[1..]
+            assert classify_utf16(wire) is .Standard
+            assert classify_irregular_utf16(wire) is .Mixed
+            let room = 3 * count
+            let out = Vec.filled<u8>(room + 2, 0xfd)
+            let used = write_mixed_utf16(wire, mut out[1..room+1])
+            assert used == expected.len() && std.bytes.eq(expected, out[1..used+1])
+            assert out[0] == 0xfd && out[room+1] == 0xfd
+            check_wide_text(wire, expected)?
+            let prior = Vec.filled<u8>(room, 0xff)
+            let decoded = reused_narrow_text(wire, move prior)?
+            let bytes: [u8] = decoded
+            assert std.bytes.eq(expected, bytes)
+        }
+    }
+}
+
+test "UTF-16 irregular admission distinguishes sparse endings, late BMP and complete pairs" {
+    let words = Vec.filled<u16>(129, 65)
+    let wire = Vec.with_capacity<u8>(259)
+    wire.push(0xfa)
+    for word in words { wire.push_u16_le(word) }
+    for i in 0u64..4 {
+        let index = 128 - i
+        words[index] = (0x4e00 + i).to_u16()
+        std.bytes.store_u16_le_slice(mut wire, 1 + 2 * index, words[index])
+        let layout = classify_irregular_utf16(wire[1..])
+        if i < 3 { assert layout is .Standard } else { assert layout is .Bmp }
+        compare_utf16_field(words, wire[1..])?
+    }
+    words[31] = 0xdbff
+    words[32] = 0xdfff
+    std.bytes.store_u16_le_slice(mut wire, 63, words[31])
+    std.bytes.store_u16_le_slice(mut wire, 65, words[32])
+    assert classify_irregular_utf16(wire[1..]) is .Mixed
+    let expected = one_allocation_utf16(wire[1..], .Reject)?
+    assert one_allocation_utf16(wire[1..], .Replace)? == expected
+    compare_utf16_field(words, wire[1..])?
+}
+
+test "UTF-16 irregular invalid links retain strict errors and replacement semantics" {
+    let words = Vec.filled<u16>(81, 0x80)
+    words[15] = 0xd800
+    words[16] = 0xdc00
+    words[31] = 0xdbff
+    words[32] = 0xdfff
+    words[47] = 0xd83c
+    words[48] = 0xdf0d
+    words[64] = 0x800
+    let wire = Vec.with_capacity<u8>(163)
+    wire.push(0xfa)
+    for word in words { wire.push_u16_le(word) }
+    assert classify_irregular_utf16(wire[1..]) is .Mixed
+    for i in 0..words.len() {
+        let original = words[i]
+        let offset = 1 + 2 * i
+        for word in [0u16,0xd7ff,0xd800,0xdbff,0xdc00,0xdfff,0xe000] {
+            words[i] = word
+            std.bytes.store_u16_le_slice(mut wire, offset, word)
+            let valid = (try std.utf16.utf16_to_utf8_strict(words)).is_ok()
+            let layout = classify_irregular_utf16(wire[1..])
+            if valid { assert layout is .Mixed } else { assert layout is .Standard }
+            compare_utf16_field(words, wire[1..])?
+        }
+        words[i] = original
+        std.bytes.store_u16_le_slice(mut wire, offset, original)
+    }
+}
+
+// Short fields with all three BMP widths and changing supplementary
+// scalars straddle the inline boundary and both sides of full blocks.
+test "UTF-16 short mixed fields reuse initialized storage after a wide probe" {
+    let source = Vec.with_capacity<u8>(131)
+    let expected = Vec.with_capacity<u8>(195)
+    for count in [16u64,23,24,31,32,33,48,63,64,65] {
+        source.clear()
+        source.push(0xfa)
+        expected.clear()
+        while source.len() / 2 < count {
+            let at = source.len() / 2
+            let code = if at % 5 == 0 { 0x800 + at }
+                else if at % 5 == 1 { 0x80 + at }
+                else if at % 5 == 2 && at + 1 < count { 0x10000 + at * 1237 }
+                else { at }
+            append_reference_utf16(mut source, code)
+            append_reference_utf8(mut expected, code)
+        }
+        let wire = source[1..]
+        check_wide_text(wire, expected)?
+        if count <= 23 { continue }
+        assert classify_utf16(wire) is .Wide
+        assert classify_wide_utf16(wire) is .Standard
+        assert classify_irregular_utf16(wire) is .Mixed
+        let actual = one_allocation_utf16(wire, .Reject)?
+        let prior = Vec.filled<u8>(count * 3, 0xfd)
+        assert reused_narrow_text(wire, move prior)? == actual
+    }
+}
