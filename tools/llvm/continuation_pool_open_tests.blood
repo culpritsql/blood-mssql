@@ -1,0 +1,104 @@
+namespace checks
+
+@tag("host")
+test "reserved open gates one retained trust copy and dispatches the returned status" {
+    provide { std.sys.Host } {
+        reject_channel_edits(reserved_open(), [
+            ("%i8 = alloca %0", "%i8 = alloca %1"),
+            ("<acquire.call>\"(ptr %arg1)", "<acquire.call>\"(ptr %arg)"),
+            ("label %bb16, label %codeRepl52", "label %codeRepl52, label %bb16"),
+            ("<full.call>\"(ptr %arg)", "<full.call>\"(ptr %i7)"),
+            ("ptr %arg1, i64 416", "ptr %arg1, i64 408"),
+            ("(120) %i17, i64 120", "(120) %i17, i64 112"),
+            ("  ${retained_pool_roots()}\n", ""),
+            ("$RETAIN_POOL_ROOTS(ptr nonnull %i5)", "$RETAIN_POOL_ROOTS(ptr nonnull %i17)"),
+            ("ptr %arg1, ptr %i5, ptr %arg2", "ptr %i5, ptr %arg1, ptr %arg2"),
+            ("load i8, ptr %i8", "load i8, ptr %i7"),
+            ("icmp eq i1 %i19, false", "icmp eq i1 %i19, true"),
+            ("label %codeRepl53, label %codeRepl54", "label %codeRepl54, label %codeRepl53"),
+            ("<opened.call>\"(ptr %i8, ptr %i3", "<opened.call>\"(ptr %i8, ptr %arg"),
+            ("<failed.call>\"($OPEN_FAILURE_ARGS)", "<failed.call>\"(ptr %i8, ptr %i, ptr %i7, ptr %arg, ptr %arg1)"),
+        ])?
+    }
+}
+
+test "reserved open pins the 984 byte constructor result and separate trust and service slots" {
+    let output = "ptr noalias nonnull sret(%0) align 8 dereferenceable(984)"
+    let config = "ptr noalias nonnull readonly align 8"
+    let roots = "ptr noalias nonnull align 8 dereferenceable(120)"
+    let args = "$output, $config, $roots, $config dereferenceable(8)"
+    let ir = "declare hidden fastcc void @\"connect\"($args) #0"
+    require_effect_abi(ir, CONNECT_ROOTS, "connect", .ReservedOpen)?
+    assert (try require_effect_abi(ir, CONNECT_SYSTEM, "connect", .ReservedOpen)).is_err()
+    for (before, after) in [
+        ("sret(%0)", "sret(%1)"), ("(984)", "(976)"), ("(120)", "(112)"), ("(8)", "(16)"),
+        ("$config, $roots", "$roots, $config"), ("$roots", "ptr nonnull align 8 dereferenceable(120)"),
+    ] {
+        let changed = replace_once(ir, before, after)?
+        assert (try require_effect_abi(changed, CONNECT_ROOTS, "connect", .ReservedOpen)).is_err()
+    }
+}
+
+priv fn reserved_release_fixture() -> str {
+    std.text.join([
+        "declare hidden void @$RETAIN_POOL_ROOTS(ptr nonnull captures(none)) #1",
+        "define void @\"open\"() {", "  ${retained_pool_roots()}", "  ret void", "}",
+        "define internal void @\"open.$OPEN_FAILURE_ENTRY\"($OPEN_FAILURE_ARGS) #0 {",
+        "  call void @llvm.lifetime.end.p0(i64 216, ptr nonnull %i6)",
+        "  %thread = $THREAD_CONTROL",
+        "  %slot = getelementptr inbounds nuw i8, ptr %thread, i64 280",
+        "  %saved = load i64, ptr %slot, align 8",
+        "  %depth = and i64 %saved, 4294967295",
+        "  %full = icmp eq i64 %depth, 4294967295",
+        "  %inc = add nuw nsw i64 %depth, 1",
+        "  %next = select i1 %full, i64 4294967295, i64 %inc",
+        "  %high = and i64 %saved, -4294967296",
+        "  %entered = or i64 %high, %next",
+        "  store i64 %entered, ptr %slot, align 8",
+        "  %capacity = getelementptr inbounds nuw i8, ptr %arg1, i64 536",
+        "  %done = call fastcc i8 @\"$RETURN_PERMIT\"(ptr %capacity, i64 1)",
+        "  %current = $THREAD_CONTROL",
+        "  %source = getelementptr inbounds nuw i8, ptr %current, i64 280",
+        "  %now = load i64, ptr %source, align 8",
+        "  %flags = and i64 %now, -4294967296",
+        "  %low = and i64 %saved, 4294967295",
+        "  %restored = or disjoint i64 %flags, %low",
+        "  store i64 %restored, ptr %source, align 8",
+        "  store i8 1, ptr %arg, align 1", "  ret void", "}",
+    ], "\n")
+}
+
+test "reserved open shields the exact physical release and restores the original mask" {
+    let ir = reserved_release_fixture()
+    require_reserved_calls(ir, "open")?
+    for (before, after) in [
+        ("captures(none)", "captures(address)"),
+        ("  ${retained_pool_roots()}", "  ${retained_pool_roots()}\n  ${retained_pool_roots()}"),
+        ("icmp eq i64 %depth, 4294967295", "icmp eq i64 %depth, 4294967294"),
+        ("store i64 %entered", "store i64 %saved"),
+        ("ptr %arg1, i64 536", "ptr %arg1, i64 528"),
+        ("ptr %capacity, i64 1", "ptr %capacity, i64 2"),
+        ("  %current = ", "  %again = call fastcc i8 @\"$RETURN_PERMIT\"(ptr %capacity, i64 1)\n  %current = "),
+        ("%low = and i64 %saved", "%low = and i64 %now"),
+        ("store i64 %restored, ptr %source", "store i64 %restored, ptr %arg"),
+    ] {
+        let changed = replace_once(ir, before, after)?
+        assert (try require_reserved_calls(changed, "open")).is_err()
+    }
+}
+
+test "checkout requires a completed reserved open without admitting sampled evidence" {
+    let selected = select_proofs(llvm_contracts(), outlined_proofs(), ["mssql.checkout"])?
+    let plan = proof_plan(selected)?
+    let opening = single_owner_job(selected, plan, OPEN_RESERVED)?
+    let checkout = single_owner_job(selected, plan, "mssql.checkout")?
+    assert opening < checkout && plan[checkout].requires_jobs.contains(opening)
+    let before = completed_parents(selected, plan, opening)?
+    assert before.continuations.is_empty() && !before.checked.contains(CONNECT_ROOTS)
+    require_continuation_sources(reserved_open(), before.checked)?
+    for name in [OPEN_RESERVED, "mssql.checkout_error"] {
+        let missing = before.checked.clone()
+        let _ = missing.remove(name)
+        assert (try require_continuation_sources(reserved_open(), missing)).is_err()
+    }
+}
