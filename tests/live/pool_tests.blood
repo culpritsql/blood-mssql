@@ -132,3 +132,92 @@ test "L93 overlapping borrowers hold separate SQL sessions and only the idle one
         assert p.close().is_empty()
     }
 }
+
+// SQL Server may immediately recycle a retired SPID. Identify the TCP
+// connection through the borrower's own active request instead.
+priv fn pool_connection_id(s: mssql.PooledSession) -> std.Uuid
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts }
+{
+    let sql = "SELECT connection_id FROM sys.dm_exec_requests WHERE session_id = @@SPID"
+    let assert .Ok(result) = try s.simple_query(sql)
+    let assert .Ok(row) = try only_row(move result)
+    assert row.len() == 1
+    let assert .Guid(id) = row[0]
+    id
+}
+
+priv const CONTENDING_WRITERS: u64 = 4
+
+priv fn refuse_pool_write(p: view mssql.Pool) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+{
+    let attempt = try p.exec("INSERT dbo.effects VALUES (@P1)", [.Int(128)])
+    attempt is .Err(error) && error.reason == .Full && error.shutdown.is_empty()
+}
+
+priv fn cancel_after_pool_update(p: view mssql.Pool)
+    -> Result<mssql.PoolReceipt<std.Uuid>, mssql.PoolError> from {}
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls,
+        std.tasks.Tasks, std.test.Asserts,
+    }
+{
+    // Only this scope is cancelled. Both checkouts are still held when
+    // the other tasks try to write, regardless of their scheduling.
+    scope {
+        try p.with_session<std.Uuid>(|s: mssql.PooledSession| {
+            let id = pool_connection_id(s)
+            let active = p.stats()
+            assert active.in_use == 2 && active.idle == 0
+            let refused = std.tasks.for_n_bounded<bool>(CONTENDING_WRITERS, CONTENDING_WRITERS) { _ => refuse_pool_write(p) }
+            assert refused.len() == CONTENDING_WRITERS
+            for full in refused { assert full }
+            // A replay advances 126 to 127, leaving durable evidence.
+            let assert .Ok(counts) = try s.exec("UPDATE dbo.effects SET id=id+1 WHERE id IN (125,126)", [])
+            assert counts == [1u64]
+            cancel_from_sibling(std.tasks.scope_token())
+            id
+        })
+    }
+}
+
+priv fn check_pool_replacement(p: view mssql.Pool, first: mssql.PooledSession)
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls,
+        std.tasks.Tasks, std.test.Asserts,
+    }
+{
+    let original = pool_connection_id(first)
+    let assert .Ok(retired) = cancel_after_pool_update(p)
+    assert retired.value != original
+    assert retired.release == .Closed { reason: .Cancelled, rollback: .None, shutdown: .None }
+    let remaining = p.stats()
+    assert remaining.in_use == 1 && remaining.idle == 0 && remaining.invalidated == 1
+    let assert .Ok(next) = try p.with_session<std.Uuid>(pool_connection_id)
+    assert next.release == .Idle && next.value != original && next.value != retired.value
+    let assert .Ok(reuse) = try p.with_session<std.Uuid>(pool_connection_id)
+    assert reuse.release == .Idle && reuse.value == next.value
+    assert pool_connection_id(first) == original
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L95 cancellation at capacity retires one borrower and preserves its acknowledged update" {
+    provide { LiveHost, std.tasks.PoolTasks } {
+        let observer = open_live()?
+        defer observer.close()
+        assert observer.exec("INSERT dbo.effects VALUES (@P1)", [.Int(125)])? == [1u64]
+        let p = open_live_pool(2)?
+        errdefer { let _ = p.close() }
+        let held = p.with_session<()>(|first: mssql.PooledSession| {
+            check_pool_replacement(p, first)
+        })?
+        assert held.release == .Idle
+        let stats = p.stats()
+        assert stats.in_use == 0 && stats.idle == 2 && stats.invalidated == 1
+        assert stats.misses == 3 && stats.hits == 1 && stats.rejected_full == CONTENDING_WRITERS
+        let effects = observer.simple_query("SELECT id FROM dbo.effects WHERE id BETWEEN 125 AND 128")?
+        assert only_row(move effects)? == [tds.Value.Int(126)]
+        assert p.close().is_empty()
+    }
+}

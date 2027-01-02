@@ -73,9 +73,9 @@ IF NOT EXISTS (
     AND legacy_minute IS NULL AND legacy_tick IS NULL
 ) OR (SELECT COUNT(*) FROM dbo.wire_values WHERE id IN (1,2,3)) <> 3
     THROW 51025, 'Bulk scalar NULL or identity mismatch', 1
-IF (SELECT COUNT(*) FROM dbo.effects WHERE id IN (1,6,80,100,111,120)) <> 6
+IF (SELECT COUNT(*) FROM dbo.effects WHERE id IN (1,6,80,100,111,120,126)) <> 7
     THROW 51006, 'Missing durable operation', 1
-IF EXISTS (SELECT id FROM dbo.effects WHERE id NOT IN (1,6,80,100,111,112,120))
+IF EXISTS (SELECT id FROM dbo.effects WHERE id NOT IN (1,6,80,100,111,112,120,126))
     THROW 51007, 'Uncommitted operation became durable', 1
 IF (SELECT COUNT(*) FROM dbo.[bulk]]rows]) <> 300
     OR (SELECT SUM(n) FROM dbo.bulk_audit) <> 300
