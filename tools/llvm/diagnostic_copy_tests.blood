@@ -1,0 +1,140 @@
+namespace checks
+
+test "rollback inspection retains only the copy of the present option" {
+    let body = std.text.join([
+        "entry_alloca:",
+        "  br label %bb_0",
+        "",
+        "bb_0:",
+        "  %slot = getelementptr inbounds nuw i8, ptr %arg_0, i64 544",
+        pool_copy("memcpy", "%__sret", "%slot", 216),
+        "  %tag = load i8, ptr %__sret, align 1",
+        "  %live = icmp eq i8 %tag, 1",
+        "  br i1 %live, label %saved, label %done",
+        "",
+        "saved:",
+        "  call void @retain(ptr nonnull %__sret)",
+        "  br label %done",
+        "",
+        "done:",
+        "  ret void",
+    ], "\n")
+    require_rollback_destination(body, "retain")?
+    for (before, after) in [
+        ("i64 544", "i64 896"), ("(216) %slot", "(216) %arg_0"), ("i64 216,", "i64 208,"),
+        ("ptr %__sret, align 1", "ptr %slot, align 1"), ("icmp eq", "icmp ne"),
+        ("label %saved, label %done", "label %done, label %saved"),
+        ("nonnull %__sret", "nonnull %slot"), ("@retain", "@drop"),
+    ] {
+        let changed = replace_once(body, before, after)?
+        assert (try require_rollback_destination(changed, "retain")).is_err()
+    }
+}
+
+test "both optional retain wrappers follow the present payload" {
+    let option = std.text.join([
+        "entry:",
+        "  %tag = load i8, ptr %p, align 1",
+        "  switch i8 %tag, label %done [",
+        "    i8 1, label %v_1",
+        "  ]",
+        "",
+        "v_1:",
+        "  %value = getelementptr inbounds nuw i8, ptr %p, i64 8",
+        "  call void @retain(ptr nonnull %value)",
+        "  br label %done",
+        "",
+        "done:",
+        "  ret void",
+    ], "\n")
+    require_optional_retain(option, "retain")?
+    for (before, after) in [
+        ("i8 1,", "i8 0,"), ("i64 8", "i64 0"), ("nonnull %value", "nonnull %p"),
+        ("@retain", "@drop"), ("br label %done", "br label %entry"),
+    ] {
+        let changed = replace_once(option, before, after)?
+        assert (try require_optional_retain(changed, "retain")).is_err()
+    }
+}
+
+test "rollback error fields keep the same owners on retain and drop" {
+    let fields = std.text.join([
+        "entry:",
+        "  %kind = getelementptr inbounds nuw i8, ptr %p, i64 152",
+        close_drop(DROP_DIAL_CAUSE, "%kind"),
+        close_drop(DROP_DISCOVERY_REPORT, "%p"),
+        "  %cleanup = getelementptr inbounds nuw i8, ptr %p, i64 96",
+        close_drop(DROP_CHANNEL_ERROR, "%cleanup"),
+        "  ret void",
+    ], "\n")
+    let retains = fields.replace(DROP_ROUTINE, RETAIN_ROUTINE)
+    require_report_fields(fields, .Drop)?
+    require_report_fields(retains, .Retain)?
+    assert (try require_report_fields(fields, .Retain)).is_err()
+    assert (try require_report_fields(retains, .Drop)).is_err()
+    for (before, after) in [
+        ("i64 152", "i64 96"), ("i64 96", "i64 152"), ("nonnull %p)", "nonnull %kind)"),
+    ] {
+        let changed = replace_once(retains, before, after)?
+        assert (try require_report_fields(changed, .Retain)).is_err()
+    }
+}
+
+priv fn server_text_copy_fixture(label: str, offset: u64, next: str) -> str {
+    let field = if offset == 0 { "%p" } else { "%text$offset" }
+    let address = "getelementptr inbounds nuw i8, ptr %p, i64"
+    let tuple = "{ i64, i64, i64 }"
+    let code: Vec<str> = [
+        "$label:",
+        "  %size$offset = $address ${offset + 16}",
+        "  %cap$offset = load i64, ptr %size$offset, align 8",
+        "  %owned$offset = icmp sgt i64 %cap$offset, 0",
+        "  %borrowed$offset = icmp eq i64 %cap$offset, -5764607523034234880",
+        "  %deep$offset = or i1 %owned$offset, %borrowed$offset",
+        "  br i1 %deep$offset, label %clone$offset, label %$next, !prof !0",
+        "",
+        "clone$offset:",
+    ]
+    if offset != 0 { code.push("  $field = $address $offset") }
+    code.append_move([
+        "  %data$offset = load ptr, ptr $field, align 8",
+        "  %len$offset = $address ${offset + 8}",
+        "  %used$offset = load i64, ptr %len$offset, align 8",
+        "  %bits$offset = ptrtoint ptr %data$offset to i64",
+        "  %rv$offset = call fastcc $tuple @\"$CLONE_TEXT\"(i64 %bits$offset, i64 %used$offset, i64 %cap$offset) #4",
+        "  %out$offset = extractvalue $tuple %rv$offset, 0",
+        "  %count$offset = extractvalue $tuple %rv$offset, 1",
+        "  %room$offset = extractvalue $tuple %rv$offset, 2",
+        "  %ptr$offset = inttoptr i64 %out$offset to ptr",
+        "  store ptr %ptr$offset, ptr $field, align 8",
+        "  %first$offset = $address ${offset + 8}",
+        "  store i64 %count$offset, ptr %first$offset, align 8",
+        "  %last$offset = $address ${offset + 16}",
+        "  store i64 %room$offset, ptr %last$offset, align 8",
+        "  br label %$next",
+    ])
+    std.text.join(code, "\n")
+}
+
+test "each server string copies the right input and replaces all three descriptor fields" {
+    let body = std.text.join([
+        server_text_copy_fixture("entry", 0, "server"),
+        server_text_copy_fixture("server", 24, "procedure"),
+        server_text_copy_fixture("procedure", 48, "done"),
+        "done:\n  ret void",
+    ], "\n\n")
+    require_server_text_copies(body)?
+    for (before, after) in [
+        ("sgt i64 %cap0, 0", "sge i64 %cap0, 0"), ("eq i64 %cap24, -5764607523034234880", "eq i64 %cap24, 0"),
+        ("or i1 %owned48", "and i1 %owned48"), ("label %clone24, label %procedure", "label %procedure, label %clone24"),
+        ("ptr %text24, align 8\n  %len24", "ptr %p, align 8\n  %len24"),
+        ("i64 %bits0,", "i64 %used0,"), ("i64 %used24,", "i64 %used0,"), ("i64 %cap48) #4", "i64 %used48) #4"),
+        ("%rv24, 0", "%rv24, 1"), ("%rv48, 1", "%rv48, 2"), ("%rv0, 2", "%rv0, 1"),
+        ("ptr %ptr24, ptr %text24", "ptr %ptr24, ptr %p"), ("i64 %count48,", "i64 %count24,"),
+        ("ptr %last48,", "ptr %first48,"), ("i64 %room0,", "i64 %cap0,"),
+        ("br label %server", "br label %done"),
+    ] {
+        let changed = replace_once(body, before, after)?
+        assert (try require_server_text_copies(changed)).is_err()
+    }
+}

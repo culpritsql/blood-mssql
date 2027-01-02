@@ -70,7 +70,9 @@ The compiled guard consumes the slot, skips implicit rollback, swaps the origina
 
 The [rollback diagnostic accessor](../../verification/llvm/mssql.Conn.scoped_rollback_error.saw) initializes only the stored optional error in a read-only connection. Its copy must reproduce all 216 bytes, including any server message and nested cleanup cause. The domain covers both option states and the nineteen outer error tags with no grouped cleanup vector. Two more checks preserve each static text pointer and length in a rejected rollback or an invalid reply with a server error. The two altered postconditions drop the cleanup cause or the server message.
 
-Active strings use the non-allocating retain path. Positive capacities and the borrowed-string tag that triggers a deep copy fall outside this proof. The [procedure tests](../../mssql/fault/procedure_scope_tests.blood) compare owned copies after the connection closes. The [consuming close](../../verification/llvm/mssql.Conn.close_checked.saw) uses the [same error layout](../../verification/llvm/sessions.saw) with the distinct condition for non-allocating drops.
+Symbolic execution covers the non-allocating retain path. The [compiled copy checks](../../tools/llvm/diagnostic_copy.blood) also inspect the emitted code for the allocating path. The accessor must copy all 216 bytes from offset 544 into the caller's result and retain that destination only when present. The checks follow the error and server options through the generated retain routines. A positive capacity or the borrowed-string tag selects a deep copy independently for the message, server and procedure. Each call to `str_clone_val` must receive that field's address, length and capacity. The emitted stores must replace the same field with the three returned words.
+
+The [negative fixtures](../../tools/llvm/diagnostic_copy_tests.blood) redirect the source, swap retain and drop, change a branch, omit a borrowed copy or corrupt the arguments and stores. The checks assume the runtime implements the copy and returns distinct owned storage when required. The [procedure tests](../../mssql/fault/procedure_scope_tests.blood) compare owned copies after the connection closes. The [consuming close](../../verification/llvm/mssql.Conn.close_checked.saw) uses the [same error layout](../../verification/llvm/sessions.saw) with a different condition for non-allocating drops.
 
 ## Automatic rollback after owner restoration
 
@@ -87,7 +89,8 @@ The five altered expectations omit RollbackOnly, clear the failure status, inver
 
 The runner checks both destructor sites and both service calls against the emitted caller, including arguments, branch polarity and lifetimes. It assumes rollback returns a well-formed result, a live prior diagnostic can be dropped without touching the staged failure or other state, and the connection remains valid for abandonment. The caller regions stop at that handoff. Retirement with a live channel, heap reclamation and a service that does not return remain outside this composition.
 
-~~~text
+~~~sh
+cd tools
 blood run --frozen -- symbolic --jobs 1 --subject mssql.rollback_uncommitted --subject mssql.Conn.scoped_rollback_error \
   --subject mssql.Conn.close_checked --subject mssql.Conn.close
 ~~~

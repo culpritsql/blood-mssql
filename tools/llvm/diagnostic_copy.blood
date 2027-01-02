@@ -1,0 +1,100 @@
+// The rollback accessor copies the stored option before retaining it.
+// The compiler delegates each deep text copy to the string runtime.
+namespace checks
+
+priv const ROLLBACK_ACCESSOR: str = "mssql.Conn.scoped_rollback_error"
+priv const BORROWED_TEXT_TAG: i64 = -5764607523034234880
+priv const CLONE_INPUT_LINES: u64 = 5
+priv const CLONE_STORE_LINES: u64 = 10
+
+priv fn require_rollback_destination(body: str, retain: str) fails { Failure } {
+    if !body.starts_with("entry_alloca:\n") { fail .Evidence("wrong rollback accessor entry") }
+    require_stream_arm(body, "entry_alloca", ["br label %bb_0"])?
+    let lines = storage_arm(body, "bb_0", 5)?
+    let source = storage_field(lines[0], "%arg_0", 544)?
+    if lines[1] != pool_copy("memcpy", "%__sret", source, 216) {
+        fail .Evidence("wrong rollback diagnostic copy")
+    }
+    let tag = release_value(lines[2], "load i8, ptr %__sret, align 1")?
+    let live = release_value(lines[3], "icmp eq i8 $tag, 1")?
+    let (present, done) = status_edges(lines[4], live, false)?
+    require_stream_arm(body, present, ["call void @$retain(ptr nonnull %__sret)", "br label %$done"])?
+    require_stream_arm(body, done, ["ret void"])?
+}
+
+priv fn require_optional_retain(body: str, retain: str) fails { Failure } {
+    require_stream_arm(body, "entry", [
+        "%tag = load i8, ptr %p, align 1", "switch i8 %tag, label %done [", "i8 1, label %v_1", "]",
+    ])?
+    require_payload_reference(body, ("v_1", "done"), retain)?
+}
+
+// The capacity test and the borrowed sentinel must inspect the same tag.
+priv fn clone_gate(body: str, label: str, offset: u64) -> (str, str, str) from {} fails { Failure } {
+    let lines = storage_arm(body, label, 6)?
+    let address = storage_field(lines[0], "%p", offset + 16)?
+    let capacity = release_value(lines[1], "load i64, ptr $address, align 8")?
+    let owned = release_value(lines[2], "icmp sgt i64 $capacity, 0")?
+    let borrowed = release_value(lines[3], "icmp eq i64 $capacity, $BORROWED_TEXT_TAG")?
+    let deep = release_value(lines[4], "or i1 $owned, $borrowed")?
+    let (copy, next) = status_edges(lines[5], deep)?
+    (move capacity, move copy, move next)
+}
+
+priv fn cloned_descriptor(lines: [str], field: str, offset: u64, capacity: str) -> str from {} fails { Failure } {
+    let data = release_value(lines[0], "load ptr, ptr $field, align 8")?
+    let length = storage_field(lines[1], "%p", offset + 8)?
+    let used = release_value(lines[2], "load i64, ptr $length, align 8")?
+    let bits = release_value(lines[3], "ptrtoint ptr $data to i64")?
+    let .Ok(call) = try std.text.rsplit_once(lines[4], " #") else { fail .Evidence("missing text clone call") }
+    if !thread_attribute(call.after) { fail .Evidence("invalid text clone attributes") }
+    let args = "i64 $bits, i64 $used, i64 $capacity"
+    release_value(call.before, "call fastcc ${aggregate_type(.Triple)} @\"$CLONE_TEXT\"($args)")?
+}
+
+priv fn require_clone_stores(lines: [str], field: str, offset: u64, result: str, next: str) fails { Failure } {
+    let extract = "extractvalue ${aggregate_type(.Triple)} $result"
+    let bits = release_value(lines[0], "$extract, 0")?
+    let used = release_value(lines[1], "$extract, 1")?
+    let capacity = release_value(lines[2], "$extract, 2")?
+    let data = release_value(lines[3], "inttoptr i64 $bits to ptr")?
+    let length = storage_field(lines[5], "%p", offset + 8)?
+    let tag = storage_field(lines[7], "%p", offset + 16)?
+    if lines[4] != "  store ptr $data, ptr $field, align 8" ||
+        lines[6] != "  store i64 $used, ptr $length, align 8" ||
+        lines[8] != "  store i64 $capacity, ptr $tag, align 8" || lines[9] != "  br label %$next" {
+        fail .Evidence("wrong cloned text destination")
+    }
+}
+
+priv fn require_server_text_copies(body: str) fails { Failure } {
+    let label = "entry"
+    for offset in server_text_offsets() {
+        let (capacity, copy, next) = clone_gate(body, label, offset)?
+        let start = if offset == 0 { 0u64 } else { 1u64 }
+        let stores = start + CLONE_INPUT_LINES
+        let lines = storage_arm(body, copy, stores + CLONE_STORE_LINES)?
+        let field = if offset == 0 { "%p" } else { storage_field(lines[0], "%p", offset)? }
+        let descriptor = cloned_descriptor(lines[start..stores], field, offset, capacity)?
+        require_clone_stores(lines[stores..], field, offset, descriptor, next)?
+        label = move next
+    }
+    require_stream_arm(body, label, ["ret void"])?
+}
+
+priv fn require_rollback_copy(ir: str, symbol: str) fails { Failure } {
+    let result = "ptr noalias nonnull sret($DRIVER_RESULT) align 8 dereferenceable(216) %__sret"
+    let connection = "ptr nonnull align 8 dereferenceable(976) %arg_0"
+    let header = "define hidden fastcc void @\"$symbol\"($result, $connection)"
+    let option = report_reference(DROP_ROLLBACK_ERROR, .Retain)?
+    let report = report_reference(DROP_NAMED_REPORT, .Retain)?
+    let server = report_reference(DROP_DISCOVERY_REPORT, .Retain)?
+    let message = report_reference(DROP_SERVER_MESSAGE, .Retain)?
+    require_rollback_destination(storage_definition(ir, header)?, option)?
+    require_optional_retain(storage_reference(ir, option)?, report)?
+    require_report_fields(storage_reference(ir, report)?, .Retain)?
+    require_optional_retain(storage_reference(ir, server)?, message)?
+    require_server_text_copies(storage_reference(ir, message)?)?
+    let inputs = "i64 noundef, i64 noundef, i64 noundef"
+    require_declaration(ir, "declare hidden fastcc ${aggregate_type(.Triple)} @\"$CLONE_TEXT\"($inputs) #", "")?
+}
