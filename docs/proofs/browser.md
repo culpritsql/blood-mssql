@@ -108,6 +108,35 @@ The [native tests](../../mssql/fault/browser_tests.blood) exercise
 duplicate IPv4 and IPv6 records, more than 64 unique addresses and
 a forbidden address after the last admitted target.
 
+## Poller creation failure
+
+The [direct watch contract](../../verification/llvm/mssql.watch_socket.saw)
+follows an arbitrary borrowed 32-bit descriptor through the live poll
+provider on ARM64 Darwin. It checks the provider's [original call
+edges](../../tools/llvm/darwin_poll_origin.blood) and the [optimized
+retry loop](../../tools/llvm/darwin_poll_sites.blood). The thread may
+mask interrupts or have an empty cancellation scope. Both error
+translation sites retain their checked task-slot reads. The proof
+checks that the 512 runtime bytes stay unchanged.
+
+The [host model](../../tools/llvm/darwin_poll_model.blood) returns
+`-1` from each zero-argument `kqueue()` call. Each failure permits one
+`__error()` lookup on the same thread. A trace checks call order,
+attempt count and the last observed errno. The model supplies zero
+through eight leading `EINTR` results. A positive signed 32-bit errno
+other than `EINTR` can follow any such prefix. After eight retries the
+final error may also be another interrupt. The compiled adapter
+decides when to stop.
+
+Three checks cover I/O classification, timeout and exhaustion on the
+ninth interruption. Each requires a handshake error without a server
+diagnostic or cleanup error. The failed open acquires no poller, so
+registration and release stay unreachable. Controls alter the expected
+number of attempts and the error detail. The model functions each have
+an independent check and altered observation in `host-models.tsv`.
+This source counts once under `with_modeled_poll_failure`. Kernel
+behavior and successful poller creation remain outside the contract.
+
 ## Poll registration
 
 The [watch handoff](../../verification/continuation/mssql.watch_socket.cfg)

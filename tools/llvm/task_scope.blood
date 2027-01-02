@@ -15,22 +15,32 @@ priv fn select_idle_scope(mut helpers: Vec<str>) {
     helpers.push("--rfunc=^blood[$$]std[.]tasks[.](make_cancel_token|det_is_cancelled(_at)?|cancel_token_cell)[$$]")
 }
 
+// The poll owner translates errors separately at open and registration.
+priv fn idle_scope_reads(name: str) -> u64 {
+    let per_site = 3u64
+    if name == WATCH_SOCKET { 2 * per_site } else { per_site }
+}
+
 priv fn idle_scope_contract(move proof: Contract) -> Contract {
     proof.partition_law = .Some(SCOPE_ADDRESS_LAW.clone())
-    on_calling_thread(.{ runtime: 3 }, move proof)
+    let reads = idle_scope_reads(proof.name)
+    on_calling_thread(.{ runtime: reads }, move proof)
 }
 
 priv fn scope_reader(spec: Contract, symbol: str) -> Option<str> from {} fails { Failure } {
     let checked = spec.partition_law == .Some(SCOPE_ADDRESS_LAW)
     let sampled = samples_idle_scope(spec.name)
-    let selected = sampled || spec.name == QUERY_BROWSER || spec.name == "mssql.io_failure" || spec.name == "mssql.tls_failure" || spec.name == RETRY_DATAGRAM
+    let opens = spec.name == QUERY_BROWSER || spec.name == WATCH_SOCKET
+    let selected = sampled || opens || spec.name == "mssql.io_failure" || spec.name == "mssql.tls_failure" ||
+        spec.name == RETRY_DATAGRAM
     if !selected && !checked { return .None }
     let assumption = if sampled { HostAssumption.Clock }
     else if spec.name == QUERY_BROWSER { HostAssumption.DarwinSocketFailure }
+    else if spec.name == WATCH_SOCKET { HostAssumption.DarwinPollFailure }
     else { HostAssumption.None }
     let identity = identity_binding(spec.name)
     let nested = dial_budget(spec.name) || identity.is_some()
-    let slots = if identity is .Some(binding) { binding.accesses } else { 3u64 }
+    let slots = if identity is .Some(binding) { binding.accesses } else { idle_scope_reads(spec.name) }
     let profile = if nested { Extraction.Packet } else { Extraction.LoopReader }
     if !selected || !checked || !contract_body(spec, symbol) || spec.assumption != assumption ||
         !allocation_scope(spec, profile, .{ runtime: slots }) || spec.inlining != .Standard ||
@@ -50,6 +60,9 @@ priv fn scope_reader(spec: Contract, symbol: str) -> Option<str> from {} fails {
 // The packet profile keeps the pair in SSA and the trap in this body.
 @derive(Copy, Eq)
 priv enum ScopeRead { Spilled, Direct }
+
+@derive(Copy, Eq)
+priv enum ScopeSites { Single, OpenAndRegister }
 
 priv fn require_scope_load(body: str, lines: [str], at: u64, pair: str, storage: ScopeRead) fails { Failure } {
     let saved = "$pair.reg2mem"
@@ -71,7 +84,9 @@ priv fn require_scope_load(body: str, lines: [str], at: u64, pair: str, storage:
     for value in [flag, sum, address] { require_private_value(body, value)? }
 }
 
-priv fn expand_scope_offset(body: str, lines: [str], at: u64, offset: u64, storage: ScopeRead) -> str from {} fails { Failure } {
+priv fn expand_scope_offset(
+    body: str, lines: [str], at: u64, offset: u64, storage: ScopeRead, prefix: str,
+) -> str from {} fails { Failure } {
     let last = if storage == .Spilled { at + 12 } else { at + 11 }
     if at < 2 || last >= lines.len() { fail .Evidence("incomplete task scope read") }
     let slot = release_value(lines[at - 2], "getelementptr i8, ptr @__blood_rt_tls, i64 0")?
@@ -81,37 +96,49 @@ priv fn expand_scope_offset(body: str, lines: [str], at: u64, offset: u64, stora
     require_private_value(body, base)?
     require_local_count(body, pair, 3)?
     require_scope_load(body, lines, at, pair, storage)?
-    expanded_address_sum(body, .{ pair, base, offset: "$offset" }, "$SCOPE_LOCALS$offset.")?
+    expanded_address_sum(body, .{ pair, base, offset: "$offset" }, "$prefix$offset.")?
 }
 
-priv fn scope_offsets(body: str, storage: ScopeRead = .Spilled) -> str from {} fails { Failure } {
+priv fn scope_offsets(
+    body: str, storage: ScopeRead = .Spilled, sites: ScopeSites = .Single,
+) -> str from {} fails { Failure } {
     if body.contains("blood.scope.") { fail .Evidence("task scope local collision") }
     let lines = body.split("\n")
     let offsets = [TASK_TOKEN_CELL, TASK_TOKEN_PARENT]
+    let expected = if sites == .OpenAndRegister { offsets.len() * 2 } else { offsets.len() }
     let next = 0u64
     let expanded = body.clone()
     for i in 0..lines.len() {
         if !lines[i].contains(UNSIGNED_ADD) { continue }
-        if next == offsets.len() { fail .Evidence("additional task scope addition") }
-        expanded = expand_scope_offset(expanded, lines, i, offsets[next], storage)?
+        if next == expected { fail .Evidence("additional task scope addition") }
+        let prefix = if next < offsets.len() { SCOPE_LOCALS.clone() } else { "${SCOPE_LOCALS}register." }
+        expanded = expand_scope_offset(expanded, lines, i, offsets[next % offsets.len()], storage, prefix)?
         next += 1
     }
-    if next != offsets.len() { fail .Evidence("missing task scope addition") }
+    if next != expected { fail .Evidence("missing task scope addition") }
     move expanded
 }
 
 priv fn checked_scope_addresses(ir: str, symbol: str) -> str from {} fails { Failure } {
     require_declaration(ir, "declare { i64, i1 } $UNSIGNED_ADD(i64, i64) #", "")?
+    if source_symbol(symbol) == .Some(WATCH_SOCKET) {
+        let checked = poll_scope_order(ir, symbol)?
+        return expand_owner_scope(checked, symbol, .OpenAndRegister)?
+    }
     if ir.split(UNSIGNED_ADD).len() != 4 { fail .Evidence("unexpected task address uses") }
     if symbol == CANCELLATION_STATE {
         let local = storage_definition(ir, "define internal fastcc noundef i8 @\"$symbol\"()")?
         return replace_once(ir, local, scope_offsets(local, .Direct)?)?
     }
+    expand_owner_scope(ir, symbol, .Single)?
+}
+
+priv fn expand_owner_scope(ir: str, symbol: str, sites: ScopeSites) -> str from {} fails { Failure } {
     let signature = "\ndefine hidden fastcc void @\"$symbol\"("
     let .Ok(entry) = try std.text.split_once(ir, signature) else { fail .Evidence("missing task scope reader") }
     let .Ok(body) = try std.text.split_once(entry.after, "\n}") else { fail .Evidence("missing task scope exit") }
     if entry.after.contains(signature) { fail .Evidence("duplicate task scope reader") }
-    let expanded = scope_offsets(body.before)?
+    let expanded = scope_offsets(body.before, .Spilled, sites)?
     let lines = body.before.split("\n")
     for i in 0..lines.len() {
         if lines[i].contains(UNSIGNED_ADD) { require_scope_trap(ir, symbol, lines[i + 6])? }

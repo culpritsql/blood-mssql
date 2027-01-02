@@ -1,0 +1,60 @@
+// Kqueue failure trace in one isolated calling thread. The adapter can
+// retry after EINTR. Preserve the planned prefix and final errno.
+namespace checks
+
+priv const KQUEUE_PRIMITIVE: str = "kqueue"
+
+priv fn poll_failure_body(group: str) -> str from {} {
+    let phase = "ptr @${darwin_trace(.Poll)}"
+    let count = darwin_word(.Poll, 1)
+    let source = "define i32 @$KQUEUE_PRIMITIVE() #$group {\nentry:\n"
+    source.push("  %phase = load i32, $phase, align 4\n")
+    source.push("  %prior = load i32, $count, align 4\n")
+    source.push("  %prefix = load i32, ${darwin_word(.Poll, 2)}, align 4\n")
+    source.push("  %terminal = load i32, ${darwin_word(.Poll, 3)}, align 4\n")
+    source.push("  %first = icmp eq i32 %prior, 0\n")
+    source.push("  %expected = select i1 %first, i32 0, i32 2\n")
+    source.push("  %ready = icmp eq i32 %phase, %expected\n")
+    source.push("  %available = icmp ule i32 %prior, %prefix\n")
+    source.push("  %fits = icmp ne i32 %prior, -1\n")
+    source.push("  %more = and i1 %available, %fits\n")
+    source.push("  %valid = and i1 %ready, %more\n")
+    source.push("  %next = select i1 %valid, i32 1, i32 3\n")
+    source.push("  %seen = add i32 %prior, 1\n")
+    source.push("  %interrupted = icmp ult i32 %prior, %prefix\n")
+    source.push("  %errno = select i1 %interrupted, i32 4, i32 %terminal\n")
+    source.push("  store i32 %next, $phase, align 4\n")
+    source.push("  store i32 %seen, $count, align 4\n")
+    source.push("  store i32 %errno, ${darwin_word(.Poll, 4)}, align 4\n")
+    source.push("  ret i32 -1\n}")
+    move source
+}
+
+priv fn poll_declarations(ir: str) -> str from {} fails { Failure } {
+    require_shard_target(ir.split("\n"), DARWIN_ARM64, true)?
+    if ir.split("@$KQUEUE_PRIMITIVE").len() != 3 || ir.split("@$ERRNO_PRIMITIVE").len() != 3 {
+        fail .Evidence("unexpected native poll references")
+    }
+    let group = nounwind_group(ir, "declare i32 @$KQUEUE_PRIMITIVE() #")?
+    if group != nounwind_group(ir, "declare ptr @$ERRNO_PRIMITIVE() #")? { fail .Evidence("different poll attributes") }
+    move group
+}
+
+priv fn bind_poll_failure(ir: str, symbol: str) -> str from {} fails { Failure } {
+    let head = "declare i32 @$KQUEUE_PRIMITIVE() #"
+    let group = poll_declarations(ir)?
+    require_poll_sites(ir, symbol)?
+    let linked = bind_darwin_errno(ir, .Poll)?
+    replace_once(linked, "\n$head$group\n", "\n${poll_failure_body(group)}\n")?
+}
+
+priv fn prepare_poll_failure(dir: str, modules: Modules, spec: Contract, symbol: str)
+    needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    require_open_failure_profile(spec, poll_open_contract())?
+    if modules.triple != DARWIN_ARM64 || !contract_body(spec, symbol) { fail .Evidence("wrong kqueue refusal target") }
+    let raw = verified_ir(dir, "${spec.name}.linked", .Host)?
+    let ir = verified_ir(dir, spec.name, .Host)?
+    require_poll_origin(raw, symbol)?
+    write_verified_ir(dir, spec.name, .Host, bind_poll_failure(ir, symbol)?)?
+}
