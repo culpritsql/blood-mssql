@@ -103,8 +103,10 @@ checks, the final source snapshot and cleanup inside the command. Compare
 the checks phase with the last job's finish in `proof-jobs.tsv` to see
 how much time the command spent outside the scheduled jobs. Job durations
 overlap. GitHub queue time, tool installation and artifact upload are
-outside these measurements. The collector uses the job timings for the
-proof report and leaves the phase breakdown for diagnosis.
+outside these measurements. The [collector](../../tools/llvm/shard_timings.blood)
+requires the four phases in order and checks that their durations sum
+to `duration_ns`. Each proof job must have a positive duration and finish
+within the checks phase, including jobs that run in parallel.
 
 ## Timing target
 
