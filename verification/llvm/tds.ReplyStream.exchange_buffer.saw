@@ -1,0 +1,110 @@
+// Each owner has either the null Bytes.new descriptor or distinct,
+// private storage. Length loads carry the compiler's 48-bit range.
+// Exercise both decisions for every combination of owners.
+set_path_sat_solver "z3";
+enable_what4_eval;
+enable_what4_hash_consing;
+
+let empty_word = {{ 0 : [64] }};
+let unseen = {{ 256 : [64] }};
+
+let exchange_ready = {{
+    \(headPos : [64]) (used : [64]) (failure : [8]) (cursor : [64]) (queued : [64])
+     (pin : [16]) (assembled : [64]) (capacity : [64]) (space : [64]) ->
+        (headPos == used) && (failure == 0) && (cursor == queued) && (pin == 0) &&
+        (assembled == 0) && (capacity <= 32767) && (space <= 32767)
+}};
+
+let exchange_capacity allocated label = do {
+    room <- llvm_fresh_var label (llvm_int 64);
+    llvm_precond {{ room < 2^^63 }};
+    if allocated then llvm_precond {{ room > 0 }} else llvm_precond {{ room == 0 }};
+    return room;
+};
+
+// The exact-size allocation starts unreadable, including the spare tail.
+// A second execution compares every initialized byte and a guard suffix.
+// A refusal cannot access any backing bytes or reach the barrier.
+let exchange_queue allocated wipe guarded capacity used = do {
+    let span = if guarded then {{ capacity + 8 }} else capacity;
+    queue <- if allocated then llvm_symbolic_alloc (if wipe then false else true) 1 span else return llvm_null;
+    probe <- llvm_fresh_var "arbitrary queue index" (llvm_int 64);
+    llvm_alloc_global "__proof_wipe_trace";
+    let untouched = wipe_trace queue capacity probe empty_word unseen unseen;
+    untouched;
+    if wipe then do {
+        llvm_precond {{ probe < capacity }};
+        image <- llvm_fresh_cryptol_var "old queue" {| Array [64] [8] |};
+        if guarded then llvm_points_to_array_prefix queue image span else return ();
+        return (queue, do {
+            wipe_trace queue capacity probe {{ 1 : [64] }} empty_word unseen;
+            if guarded then llvm_points_to_array_prefix queue {{ arraySet image 0 (0 : [8]) capacity }} span
+            else return ();
+        });
+    } else return (queue, untouched);
+};
+
+let exchange_case admitted hasQueue hasPayload guarded = verify_reader (do {
+    capacity <- exchange_capacity hasQueue "queue capacity";
+    space <- exchange_capacity hasPayload "payload capacity";
+    used <- llvm_fresh_var "queue length" (llvm_int 64);
+    headPos <- llvm_fresh_var "queue head" (llvm_int 64);
+    assembled <- llvm_fresh_var "assembled length" (llvm_int 64);
+    packet <- llvm_fresh_var "packet queue" (llvm_array 3 (llvm_int 64));
+    cursor <- llvm_fresh_var "packet head" (llvm_int 64);
+    trailer <- llvm_fresh_var "packet flags" (llvm_int 64);
+    prefix <- llvm_fresh_var "stream state" (llvm_array 52 (llvm_int 64));
+    procedure <- llvm_fresh_var "procedure" (llvm_int 64);
+    totals <- llvm_fresh_var "counts" (llvm_array 2 (llvm_int 64));
+    let failure = {{ drop `{56} (prefix@47) }};
+    let pin = {{ drop `{48} trailer }};
+    llvm_precond {{ (failure < 2) && (headPos <= used) && (used <= capacity) && (used < 2^^48) }};
+    llvm_precond {{ (assembled <= space) && (assembled < 2^^48) && (cursor <= packet@1) && (packet@1 < 2^^48) }};
+    let ready = {{ exchange_ready headPos used failure cursor (packet@1) pin assembled capacity space }};
+    if admitted then llvm_precond ready else llvm_precond {{ ~ready }};
+    let wipe = if admitted then hasQueue else false;
+    (queue,check_wipe) <- exchange_queue hasQueue wipe guarded capacity used;
+    payload <- if hasPayload then llvm_symbolic_alloc true 1 space else return llvm_null;
+
+    stream <- llvm_alloc (llvm_struct_type [
+        llvm_array 52 (llvm_int 64), bytes_buffer_type, llvm_int 64, llvm_int 64, llvm_array 2 (llvm_int 64)
+    ]);
+    reader <- llvm_alloc (llvm_struct_type [
+        llvm_array 3 (llvm_int 64), bytes_buffer_type, llvm_int 64, llvm_int 64
+    ]);
+    let states queued buffered position = do {
+        llvm_points_to stream (llvm_struct_value [
+            llvm_term prefix, queued, llvm_term procedure, llvm_term position, llvm_term totals
+        ]);
+        llvm_points_to reader (llvm_struct_value [
+            llvm_term packet, buffered, llvm_term cursor, llvm_term trailer
+        ]);
+    };
+    let original = bytes_buffer queue capacity used;
+    let retained = bytes_buffer payload space assembled;
+    states original retained headPos;
+    llvm_execute_func [stream, reader];
+    llvm_return (llvm_term {{ 0 : [8] }});
+    if admitted then states retained (bytes_buffer queue capacity empty_word) empty_word
+    else states original retained headPos;
+    check_wipe;
+});
+
+both <- exchange_case true true true false;
+drained <- exchange_case true true false false;
+donated <- exchange_case true false true false;
+empty <- exchange_case true false false false;
+both_refused <- exchange_case false true true false;
+drained_refused <- exchange_case false true false false;
+donated_refused <- exchange_case false false true false;
+empty_refused <- exchange_case false false false false;
+guarded_both <- exchange_case true true true true;
+guarded_drained <- exchange_case true true false true;
+
+// Compare the admission split to the unread counts and the high bits
+// of the two capacities. The packet bound is inclusive on both sides.
+prove_partition "tds.exchange_buffer.admission.part-1"
+    {{ \headPos used failure cursor queued pin assembled capacity space ->
+        exchange_ready headPos used failure cursor queued pin assembled capacity space ==
+            ((used - headPos == 0) && (queued - cursor == 0) && (failure == 0) &&
+             (pin == 0) && (assembled == 0) && ((capacity || space) < 2^^15)) }};

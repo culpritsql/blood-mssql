@@ -34,14 +34,65 @@ priv fn bind_query_barrier(ir: str) -> str from {} fails { Failure } {
     apply_observations(ir, move edits)?
 }
 
+// On a positive capacity, the owner invokes the real byte-vector wipe
+// before resetting its head. All descriptor copies occur in the next arm.
+priv fn require_exchange_order(ir: str, symbol: str) fails { Failure } {
+    let owner = anonymous_body(ir, "@\"$symbol\"")?
+    require_release_uses(ir, WIRE_WIPE, 1)?
+    require_stream_arm(owner, "bb_32", [
+        "%gep_f_20 = getelementptr inbounds nuw i8, ptr %arg_0, i64 416",
+        "%r_1.i.i = call fastcc i8 @\"$WIRE_WIPE\"(ptr nonnull align 8 dereferenceable(24) %gep_f_20)",
+        "%gep_f_21 = getelementptr inbounds nuw i8, ptr %arg_0, i64 448",
+        "store i64 0, ptr %gep_f_21, align 8",
+        "br label %bb_34",
+    ])?
+    let copy = "call void @llvm.memcpy.p0.p0.i64("
+    let exchange = continuation_arm(owner, "bb_34")?
+    if owner.split(copy).len() != 5 || exchange.split(copy).len() != 5 ||
+        owner.split("  store ").len() != 2 || !exchange.ends_with("  ret i8 0") {
+        fail .Evidence("unexpected writes around reply storage exchange")
+    }
+}
+
+// The standalone packet extraction has no allocator or thread globals.
+// Keep the nounwind group at its original call site so adding the trace
+// does not renumber any attributes in the compiled module.
+priv fn bind_exchange_barrier(ir: str, symbol: str) -> str from {} fails { Failure } {
+    require_exchange_order(ir, symbol)?
+    let wipe = anonymous_body(ir, "@\"$WIRE_WIPE\"")?
+    require_single_wipe(wipe)?
+    require_stream_arm(wipe, "bb_8", [
+        "%rtg_8 = getelementptr inbounds nuw i8, ptr %arg_0, i64 16",
+        "%r_24 = load i64, ptr %rtg_8, align 1",
+        "%r_27.not = icmp eq i64 %r_24, 0",
+        "br i1 %r_27.not, label %bb_11, label %bb_10",
+    ])?
+    let data = "%bslres_p_13"
+    let capacity = "%r_24"
+    require_exchange_wipe(ir, wipe, data, capacity, 10)?
+    let target = "target triple = \"$DARWIN_ARM64\"\n"
+    let declaration = "declare void @llvm.memset.p0.i64(ptr writeonly captures(none), i8, i64, i1 immarg) #1\n"
+    let observer = wipe_event_body("")
+    let barrier = memory_barrier(data, 10)
+    let watch = "call void @$WIPE_EVENT(ptr $data, i64 $capacity, i1 false) #10"
+    let uses = "  uselistorder i64 $capacity, "
+    apply_observations(ir, [
+        ("\n$target", "\n$target\n${wipe_trace_global()}"),
+        ("\n$declaration", "\n$declaration\n$observer\n"),
+        ("\n  $barrier\n", "\n  $watch\n"),
+        ("\n$uses{ 0, 3, 2, 1, 5, 4 }\n", "\n$uses{ 0, 1, 4, 3, 2, 6, 5 }\n"),
+    ])?
+}
+
 priv fn prepare_exchange_barrier(dir: str, modules: Modules, spec: Contract, symbol: str)
     needs { std.sys.Process, std.sys.Fs } fails { Failure }
 {
-    if !finishes_query(spec.name) || spec.assumption != .WipeBarrier ||
-        modules.triple != DARWIN_ARM64 || !contract_body(spec, symbol) {
+    if spec.assumption != .WipeBarrier || modules.triple != DARWIN_ARM64 || !contract_body(spec, symbol) {
         fail .Evidence("wrong reply storage proof target")
     }
-    require_reader_allocation(spec)?
+    let caller = finishes_query(spec.name)
+    if caller { require_reader_allocation(spec)? } else { require_exchange_buffer_profile(spec)? }
     let ir = verified_ir(dir, spec.name, .Host)?
-    write_verified_ir(dir, spec.name, .Host, bind_query_barrier(ir)?)?
+    let observed = if caller { bind_query_barrier(ir)? } else { bind_exchange_barrier(ir, symbol)? }
+    write_verified_ir(dir, spec.name, .Host, observed)?
 }
