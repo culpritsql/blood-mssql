@@ -1,5 +1,33 @@
 # Streaming CPU and allocation profiles
 
+## Linux x86-64 callback profile
+
+The [a4ba9b93 profile](a4ba9b93/profile-summary.tsv) covers 53 workloads
+with 25 samples per layer. The [CI job](https://github.com/culpritsql/blood-mssql/actions/runs/53269544524/job/164966689643)
+collected it separately after the [paired replay](../paired/a4ba9b93.md).
+The full client used `QueryStream.for_each`. The table shows its CPU time
+and Blood heap charges for the two workloads where mssql-rs led on
+throughput, alongside a fixed-width workload for context.
+
+| Workload | Client CPU (µs/row) | Allocations/query | Bytes/query |
+| --- | ---: | ---: | ---: |
+| [Numeric](a4ba9b93/profile-Numeric.json) | 0.051 | 10 | 25,384 |
+| [BinaryMax](a4ba9b93/profile-BinaryMax.json) | 6.540 | 13 | 81,120 |
+| [BinaryPlp](a4ba9b93/profile-BinaryPlp.json) | 6.955 | 13 | 87,120 |
+
+The [allocation trace](a4ba9b93/profile-allocations.tsv) records warm-up
+operations. The summary uses timed queries. The four measured layers
+overlap. The runner did not report instruction or cycle counts.
+All [106 rejection checks](a4ba9b93/profile-controls.tsv) passed.
+
+Run the offline audit from `tools` to check the summaries and controls.
+
+```sh
+blood run --frozen -- audit-profile --from ../benchmarks/clients/results/0.0.30/profile/a4ba9b93
+```
+
+## Mixed text
+
 [Mixed text buffer reuse](dcebdca.md) compares `6b5d487` with `dcebdca`.
 It covers the drop from 1,034 to 11 allocations on mixed text and
 the extra instructions seen on some scalar types in the profiling build.
