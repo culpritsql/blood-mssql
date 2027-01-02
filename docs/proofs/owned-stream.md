@@ -280,3 +280,24 @@ shapes, including every public action at each defined position. The
 measured self-loops rely on the compiled stopped-state proof for repeated
 reads. Arbitrary network timing, memory allocation failure and unbounded
 payloads remain outside this finite comparison.
+
+## Fragmented diagnostics and completion
+
+The [split-reply test](../../mssql/fault/query_prefix_tests.blood) starts
+with a provisional row and EndSet. Its 57-byte tail carries errors 2627
+and 1205 followed by DONE_ERROR. Each of the 57 proper prefixes, including
+the empty prefix, is tested with both `finish` and `cancel` on a fresh
+encrypted pair. Four deliveries per cut give 456 schedules.
+
+| Delivery | Required result |
+| --- | --- |
+| The next packet completes the reply | Completed with the first diagnostic. Finish reports Server and cancel reports Cancelled. |
+| The prefix ends the message | A missing DONE at a token boundary or a truncated token within one. Cancel records the fault as cleanup. Retire. |
+| A timeout precedes a racing ordinary reply and a separate ATTENTION acknowledgment | The timeout survives either consuming operation. Keep or recover the first diagnostic and allow another request. |
+| A timeout precedes a racing reply missing the last DONE byte | Keep the timeout, add the truncation as cleanup and retire. |
+
+Each interrupted read reports 2627 only after its whole token has
+arrived. A repeated pull cannot replace the failure. The peer checks the
+exact request bytes and one ATTENTION only on the timeout paths. Every
+returned owner must pass a distinct query or refuse it locally, then
+release its poller and both socket owners.

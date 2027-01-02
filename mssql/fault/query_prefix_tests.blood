@@ -1,0 +1,129 @@
+/// After a provisional row and EndSet, move every cut of two distinct
+/// ERROR tokens and their final DONE across a packet boundary.
+namespace mssql
+
+@derive(Copy, Eq)
+priv enum TailDelivery { Complete, PrematureEnd, Race, TruncatedRace }
+
+priv fn waits_for_attention(delivery: TailDelivery) -> bool {
+    delivery is .Race | .TruncatedRace
+}
+
+// Keep the first packet non-final except when simulating premature EOM.
+// In a race the second write must be ATTENTION before any suffix is read.
+priv fn schedule_query_tail(
+    c: Conn, mut peer: Peer, tail: str, hex_cut: u64, delivery: TailDelivery,
+) -> Vec<u64> from {} needs { std.sys.Net, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls }
+    fails { PeerError }
+{
+    let prefix = tail[0..hex_cut]
+    let first = "$STREAM_PREFIX$MORE_ROWS_DONE$prefix"
+    if delivery == .PrematureEnd { return queue_replies(c, mut peer, [first])? }
+    let packet = response_packet(first)?
+    packet[1] = 0
+    peer_write(mut peer, packet.view_of())?
+    let opening = encrypted_bytes(c)?
+    let end = if delivery == .TruncatedRace { tail.len() - 2 } else { tail.len() }
+    respond(mut peer, tail[hex_cut..end])?
+    if delivery == .Complete { return [encrypted_bytes(c)?] }
+    if delivery == .Race { respond(mut peer, ATTN_ACK)? }
+    [opening, encrypted_bytes(c)? - opening]
+}
+
+priv fn first_pull_message(hex_cut: u64) -> Option<tds.ServerMessage> {
+    if hex_cut >= CALL_DUPLICATE.len() { .Some(expected_duplicate_key()) } else { .None }
+}
+
+priv fn expected_tail_failure(delivery: TailDelivery, hex_cut: u64, action: PullSettlement) -> Error {
+    let error = Error {
+        kind: .Timeout, stage: .Receive, outcome: .Unknown, server: .Some(expected_duplicate_key()),
+    }
+    let truncated = ErrorKind.Wire(.Protocol("truncated response token"))
+    match delivery {
+        .Complete => {
+            error.outcome = .Completed
+            error.kind = if action is .Cancel { .Cancelled } else { .Server }
+        },
+        .PrematureEnd => {
+            let between = hex_cut == 0 || hex_cut == CALL_DUPLICATE.len() || hex_cut == CALL_DUPLICATE.len() + SECOND_DIAGNOSTIC.len()
+            let fault = if between { ErrorKind.Wire(.Protocol("missing final DONE")) } else { move truncated }
+            error.server = first_pull_message(hex_cut)
+            if action is .Cancel {
+                error.kind = .Cancelled
+                error.cleanup = .Some(move fault)
+            } else { error.kind = move fault }
+        },
+        .TruncatedRace => { error.cleanup = .Some(move truncated) },
+        .Race => (),
+    }
+    move error
+}
+
+priv fn pull_to_tail(mut stream: QueryStream, delivery: TailDelivery, hex_cut: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.NetCtrl, tls.Tls, std.test.Asserts }
+{
+    reach_pull(mut stream, .LateError, .SetEnd)
+    let slot: Option<tds.ReplyEvent> = .Some(.Row([.Int(77)]))
+    assert !stream.next_into(mut slot) && slot.is_none()
+    if waits_for_attention(delivery) {
+        let expected = Error { kind: .Timeout, stage: .Receive, outcome: .Unknown, server: first_pull_message(hex_cut) }
+        assert !stream.cursor.eom && stream.progress is .Failed(saved) && saved == expected
+    } else { assert stream.cursor.eom && stream.progress is .End }
+    assert stream.next().is_none()
+}
+
+priv fn check_query_tail(
+    config: PairConfig, tail: str, hex_cut: u64, delivery: TailDelivery, action: PullSettlement,
+) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl,
+    std.sim.NetCtrl, std.tasks.Tasks, tls.Tls, std.test.Asserts,
+} fails { PeerError, std.sys.IoError, ErrorKind, Error }
+{
+    let (transport, peer) = start_pair(config)?
+    errdefer close_peer(move peer)
+    let c = ready_connection(move transport)
+    let schedule = {
+        errdefer c.close()
+        schedule_query_tail(c, mut peer, tail, hex_cut, delivery)?
+    }
+    let start = std.sim.ClockCtrl.peek_ns()
+    let (conn, status) = provide { ScriptedDelivery(move schedule), ExpireOutputWait } {
+        let stream = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+        pull_to_tail(mut stream, delivery, hex_cut)
+        settle_pulled_statement(move stream, action)
+    }
+    errdefer conn.close()
+    let assert .Err(error) = status
+    assert error == expected_tail_failure(delivery, hex_cut, action)
+    let interrupted = waits_for_attention(delivery)
+    assert std.sim.ClockCtrl.peek_ns() == start + (if interrupted { 10 * NS_PER_MS } else { 0 })
+    assert read_call_wire(mut peer)? == expected_call_packet(.Idle, if interrupted { .Query(.Race) } else { .Query(.Batch) })
+    let expected: CallBoundary = if delivery is .Complete | .Race { .Idle } else { .Retired }
+    assert observe_call_boundary(conn)? == expected
+    check_successor(mut conn, mut peer, expected)?
+    assert release_call_owner(move conn) == NetworkResources { sockets: 1, pollers: 0 }
+    close_peer(move peer)
+    assert_no_handles()
+}
+
+@tag("fault")
+@timeout(ms: 120000)
+test "every proper prefix of a late query failure preserves the first diagnostic and the recovery outcome" {
+    provide { tls.Unaudited } {
+        let config = replay_config()?
+        defer close_pair_config(move config)
+        let tail = "$CALL_DUPLICATE$SECOND_DIAGNOSTIC$BATCH_ABORTED"
+        let checked = 0u64
+        for offset in 0u64..(tail.len() / 2) {
+            for delivery in [TailDelivery.Complete, .PrematureEnd, .Race, .TruncatedRace] {
+                for action in [PullSettlement.Finish, .Cancel] {
+                    provide { SimulatedNetwork, std.tasks.Tasks.Deterministic } {
+                        check_query_tail(config, tail, 2 * offset, delivery, action)?
+                    }
+                    checked += 1
+                }
+            }
+        }
+        assert checked == 456
+    }
+}
