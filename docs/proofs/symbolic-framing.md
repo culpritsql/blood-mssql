@@ -68,6 +68,10 @@ rollback after overflow, error kind, call count and publication after
 interruption. The [source mutations](../../tools/proofs/refill_mutants.blood)
 exercise the [refill tests](../../tds/framing/refill_tests.blood)
 and [packet splits](../../tds/framing/packet_stream_tests.blood).
+Two more edits challenge the [driver's decision](../../mssql/connection/channel.blood)
+to commit. The [fault tests](../../mssql/fault/packet_refill_tests.blood)
+must reject publication on a blocked read and on a TLS failure after
+the provider appended plaintext.
 The public entry proof excludes allocation growth and assumes the
 callback leaves every original prefix byte intact. Length checks alone
 cannot detect an overwrite.
