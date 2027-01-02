@@ -452,12 +452,13 @@ let verify_spent_storage prepare close restore = do {
     return ();
 };
 
-// An I/O error owns a 24-byte message descriptor followed by the
-// numeric detail. Both diagnostics have independent storage.
-let guarded_io_issue = owned_io_cause (do {
+// A server message owns three independent string descriptors.
+// An I/O error has one descriptor followed by numeric detail.
+let guarded_message = do {
     descriptor <- guarded_text_descriptor;
     return (\slot -> llvm_points_to_at_type (llvm_elem slot 0) sql_descriptor_type descriptor);
-});
+};
+let guarded_io_issue = owned_io_cause guarded_message;
 
 let closing_tag slot value = llvm_points_to_at_type slot (llvm_int 8) (llvm_term value);
 let local_spent_connection = do {
@@ -483,21 +484,44 @@ let quiet_connection_close close = verify_reader (do {
     stable;
 });
 
-let closing_diagnostics shutdown close restore = verify_reader (do {
-    (caller,stable) <- release_worker true;
-    conn <- local_spent_connection;
-    closing_tag (llvm_elem conn 68) {{ 1 : [8] }};
-    let rollback = llvm_cast_pointer (llvm_elem conn 69) (llvm_array 26 (llvm_int 64));
-    closing_tag (llvm_elem rollback 0) {{ 0 : [8] }};
+let rollback_io_failure = do {
     issue <- guarded_io_issue;
-    issue (llvm_elem rollback 19);
-    error_stage rollback {{ 11 : [8] }} {{ 1 : [8] }};
+    return (\base -> do {
+        let rollback = llvm_cast_pointer base (llvm_array 26 (llvm_int 64));
+        closing_tag (llvm_elem rollback 0) {{ 0 : [8] }};
+        issue (llvm_elem rollback 19);
+        error_stage rollback {{ 11 : [8] }} {{ 1 : [8] }};
+    });
+};
+
+// Retirement may have released the channel before the transaction
+// guard stores the rollback failure. Only the shutdown group moves out.
+let retained_shutdown_group = do {
+    saved <- llvm_fresh_var "shutdown" (llvm_array 7 (llvm_int 64));
+    (fields,_) <- grouped_shutdown saved;
+    return (\base -> fields (llvm_cast_pointer base shutdown_cause_layout));
+};
+
+let stored_failures rollback shutdown = do {
+    failure <- rollback;
     cause <- shutdown;
     let report out = do {
         closing_tag (llvm_elem out 0) {{ 1 : [8] }};
         cause (llvm_elem out 1);
     };
-    report (llvm_cast_pointer (llvm_elem conn 112) (llvm_array 7 (llvm_int 64)));
+    let place conn = do {
+        closing_tag (llvm_elem conn 68) {{ 1 : [8] }};
+        failure (llvm_elem conn 69);
+        report (llvm_cast_pointer (llvm_elem conn 112) (llvm_array 7 (llvm_int 64)));
+    };
+    return (place,report);
+};
+
+let closing_diagnostics rollback shutdown close restore = verify_reader (do {
+    (caller,stable) <- release_worker true;
+    conn <- local_spent_connection;
+    (place,report) <- stored_failures rollback shutdown;
+    place conn;
     close conn report;
     stable;
     restore caller;
@@ -2486,10 +2510,10 @@ let procedure_pair words =
 
 // Model a server message whose three strings have independent backing
 // storage. Their bytes and the inactive fields of the error stay unreadable.
-let owned_server_message = do {
-    text <- stored_io_message true;
-    server <- stored_io_message true;
-    procedure <- stored_io_message true;
+let server_message_fields storage = do {
+    text <- storage;
+    server <- storage;
+    procedure <- storage;
     details <- llvm_fresh_var "server metadata" (llvm_array 2 (llvm_int 64));
     let bind item = do {
         closing_tag (llvm_elem item 0) {{ 1 : [8] }};
@@ -2501,22 +2525,42 @@ let owned_server_message = do {
     };
     return bind;
 };
+let owned_server_message = server_message_fields (stored_io_message true);
 
 // Decoding can retain a preceding server message alongside any of the
 // four TDS error kinds. The wire detail borrows separate static storage.
-let decoded_reply_failure = do {
-    server <- owned_server_message;
+let wire_failure_fields = do {
     detail <- stored_io_message false;
     kind <- llvm_fresh_var "TDS failure" (llvm_int 8);
     llvm_precond {{ kind < 4 }};
-    let bind item = do {
-        server item;
+    return (\item -> do {
         closing_tag (llvm_elem item 19) {{ 11 : [8] }};
         closing_tag (llvm_elem item 20) kind;
         detail (llvm_cast_pointer (llvm_elem item 21) (llvm_array 3 (llvm_int 64)));
+    });
+};
+
+// A rejected rollback and an invalid reply both have unknown outcome.
+// The rollback caller stages this error at an unaligned byte offset.
+let control_failure storage malformed = do {
+    server <- server_message_fields storage;
+    cause <- if malformed then wire_failure_fields
+        else return (\item -> closing_tag (llvm_elem item 19) {{ 12 : [8] }});
+    return (\base -> do {
+        let item = llvm_cast_pointer base (llvm_array 26 (llvm_int 64));
+        server item;
+        cause item;
         error_stage item {{ 9 : [8] }} {{ 1 : [8] }};
-    };
-    return bind;
+    });
+};
+let decoded_reply_failure = control_failure (stored_io_message true) true;
+
+let rollback_transfers transfer = do {
+    raw <- transfer (command_diagnostic false);
+    borrowed <- transfer (command_diagnostic true);
+    rejected <- transfer (control_failure (stored_io_message true) false);
+    malformed <- transfer decoded_reply_failure;
+    return ();
 };
 
 // ATTENTION can attach both a server message and an I/O cleanup error
