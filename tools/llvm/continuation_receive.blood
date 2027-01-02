@@ -3,23 +3,46 @@
 // completion can publish results and output parameters.
 namespace checks
 
-priv fn receive_paths(block: str, callee: str, record: str) -> (str, str, str) from {} fails { Failure } {
-    let call = "  call fastcc void @\"<$callee.effect>\"(ptr sret($record) align 8 "
-    let .Ok(probe) = try std.text.split_once(block, call) else { fail .Evidence("missing receive source") }
-    let .Ok(result) = try std.text.split_once(probe.after, ", ") else { fail .Evidence("missing receive storage") }
-    if !local_value(result.before) { fail .Evidence("invalid receive storage") }
-    let body = probe.after.clone()
-    if callee == "mssql.finish_response" {
-        // The lifetime of the consumed 208-byte reply ends before
-        // inspecting completion. Require the exact final input slot.
-        let .Ok(args) = try std.text.split_once(body, ", ptr %arg6)\n") else { fail .Evidence("missing completion host") }
-        let .Ok(reply) = try std.text.rsplit_once(args.before, ", ptr ") else { fail .Evidence("missing consumed reply") }
-        let end = "  call void @llvm.lifetime.end.p0(i64 208, ptr nonnull ${reply.after})\n"
-        if !local_value(reply.after) || !args.after.starts_with(end) { fail .Evidence("wrong completion lifetime") }
-        body = move args.after
+// Bind each layout to its own unique stack allocation before using it
+// as an input or destination of an outlined transfer.
+priv fn receive_slot(entry: str, layout: str) -> str from {} fails { Failure } {
+    let allocation = "alloca $layout, align 8"
+    let slots: Vec<str> = []
+    for line in entry.split("\n") {
+        if line.ends_with(allocation) { slots.push(release_value(line, allocation)?) }
     }
-    let (ready, failed) = status_arms(body, result.before, 2)?
-    (move result.before, move ready, move failed)
+    if slots.len() != 1 { fail .Evidence("ambiguous receive allocation $layout") }
+    let slot = slots[0]
+    if slot.starts_with("%arg") || entry.split("  $slot = ").len() != 2 {
+        fail .Evidence("aliased receive allocation $layout")
+    }
+    slot.clone()
+}
+
+priv struct ReplySlots {
+    priv held: str,
+    priv submitted: str,
+    priv status: str,
+}
+
+// The 208-byte reply moves to finish_response. Leave the trailing
+// output descriptor in place until completion selects its owner.
+priv fn require_reply_move(complete: str, read: str, slots: ReplySlots) -> (str, str) from {} fails { Failure } {
+    let handoff: Vec<str> = [
+        "  call void @\"<copy.call>\"(ptr $read, ptr ${slots.held})",
+        "  call void @llvm.lifetime.start.p0(i64 208, ptr nonnull ${slots.submitted})",
+        pool_copy("memcpy", slots.submitted, slots.held, 208),
+        row_clear(slots.held, 208),
+        "  call void @llvm.lifetime.start.p0(i64 216, ptr nonnull ${slots.status})",
+        "  call fastcc void @\"<mssql.finish_response.effect>\"(ptr sret(%0) align 8 ${slots.status}, ptr %arg2, ptr %arg3, ptr %arg4, ptr ${slots.submitted}, ptr %arg6)",
+        "  call void @llvm.lifetime.end.p0(i64 208, ptr nonnull ${slots.submitted})",
+    ]
+    let moves = std.text.join(handoff, "\n")
+    if !complete.starts_with("$moves\n") || complete.split("\n").len() != handoff.len() + 4 {
+        fail .Evidence("incorrect reply transfer or cleanup")
+    }
+    let tail = complete[moves.len()..].clone()
+    status_arms(tail, slots.status, 2)?
 }
 
 priv fn require_recovery_edges(block: str, failure: str, status: str) fails { Failure } {
@@ -40,19 +63,27 @@ priv fn require_recovery_edges(block: str, failure: str, status: str) fails { Fa
 }
 
 priv fn require_receive_edges(block: str) fails { Failure } {
-    let (status, received, failed) = receive_paths(block, "mssql.read_reply", "%11")?
-    require_recovery_edges(block, failed, status)?
+    let entry = block.split("\n\n")[0]
+    let read = receive_slot(entry, "%11")?
+    let call = "  call fastcc void @\"<mssql.read_reply.effect>\"(ptr sret(%11) align 8 $read, "
+    let .Ok(reply) = try std.text.split_once(entry, call) else { fail .Evidence("missing receive source") }
+    let (received, failed) = status_arms(reply.after, read, 2)?
+    require_recovery_edges(block, failed, read)?
+
+    let slots = ReplySlots {
+        held: receive_slot(entry, "%5")?,
+        submitted: receive_slot(entry, "%6")?,
+        status: receive_slot(entry, "%0")?,
+    }
+    let scratch = receive_slot(entry, "%7")?
     let complete = continuation_arm(block, received)?
-    let .Ok(copy) = try std.text.split_once(complete, "  call void @\"<copy.call>\"(ptr $status, ptr ") else {
-        fail .Evidence("missing read reply")
-    }
-    let .Ok(record) = try std.text.split_once(copy.after, ")") else { fail .Evidence("missing receive slot") }
-    if !local_value(record.before) { fail .Evidence("invalid receive slot") }
-    let (result, publish, withhold) = receive_paths(complete, "mssql.finish_response", "%0")?
-    let publish_call = "  call void @\"<publish.call>\"(ptr %arg, ptr $result, ptr "
-    let moved = continuation_arm(block, publish)?
-    if !moved.starts_with(publish_call) || !moved.contains(", ptr ${record.before})") {
-        fail .Evidence("wrong output handoff")
-    }
-    return_arm(block, withhold, "  call void @\"<withhold.call>\"(ptr %arg, ptr $result, ptr ${record.before})")?
+    let (publish, withhold) = require_reply_move(complete, read, slots)?
+    require_stream_arm(block, publish, [
+        "call void @\"<publish.call>\"(ptr %arg, ptr ${slots.status}, ptr $scratch, ptr ${slots.held})",
+        "br label %common.ret",
+    ])?
+    require_stream_arm(block, withhold, [
+        "call void @\"<withhold.call>\"(ptr %arg, ptr ${slots.status}, ptr ${slots.held})",
+        "br label %common.ret",
+    ])?
 }
