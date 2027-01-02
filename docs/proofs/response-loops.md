@@ -2,7 +2,7 @@
 
 [Evidence index](index.md) · [Compiled loop method](compiled-loops.md) · [Direct response contracts](symbolic-response.md)
 
-The [direct contracts](symbolic-response.md) check complete calls on stated input classes. The loop proofs cover arbitrary admissible positions inside the repeated work. Across the twelve loops below, 74 reviewed regions have 94 positive partitions and 86 witnessed controls. The number of iterations follows from the protocol bounds and the decreasing quantity in each case.
+The [direct contracts](symbolic-response.md) check complete calls on stated input classes. The loop proofs cover arbitrary admissible positions inside the repeated work. Across the thirteen loops below, 82 reviewed regions have 105 positive partitions and 95 witnessed controls. The number of iterations follows from the protocol bounds and the decreasing quantity in each case.
 
 ## How to read the evidence
 
@@ -18,7 +18,8 @@ SAW verifies each extracted region with path satisfiability and vacuity checks. 
 | [Metadata extent](../../verification/loops/tds.metadata_window.cfg) | 7 | 7 | 8 | Columns left to size |
 | [Row extent](../../verification/loops/tds.row_window.cfg) | 6 | 6 | 7 | Columns left to size |
 | [Column records](../../verification/loops/tds.begin_rows.cfg) | 9 | 10 | 10 | Columns left to decode |
-| [Row values](../../verification/loops/tds.read_row.cfg) | 12 | 27 | 13 | Previous cells left to release, then columns left to read |
+| [Fixed-row replacement](../../verification/loops/tds.replace_fixed_row.cfg) | 6 | 8 | 7 | Columns left to replace |
+| [Row values](../../verification/loops/tds.read_row.cfg) | 14 | 30 | 15 | Previous cells left to release, then columns left to read |
 | [Buffered reply](../../verification/loops/tds.decode_reply_detailed.cfg) | 9 | 10 | 10 | Unread body bytes |
 | [Stream advancement](../../verification/loops/tds.advance_reply.cfg) | 6 | 6 | 7 | Unread queue bytes |
 | [Receipt preparation](../../verification/loops/tds.empty_returns.cfg) | 3 | 4 | 4 | Uninitialized ordinals |
@@ -51,6 +52,14 @@ A partial scan always resumes from its saved cursor. When no cached bound applie
 
 The row extent proof first normalizes the caller with `scan_value` and `uses_plp`. It links the separately optimized `value_window` implementation and leaves that call intact when outlining the row loop. The [reviewed wrapper](../../verification/loops/tds.row_window.cfg) fixes the six region boundaries. Simulation still executes the linked length parser when the dispatch region reaches that call.
 
+## Reusing an exact row
+
+The [compiled guard](../../verification/loops/tds.replace_fixed_row.cfg) compares the metadata layout and retained length before borrowing storage. The [direct checks](../../verification/llvm/tds.replace_fixed_row.saw) give it no access to message bytes, cells or wire entries on a mismatch or an empty projection. The [borrow](../../verification/loops/tds.replace_fixed_row.borrow.saw) keeps the descriptor and contents of a nonempty owned row, and returns the original base. An empty view uses the runtime sentinel.
+
+The [step](../../verification/loops/tds.replace_fixed_row.step.saw) executes the emitted scalar reader with a valid fixed descriptor. At any column of a row with up to 4,096 fields, BIT, integer and money reads check the entire storage including spare capacity. REAL, FLOAT, SMALLDATETIME and DATETIME check the first slot and every active result bit. Each prior slot under replacement holds a scalar without nested ownership or a NULL. The input may start anywhere in a message up to 16 MiB. The checks include invalid values, truncated fields and the partial cursor advance of a legacy timestamp.
+
+Only a successful field can take the [backedge](../../verification/loops/tds.replace_fixed_row.more.saw), with one fewer column left. A failed field keeps its prior slot, and the [failure exit](../../verification/loops/tds.replace_fixed_row.failure.saw) forwards every diagnostic word. The caller still owns the partial row. The [direct BIT rejection](../../verification/llvm/tds.replace_fixed_row.saw) additionally preserves a nested buffer. Successful replacement of an owned nested allocation and copy-on-write storage remain outside these checks.
+
 ## Reading metadata
 
 The [count reader](../../verification/loops/tds.begin_rows.prefix.saw) consumes both bytes of the little-endian width or neither. Prior placement and quota gates preserve the relevant diagnostic fields. The [budget gate](../../verification/loops/tds.begin_rows.budget.saw) admits counts from one through 4,096 only if at least eight bytes per column remain. The wrapper fixes the calls to reserve wire and result-column storage, in that order. The induction then assumes both allocations exist, cover the width and start with empty vectors. It does not prove allocator behavior.
@@ -60,6 +69,8 @@ The [record step](../../verification/loops/tds.begin_rows.step.saw) uses the com
 The [extent update](../../verification/loops/tds.begin_rows.extent.saw) starts from one byte for the ROW tag. Each [column](../../verification/llvm/tds.column_extent.saw) contributes its fixed width, a full one-byte length and 255 bytes, or two length bytes plus the declared short width. A variable field changes exact sizing to an upper bound. An unsupported descriptor or a sum above 16 MiB disables prediction for the rest of the set. The guard checks the remaining budget before addition. The [row inductions](reply-induction.md#fixed-size-rows) cover both exact and bounded layouts.
 
 ## Reading rows
+
+The [row wrapper](../../verification/loops/tds.read_row.cfg) calls the fixed reader only for an uncompressed, retained row. The [binding](../../tools/llvm/iterations/rows.blood) requires the exact declaration, distinct mutable borrows of the cursor and destination, the direct contract and the completed fixed-row loop proof. The wrapper fixes the guard, argument order, result tag check and cleanup edges. A [successful call](../../verification/loops/tds.read_row.fixed.saw) that handled the row sets only the success byte. If the helper declines, the result destination stays unchanged and ordinary decoding resumes. An [error](../../verification/loops/tds.read_row.diagnostic.saw) passes both addresses and both size words to row cleanup.
 
 The [bitmap reader](../../verification/loops/tds.read_row.bitmap.saw) examines all widths from 1 through 4,096 and arbitrary reader positions in inputs up to 16 MiB. A complete bitmap advances by exactly its required size. A truncated bitmap consumes nothing. The plain ROW path keeps the initial bookmark and skips that read.
 
@@ -90,7 +101,7 @@ exercise retained aliases and contradictory NULL representations.
 
 The [append check](../../verification/loops/tds.read_row.append.saw) proves the 32-byte slot copy and the unchanged storage before and after the slot at any valid index of a pre-reserved vector. This byte-level theorem assumes initialized source and destination arrays. A separate safety check requires no initialized slot bytes and proves the pointer and capacity stay fixed and the length advances once. For an external string or vector in the first slot, pointer identity, both storage words and the tag transfer even with unknown padding after the tag. Suppression leaves the empty descriptor unchanged for every variant without an owning field. For a full row, the [replacement check](../../verification/loops/tds.read_row.replace.saw) writes one slot and preserves the descriptor and neighboring cells. It covers an old NULL or a scalar with no nested allocation. The [finish gate](../../verification/loops/tds.read_row.finish.saw) sets the success tag without reading the caller’s row.
 
-The [failure gate](../../verification/loops/tds.read_row.failure.saw) checks all four diagnostic words and the empty descriptor after cleanup. This region starts with an empty vector. The direct caller contracts below cover selected occupied rows and pending disposal. General allocation and reclamation of arbitrary nested values remain open.
+The [failure gate](../../verification/loops/tds.read_row.failure.saw) propagates all four diagnostic words and clears the destination. It covers both an empty row and shared storage with 1 through 4,096 live cells. The shared case checks that the original bytes are unchanged. The direct caller contracts below cover selected owned rows and pending disposal. General allocation and reclamation of arbitrary nested values remain open.
 
 ## Committing one decoded row
 
@@ -149,6 +160,10 @@ A ninth goal repeats the retained success case with a [previous row](../../verif
 * A previous row of one INT with capacity one must reach the active disposer with the original pointer, payload and guard. The caller receives a fresh two-slot allocation with both validated fields and the expected 72-byte charge.
 * An incomplete NBC bitmap at any tested width and either retention setting must transfer the occupied two-slot allocation to the disposer unchanged. The caller receives an empty descriptor. No column data needs to be read.
 * Every rejection in the second column of an occupied two-field row must enqueue the original two-slot allocation with the newly decoded first field, the previous second INT, and its guard intact. This includes all truncated INTN payloads. The caller keeps no partial row and incurs no additional allocation.
+
+Three additional goals exercise uncompressed, retained rows of two fixed INTs. A previous length of one declines replacement and reuses the allocation through the ordinary column loop. A length of two permits replacement. Successful calls preserve the address and guard, check both values and advance the counters. Truncation in either field clears the destination and enqueues the original allocation once. Failure in the first field keeps both old values. Failure in the second keeps the new first value and the old second value. Both failures preserve the decoder and check the exact cursor.
+
+These checks assume the layout established by [column metadata](../../verification/loops/tds.begin_rows.extent.saw). The fixed pair has exact layout. For an uncompressed retained mixed INT and INTN row, the layout is dynamic or bounded. Compressed and suppressed rows bypass the replacement helper, so the mixed-row fixture leaves their layout word unconstrained.
 
 The [reader profile](../../tools/llvm/allocated_reader.blood) names
 both internal allocator functions and checks their full argument lists.

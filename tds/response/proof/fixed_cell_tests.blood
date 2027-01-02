@@ -2,14 +2,16 @@
 /// reader. Both see the same payload. Fixture values are independent of both.
 namespace tds
 
-priv fn mixed_projection(field: FieldWitness) -> PendingRows needs { std.test.Asserts } fails { Error } {
-    let definitions: Vec<u8> = [2, 0, 0, 0, 0, 0, 1, 0, 0x26, 1, 0]
+priv fn scalar_projection(field: FieldWitness, first: ValueFormat = .Nullable) -> PendingRows needs { std.test.Asserts } fails { Error } {
+    let definitions: Vec<u8> = [2, 0, 0, 0, 0, 0]
+    if first is .Fixed { definitions.push_bytes([0, 0, 0x30, 0]) }
+    else { definitions.push_bytes([1, 0, 0x26, 1, 0]) }
     definitions.push_bytes(field.definition)
     let decoder = ReplyDecoder { kind: .Query }
     let metadata = std.bytes.Reader.new(definitions)
     begin_rows(mut decoder, mut metadata)?
     assert metadata.is_empty()
-    assert decoder.pending.wire[0].format is .Nullable
+    assert decoder.pending.wire[0].format == first
     move decoder.pending
 }
 
@@ -20,7 +22,8 @@ priv fn check_scalar_cell(
     let scalar = try read_value(mut direct, pending.wire[1])
     let bytes: Vec<u8> = []
     if compressed { bytes.push(0) }
-    bytes.push_bytes([1, 0x59])
+    if pending.wire[0].format is .Nullable { bytes.push(1) }
+    bytes.push(0x59)
     let start = bytes.len()
     bytes.push_bytes(payload)
     if expected.is_some() { bytes.push(0xfd) }
@@ -57,7 +60,7 @@ test "all eleven fixed cell types replace old storage and reject every truncated
     let fields = fixed_witnesses()?
     assert fields.len() == 11
     for field in fields {
-        let pending = mixed_projection(field)?
+        let pending = scalar_projection(field)?
         assert pending.wire[1].format is .Fixed
         for compressed in [false, true] {
             for retain in [false, true] {
@@ -72,6 +75,39 @@ test "all eleven fixed cell types replace old storage and reject every truncated
     }
 }
 
+test "replacing an exact row checks every fixed scalar and every truncated prefix" {
+    for field in fixed_witnesses()? {
+        let pending = scalar_projection(field, .Fixed)?
+        assert pending.layout is .Exact
+        check_scalar_prefixes(field, pending, false, true)
+        check_scalar_prefixes(field, pending, true, true)
+        check_scalar_prefixes(field, pending, false, false)
+    }
+}
+
+test "fixed replacement leaves both owners untouched when the projection or slot is ineligible" {
+    let field = wire_field("38", .Int, "2a000000", .Int(42), "")?
+    let fixed = scalar_projection(field, .Fixed)?
+    let prefixed = scalar_projection(field)?
+    let assert .Some(.Row(row)) = prior_row()
+    let bytes: [u8; 6] = [1, 0x59, 42, 0, 0, 0]
+    let input = std.bytes.Reader.new(bytes)
+    assert !replace_fixed_row(prefixed, mut input, mut row)?
+    assert input.pos() == 0 && prior_row() == .Some(.Row(row.clone()))
+    row.push(.Int(7))
+    let wider = row.clone()
+    assert !replace_fixed_row(fixed, mut input, mut row)?
+    assert input.pos() == 0 && row == wider
+    let _ = row.try_pop()
+    let _ = row.try_pop()
+    let old = row.clone()
+    assert !replace_fixed_row(fixed, mut input, mut row)?
+    assert input.pos() == 0 && row == old
+    let fresh = std.bytes.Reader.new(bytes[1..])
+    read_row(fixed, mut fresh, false, true, .{}, mut row)?
+    assert fresh.is_empty() && row == [Value.TinyInt(0x59), .Int(42)]
+}
+
 test "fixed cells reject invalid bits, nonfinite floats and out of range timestamps after a valid prefix" {
     for field in fixed_witnesses()? {
         let invalid = match field.sql_type {
@@ -82,8 +118,9 @@ test "fixed cells reject invalid bits, nonfinite floats and out of range timesta
             .DateTime => "0000000000828b01",
             _ => continue,
         }
-        let pending = mixed_projection(field)?
+        let pending = scalar_projection(field)?
         let payload = std.enc.hex_decode_vec(invalid)?
+        check_scalar_cell(scalar_projection(field, .Fixed)?, payload, .None, false, true)
         for compressed in [false, true] {
             for retain in [false, true] {
                 check_scalar_cell(pending, payload, .None, compressed, retain)
@@ -96,7 +133,7 @@ test "reused scalar cells distinguish nullable widths from the four-byte sql_var
     let fields = scalar_witnesses()?
     fields.push(wire_field("62491f0000", .Variant, "0600000038002a000000", scalar_variant(0x38, .Int(42)), "00000000")?)
     for field in fields {
-        let pending = mixed_projection(field)?
+        let pending = scalar_projection(field)?
         assert pending.wire[1].format is .Nullable
         check_scalar_cell(pending, field.missing, .Some(.Null(field.sql_type)), false, true)
         for compressed in [false, true] {

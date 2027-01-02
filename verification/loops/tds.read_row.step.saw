@@ -63,33 +63,24 @@ let first_slot direct words = if words then false else direct;
 let column_solver direct words = if first_slot direct words then verify_reader else verify_yices;
 let verify_column nulls empty direct words = column_solver direct words (do {
     (reader, source, len, pos, memory) <- new_reader;
-    width <- llvm_fresh_var "width" (llvm_int 64);
-    col <- if first_slot direct words then return {{ 0 : [64] }} else llvm_fresh_var "column" (llvm_int 64);
+    (width,col) <- row_step_position (first_slot direct words);
     nbc <- llvm_fresh_var "compressed" (llvm_int 1);
     origin <- llvm_fresh_var "bookmark" (llvm_int 64);
     kind <- llvm_fresh_var "sqlKind" (llvm_int 8);
     prefixed <- llvm_fresh_var "prefixed" (llvm_int 1);
     nullable <- llvm_fresh_var "nullable" (llvm_int 8);
     options <- llvm_fresh_var "decoding" (llvm_int 16);
-    tables <- llvm_fresh_cryptol_var "columns" {| Array [64] [8] |};
-    fields <- llvm_fresh_cryptol_var "descriptors" {| Array [64] [8] |};
+    columns <- llvm_fresh_cryptol_var "columns" {| Array [64] [8] |};
+    descriptors <- llvm_fresh_cryptol_var "descriptors" {| Array [64] [8] |};
     let bitmap = {{ if nbc == 1 then 1 + (width - 1) / 8 else 0 }};
     let invariant = {{ \i p -> (i <= width) && (p >= origin) && (p - origin >= bitmap) && (p <= len) }};
     llvm_precond {{ (width > 0) && (width <= 4096) && (col < width) && invariant col pos
                     && (kind < 27) && (nullable <= 1) && ((options && 0xfefe) == 0) }};
-    let size = {{ (if kind < 2 then 1 else if kind == 2 then 2 else if (kind == 3) || (kind == 5) || (kind == 15) || (kind == 17) then 4 else 8) : [8] }};
-    let bytes = {{ (zero : [56]) # size }};
+    let size = row_scalar_size kind;
     let fixed = {{ prefixed == 0 }};
-    let format = {{ (if fixed then 20 else 21) : [8] }};
-    let tag = {{ (if fixed then (if kind == 0 then 0x32 else if kind == 1 then 0x30
-                  else if kind == 2 then 0x34 else if kind == 3 then 0x38
-                  else if kind == 4 then 0x7f else if kind == 5 then 0x3b else if kind == 6 then 0x3e
-                  else if kind == 15 then 0x7a else if kind == 16 then 0x3c else if kind == 17 then 0x3a else 0x3d)
-                  else if kind == 0 then 0x68 else if kind < 5 then 0x26
-                  else if kind < 7 then 0x6d else if kind < 17 then 0x6e else 0x6f) : [8] }};
-    let slot = {{ [size,0,0,0,0,0,0,0,0,0,kind,0,0,format,0,tag] }};
-    let descriptors = if nulls then fields else {{ arrayRangeUpdate fields (16 * col) slot }};
-    let columns = {{ arrayRangeUpdate tables (56 * col + 55) [nullable] }};
+    // Constrain the selected slot. All other metadata remains arbitrary.
+    if nulls then return () else row_scalar_wire descriptors col kind size fixed;
+    llvm_precond {{ arrayLookup columns (56 * col + 55) == nullable }};
     let bits = {{ arrayLookup memory (origin + col / 8) }};
     let omitted = {{ (nbc == 1) && ((reverse bits) @ (col % 8)) }};
     let seen = {{ ~omitted && ~fixed && (pos < len) }};
@@ -97,7 +88,7 @@ let verify_column nulls empty direct words = column_solver direct words (do {
     // A set bitmap bit bypasses all value decoding and transfers the
     // complete type. An explicit one-byte NULL or a missing prefix
     // exercises the nullable scalar path, including parameterized types.
-    let typeBytes = if nulls then {{ arrayRangeLookup fields (16 * col + 10) : [3][8] }}
+    let typeBytes = if nulls then {{ arrayRangeLookup descriptors (16 * col + 10) : [3][8] }}
                       else {{ [kind,0,0] : [3][8] }};
     let nullableScalar = {{ (kind < 7) || ((kind >= 9) && (kind <= 18)) }};
     if nulls then llvm_precond {{
@@ -107,19 +98,9 @@ let verify_column nulls empty direct words = column_solver direct words (do {
     let start = {{ if seen then pos + 1 else pos }};
     let absent = {{ omitted || (seen && (code == 0)) }};
     let payload = {{ ~omitted && (fixed || (seen && (code == size))) }};
-    let full = {{ payload && (len - start >= bytes) }};
-    // Each legacy timestamp consumes its first component independently.
-    let partial = {{ payload && (kind >= 17) && (len - start >= bytes / 2) }};
-    let cursor = {{ if full then start + bytes else if partial then start + bytes / 2 else start }};
+    (full, cursor) <- row_scalar_span kind size payload start len;
     let octets = {{ arrayRangeLookup memory start : [8][8] }};
-    let word = {{ join (reverse (take `{4} octets)) }};
-    let high = {{ join (reverse (drop `{4} octets)) }};
-    let legal = {{ if kind == 0 then octets@0 < 2
-                   else if kind == 5 then (word && 0x7f800000) != 0x7f800000
-                   else if kind == 6 then (high && 0x7ff00000) != 0x7ff00000
-                   else if kind == 17 then (word >> 16) < 1440
-                   else if kind == 18 then ((word + 53690) <= 3012153) && (high < 25920000)
-                   else True }};
+    legal <- row_scalar_legal kind octets;
     let legalNull = admits_null nullable nbc omitted;
     let valid = {{ if absent then legalNull else full && legal }};
     let next = {{ col + 1 }};
@@ -180,13 +161,7 @@ let verify_column nulls empty direct words = column_solver direct words (do {
     if words then do {
         // Each word store changes exactly its tag and its little-endian
         // payload. The previous cell and neighboring cells survive failure.
-        let encoded = {{ if kind == 16 then (drop `{4} octets) # (take `{4} octets) else octets }};
-        let tagged = {{ arrayRangeUpdate previous (32 * col) [kind + 1] }};
-        let offset = {{ 32 * col + 8 }};
-        let changed = {{ if size == 1 then arrayRangeUpdate tagged offset (take `{1} encoded)
-                         else if size == 2 then arrayRangeUpdate tagged offset (take `{2} encoded)
-                         else if size == 4 then arrayRangeUpdate tagged offset (take `{4} encoded)
-                         else arrayRangeUpdate tagged offset encoded }};
+        changed <- row_word_update kind size octets previous col;
         llvm_points_to_array_prefix storage {{ if installed then changed else previous }} {{ room * 32 }};
     } else if nulls then return () else do {
         if direct then do {
@@ -198,14 +173,7 @@ let verify_column nulls empty direct words = column_solver direct words (do {
         let result = if direct then storage else value;
         let data = llvm_elem result 1;
         let scalar = {{ valid && ~absent }};
-        llvm_conditional_points_to_at_type {{ scalar && (size == 1) }} data (llvm_int 8)
-            (llvm_term {{ octets@0 }});
-        llvm_conditional_points_to_at_type {{ scalar && (size == 2) }} data (llvm_int 16)
-            (llvm_term {{ join (reverse (take `{2} octets)) }});
-        llvm_conditional_points_to_at_type {{ scalar && (size == 4) }} data (llvm_int 32)
-            (llvm_term {{ join (reverse (take `{4} octets)) }});
-        llvm_conditional_points_to_at_type {{ scalar && (size == 8) }} data (llvm_int 64)
-            (llvm_term {{ if kind == 16 then (join (reverse octets)) <<< 32 else join (reverse octets) }});
+        row_scalar_value data scalar kind size octets;
     };
     llvm_postcond {{ (cursor >= pos) && invariant next cursor }};
     llvm_postcond {{ ~valid || ((width - next + 1 == width - col) && (width - next < width - col)) }};

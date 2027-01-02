@@ -1,6 +1,5 @@
-// A fixed INT followed by an INTN(4). The ROW and NBCROW
-// paths choose both nullability flags independently. The suppression
-// path validates both columns without allocating the result vector.
+// Mixed INT and INTN(4) or two fixed INTs. Each column's nullability
+// is independent. Suppression still checks the entire row.
 set_path_sat_solver "z3";
 enable_what4_hash_consing;
 enable_what4_eval;
@@ -27,7 +26,7 @@ let row_owner cols wires = do {
     let original = state prior rows cells;
     let updated = state {{ (prior && 0xffffff00ffffffff) || 0x0000000300000000 }} {{ rows + 1 }} {{ cells + 2 }};
     llvm_points_to decoder original;
-    return (decoder, original, updated);
+    return (decoder, original, updated, {{ (prior >> 40) && 255 }});
 };
 
 // A failed second cell leaves one active value for the disposer.
@@ -115,10 +114,9 @@ let rejected_fresh queued retain charge = do {
     return (spare,check);
 };
 
-// A complete old row is overwritten in place. If the second field
-// fails, the disposer must receive the newly written first cell and
-// the untouched second cell. The caller must see neither.
-let rejected_replacement _ = do {
+// On a failed replacement the disposer owns the whole previous row.
+// Only a completed first field can have overwritten the prior value.
+let rejected_replacement changed _ = do {
     (_,pending) <- row_disposal {{ 1 : [1] }};
     let two = {{ 2 : [64] }};
     previous <- llvm_alloc (llvm_array 9 (llvm_int 64));
@@ -135,13 +133,24 @@ let rejected_replacement _ = do {
         uncached_counters {{ 0 : [64] }} {{ 0 : [64] }};
         pending previous two two;
         let (present,start) = a;
-        checked_int_cell previous 0 present memory start tag;
+        if changed then checked_int_cell previous 0 present memory start tag
+        else prior_int previous 0 {{ prior@0 }};
         remaining;
     };
     return (spare,check);
 };
 
-let reading_from supply retain outcome expected = verify_reader (do {
+// Even a partial fixed INT leaves its reader position unchanged.
+let fixed_pair_cursor pos len = do {
+    let first = {{ len - pos >= 4 }};
+    let complete = {{ len - pos >= 8 }};
+    let next = {{ if first then pos + 4 else pos }};
+    let end = {{ if complete then next + 4 else next }};
+    let stage = {{ (if complete then 0 else if first then 1 else 2) : [8] }};
+    return (stage,end,(first,pos),(complete,next));
+};
+
+let consume_pair exact supply retain outcome expected = verify_reader (do {
     if retain then uncached_thread else return ();
     let success = eval_bool {{ (`outcome : [8]) == 0 }};
     let keep = if retain then {{ 1 : [1] }} else {{ 0 : [1] }};
@@ -150,10 +159,16 @@ let reading_from supply retain outcome expected = verify_reader (do {
     first <- llvm_fresh_var "first nullable" (llvm_int 8);
     second <- llvm_fresh_var "second nullable" (llvm_int 8);
     llvm_precond {{ (first <= 1) && (second <= 1) }};
-    (stage,end,a,b) <- int_row_cursor memory pos len compressed first second;
+    (stage,end,a,b) <- if exact then fixed_pair_cursor pos len
+        else int_row_cursor memory pos len compressed first second;
     llvm_precond {{ stage == (`outcome : [8]) }};
-    (cols,wires) <- two_column_metadata first second;
-    (decoder, original, updated) <- row_owner cols wires;
+    (cols,wires) <- integer_pair_metadata first second exact;
+    (decoder,original,updated,layout) <- row_owner cols wires;
+    // begin_rows marks a projection with a nullable width as non-exact.
+    // The compressed and suppressed paths do not inspect that layout.
+    if exact then llvm_precond {{ (compressed == 0) && (layout == 1) }}
+    else if retain then llvm_precond {{ (compressed == 1) || (layout == 0) || (layout == 2) }}
+    else return ();
     out <- result_buffer 4;
     let charge = {{ (if (compressed == 1) && (pos == len) then 0 else 1) : [64] }};
     (spare,stored) <- supply charge;
@@ -169,6 +184,7 @@ let reading_from supply retain outcome expected = verify_reader (do {
     llvm_points_to decoder (if success then updated else original);
     llvm_points_to_array_prefix source memory len;
 });
+let reading_from = consume_pair false;
 let accepted supply retain = reading_from (\_ -> supply retain) retain 0;
 let reading queued retain outcome =
     if eval_bool {{ (`outcome : [8]) == 0 }}
@@ -185,7 +201,14 @@ early <- consumed false 2 {{ 4 : [8] }};
 retainedLate <- consumed true 1 {{ 4 : [8] }};
 retainedEarly <- consumed true 2 {{ 4 : [8] }};
 queuedLate <- reading true true 1 {{ 4 : [8] }};
-replacedLate <- reading_from rejected_replacement true 1 {{ 4 : [8] }};
+replacedLate <- reading_from (rejected_replacement true) true 1 {{ 4 : [8] }};
+
+// One prior cell forces the normal path. Two permit fixed replacement.
+// Both use the same allocation. On either truncation an occupied slot
+// is cleared, its allocation transfers once, and counters are unchanged.
+fixed_pair <- consume_pair true (\_ -> supplied_row true) true 0 {{ 4 : [8] }};
+fixed_late <- consume_pair true (rejected_replacement true) true 1 {{ 4 : [8] }};
+fixed_early <- consume_pair true (rejected_replacement false) true 2 {{ 4 : [8] }};
 
 // A short bitmap leaves the decoder and cursor intact and relinquishes any prior row.
 // No row metadata or bitmap contents need to be readable here.

@@ -379,8 +379,7 @@ let decimal_complete = {{ \(p:[8]) (n:[64]) (span:[64]) (sign:[8]) ->
 // An occupied binary, IMAGE or UDT slot has a distinct allocation. Bind
 // the descriptor and every byte, including any unused capacity. Replacing
 // it before a rejected read would call the real drop and lose this owner.
-let retained_scalar kind first = do {
-    (out, reader, source, len, pos, memory, sql, width) <- scalar_read_arguments kind first;
+let retained_binary_cell = do {
     tag <- llvm_fresh_var "old tag" (llvm_int 8);
     pad <- llvm_fresh_var "old padding" (llvm_int 56);
     llvm_precond {{ (tag == 9) || (tag == 23) || (tag == 24) }};
@@ -393,11 +392,20 @@ let retained_scalar kind first = do {
     cell <- llvm_alloc (llvm_struct_type [llvm_int 64, bytes_buffer_type]);
     let descriptor size = llvm_struct_value [llvm_term {{pad # tag}}, bytes_buffer data room size];
     llvm_points_to cell (descriptor used);
+    let retained size = do {
+        llvm_points_to cell (descriptor size);
+        llvm_points_to_array_prefix data bytes room;
+    };
+    return (cell, used, room, retained);
+};
+
+let retained_scalar kind first = do {
+    (out, reader, source, len, pos, memory, sql, width) <- scalar_read_arguments kind first;
+    (cell, used, room, retained) <- retained_binary_cell;
     let unchanged end size = do {
         llvm_execute_func [out, reader, sql, llvm_term width, cell];
         reader_outcome reader source len end out {{False}};
-        llvm_points_to cell (descriptor size);
-        llvm_points_to_array_prefix data bytes room;
+        retained size;
     };
     return (len, pos, memory, width, used, room, unchanged);
 };
@@ -628,3 +636,73 @@ let read_prefix execute = verify_yices (do {
     llvm_conditional_points_to_at_type absent (llvm_elem data 0) (llvm_int 8) (llvm_term {{ 0 : [8] }});
     llvm_conditional_points_to_at_type absent (llvm_elem data 1) (llvm_array 3 (llvm_int 8)) (llvm_term sql);
 });
+
+// A nonempty projection has a last column in 0..4095. Widen
+// both indices before forming the count or either byte offset.
+let row_step_position first = do {
+    last <- llvm_fresh_var "last column" (llvm_int 12);
+    index <- if first then return {{ 0 : [12] }} else llvm_fresh_var "column" (llvm_int 12);
+    llvm_precond {{ index <= last }};
+    let width = {{ 1 + ((0 : [52]) # last) }};
+    let col = {{ (0 : [52]) # index }};
+    return (width, col);
+};
+
+// Expected layout for both row decoders.
+let row_scalar_size kind = {{ (if kind < 2 then 1 else if kind == 2 then 2
+    else if (kind == 3) || (kind == 5) || (kind == 15) || (kind == 17) then 4 else 8) : [8] }};
+let row_scalar_wire fields col kind size fixed = do {
+    let format = {{ (if fixed then 20 else 21) : [8] }};
+    let tag = {{ (if fixed then (if kind == 0 then 0x32 else if kind == 1 then 0x30
+                  else if kind == 2 then 0x34 else if kind == 3 then 0x38
+                  else if kind == 4 then 0x7f else if kind == 5 then 0x3b else if kind == 6 then 0x3e
+                  else if kind == 15 then 0x7a else if kind == 16 then 0x3c else if kind == 17 then 0x3a else 0x3d)
+                  else if kind == 0 then 0x68 else if kind < 5 then 0x26
+                  else if kind < 7 then 0x6d else if kind < 17 then 0x6e else 0x6f) : [8] }};
+    let slot = {{ [size,0,0,0,0,0,0,0,0,0,kind,0,0,format,0,tag] }};
+    // Fix only the selected entry. Every other descriptor is arbitrary.
+    llvm_precond {{ (arrayRangeLookup fields (16 * col) : [16][8]) == slot }};
+};
+
+// The first component of a legacy timestamp can be consumed even if
+// the second one is truncated. An invalid complete value is consumed.
+let row_scalar_span kind size payload start len = do {
+    let bytes = {{ (zero : [56]) # size }};
+    let full = {{ payload && (len - start >= bytes) }};
+    let partial = {{ payload && (kind >= 17) && (len - start >= bytes / 2) }};
+    let cursor = {{ if full then start + bytes else if partial then start + bytes / 2 else start }};
+    return (full, cursor);
+};
+let row_scalar_legal kind octets = do {
+    let word = {{ join (reverse (take `{4} octets)) }};
+    let high = {{ join (reverse (drop `{4} octets)) }};
+    let legal = {{ if kind == 0 then octets@0 < 2
+                   else if kind == 5 then (word && 0x7f800000) != 0x7f800000
+                   else if kind == 6 then (high && 0x7ff00000) != 0x7ff00000
+                   else if kind == 17 then (word >> 16) < 1440
+                   else if kind == 18 then ((word + 53690) <= 3012153) && (high < 25920000)
+                   else True }};
+    return legal;
+};
+
+// Integer and money stores replace only the tag and active word.
+let row_word_update kind size octets previous col = do {
+    let encoded = {{ if kind == 16 then (drop `{4} octets) # (take `{4} octets) else octets }};
+    let tagged = {{ arrayRangeUpdate previous (32 * col) [kind + 1] }};
+    let offset = {{ 32 * col + 8 }};
+    let changed = {{ if size == 1 then arrayRangeUpdate tagged offset (take `{1} encoded)
+                     else if size == 2 then arrayRangeUpdate tagged offset (take `{2} encoded)
+                     else if size == 4 then arrayRangeUpdate tagged offset (take `{4} encoded)
+                     else arrayRangeUpdate tagged offset encoded }};
+    return changed;
+};
+let row_scalar_value data scalar kind size octets = do {
+    llvm_conditional_points_to_at_type {{ scalar && (size == 1) }} data (llvm_int 8)
+        (llvm_term {{ octets@0 }});
+    llvm_conditional_points_to_at_type {{ scalar && (size == 2) }} data (llvm_int 16)
+        (llvm_term {{ join (reverse (take `{2} octets)) }});
+    llvm_conditional_points_to_at_type {{ scalar && (size == 4) }} data (llvm_int 32)
+        (llvm_term {{ join (reverse (take `{4} octets)) }});
+    llvm_conditional_points_to_at_type {{ scalar && (size == 8) }} data (llvm_int 64)
+        (llvm_term {{ if kind == 16 then (join (reverse octets)) <<< 32 else join (reverse octets) }});
+};

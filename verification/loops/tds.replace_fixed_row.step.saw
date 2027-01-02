@@ -1,0 +1,77 @@
+// The step calls the emitted scalar reader. Its caller branches on the
+// returned status before it can feed the saved index to the backedge.
+set_path_sat_solver "yices";
+enable_what4_hash_consing;
+enable_what4_eval;
+
+let fixed_error_length kind size full = {{
+    (if full then (if kind == 0 then 17 else 20)
+     else if size == 1 then 14
+     else if (size == 2) || (kind == 17) then 24
+     else if (size == 4) || (kind == 18) then 26
+     else 23) : [64]
+}};
+let fixed_cell words = (if words then verify_yices else verify_reader) (do {
+    (reader, source, len, pos, memory) <- new_reader;
+    (width, col) <- row_step_position (if words then false else true);
+    kind <- llvm_fresh_var "fixed type" (llvm_int 8);
+    llvm_precond {{ (kind <= 6) || ((15 <= kind) && (kind <= 18)) }};
+    let size = row_scalar_size kind;
+    fields <- llvm_fresh_cryptol_var "other fields" {| Array [64] [8] |};
+    row_scalar_wire fields col kind size {{ True }};
+    wire <- llvm_symbolic_alloc true 8 {{ width * 16 }};
+    llvm_points_to_array_prefix wire fields {{ width * 16 }};
+    pending <- llvm_alloc_readonly (llvm_struct_type [llvm_array 8 (llvm_int 64), bytes_buffer_type, llvm_int 64]);
+    llvm_points_to (llvm_elem pending 1) (bytes_buffer wire width width);
+
+    previous <- llvm_fresh_cryptol_var "retained bytes" {| Array [64] [8] |};
+    old <- llvm_fresh_var "retained cell" (llvm_array 4 (llvm_int 64));
+    let tag = if words then {{ arrayLookup previous (32 * col) }} else {{ drop `{56} (old@0) }};
+    llvm_precond {{ (tag < 8) || ((10 <= tag) && (tag < 20)) }};
+    let word = {{ (kind <= 4) || (kind == 15) || (kind == 16) }};
+    (cells, room) <- if words then do {
+        llvm_precond word;
+        capacity <- llvm_fresh_var "capacity" (llvm_int 64);
+        llvm_precond {{ (width <= capacity) && (capacity < 0x0001000000000000) }};
+        storage <- llvm_symbolic_alloc false 8 {{ 32 * capacity }};
+        llvm_points_to_array_prefix storage previous {{ 32 * capacity }};
+        return (storage, capacity);
+    } else do {
+        llvm_precond {{ ~word }};
+        cell <- llvm_alloc (llvm_array 4 (llvm_int 64));
+        llvm_points_to cell (llvm_term old);
+        return (cell, width);
+    };
+
+    copy <- llvm_alloc (llvm_array 4 (llvm_int 32));
+    view <- llvm_alloc (llvm_array 4 (llvm_int 32));
+    saved <- llvm_alloc (llvm_int 64);
+    out <- result_buffer 4;
+    llvm_execute_func [llvm_term col, pending, copy, view, llvm_term width, out, cells, reader, saved];
+    (full, cursor) <- row_scalar_span kind size {{ True }} pos len;
+    let octets = {{ arrayRangeLookup memory pos : [8][8] }};
+    legal <- row_scalar_legal kind octets;
+    let valid = {{ full && legal }};
+    llvm_return (llvm_term {{ [valid] }});
+    reader_outcome reader source len cursor out valid;
+    let details = llvm_elem out 1;
+    llvm_conditional_points_to {{ ~valid }} (llvm_elem details 2) (llvm_term (fixed_error_length kind size full));
+    llvm_conditional_points_to {{ ~valid }} (llvm_elem details 3) (llvm_term {{ 0 : [64] }});
+    llvm_points_to_array_prefix source memory len;
+    if words then do {
+        changed <- row_word_update kind size octets previous col;
+        llvm_points_to_array_prefix cells {{ if valid then changed else previous }} {{ 32 * room }};
+    } else do {
+        // Structured writes can overwrite padding. The active value is
+        // checked on success, and the complete old cell on failure.
+        llvm_conditional_points_to_at_type valid cells (llvm_int 8) (llvm_term {{ kind + 1 }});
+        llvm_conditional_points_to {{ ~valid }} cells (llvm_term old);
+        row_scalar_value (llvm_elem cells 1) valid kind size octets;
+    };
+    let next = {{ col + 1 }};
+    llvm_points_to saved (llvm_term next);
+    llvm_postcond {{ (pos <= cursor) && (cursor <= len) && (next <= width) }};
+    llvm_postcond {{ ~valid || ((width - next + 1 == width - col) && (width - next < width - col)) }};
+});
+word_cells <- fixed_cell true;
+structured_cells <- fixed_cell false;
