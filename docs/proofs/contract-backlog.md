@@ -2,22 +2,29 @@
 
 [Proof scope](index.md) · [Verification plan](roadmap.md) · [Run the checks](../verification.md)
 
-On 2 January 2027 the [compiled proof run](https://github.com/culpritsql/blood-mssql/actions/runs/53269544524/job/164980062457) at [`a4ba9b93`](https://github.com/culpritsql/blood-mssql/tree/a4ba9b9311bd8d63ca8a8840c7137ef2876e4c3d) passed with Blood 0.0.30.
+On 2 January 2027 the [compiled proof run](https://github.com/culpritsql/blood-mssql/actions/runs/53305820294/job/165085490569) at [`043b157c`](https://github.com/culpritsql/blood-mssql/tree/043b157c4511edc7206aa052d0d2db18cb5ff4b8) passed with Blood 0.0.30.
 Every tracked production function and trait implementation had a direct
-contract. The eight proof jobs covered 1,389 verification tasks in 1,457
+contract. The 13 proof jobs covered 1,395 verification tasks in 1,604
 dispatches, including work repeated across jobs.
 
 | Package | Passing direct contract | Tracked | Missing |
 | --- | ---: | ---: | ---: |
-| `tds` | 510 | 510 | 0 |
+| `tds` | 514 | 514 | 0 |
 | `mssql` | 377 | 377 | 0 |
 | `mssql.sql` | 27 | 27 | 0 |
-| **Total** | **914** | **914** | **0** |
+| **Total** | **918** | **918** | **0** |
 
 This measures **function coverage**. A function counts once if one
 contract covers one property on a stated set of inputs. For example, a
 proof of cleanup after a failed TLS call does not establish a successful
 handshake. No percentage of end-to-end correctness follows from this table.
+
+The [production inventory](../../verification/obligations.json) maps those
+subjects to 42 of the 44 [requirement groups](../conformance.md). A subject
+can cover several groups. A03 concerns the [optional provider](../../upstream/README.md)
+and P01 covers [package installation](../verification-tool.md). Those have
+separate test evidence. A requirement can have a direct contract and
+still lack a live deployment test or a proof of the complete operation.
 
 ## What the proof assumes
 
@@ -29,9 +36,10 @@ solver found counterexamples.
 
 | Host contract | Source subjects | Compiled checks | Direct goals | Negative controls |
 | --- | ---: | ---: | ---: | ---: |
-| No external service model | 816 | 862 | 3,615 | 972 |
-| Monotonic clock | 73 | 78 | 311 | 156 |
-| Darwin close | 10 | 10 | 70 | 20 |
+| No external service model | 817 | 864 | 3,662 | 981 |
+| Monotonic clock | 73 | 78 | 328 | 156 |
+| Darwin close | 10 | 10 | 66 | 20 |
+| Wipe barrier | 3 | 3 | 24 | 6 |
 | Monotonic clock and wipe barrier | 1 | 1 | 2 | 2 |
 | Monotonic clock and Darwin close | 6 | 6 | 44 | 12 |
 | Darwin socket failure | 1 | 1 | 4 | 2 |
@@ -41,13 +49,13 @@ solver found counterexamples.
 | Random byte provider and wipe barrier | 1 | 1 | 7 | 2 |
 | Clock, Darwin close and provider handoff | 1 | 1 | 4 | 2 |
 | Wall clock and manual TLS client failure | 1 | 1 | 5 | 2 |
-| **Total** | **914** | **965** | **4,090** | **1,178** |
+| **Total** | **918** | **970** | **4,174** | **1,193** |
 
-The checker also proved 147 separate partition laws. The 816 subjects in
+The checker also proved 154 separate partition laws. The 817 subjects in
 the first row have at least one direct contract without a modeled host
 call. All proofs have other assumptions, including the compiler, the
 modeled memory operations and each function's preconditions. For the other
-98 subjects, see the [clock contract](deadlines.md#direct-caller-checks-with-the-darwin-clock-assumption),
+101 subjects, see the [clock contract](deadlines.md#direct-caller-checks-with-the-darwin-clock-assumption),
 [transport models](transport.md), [instance discovery](browser.md) and
 [provider handoffs](authentication.md). The contracts apply to the caller
 under each stated service behavior. They do not prove the host services.

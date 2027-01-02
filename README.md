@@ -64,7 +64,7 @@ As a cross-check, we swap the two length bytes in the expected result. The solve
 
 [Live tests](docs/verification.md#4-real-sql-server-end-to-end) use a second SQL client to check what actually committed and that the driver closed its sessions.
 
-All [914 tracked functions and trait implementations](docs/proofs/contract-backlog.md) across `tds`, `mssql` and `mssql.sql` had a passing compiled contract at [`a4ba9b93`](https://github.com/culpritsql/blood-mssql/tree/a4ba9b9311bd8d63ca8a8840c7137ef2876e4c3d). Each contract covers [specific properties and inputs](docs/proofs/index.md). [Full end-to-end verification](docs/proofs/roadmap.md) is in progress.
+All [918 tracked functions and trait implementations](docs/proofs/contract-backlog.md) across `tds`, `mssql` and `mssql.sql` had a passing compiled contract at [`043b157c`](https://github.com/culpritsql/blood-mssql/tree/043b157c4511edc7206aa052d0d2db18cb5ff4b8). Each contract covers [specific properties and inputs](docs/proofs/index.md). [Full end-to-end verification](docs/proofs/roadmap.md) is in progress.
 
 ## Compatibility
 

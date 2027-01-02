@@ -13,7 +13,7 @@
 | Offline parts | Ubuntu ARM64 | `blood run --frozen --offline -- verify --jobs 3 --offline-part I/2` for each I from 1 to 2 |
 | Offline verification | Ubuntu ARM64 | `blood run --frozen --offline -- verify-merge --from DIRECTORY` |
 | Function coverage | Ubuntu ARM64 | `blood run --frozen -- coverage` |
-| SQL Server | Ubuntu x86-64 | `ACCEPT_EULA=Y blood run --frozen -- live --with-dialect` |
+| SQL Server | Ubuntu x86-64 | `ACCEPT_EULA=Y blood run --frozen -- live --with-dialect`, adding `--measure-pool --measure-rows --visit` on pushes and manual runs |
 | [Client replay](../benchmarks/clients/README.md) | Ubuntu x86-64 | `blood run --frozen -- compare --types --paired` |
 | Compiled proof shards | Ubuntu x86-64 | `blood run --frozen -- symbolic --target aarch64-apple-darwin --jobs 4 --shard I/13` for each I from 1 to 13 |
 | Compiled contracts | Ubuntu x86-64 | `blood run --frozen -- symbolic-merge --target aarch64-apple-darwin --from DIRECTORY` |
@@ -25,6 +25,25 @@ The [workflow](../.github/workflows/ci.yml) uses a read-only checkout and a fres
 The [toolchain installer](../.github/actions/toolchain/action.yml) reads the compiler version from [the workspace](../workspace.blood). Update the [archive checksums](../.github/actions/toolchain/SHA256SUMS) when changing a pinned release. Linux coverage uses the corresponding Clang profile runtime and `llvm-profdata`. The compiled proofs run on Linux and verify [Apple ARM64 IR](../verification/llvm/README.md#running-the-suite). They check the target in the compiler manifest, each module’s layout and target, and the OS error constants. This evidence covers only the selected compiler target. The [live job](#live-sql-server) accepts the Developer terms for the disposable test container only.
 
 The hosted compiled checks use [Yices 2.8.0](https://github.com/SRI-CSL/yices2/releases/tag/yices-2.8.0) alongside SAW 1.6 and Z3 5.4.1. The installer extracts only SAW from its bundle. To reproduce a solver discrepancy, check the `yices`, `solver` and `saw` version files in the report before replaying the same script and bitcode.
+
+### Measured CI time
+
+All 22 jobs passed in the [043b157c run](https://github.com/culpritsql/blood-mssql/actions/runs/53305820294).
+The total below starts with the first worker and includes runner setup,
+checks, upload, the wait for the collector, download and collection.
+The last column starts at workflow creation. The two groups run concurrently.
+
+| Group | Workers | First start to last worker finish | Handoff | Collector | Total | From workflow creation |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Offline verification](https://github.com/culpritsql/blood-mssql/actions/runs/53305820294/job/165084536052) | 2 | 8m15s | 5s | 41s | 9m01s | 9m06s |
+| [Compiled contracts](https://github.com/culpritsql/blood-mssql/actions/runs/53305820294/job/165085490569) | 13 | 11m05s | 2s | 46s | 11m53s | 11m56s |
+
+The ten-minute target was met for the 26 offline tasks. The proof workers
+dispatched 1,395 distinct jobs 1,604 times, including repeated dependencies.
+On the [last worker](https://github.com/culpritsql/blood-mssql/actions/runs/53305820294/job/165081691332),
+`tds.read_plp` took 320 seconds and its loop check took another 107 seconds.
+The run predates subsequent [scheduling changes](proofs/proof-scheduling.md).
+One run does not establish typical latency.
 
 ## Offline checks
 

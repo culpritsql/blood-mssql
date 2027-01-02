@@ -4,9 +4,9 @@
 
 **Full formal verification is open.** Three kinds of evidence answer different questions. Symbolic contracts apply to the emitted functions under specific input assumptions. Exhaustive model checks apply to reachable states of stated abstractions. Executions show the behavior of particular builds, inputs and hosts. A real SQL Server exchange can detect a mistake in both a model and a parser.
 
-At [`a4ba9b93`](https://github.com/culpritsql/blood-mssql/tree/a4ba9b9311bd8d63ca8a8840c7137ef2876e4c3d) the [compiled proof run](https://github.com/culpritsql/blood-mssql/actions/runs/53269544524/job/164980062457) covered all **914 tracked functions and trait
-implementations** across the three packages. Of these, 816 have at least
-one direct contract without a modeled host call. The other 98 depend on
+At [`043b157c`](https://github.com/culpritsql/blood-mssql/tree/043b157c4511edc7206aa052d0d2db18cb5ff4b8) the [compiled proof run](https://github.com/culpritsql/blood-mssql/actions/runs/53305820294/job/165085490569) covered all **918 tracked functions and trait
+implementations** across the three packages. Of these, 817 have at least
+one direct contract without a modeled host call. The other 101 depend on
 [explicit service assumptions](contract-backlog.md#what-the-proof-assumes).
 
 The [typed batch contract](symbolic-adapter.md#checking-a-complete-typed-batch)
