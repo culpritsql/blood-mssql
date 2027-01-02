@@ -1,0 +1,103 @@
+/// Observe the public receipt before consuming the pool. The peer checks
+/// every reset request and the difference between retirement and shutdown.
+namespace mssql
+
+@derive(Copy, Eq, Show)
+priv enum ResetPath { Published, Interrupted, MissingAck, Expired }
+
+@derive(Copy, Show)
+priv struct ResetSchedule {
+    priv path: ResetPath,
+    priv overlap: bool,
+    priv fail_close: bool,
+}
+
+priv fn reset_script(schedule: ResetSchedule) -> Vec<str> {
+    match schedule.path {
+        .Published => if schedule.overlap { [RESET_DONE] } else { [RESET_DONE, RESET_DONE] },
+        .Interrupted => [""],
+        .MissingAck => [FINAL_DONE],
+        .Expired => [RESET_DONE, ""], // The second write is TLS close_notify.
+    }
+}
+
+priv fn reset_race(schedule: ResetSchedule, id: i32) -> BorrowRace {
+    let pause: BorrowPause = match schedule.path {
+        .Published | .Interrupted => .Write,
+        .MissingAck | .Expired => .Close(id),
+    }
+    .{ pause, overlap: schedule.overlap, cancel: schedule.path == .Interrupted, expire: schedule.path == .Expired }
+}
+
+priv fn check_reset_shutdown(move p: Pool, schedule: ResetSchedule)
+    needs { std.sys.Net, std.sys.Poll, std.sim.NetCtrl, tls.Tls, std.test.Asserts }
+{
+    if schedule.path == .Published {
+        assert network_resources() == NetworkResources { sockets: 2, pollers: 1 }
+        assert single_registration().is_some()
+    } else {
+        assert_permit_returned(p)
+        assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+    }
+    let errors = if schedule.fail_close { provide { ReportClosedSocket } { p.close() } }
+        else { p.close() }
+    if schedule.fail_close && schedule.path == .Published {
+        assert errors == [.Io(reported_socket_error())]
+    } else { assert errors.is_empty() }
+    assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+}
+
+priv fn check_reset_peer(mut peer: Peer, schedule: ResetSchedule)
+    needs { std.sys.Net, std.sys.Clock, std.sim.NetCtrl, std.sim.ClockCtrl, tls.Tls, std.test.Asserts }
+    fails { PeerError, std.sys.IoError }
+{
+    expect_reset(mut peer)?
+    if schedule.path == .Published && !schedule.overlap { expect_reset(mut peer)? }
+    let end = try peer_fill(mut peer, 1)
+    if schedule.path is .Interrupted | .MissingAck {
+        assert end == .Err(.Tls(.Truncated { at: .Connected }))
+    } else { assert end == .Err(.End) }
+    assert peer.inbox.is_empty() && queued_ciphertext(peer)? == 0
+}
+
+priv fn measure_reset(config: PairConfig, schedule: ResetSchedule)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls,
+        std.sim.ClockCtrl, std.sim.NetCtrl, std.tasks.Tasks, std.test.Asserts,
+    } fails { PeerError, std.sys.IoError, tls.CertRejected, ErrorKind, PoolError }
+{
+    let p = simulated_pool(.{ max_size: 1, max_lifetime_ns: NS_PER_SECOND })?
+    let (id, peer, sizes) = try {
+        seed_measured(p, config, reset_script(schedule).view_of())?
+    } catch { failure => { let _ = p.close(); fail move failure } }
+    defer close_peer(move peer)
+    assert p.stats().idle == 1 && p.capacity.available_permits() == 0
+    let faults = if schedule.fail_close { FIRST_OWNER } else { 0u8 }
+    let actual = provide { ScriptedDelivery(move sizes) } {
+        run_borrowers(p, id, faults, reset_race(schedule, id))
+    }
+    let expected = expected_reset_trace(schedule, id, p.config.host)
+    check_reset_trace(move actual, expected.view_of())
+    check_reset_shutdown(move p, schedule)
+    check_reset_peer(mut peer, schedule)?
+}
+
+@tag("fault")
+@timeout(ms: 60000)
+test "pool reset and competing checkout refine ticket and physical permit transfers" {
+    provide { SimulatedNetwork, tls.Unaudited, std.tasks.PoolTasks } {
+        let config = simulated_pair_config()?
+        defer close_pair_config(move config)
+        let covered = 0u64
+        for path in [ResetPath.Published, .Interrupted, .MissingAck, .Expired] {
+            for overlap in [true, false] {
+                for fail_close in [true, false] {
+                    measure_reset(config, .{ path, overlap, fail_close })?
+                    assert_no_handles()
+                    covered += 1
+                }
+            }
+        }
+        assert covered == 16
+    }
+}

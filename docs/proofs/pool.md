@@ -30,17 +30,36 @@ The [ownership state](../../mssql/pool/ownership_tests.blood) distinguishes actu
 
 Deliberately duplicating a loan, returning a permit too early, returning a dirty connection or losing a ticket must produce a counterexample for the corresponding invariant. The model assumes each action completes. It does not imply progress for a stalled network, an uncooperative callback or an unfair scheduler.
 
-### Expiry with a second borrower
+### Public checkout with two borrowers
 
-The [service observations](../../mssql/fault/pool_schedule_tests.blood) and [ownership replay](../../mssql/pool/expiry_tests.blood) join the public checkout path to the model for 32 schedules. Each starts with one or two distinct idle connections filling a pool of that size. The test advances the simulated clock by the idle limit. Both borrowers use `Pool.with_session`.
+The [service observers](../../mssql/fault/pool_schedule_tests.blood) take snapshots at network calls, callback entry and borrower return. Both callers use `Pool.with_session`. A bounded barrier holds one borrower still while the other runs. This keeps the policy and semaphore stable between reads.
+
+The [replay](../../mssql/pool/permit_replay_tests.blood) starts in the model's fully idle state. It checks each action against the enabled set and the ownership invariant after each transfer. It derives occupancy and permits from the resulting state and counts policy events independently. The observed trace must match all nine policy fields, available permits and the exact boundary or return value at each step. The model ends with every permit free. The fixture consumes the pool and all peer endpoints, then checks for leaked sockets and pollers.
+
+#### Idle expiry
+
+The [32 expiry schedules](../../mssql/pool/expiry_tests.blood) start with one or two distinct idle connections filling a pool of that size. The test advances the simulated clock by the idle limit.
 
 * Pause inside the close of each expired socket, after the simulated descriptor has been consumed and before the driver can return its permit. Let the second borrower finish during that pause. Also run the second call after the first has returned, using the last close as the pause.
 * At each pause either cancel the first borrower's scope before continuing or let it proceed. Test every subset of failing socket IDs. The reports must retain their order and descriptor identity. A failed retirement takes precedence over cancellation. A fresh dial reaches a controlled DNS failure with outcome `NotSent`.
-* Compare every policy counter and the available semaphore count at close entry, DNS entry and borrower return. A full policy refuses the ticket. An exhausted semaphore after a grant also yields `Full`, with exactly one invalidation. An overlapping dial must use only a previously returned permit.
+* Check the TLS shutdown write, socket close, DNS entry and borrower returns. A full policy refuses the ticket. An exhausted semaphore after a grant also yields `Full`, with exactly one invalidation. An overlapping dial must use only a previously returned permit.
 
-Each replay starts in the model's fully idle state. It checks every action against the enabled set, checks the ownership invariant after each step and ends in shutdown. The fixture consumes the pool and all peer endpoints, then checks for leaked sockets and pollers. Altered observations return a permit early, lose a ticket, add an invalidation, let cancellation hide a close error or name the wrong socket. The replay must detect the changed field at the changed step.
+#### Reset and publication
 
-The barrier keeps the counters stable between observations. This check covers the listed schedules with simulated services. Arbitrary races between instructions, successful login and server-side session reset remain separate obligations.
+The [16 reset schedules](../../mssql/fault/pool_reset_schedule_tests.blood) cross four first-borrower outcomes with two arrival times and a successful or failed socket close. The [expected trace](../../mssql/pool/reset_replay_tests.blood) includes the idle probe, a second quiet read before sending, the reset write and any reply read on the same descriptor. Each successful checkout must preserve its own callback value. The peer checks the complete reset packets and the TLS ending.
+
+| First borrower | Second caller at the pause | Second caller after return |
+| --- | --- | --- |
+| Acknowledged reset and publication | Policy full after the reset write | Reuse the same socket, reset again and return it idle |
+| Cancellation after the write, before reading | Policy full before cancellation | Fresh dial after disposal |
+| DONE without a reset acknowledgement | Policy full during disposal | Fresh dial after disposal |
+| Acknowledged reset at the lifetime limit | Ticket granted during disposal, physical permit unavailable | Fresh dial after disposal |
+
+Cancellation and a missing acknowledgement each yield a reset error at Receive with outcome `Unknown`. Both retain the ticket through socket disposal. Lifetime expiry consumes the ticket before closing and keeps the physical permit until close returns. The forced fresh dials fail at DNS with `NotSent`. A close error belongs to the first borrower's release if it retires the owner, or to the final `Pool.close` if the owner stays idle.
+
+Controls alter one observation at a time. They return a permit early, change a ticket or idle count, add an invalidation, substitute a socket or callback value, let cancellation hide a close error, mark an uncertain reset complete, publish a failed owner or drop a shutdown report. The replay must detect the changed field at the changed step.
+
+These checks use real TLS over simulated services on seeded post-login connections. They cover the listed schedules. Arbitrary races between instructions, successful login and server-side session reset remain separate obligations.
 
 ## Emitted code
 

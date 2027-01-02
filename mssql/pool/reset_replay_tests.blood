@@ -1,0 +1,101 @@
+/// The first owner is held through reset. Failure keeps its ticket until
+/// disposal. Lifetime expiry instead gives up the ticket before close.
+namespace mssql
+
+priv fn expect_reset_write(mut replay: PermitReplay, caller: u64, owner: u8, id: i32) needs { std.test.Asserts } {
+    step_permits(mut replay, .Attempt(caller, .Reuse(owner)))
+    expect_permits(mut replay, .Quiet(id)) // Probe the idle owner before handing it out.
+    step_permits(mut replay, .Attempt(caller, .Admit))
+    expect_permits(mut replay, .Borrowed(caller))
+    step_permits(mut replay, .Attempt(caller, .Reset))
+    expect_permits(mut replay, .Quiet(id)) // Check again before sending RESETCONNECTION.
+    expect_permits(mut replay, .Sent(id))
+}
+
+priv fn expect_publication(mut replay: PermitReplay, caller: u64) needs { std.test.Asserts } {
+    step_permits(mut replay, .Attempt(caller, .Ack))
+    step_permits(mut replay, .Attempt(caller, .Release))
+}
+
+priv fn expected_reset_release(schedule: ResetSchedule, id: i32) -> PoolRelease {
+    let reason: Retirement = match schedule.path {
+        .Expired => .Expired,
+        .Interrupted => .Reset(.{ stage: .Receive, kind: .Cancelled, outcome: .Unknown }),
+        .MissingAck => .Reset(.{
+            stage: .Receive, kind: .Wire(.Protocol("missing reset acknowledgement")), outcome: .Unknown,
+        }),
+        .Published => return .Idle,
+    }
+    let shutdown: Option<ErrorKind> = if schedule.fail_close { .Some(.Io(socket_release_error(id))) } else { .None }
+    .Closed { reason: move reason, rollback: .None, shutdown: move shutdown }
+}
+
+priv fn expect_reset_disposal(mut replay: PermitReplay, schedule: ResetSchedule, id: i32, host: str)
+    needs { std.test.Asserts }
+{
+    if schedule.path == .Expired {
+        step_permits(mut replay, .Attempt(0, .Ack))
+        step_permits(mut replay, .Attempt(0, .Expire))
+        expect_permits(mut replay, .Sent(id)) // TLS close_notify
+    } else {
+        step_permits(mut replay, .Attempt(0, .Retire))
+    }
+    expect_permits(mut replay, .Closing(id))
+    if schedule.overlap && schedule.path != .Interrupted { expect_competing_refusal(mut replay, host) }
+    if schedule.path == .Expired {
+        step_permits(mut replay, .FinishClose(FIRST_OWNER))
+    } else {
+        step_permits(mut replay, .Attempt(0, .Dispose))
+        step_permits(mut replay, .Attempt(0, .Discard))
+    }
+}
+
+priv fn expected_reset_trace(schedule: ResetSchedule, id: i32, host: str)
+    -> Vec<PermitSample> from {} needs { std.test.Asserts }
+{
+    let replay = idle_replay(1)
+    expect_reset_write(mut replay, 0, FIRST_OWNER, id)
+    if schedule.overlap && schedule.path is .Published | .Interrupted {
+        expect_competing_refusal(mut replay, host)
+    }
+    if schedule.path != .Interrupted { expect_permits(mut replay, .Read(id)) }
+    if schedule.path == .Published { expect_publication(mut replay, 0) }
+    else { expect_reset_disposal(mut replay, schedule, id, host) }
+    expect_permits(mut replay, .Settled(1, expected_reset_release(schedule, id)))
+    if !schedule.overlap {
+        if replay.state.idle == FIRST_OWNER {
+            expect_reset_write(mut replay, 1, FIRST_OWNER, id)
+            expect_permits(mut replay, .Read(id))
+            expect_publication(mut replay, 1)
+            expect_permits(mut replay, .Settled(2, .Idle))
+        } else { expect_competing_refusal(mut replay, host) }
+    }
+    finish_replay(move replay)
+}
+
+priv fn check_reset_trace(move actual: Vec<PermitSample>, expected: [PermitSample]) needs { std.test.Asserts } {
+    check_permit_trace(mut actual, expected)
+    for i in 0..expected.len() {
+        let .Settled(value, release) = expected[i].point else { continue }
+        reject_permit_point(mut actual, expected, i, .Settled(0, release.clone()))
+        let .Closed { reason, shutdown, .. } = release else {
+            actual[i].policy.idle -= 1
+            assert permit_drift(actual.view_of(), expected) == .Some(.Policy(i))
+            actual[i].policy.idle += 1
+            continue
+        }
+        reject_permit_point(mut actual, expected, i, .Settled(value, .Idle))
+        if shutdown.is_some() {
+            reject_permit_point(mut actual, expected, i, .Settled(value, .Closed {
+                reason: reason.clone(), rollback: .None, shutdown: .None,
+            }))
+        }
+        if reason is .Reset(error) {
+            let completed = error.clone()
+            completed.outcome = .Completed
+            reject_permit_point(mut actual, expected, i, .Settled(value, .Closed {
+                reason: .Reset(move completed), rollback: .None, shutdown: shutdown.clone(),
+            }))
+        }
+    }
+}
