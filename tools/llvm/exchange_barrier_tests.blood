@@ -1,0 +1,60 @@
+namespace checks
+
+priv fn query_barrier_fixture() -> str {
+    let source = "target datalayout = \"$DARWIN_VERIFIED_LAYOUT\"\ntarget triple = \"$DARWIN_ARM64\"\n"
+    source.push("@__blood_rt_tls = hidden thread_local global [512 x i8] zeroinitializer\n")
+    source.push("declare void @free(ptr) #1\n")
+    source.push("define internal fastcc void @\"$FINISH_DELIVERY_SYMBOL\"() {\nentry_alloca:\n")
+    source.push("  %rtg_8.i.i.i.i = getelementptr inbounds nuw i8, ptr %arg_3, i64 432\n")
+    source.push("  %r_24.i.i.i.i = load i64, ptr %rtg_8.i.i.i.i, align 1\n")
+    source.push("  call void @llvm.memset.p0.i64(ptr writeonly align 1 %storemerge207, i8 0, i64 %r_24.i.i.i.i, i1 true)\n")
+    source.push("  call void asm sideeffect \"\", \"r,~{memory}\"(ptr captures(none) %storemerge207) #1\n")
+    source.push("  ret void\n  uselistorder i64 %r_24.i.i.i.i, { 2, 3, 1, 0, 4 }\n}\n")
+    source.push("attributes #1 = { nounwind }\n")
+    move source
+}
+
+test "query storage observes the original volatile wipe without observing any free" {
+    let ir = query_barrier_fixture()
+    let observed = bind_query_barrier(ir)?
+    let fill = "i8 0, i64 %r_24.i.i.i.i, i1 true)"
+    assert observed.contains("$fill\n  call void @$WIPE_EVENT(ptr %storemerge207, i64 %r_24.i.i.i.i, i1 false)")
+    assert observed.split("call void @$WIPE_EVENT(").len() == 2 && !observed.contains(" asm ")
+    assert (try bind_query_barrier(observed)).is_err()
+    let barrier = memory_barrier("%storemerge207", 1)
+    for (expected, wrong) in [
+        ("aarch64-apple-darwin", "aarch64-unknown-linux-gnu"), (FINISH_DELIVERY_SYMBOL.clone(), "other"),
+        ("i64 432", "i64 424"), ("ptr %arg_3", "ptr %arg_2"), ("ptr %rtg_8.i.i.i.i", "ptr %other"),
+        ("i8 0, i64", "i8 1, i64"), ("i1 true)", "i1 false)"), ("i64 %r_24.i.i.i.i, i1", "i64 %used, i1"),
+        ("~{memory}", "~{flags}"), ("sideeffect \"\"", "sideeffect \"nop\""), ("nounwind", "nounwind nofree"),
+        ("captures(none) %storemerge207", "captures(none) %other"), ("{ 2, 3, 1, 0, 4 }", "{ 2, 3, 0, 1, 4 }"),
+        (barrier.clone(), "$barrier\n  $barrier"), (barrier.clone(), "call void @change()\n  $barrier"),
+    ] {
+        let changed = replace_once(ir, expected, wrong)?
+        assert (try bind_query_barrier(changed)).is_err()
+    }
+}
+
+test "a wipe-only assumption has one model and separate source and body counts" {
+    let proof = contract(EXCHANGE_BUFFER, .Packet, 1, "old", "new")
+    proof.assumption = .WipeBarrier
+    reject_modeled_prerequisite(proof.assumption)?
+    assert !uses_external_clock(proof.assumption) && !models_darwin_close(proof.assumption)
+    let witnesses = host_witnesses(proof.assumption)
+    assert witnesses.len() == 1 && witnesses[0].symbol == WIPE_EVENT
+    assert host_script(witnesses[0])?.contains("verify_wipe_barrier")
+    let modules = Modules { directory: "" }
+    modules.primary.insert(proof.name.clone(), .{ shard: "unit", symbol: "owner" })
+    let evidence = direct_evidence([proof], modules)?
+    assert evidence.wipe.functions == 1 && evidence.wipe.goals == 1 && evidence.wipe.controls == 1
+    assert evidence.clock_and_wipe.functions == 0 && evidence.ordinary.functions == 0
+    assert evidence.table.ends_with("\t$EXCHANGE_ASSUMPTION\n")
+    let status = ProofStatus {}
+    record_status(mut status, .{
+        source: "tds/transfer/input_buffer.blood", symbol: EXCHANGE_BUFFER, requirements: "R01", note: "stream",
+    }, evidence.proved)?
+    assert status.tds == ContractCounts { targeted: 1, with_wipe: 1 }
+    assert contract_summary(status)?.ends_with("all\t1\t1\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t1\t100.0\n")
+    status.tds.with_wipe += 1
+    assert (try contract_summary(status)).is_err()
+}
