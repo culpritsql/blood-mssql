@@ -1,0 +1,90 @@
+/// A piece can end after just the low byte of a UTF-16 code unit.
+namespace tds
+
+priv fn append_text_pieces(mut out: Vec<u8>, total: u64, payload: [u8]) {
+    out.push_u64_le(total)
+    out.push_u32_le(1)
+    out.push(payload[0])
+    out.push_u32_le((payload.len() - 1).to_u32())
+    out.push_bytes(payload[1..])
+    out.push_u32_le(0)
+}
+
+priv fn max_text_body() -> Vec<u8> from {} fails { std.Malformed } {
+    reply_bytes([
+        "810200",
+        "000000000100e7ffff0904d00034016e00",
+        "000000000100a7ffff0904d00034017600",
+    ])?
+}
+
+priv fn fragmented_text_row(mut out: Vec<u8>, total: u64, unit: u16, byte: u8) {
+    let utf16: Vec<u8> = []
+    for _ in 0u64..96 { utf16.push_u16_le(unit) }
+    out.push(0xd1)
+    append_text_pieces(mut out, total, utf16)
+    append_text_pieces(mut out, total, Vec.filled<u8>(192, byte))
+}
+
+@tag("host")
+test "fragmented MAX text reuses private storage across both total modes" {
+    let body = max_text_body()?
+    fragmented_text_row(mut body, PLP_UNKNOWN, 0x03bb, 0x80)
+    fragmented_text_row(mut body, 192, 0x00e9, 0x83)
+    fragmented_text_row(mut body, PLP_UNKNOWN, 0x03bc, 0xe9)
+    let stream = field_stream(move body)?
+    let slot = stream.next()?
+    assert slot == .Some(.Row([.Text(std.text.repeat("λ", 96)), .Text(std.text.repeat("€", 192))]))
+    for (unit, symbol) in [("é", "ƒ"), ("μ", "é")] {
+        let before = std.perf.heap_allocs()
+        let delivered = stream.next_into(mut slot)?
+        let after = std.perf.heap_allocs()
+        assert delivered && before == after
+        assert slot == .Some(.Row([.Text(std.text.repeat(unit, 96)), .Text(std.text.repeat(symbol, 192))]))
+    }
+    assert stream.next_into(mut slot)? && slot == .Some(.EndSet(.None))
+    assert !stream.finish()?.failed
+}
+
+test "a rejected split surrogate clears the borrowed row without mutating earlier aliases" {
+    let body = max_text_body()?
+    fragmented_text_row(mut body, 192, 0x03bb, 0x80)
+    fragmented_text_row(mut body, PLP_UNKNOWN, 0x00e9, 0xe9)
+    fragmented_text_row(mut body, 192, 0xd800, 0x41)
+    let stream = field_stream(move body)?
+    let slot = stream.next()?
+    let kept = slot.clone()
+    assert stream.next_into(mut slot)?
+    assert slot == .Some(.Row([.Text(std.text.repeat("é", 96)), .Text(std.text.repeat("é", 192))]))
+    let assert .Err(problem) = try stream.next_into(mut slot)
+    assert problem.cause is .Protocol(_) && slot.is_none()
+    let assert .Err(terminal) = try stream.finish()
+    assert terminal == problem
+    assert kept == .Some(.Row([.Text(std.text.repeat("λ", 96)), .Text(std.text.repeat("€", 192))]))
+}
+
+test "a bad PLP total takes precedence over malformed text and leaves the next token intact" {
+    let wire = WireType { sql_type: .Text, tag: 0xe7, width: 0xffff, format: .Data(.Utf16) }
+    let framed: Vec<u8> = []
+    append_text_pieces(mut framed, 4, [0x00, 0xd8, 0x00])
+    framed.push(0xfd)
+    let r = std.bytes.Reader.new(framed)
+    let assert .Err(issue) = try read_value(mut r, wire)
+    assert issue == .Protocol("short PLP data")
+    assert r.pos() == framed.len() - 1
+}
+
+@tag("large")
+test "text assembled on either side of the scratch limit has the same value and exact end" {
+    for size in [16_382u64, 16_384, 16_386] {
+        let utf16: Vec<u8> = []
+        for _ in 0u64..size / 2 { utf16.push_u16_le(0x03bb) }
+        let framed: Vec<u8> = []
+        append_text_pieces(mut framed, PLP_UNKNOWN, utf16)
+        framed.push(0xfd)
+        let wire = WireType { sql_type: .Text, tag: 0xe7, width: 0xffff, format: .Data(.Utf16) }
+        let reader = std.bytes.Reader.new(framed)
+        assert read_value(mut reader, wire)? == .Text(std.text.repeat("λ", size / 2))
+        assert reader.pos() == framed.len() - 1
+    }
+}

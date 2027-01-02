@@ -18,7 +18,7 @@ The [field reader](../../tds/codec/data.blood) uses three length formats. A SQL 
 
 The two-byte short prefix is consumed before checking the width. The ordinary reader and the [VECTOR replacement path](native-types.md) use the same validated length and [bounded read](../../verification/llvm/tds.read_span.saw). A complete permitted field is consumed before a conversion failure. An incomplete body leaves the cursor just after the prefix. A NULL consumes two bytes for short data, one for legacy and eight for PLP. A nonzero legacy pointer length requires a single span containing the pointer and timestamp. The four-byte count follows it. A metadata conflict takes precedence over the local 16 MiB limit. The [span proof](../../verification/llvm/tds.read_legacy_span.saw) independently compares borrowed bytes.
 
-The PLP entry contract applies the advertised capacity to bounded UDT data. A nonzero known total over that capacity can fail before reading any chunk count. A permitted total includes both zero and the unknown sentinel. An empty value needs a zero chunk count and a compatible total. The contract checks a final fixed UDT width mismatch even with a valid empty terminator. The reader borrows a complete first piece when a zero count follows it. A fragmented field starts an accumulation buffer before entering the [chunk loop](#plp-loop-and-cleanup).
+The PLP entry contract applies the advertised capacity to bounded UDT data. A nonzero known total over that capacity can fail before reading any chunk count. A permitted total includes both zero and the unknown sentinel. An empty value needs a zero chunk count and a compatible total. The contract checks a final fixed UDT width mismatch even with a valid empty terminator. The reader borrows a complete first piece when a zero count follows it. A fragmented field follows either the [measure-and-copy path or the append loop](#plp-loop-and-cleanup).
 
 The two conversion entry contracts use uninitialized source storage for rejected lengths from zero through 2⁶³ − 1. Odd UTF-16 lengths return Protocol even when oversized. Even UTF-16 lengths over 16 MiB and oversized custom code pages return Limit. The custom code pages exclude the standard-library CP1252 and UTF-8 paths, which have different entry points.
 
@@ -97,8 +97,9 @@ size.
 | [take_lob_storage](../../verification/llvm/tds.take_lob_storage.saw) | 2 | For binary, IMAGE and UDT values, transfer the same address, length and capacity through 32,767 bytes. Leave a typed NULL in the vacated slot. An absent index cannot read any row contents. |
 | [lob_text_buffer](../../verification/llvm/tds.lob_text_buffer.saw) | 2 | Reject all inline lengths and external static text of at most 23 or over 32,767 bytes through 16 MiB without reading the payload. |
 | [first_plp_chunk](../../verification/llvm/tds.first_plp_chunk.saw) | 5 | Check first-piece failures, empty values, a complete span followed by a zero count and a mismatched known total. An incomplete or nonzero next count leaves the first payload borrowed and the cursor at the next count. |
-| [measure_plp_binary](../../verification/llvm/tds.measure_plp_binary.saw) | 4 | From any initial byte count, stop on a terminator or malformed piece, either immediately or after one more complete piece. Check the final length or error class and the reader position. |
-| [copy_plp_binary](../../verification/llvm/tds.copy_plp_binary.saw) | 4 | Copy two validated nonempty pieces into a private, initially empty buffer. Exercise both short and bulk moves in both positions, including mixed widths. Check every possible byte and skip the intervening length. |
+| [measure_plp_bytes](../../verification/llvm/tds.measure_plp_bytes.saw) | 4 | From any initial byte count, stop on a terminator or malformed piece, either immediately or after one more complete piece. Check the final length or error class and the reader position. |
+| [copy_plp_piece](../../verification/llvm/tds.copy_plp_piece.saw) | 3 | Check any byte of the assigned piece or unused tail. With a fresh destination, check safety and read back the first byte. Allow null addresses for an empty copy. |
+| [copy_plp_bytes](../../verification/llvm/tds.copy_plp_bytes.saw) | 4 | Copy two validated nonempty pieces into a mutable slice. For all four combinations of widths through and above 16 bytes, skip the intervening count and check any byte of the result or unused tail. |
 | [read_binary_into](../../verification/llvm/tds.read_binary_into.saw) | 6 | Check short binary, rowversion and IMAGE framing. A malformed field or NULL leaves the prior cell untouched. Complete nonempty values reuse sufficient compatible private backing, preserving its address, capacity and unused bytes. |
 | [owned_payload](../../verification/llvm/tds.owned_payload.saw) | 2 | With private backing through 32,767 bytes, copy any nonempty body that fits. Check an arbitrary index across the new value and the untouched tail. |
 | [decode_lob_span](../../verification/llvm/tds.decode_lob_span.saw) | 3 | Empty binary and UDT values, fixed-width rejection and odd Unicode lengths before the first code unit is read. |
@@ -165,28 +166,37 @@ The [compiled budget](../../verification/loops/tds.single_byte_size.budget.saw) 
 
 ## PLP loop and cleanup
 
-When a prior binary buffer cannot fit the known total or the first piece,
-the [reader wrapper](../../verification/loops/tds.read_plp.cfg) passes the
-validated first length into the [measurement loop](../../verification/loops/tds.measure_plp_binary.cfg).
-Its [step proof](../../verification/loops/tds.measure_plp_binary.step.saw)
-covers every 64-bit accumulated length, total and capacity. A continuing
+The [reader wrapper](../../verification/loops/tds.read_plp.cfg) measures
+fragmented UTF-16 and Windows-1252 fields before decoding them. Binary and
+UDT fields use the same path when prior storage cannot hold the known total
+or, for an unknown total, the first piece. The
+[measurement loop](../../verification/loops/tds.measure_plp_bytes.cfg)
+starts with the validated first length. Its
+[step proof](../../verification/loops/tds.measure_plp_bytes.step.saw)
+covers every 64-bit accumulated length, total and capacity. Each continuing
 piece must fit both quotas and the 16 MiB limit, grow the count without
 overflow and consume at least five bytes. Completion returns the exact
 accumulated count. Refusal reports Limit or Protocol at the checked cursor.
 
-Only after successful measurement does the wrapper request space for the
-observed length. It passes the immutable slice from the first payload
-through the terminator into the [copy loop](../../verification/loops/tds.copy_plp_binary.cfg).
-The [copy step](../../verification/loops/tds.copy_plp_binary.step.saw)
-assumes a nonempty payload followed by four available count bytes and
-enough private capacity. It appends exactly that payload, reports the
-next little-endian count and advances by the payload length plus four.
-A watched byte ranges over the entire allocation, including the old prefix
-and the unused tail. Another run leaves all destination bytes uninitialized
-to check that the step reads no spare storage. The step accepts any next
-count. The caller must supply the validated slice and preserve its contents
-between measurement and copying. The allocator and an unbounded composition
-of the two complete runs remain outside these checks.
+After successful measurement, the [copy loop](../../verification/loops/tds.copy_plp_bytes.cfg)
+takes a private mutable destination and the immutable span from the first
+payload through the terminator. Both offsets start at zero. The
+[copy step](../../verification/loops/tds.copy_plp_bytes.step.saw) requires
+a nonempty piece followed by four available count bytes and enough output
+space. Across input and output lengths through 16 MiB, it proves that the
+output offset advances by exactly the payload length, the input remaining
+decreases by at least five bytes, and the next width is the unmodified
+little-endian count. The source bytes and the destination descriptor remain
+unchanged. An arbitrary output index checks the copied byte or the untouched
+prefix and tail. A second run leaves the destination uninitialized to detect
+any read of spare storage.
+
+For disjoint slices with sufficient room, Blood compiles the
+[piece helper](../../verification/llvm/tds.copy_plp_piece.saw) to a bulk
+copy for nonempty input. The direct and step checks execute the emitted
+code. The caller must preserve the validated span between measurement and
+copying. The step accepts any next count. These checks leave allocation and
+unbounded composition of the two loops open.
 
 The [outlined step](../../verification/loops/tds.read_plp.step.saw) executes the actual [chunk reader](../../verification/llvm/tds.read_plp_chunk.saw) inside the PLP loop. The [shared reference](../../verification/llvm/chunk.saw) covers every 64-bit total and declared capacity. The current payload is either empty with no storage or has a private initialized allocation of at most 32 MiB. Its length can range from zero to the full allocation. All failures and terminators are admitted independently of spare capacity. Successful appends require sufficient capacity without growth.
 

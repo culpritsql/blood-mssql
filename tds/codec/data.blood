@@ -113,23 +113,33 @@ priv fn read_plp(
         .Complete(bytes) => return decode_lob_span(bytes, wire, encoding, decoding, move prior)?,
         .First(bytes) => bytes,
     }
-    if wire.sql_type is .Binary | .Udt {
+    let binary = wire.sql_type is .Binary | .Udt
+    let measure = if binary {
         let minimum = if stream.total == PLP_UNKNOWN { first.len() } else { stream.total }
-        if prior.cap() < minimum || prior.cap() > MAX_PACKET_SIZE {
-            let width = first.len()
-            let start = r.pos() - width
-            let size = measure_plp_binary(mut r, width, stream.total, stream.capacity)?
-            let payload = Vec.with_capacity<u8>(size)
-            copy_plp_binary(mut payload, r.view_of()[start..r.pos()], width)
-            return plp_binary(wire, move payload)?
+        prior.cap() < minimum || prior.cap() > MAX_PACKET_SIZE
+    } else {
+        encoding is .Utf16 | .Windows1252
+    }
+    if measure {
+        let width = first.len()
+        let start = r.pos() - width
+        let size = measure_plp_bytes(mut r, width, stream.total, stream.capacity)?
+        let bytes = r.view_of()[start..r.pos()]
+        if !binary {
+            return decode_plp_text(bytes, width, size, wire, encoding, decoding, move prior)?
         }
+        let payload = Vec.filled<u8>(size, 0)
+        copy_plp_bytes(mut payload, bytes, width)
+        return plp_binary(wire, move payload)?
+    }
+    if binary {
         stream.payload = std.mem.replace(mut prior, [])
         stream.payload.clear()
     }
     stream.payload.push_bytes(first)
     while read_plp_chunk(mut r, mut stream)? {}
     let Plp { payload, .. } = move stream
-    if wire.sql_type is .Binary | .Udt {
+    if binary {
         let too_large = payload.cap() > MAX_PACKET_SIZE && payload.len() <= MAX_PACKET_SIZE
         if too_large || payload.cap() > MAX_LOB_EXPANSION * payload.len() {
             return plp_binary(wire, payload.view_of().to_vec())?
@@ -142,9 +152,25 @@ priv fn read_plp(
     decode_lob_span(payload, wire, encoding, decoding, move prior)?
 }
 
+// Assemble only validated data. Small fields can borrow bounded scratch
+// while their decoded result takes ownership of a different allocation.
+@inline(never)
+priv fn decode_plp_text(
+    bytes: [u8], first: u64, size: u64, wire: WireType, encoding: DataEncoding, decoding: TextDecoding, move prior: Vec<u8>,
+) -> Value from {} fails { Error } {
+    let scratch = [0u8; 16_384]
+    if size <= scratch.len() {
+        copy_plp_bytes(mut scratch[..size], bytes, first)
+        return decode_lob_span(scratch[..size], wire, encoding, decoding, move prior)?
+    }
+    let payload = Vec.filled<u8>(size, 0)
+    copy_plp_bytes(mut payload, bytes, first)
+    decode_lob_span(payload, wire, encoding, decoding, move prior)?
+}
+
 // A length hint may rule out reuse. Only fully validated chunks justify a
 // new allocation. Count the already checked first piece exactly once.
-priv fn measure_plp_binary(mut r: std.bytes.Reader, first: u64, total: u64, capacity: u64) -> u64 fails { Error } {
+priv fn measure_plp_bytes(mut r: std.bytes.Reader, first: u64, total: u64, capacity: u64) -> u64 fails { Error } {
     let size = first
     loop {
         let piece = read_plp_piece(mut r, total, capacity, size)?
@@ -155,14 +181,26 @@ priv fn measure_plp_binary(mut r: std.bytes.Reader, first: u64, total: u64, capa
 
 // The validated span starts at the first payload byte and ends immediately
 // after the zero count. Leave every intervening chunk header out of the value.
-priv fn copy_plp_binary(mut payload: Vec<u8>, bytes: [u8], first: u64) {
+priv fn copy_plp_bytes(mut payload: [u8], bytes: [u8], first: u64) {
     let offset = 0u64
+    let used = 0u64
     let width = first
     while width != 0 {
         let end = offset + width
-        payload.push_bytes(bytes[offset..end])
+        copy_plp_piece(mut payload[used..used + width], bytes[offset..end])
+        used += width
         width = std.bytes.load_u32_le(bytes, end).to_u64()
         offset = end + 4
+    }
+}
+
+// The two spans cover the same validated piece. Copy its payload only.
+@inline(always)
+priv fn copy_plp_piece(mut dst: [u8], src: [u8]) {
+    let i = 0u64
+    while i < src.len() {
+        dst[i] = src[i]
+        i += 1
     }
 }
 

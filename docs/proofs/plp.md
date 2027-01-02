@@ -2,7 +2,7 @@
 
 [MS-TDS 42.0 §2.2.5.2.3](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-tds/) frames a value with an eight-byte little-endian total and a sequence of four-byte little-endian chunk counts and bodies. The total `2⁶⁴ − 1` is NULL and ends the field immediately. The next lower value means unknown length. Every non-NULL value ends with a zero count. Lengths count bytes, so a chunk boundary may divide a character.
 
-The [reader](../../tds/codec/data.blood) checks a whole piece before appending its bytes. It decodes characters once, after the terminator. The [scanner](../../tds/response/stream/plp.blood) can reserve the future end of a chunk before the body arrives. The [declared value writer](../../tds/codec/declared_value.blood) chooses either total mode and emits at most one nonempty chunk.
+The [reader](../../tds/codec/data.blood) can borrow a complete single piece. For a fragmented field, it either appends each validated piece or [measures the complete field before copying its pieces](symbolic-data.md#plp-loop-and-cleanup). It decodes characters once, after the terminator. The [scanner](../../tds/response/stream/plp.blood) can reserve the future end of a chunk before the body arrives. The [declared value writer](../../tds/codec/declared_value.blood) chooses either total mode and emits at most one nonempty chunk.
 
 ## Compiled contracts
 
