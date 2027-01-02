@@ -1,0 +1,123 @@
+/// Each shared workload has equal weight regardless of row count.
+/// The numerator is the opponent's elapsed time for the same rows.
+namespace checks
+
+@derive(Copy)
+priv struct ThroughputRatio {
+    priv other_ns: u64,
+    priv blood_ns: u64,
+}
+
+priv fn compare_throughput(a: ThroughputRatio, b: ThroughputRatio) -> Ordering {
+    let left = std.u64.mul_wide(a.other_ns, b.blood_ns)
+    let right = std.u64.mul_wide(b.other_ns, a.blood_ns)
+    left.hi.cmp(right.hi).then(left.lo.cmp(right.lo))
+}
+
+// Average the two central fractions (identical for odd counts), then
+// round once to three decimals. Their cross-products can sum to 129 bits.
+priv fn median_throughput(mut ratios: Vec<ThroughputRatio>) -> str from {} fails { Failure } {
+    if ratios.is_empty() { return "-" }
+    ratios.sort_by(|a: ThroughputRatio, b: ThroughputRatio| { compare_throughput(a, b) })
+    let a = ratios[(ratios.len() - 1) / 2]
+    let b = ratios[ratios.len() / 2]
+    let x = std.bigint.BigInt.from_u64(a.blood_ns)
+    let y = std.bigint.BigInt.from_u64(b.blood_ns)
+    let sum = y.mul(std.bigint.BigInt.from_u64(a.other_ns)).add(x.mul(std.bigint.BigInt.from_u64(b.other_ns)))
+    let unit = x.mul(y)
+    let scaled = sum.mul(std.bigint.BigInt.from_u64(1000)).add(unit)
+    let .Ok(rounded) = try scaled.div(unit.add(unit)) else { fail .Evidence("zero comparison time") }
+    let digits = rounded.to_str()
+    if digits == "0" { return "<0.001" }
+    while digits.len() < 4 { digits = "0$digits" }
+    let point = digits.len() - 3
+    "${digits[..point]}.${digits[point..]}"
+}
+
+priv struct Standing {
+    priv ratios: Vec<ThroughputRatio> = [],
+    priv wins: u64 = 0,
+    priv ties: u64 = 0,
+    priv pooled_target: u64 = 0,
+    priv every_target: u64 = 0,
+    priv losses: Vec<str> = [],
+}
+
+priv fn throughput_ratio(
+    totals: ComparisonTotals, visit: bool, opponent: Opponent,
+) -> Option<ThroughputRatio> fails { Failure } {
+    let blood = if visit { totals.visit } else { totals.pull }
+    let .Some(api) = blood else { fail .Evidence("missing Blood measurements") }
+    let (winner, _) = fastest_opponent(totals.competitors, opponent)
+    let .Some(i) = winner else { return .None }
+    let other = totals.competitors[i].elapsed_ns
+    if api.elapsed_ns == 0 || other == 0 { fail .Evidence("zero comparison time") }
+    .Some(.{ other_ns: other, blood_ns: api.elapsed_ns })
+}
+
+// A different competitor may lead each order of each round.
+priv fn every_order_meets_target(
+    orders: [ComparisonTotals], visit: bool, opponent: Opponent,
+) -> bool fails { Failure } {
+    if orders.is_empty() { fail .Evidence("missing comparison orders") }
+    let met = true
+    for order in orders {
+        let .Some(ratio) = throughput_ratio(order, visit, opponent)? else { fail .Evidence("missing competitor order") }
+        if !meets_throughput_target(ratio.blood_ns, ratio.other_ns) { met = false }
+    }
+    met
+}
+
+priv fn standings_row(
+    workloads: [WorkloadTotals], visit: bool, opponent: Opponent,
+) -> [str; 8] from {} fails { Failure } {
+    let result = Standing {}
+    for job in workloads {
+        let .Some(ratio) = throughput_ratio(job.pooled, visit, opponent)? else { continue }
+        result.ratios.push(ratio)
+        if ratio.blood_ns < ratio.other_ns { result.wins += 1 }
+        else if ratio.blood_ns == ratio.other_ns { result.ties += 1 }
+        else { result.losses.push(job.shape.clone()) }
+        if meets_throughput_target(ratio.blood_ns, ratio.other_ns) { result.pooled_target += 1 }
+        if every_order_meets_target(job.orders, visit, opponent)? { result.every_target += 1 }
+    }
+    let label = match opponent {
+        .Driver(id) => id,
+        .FastestRust => "fastest Rust",
+        .FastestOther => "fastest other",
+    }
+    let median = median_throughput(mut result.ratios)?
+    let losses = if result.losses.is_empty() { "-" } else { std.text.join(result.losses, ", ") }
+    [label.clone(), "${result.ratios.len()}/${workloads.len()}", move median, "${result.wins}",
+        "${result.ties}", "${result.pooled_target}", "${result.every_target}", move losses]
+}
+
+priv fn append_standing(mut table: str, row: [str; 8]) {
+    let space = std.text.Char(32)
+    let widths = [6u64, 7, 4, 4, 9, 13]
+    table.push("\n")
+    std.text.push_pad_end(mut table, row[0], 13, space)
+    for i in 0..widths.len() {
+        table.push("  ")
+        std.text.push_pad_start(mut table, row[i + 1], widths[i], space)
+    }
+    table.push("  ${row[7]}")
+}
+
+priv fn append_standings(mut table: str, mode: BloodClient, workloads: [WorkloadTotals]) fails { Failure } {
+    table.push("\nThroughput = competitor time / Blood time. Shared excludes unsupported workloads.")
+    for visit in [false, true] {
+        if (visit && mode == .Pull) || (!visit && mode == .Visit) { continue }
+        let method = if visit { "QueryStream.for_each" } else { "QueryStream.next_into" }
+        table.push("\n\n$method")
+        append_standing(mut table, [
+            "competitor", "shared", "median×", "wins", "ties",
+            "pooled≥${THROUGHPUT_TARGET}×", "every pass≥${THROUGHPUT_TARGET}×", "pooled losses",
+        ])
+        for driver in client_catalog() {
+            if driver != "blood" { append_standing(mut table, standings_row(workloads, visit, .Driver(driver.clone()))?) }
+        }
+        append_standing(mut table, standings_row(workloads, visit, .FastestRust)?)
+        append_standing(mut table, standings_row(workloads, visit, .FastestOther)?)
+    }
+}

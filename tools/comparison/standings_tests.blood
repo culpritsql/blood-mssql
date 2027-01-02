@@ -1,0 +1,79 @@
+namespace checks
+
+// Tiberius leads the pooled Rust times. Only the last reverse order
+// switches to mssql-rs. The two clients do not both support Json.
+priv fn standings_round(groups: [ReplayGroup], round: u64) -> Vec<ClientPass> from {} fails { Failure } {
+    let runs: Vec<ClientPass> = []
+    for direction in replay_directions() {
+        for i in 0..groups.len() {
+            let group = groups[i]
+            for driver in round_order(group.drivers, round, direction, i) {
+                let elapsed = match driver {
+                    "blood" => 10u64,
+                    "blood-visit" => 5u64,
+                    "tiberius" => 24u64,
+                    "mssql-rs" => {
+                        let last_order = round == 1 && direction == "Reverse"
+                        if group.job.shape == "Json" || last_order { 10u64 } else { 30u64 }
+                    },
+                    "go" => 8u64,
+                    _ => fail .Evidence("unexpected fixture client"),
+                }
+                let receipt = client_fixture(group.job)
+                for k in 0..receipt.client.samples.len() { receipt.client.samples[k].duration_ns = elapsed }
+                runs.push(.{
+                    direction: direction.clone(), shape: group.job.shape.clone(),
+                    driver: driver.clone(), receipt: move receipt,
+                })
+            }
+        }
+    }
+    move runs
+}
+
+test "standings select the fastest shared driver per workload and per order in every round" {
+    let drivers: Vec<str> = ["blood", "blood-visit", "tiberius", "mssql-rs", "go"]
+    let plan = plan_shapes(drivers, ["Numeric", "Json"])?
+    let rounds = [standings_round(plan.groups, 0)?, standings_round(plan.groups, 1)?]
+    let summary = comparison_summary(plan.groups, 2, rounds)?
+    let jobs = summary.workloads
+    assert standings_row(jobs, false, .Driver("tedious"))? == ["tedious", "0/2", "-", "0", "0", "0", "0", "-"]
+    assert standings_row(jobs, false, .Driver("go"))? == ["go", "1/2", "0.800", "0", "0", "0", "0", "Numeric"]
+    assert standings_row(jobs, false, .Driver("tiberius"))? == ["tiberius", "1/2", "2.400", "1", "0", "1", "1", "-"]
+    assert standings_row(jobs, false, .FastestRust)? == ["fastest Rust", "2/2", "1.700", "1", "1", "1", "0", "-"]
+    assert standings_row(jobs, false, .FastestOther)? == ["fastest other", "2/2", "0.900", "0", "1", "0", "0", "Numeric"]
+    assert standings_row(jobs, true, .FastestRust)? == ["fastest Rust", "2/2", "3.400", "2", "0", "2", "2", "-"]
+    assert standings_row(jobs, true, .FastestOther)? == ["fastest other", "2/2", "1.800", "2", "0", "1", "1", "-"]
+}
+
+test "pooled wins and the twofold threshold use exact integer comparisons near the u64 limit" {
+    let limit = std.u64.MAX
+    assert meets_throughput_target(limit / 2, limit)
+    assert !meets_throughput_target(limit / 2 + 1, limit)
+    let faster = ThroughputRatio { blood_ns: limit - 1, other_ns: limit }
+    let slower = ThroughputRatio { blood_ns: limit, other_ns: limit - 1 }
+    assert compare_throughput(faster, slower) == .Greater
+    let close: Vec<ThroughputRatio> = [faster, slower]
+    assert median_throughput(mut close)? == "1.000"
+    let ratios: Vec<ThroughputRatio> = [faster, .{ blood_ns: 1, other_ns: limit }, .{ blood_ns: 3, other_ns: 4 }]
+    assert median_throughput(mut ratios)? == "1.333"
+
+    let order = ComparisonTotals {}
+    record_driver(mut order, .{ name: "blood", elapsed_ns: limit / 2 - 1, cpu_ns: 1 })
+    record_driver(mut order, .{ name: "go", elapsed_ns: limit / 2, cpu_ns: 1 })
+    let pooled = ComparisonTotals {}
+    record_driver(mut pooled, .{ name: "blood", elapsed_ns: limit - 3, cpu_ns: 2 })
+    record_driver(mut pooled, .{ name: "go", elapsed_ns: limit - 1, cpu_ns: 2 })
+    let job = WorkloadTotals { shape: "Numeric", pooled: move pooled, orders: [order.clone(), move order] }
+    assert standings_row([move job], false, .FastestOther)? == ["fastest other", "1/1", "1.000", "1", "0", "0", "0", "-"]
+}
+
+test "every order needs comparable timings even after the first missed target" {
+    let totals = ComparisonTotals {}
+    record_driver(mut totals, .{ name: "blood", elapsed_ns: 10, cpu_ns: 1 })
+    assert (try throughput_ratio(totals, true, .FastestOther)) is .Err(.Evidence(_))
+    assert throughput_ratio(totals, false, .FastestOther)? is .None
+    let missing = totals.clone()
+    record_driver(mut totals, .{ name: "go", elapsed_ns: 19, cpu_ns: 1 })
+    assert (try every_order_meets_target([move totals, move missing], false, .FastestOther)) is .Err(.Evidence(_))
+}
