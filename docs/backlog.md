@@ -4,6 +4,8 @@
 
 An application can use the [three packages](../README.md#choose-a-package) on Blood 0.0.30. The remaining work covers both new functionality and qualification of existing paths. A release needs repeatable evidence for each behavior it advertises.
 
+See the [integration sequence](implementation-plan.md#work-remaining-before-release) for package owners, requirement IDs and evidence needed before release.
+
 ## Delivery order
 
 This order puts connection ownership and recovery first. Work on independent proofs and real test environments can proceed in parallel. Each row remains open until its acceptance checks pass for the supported environments.
