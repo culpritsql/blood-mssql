@@ -1,0 +1,101 @@
+namespace checks
+
+test "refill binds the counted receiver and excludes other host profiles" {
+    let source = reader_refill_contract()
+    let requested = RequestedModules {}
+    request_contract(mut requested, source)?
+    assert requested.support.len() == 2 && requested.support.contains(REFILL_RECEIVER)
+    assert requested.support.contains(visitor_symbol(REFILL_RECEIVER)?)
+    assert (try request_contract(mut requested, source)).is_err()
+    require_callback_mode(.Packet, .Standalone, .None, .PacketRefill)?
+    assert (try require_callback_mode(.Packet, .Component, .None, .PacketRefill)).is_err()
+    assert (try require_callback_mode(.Packet, .Standalone, .Some(row_reader_thread()), .PacketRefill)).is_err()
+    assert (try require_callback_mode(.Fallible, .Standalone, .None, .PacketRefill)).is_err()
+    let changed = source.clone()
+    changed.partition_law = .None
+    assert (try require_refill_profile(changed)).is_err()
+    changed.partition_law = source.partition_law.clone()
+    changed.callback = .None
+    assert (try require_refill_profile(changed)).is_err()
+    changed.callback = .Some(.BufferedPull)
+    assert (try require_refill_profile(changed)).is_err()
+    for i in 0..source.helpers.len() {
+        let missing = source.clone()
+        let _ = missing.helpers.try_remove(i)
+        assert (try require_refill_profile(missing)).is_err()
+    }
+    let altered = source.clone()
+    altered.assumption = .Clock
+    assert (try require_refill_profile(altered)).is_err()
+    altered.assumption = .None
+    altered.secondary_control = .None
+    assert (try require_refill_profile(altered)).is_err()
+}
+
+test "refill thunk passes the writable byte descriptor and the named trace" {
+    let thunk = visitor_symbol(REFILL_RECEIVER)?
+    let arguments = "ptr noalias nonnull align 8 dereferenceable(24) %arg_0, ptr noalias nonnull align 8 dereferenceable(32) %arg_1"
+    let ir = "\ndefine hidden fastcc noundef i1 @$REFILL_RECEIVER($arguments) inlinehint #0 {\n}\n"
+    ir.push("define linkonce_odr hidden fastcc i1 @$thunk(ptr %t_0, ptr %env) alwaysinline #0 {\n")
+    ir.push("entry:\n  %cp_0 = getelementptr inbounds [1 x ptr], ptr %env, i64 0, i64 0\n")
+    ir.push("  %c_0 = load ptr, ptr %cp_0, align 8\n")
+    ir.push("  %r = tail call fastcc i1 @$REFILL_RECEIVER(ptr %t_0, ptr nonnull align 8 %c_0)\n  ret i1 %r\n}\n")
+    require_refill_thunk(ir, thunk)?
+    for (before, after) in [
+        ("dereferenceable(24)", "dereferenceable(32)"), ("dereferenceable(32)", "dereferenceable(24)"),
+        ("ptr %env, i64 0", "ptr %t_0, i64 0"), ("ptr %cp_0, align", "ptr %env, align"),
+        ("ptr %t_0, ptr nonnull", "ptr %c_0, ptr nonnull"), ("ret i1 %r", "ret i1 true"),
+    ] {
+        assert (try require_refill_thunk(replace_once(ir, before, after)?, thunk)).is_err()
+    }
+}
+
+priv fn refill_test_entry(symbol: str, argument: str) -> str {
+    let result = "ptr noalias nonnull sret($REFILL_RESULT) align 8 dereferenceable(40) %__sret"
+    let reader = "ptr noalias nonnull align 8 dereferenceable(64) %arg_0"
+    "\ndefine internal fastcc void @$symbol($result, $reader, $argument) inlinehint #0 {\n"
+}
+
+test "refill forwards one captured input with the reader and result slot" {
+    let thunk = visitor_symbol(REFILL_RECEIVER)?
+    let fixture = "blood$$mssql.sql_mssql.sql.exercise_refill$$0123456789abcdef0123456789abcdef"
+    let ir = refill_test_entry(fixture, "ptr noalias nonnull align 8 dereferenceable(32) %arg_1")
+    ir.push("  %closure = alloca { ptr, ptr }, align 8\n")
+    ir.push("  %call_arg_0_0_0 = alloca [1 x ptr], align 8\n")
+    ir.push("  %se_0_0 = getelementptr inbounds [1 x ptr], ptr %call_arg_0_0_0, i64 0, i64 0\n")
+    ir.push("  store ptr %arg_1, ptr %se_0_0, align 8\n")
+    ir.push("  %code = insertvalue { ptr, ptr } poison, ptr @$thunk, 0\n")
+    ir.push("  %pair = insertvalue { ptr, ptr } %code, ptr %call_arg_0_0_0, 1\n")
+    ir.push("  store { ptr, ptr } %pair, ptr %closure, align 8\n")
+    ir.push("  call void @llvm.lifetime.start.p0(i64 40, ptr %areg_4)\n")
+    let args = "ptr sret($REFILL_RESULT) align 8 %__sret, ptr %arg_0, ptr %closure"
+    ir.push("  call fastcc void @$REFILL_FORWARDER($args)\n  ret void\n}\n")
+    require_refill_capture(ir, thunk)?
+    for (before, after) in [
+        ("exercise_refill", "other"), ("dereferenceable(32)", "dereferenceable(24)"),
+        ("store ptr %arg_1", "store ptr %arg_0"), ("ptr %call_arg_0_0_0, 1", "ptr null, 1"),
+        ("i64 40", "i64 32"), (REFILL_FORWARDER.clone(), "other"), ("ptr %closure)", "ptr %arg_0)"),
+        ("ret void", "call void @other(ptr %arg_1)\n  ret void"),
+    ] {
+        assert (try require_refill_capture(replace_once(ir, before, after)?, thunk)).is_err()
+    }
+}
+
+test "refill takes the callback code and context from the same argument exactly once" {
+    let callback = "ptr noalias nonnull readonly align 8 dereferenceable(16) %arg_1"
+    let ir = refill_test_entry(REFILL_FORWARDER, callback)
+    ir.push("  call fastcc void @receive(ptr sret($REFILL_RESULT) align 8 %__sret, ptr %arg_0, ptr %arg_1)\n  ret void\n}\n")
+    ir.push(refill_test_entry("receive", callback))
+    ir.push("  %fcv_1 = load { ptr, ptr }, ptr %arg_1, align 8\n")
+    ir.push("  %fct_1 = extractvalue { ptr, ptr } %fcv_1, 0\n")
+    ir.push("  %fce_1 = extractvalue { ptr, ptr } %fcv_1, 1\n")
+    ir.push("  %r_3 = call fastcc i1 %fct_1(ptr nonnull align 8 %arg_0, ptr %fce_1)\n  ret void\n}\n")
+    require_refill_dispatch(ir, "receive")?
+    for (before, after) in [
+        ("ptr %arg_0, ptr %arg_1)", "ptr %arg_1, ptr %arg_0)"), ("ptr %arg_1, align", "ptr %arg_0, align"),
+        ("%fcv_1, 0", "%fcv_1, 1"), ("%fcv_1, 1", "%fcv_1, 0"),
+        ("align 8 %arg_0", "align 8 %other"), ("ptr %fce_1)", "ptr %fce_1)\n  call void %fct_1()"),
+    ] {
+        assert (try require_refill_dispatch(replace_once(ir, before, after)?, "receive")).is_err()
+    }
+}
