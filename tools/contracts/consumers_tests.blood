@@ -7,7 +7,7 @@ priv const TLS_HASH: str = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766
 priv fn codec_lock() -> LockReport {
     LockReport {
         ok: true, command: "lock", frozen: false, count: 1,
-        deps: [.{ name: "tds", path: "tds", hash: "blake3:$SOURCE_HASH", rev: FIXTURE_REV,
+        deps: [.{ name: "tds", version: "0.1.0", path: "tds", hash: "blake3:$SOURCE_HASH", rev: FIXTURE_REV,
             allow_ffi: false, c_sources: 0, libs: 0 }],
     }
 }
@@ -15,7 +15,7 @@ priv fn codec_lock() -> LockReport {
 priv fn upstream_lock() -> LockReport {
     LockReport {
         ok: true, command: "lock", frozen: true, count: 1,
-        deps: [.{ name: "tls", path: "pkg/tls", hash: "blake3:$TLS_HASH", rev: FIXTURE_REV,
+        deps: [.{ name: "tls", version: "0.1.0", path: "pkg/tls", hash: "blake3:$TLS_HASH", rev: FIXTURE_REV,
             allow_ffi: false, c_sources: 0, libs: 0 }],
     }
 }
@@ -29,7 +29,7 @@ priv fn consumer_fixture() -> PackageFixture {
 
 priv fn codec_info() -> CachedDependency {
     CachedDependency {
-        ok: true, command: "info", name: "tds", test_only: false, allow_ffi: false,
+        ok: true, command: "info", name: "tds", version: "0.1.0", test_only: false, allow_ffi: false,
         caps: [], deps: [], cached: true, cache_path: "/isolated/packages/$SOURCE_HASH",
         source: .{ kind: "git", url: "file:///isolated/repo", commit: FIXTURE_REV, path: "tds", hash: "blake3:$SOURCE_HASH" },
     }
@@ -66,6 +66,7 @@ test "lock metadata must be complete, unambiguous and free of native privileges"
     assert (try lock_report(raw, true)) is .Err(.Evidence(_))
     for altered in [
         "", "{}", raw.replace("lock", "info"), raw.replace("\"count\":1", "\"count\":2"),
+        raw.replace("version", "unknown"), raw.replace("0.1.0", ""),
         raw.replace("blake3:", "bad:"), raw.replace(FIXTURE_REV, "v1"), raw.replace(SOURCE_HASH, "1234"),
         raw.replace("allow_ffi\":false", "allow_ffi\":true"), raw.replace("c_sources\":0", "c_sources\":1"),
         raw.replace("libs\":0", "libs\":1"),
@@ -104,7 +105,7 @@ test "a dependency must come from this tag's commit and this invocation's cache"
     let raw = std.json.encode(codec_info())
     assert (try check_package(fixture, dep, raw)) is .Ok(_)
     for altered in [
-        "{}", raw.replace("/repo", "/other"), raw.replace("/packages", "/shared"),
+        "{}", raw.replace("/repo", "/other"), raw.replace("/packages", "/shared"), raw.replace("version", "unknown"),
         raw.replace(FIXTURE_REV, "old"), raw.replace("blake3:", "different:"), raw.replace("git", "workspace"),
         raw.replace("cached\":true", "cached\":false"), raw.replace("test_only\":false", "test_only\":true"),
         raw.replace("allow_ffi\":false", "allow_ffi\":true"), raw.replace("path\":\"tds", "path\":\"elsewhere"),
@@ -113,6 +114,38 @@ test "a dependency must come from this tag's commit and this invocation's cache"
     }
     fixture.source = .Tagged { url: "file:///isolated/repo", revision: "different" }
     assert (try check_package(fixture, dep, raw)) is .Err(.Evidence(_))
+}
+
+test "a version change alone invalidates a frozen consumer lock or cached package" {
+    let lock = codec_lock()
+    let frozen = lock.clone()
+    frozen.frozen = true
+    verify_frozen_lock(lock, std.json.encode(frozen))?
+    frozen.deps[0].version = "0.1.1"
+    assert (try verify_frozen_lock(lock, std.json.encode(frozen))) ==
+        .Err(.Evidence("consumer lock changed during offline resolution"))
+    let info = codec_info()
+    info.version = "0.1.1"
+    assert (try check_package(consumer_fixture(), lock.deps[0], std.json.encode(info))) ==
+        .Err(.Evidence("cached package version differs from the lock"))
+}
+
+test "all three packages must declare the reviewed version for tagged and public installs" {
+    let fixture = consumer_fixture()
+    for source in [fixture.source.clone(), .Published(FIXTURE_REV)] {
+        fixture.source = source.clone()
+        let cached = codec_info().source.clone()
+        cached.url = consumer_url(source)
+        for name in ["tds", "mssql", "mssql.sql"] {
+            let dep = codec_lock().deps[0].clone()
+            dep.name = name.clone()
+            dep.path = name.clone()
+            cached.path = name.clone()
+            check_origin(fixture, dep, cached)?
+            dep.version = "0.2.0"
+            assert (try check_origin(fixture, dep, cached)) == .Err(.Evidence("unexpected driver package version"))
+        }
+    }
 }
 
 test "a clean package identity does not authorize extra services or imports" {
@@ -149,6 +182,9 @@ test "upstream identities must match the checkout's frozen lock too" {
         path: "pkg/tls", hash: "blake3:$TLS_HASH",
     }
     assert (try check_origin(fixture, dep, source)) is .Ok(_)
+    dep.version = "0.1.1"
+    assert (try check_origin(fixture, dep, source)) is .Err(.Evidence("consumer used a different upstream package"))
+    dep.version = "0.1.0"
     source.url = "file:///isolated/repo"
     assert (try check_origin(fixture, dep, source)) is .Err(.Evidence(_))
     source.url = "https://github.com/anomalyco/blood.git"
@@ -167,6 +203,8 @@ test "parallel consumers read one revision and have separate compiler and packag
             assert project.root == "/isolated/${consumer_name(project.kind)}"
             assert !paths.contains(project.root)
             paths.push(project.root.clone())
+            assert project.env.contains("BLOOD_OFFLINE=1") && project.env.contains("GIT_ALLOW_PROTOCOL=file")
+            assert project.env.contains("BLOOD_PKG_ALLOW_LOCAL=1")
             let count = 0u64
             for entry in project.env {
                 if entry.starts_with("BLOOD_PKG_CACHE=") {
