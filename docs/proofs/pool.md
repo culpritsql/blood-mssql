@@ -6,12 +6,20 @@
 
 ## Capacity and progress
 
-The [integer model](../../verification/smt/pool.smt2) uses the bounds of a positive 64-bit pool size. It checks ten properties with a satisfiable starting condition, an unsatisfiable violation and a satisfiable deliberate mistake for each.
+The [integer model](../../verification/smt/pool.smt2) uses the bounds of a positive 64-bit pool size. It checks thirteen properties with a satisfiable starting condition, an unsatisfiable violation and a satisfiable deliberate mistake for each.
 
 * Tickets cover active connections, in-progress opens and vacant reservations. Their count plus idle owners never exceeds capacity.
 * Physical capacity equals idle plus active plus opening plus retiring plus available permits. Check the initial state, every modeled acquisition and release transition, physical admission, a batch of evictions with any number of completed closes and final consumption. A close in progress continues to occupy capacity.
 * Idle time and age use saturating subtraction. A zero limit disables expiration. A positive limit expires on equality, even when adding a duration to a timestamp could overflow a machine integer.
 * Publication requires a clean pre-reset candidate, acknowledgement, clean post-reset candidate and an unexpired lease. The reset proof separately specifies the wire acknowledgement.
+
+Three checks relate the compiled opening steps to the integer counts. Each starts from a valid ledger with this caller's ticket in the indicated state. Other callers may have changed the remaining counts between steps.
+
+* `pool.open.grant` uses the semaphore result at pool word 67. A zero count leaves the ticket vacant. Otherwise one permit moves to an opening and usage stays fixed.
+* `pool.open.return` starts with a live opening. A returned connection becomes active with its permit held. A driver failure makes the ticket vacant again and leaves room for one physical increment, even at the maximum pool size.
+* `pool.open.discard` starts with a vacant ticket and room in the invalidation counter. It relates the policy updates at words 12 and 17 to one fewer outstanding ticket, one invalidation and an unchanged physical count.
+
+The controls drain every available permit, reset the free count to one after failure, or release again at discard. The first two require multiple available permits. The integer formulas are hand-written against the [opening regions](#opening-on-a-reserved-ticket) and [discard contract](../../verification/llvm/mssql.discard_reservation.saw). They assume each caller acts on its own ticket. They cover neither concurrent machine instructions nor simultaneous changes to a mutex and semaphore.
 
 The [ownership state](../../mssql/pool/ownership_tests.blood) distinguishes actual identities. The [transition model](../../mssql/pool/settlement_tests.blood) gives two callers one attempt each, starting with every possible initial occupancy up to symmetry. The test explores all reachable interleavings and checks eventual permanent shutdown. Only closed states can stutter.
 

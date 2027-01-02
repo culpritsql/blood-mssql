@@ -22,7 +22,7 @@ The [manifest](../../tools/proofs/solver.blood) lists every property and negativ
 | --- | ---: | ---: | ---: | --- | --- |
 | [Cursor](cursor.smt2) | 5 | 5 | 4 | [Span and UTF-16 reads](../../tds/bytes.blood), [text prescan](../../tds/codec/parameter.blood), [bounded token cursor](../../tds/response/decoder.blood), [metadata minimum](../../tds/response/rows.blood) | [Bytes](../../tds/bytes_tests.blood), [invalid tokens](../../tds/response/invalid_tests.blood) |
 | [Return aggregates](aggregate.smt2) | 2 | 2 | 2 | Complete private chains overwrite every member before observation | [Compiled returns](../../docs/proofs/compiled-returns.md) |
-| [Pool](pool.smt2) | 10 | 10 | 10 | Admission, capacity, publication, disposal and progress while draining the pool | [Pool ownership](../../docs/proofs/pool.md) |
+| [Pool](pool.smt2) | 13 | 13 | 13 | Ticket admission, physical permits, opening outcomes, publication, disposal and drain progress | [Pool ownership](../../docs/proofs/pool.md) |
 | [Notification request](notifications.smt2) | 8 | 8 | 8 | UTF-16 byte lengths, timeout admission, first packet, message capacity and continuation boundaries | [Notification requests](../../docs/proofs/notifications.md) |
 | [Notification read](receipt.smt2) | 6 | 6 | 6 | Result shape, conversation settlement, commit outcome, provisional message transfer, cleanup and shared deadline | [Notification reads](../../docs/proofs/notifications.md) |
 | [Deferred release](shield.smt2) | 3 | 3 | 3 | Saturating shield entry, saved depth restoration and nested exits for all 64-bit control words | [Owned queries](../../docs/proofs/owned-stream.md) |
@@ -66,7 +66,7 @@ The [manifest](../../tools/proofs/solver.blood) lists every property and negativ
 | [Adapter iteration](adapter-iteration.smt2) | 5 | 5 | 5 | Cursor, capacity and byte preservation across row decoding | [Iteration proof](../../docs/proofs/symbolic-adapter.md) |
 | [REAL conversion](adapter-widen.smt2) | 3 | 3 | 3 | Exact widening of finite binary32 values to binary64 | [Value conversion](../../docs/proofs/symbolic-adapter.md) |
 | [Adapter](adapter.smt2) | 4 | 4 | 3 | [Affected count](../../mssql.sql/rows.blood), [statement and slots](../../mssql.sql/binding.blood), [parameter budget](../../mssql.sql/parameters.blood), [comment depth](../../mssql.sql/lexer.blood) | [Rows](../../mssql.sql/rows_tests.blood), [binding](../../mssql.sql/binding_tests.blood), [slot model](../../mssql.sql/slot_model_tests.blood) |
-| **Total** | 354 | 354 | 334 | 46 suites | 1042 solver queries |
+| **Total** | 357 | 357 | 337 | 46 suites | 1051 solver queries |
 
 ## Assumptions and composition
 

@@ -96,6 +96,85 @@
 (check-sat)
 (pop)
 
+; Match open_reserved.acquire to the physical count in pool word 67.
+; The issued ticket remains in use on both arms. At zero availability it
+; stays vacant until checkout can reacquire the policy mutex.
+(define-fun grant-count () Int (ite (= permits 0) permits (- permits 1)))
+(define-fun after-grant ((granted Bool) (remaining Int)) Bool
+    (let ((taken (ite granted 1 0)))
+        (and (= granted (> permits 0))
+             (= (use-count active (+ opening taken) (- vacant taken)) in-use)
+             (invariant idle active (+ opening taken) retiring (- vacant taken) remaining)
+             (ite granted (> (+ opening taken) 0) (> (- vacant taken) 0)))))
+(echo "pool.open.grant")
+(push)
+(assert (and valid (> vacant 0)))
+(push)
+(assert (and (= capacity 18446744073709551615) (> permits 1) (> vacant 1) (> retiring 0)))
+(check-sat)
+(pop)
+(push)
+(assert (not (after-grant (distinct permits 0) grant-count)))
+(check-sat)
+(pop)
+; Draining the whole semaphore also works for a single available permit.
+(assert (and (> permits 1) (not (after-grant true 0))))
+(check-sat)
+(pop)
+
+; Take a fresh valid state at the constructor return. Other owners may
+; have changed the count since acquisition. One opening is still ours.
+(define-fun after-constructor ((success Bool) (remaining Int)) Bool
+    (let ((next-active (+ active (ite success 1 0)))
+          (next-vacant (+ vacant (ite success 0 1))))
+        (and (= (use-count next-active (- opening 1) next-vacant) in-use)
+             (invariant idle next-active (- opening 1) retiring next-vacant remaining)
+             (ite success (> next-active 0) (> next-vacant 0)))))
+(echo "pool.open.return")
+(push)
+(assert (and valid (> opening 0)))
+(push)
+(assert (and (> opening 1) (> permits 1) (> vacant 0) (> active 0)))
+(check-sat)
+(pop)
+(push)
+; open_reserved.failed may release one without u64 overflow.
+(assert (not (and (< permits 18446744073709551615)
+                  (after-constructor true permits)
+                  (after-constructor false (+ permits 1)))))
+(check-sat)
+(pop)
+; Resetting to one loses previously available permits.
+(assert (and (> permits 1) (not (after-constructor false 1))))
+(check-sat)
+(pop)
+
+; Both Full and Driver leave a vacant ticket. The matching issuer's
+; discard changes policy words 12 and 17 and leaves word 67 alone.
+(declare-const invalidations Int)
+(define-fun after-discard ((used Int) (invalidated Int) (remaining Int)) Bool
+    (and (= used (use-count active opening (- vacant 1)))
+         (= invalidated (+ invalidations 1))
+         (<= 0 invalidated 18446744073709551615)
+         (invariant idle active opening retiring (- vacant 1) remaining)))
+(echo "pool.open.discard")
+(push)
+(assert (and valid (> vacant 0) (<= 0 invalidations 18446744073709551614)))
+(push)
+(assert (and (= permits 0) (> vacant 1) (= invalidations 18446744073709551614)))
+(check-sat)
+(pop)
+(push)
+(assert (not (and (> in-use 0)
+                  (after-discard (- in-use 1) (+ invalidations 1) permits))))
+(check-sat)
+(pop)
+; A second physical release during ticket invalidation overcounts capacity.
+(assert (and (< permits capacity)
+             (not (after-discard (- in-use 1) (+ invalidations 1) (+ permits 1)))))
+(check-sat)
+(pop)
+
 ; The receiver must have no outstanding ticket or in-progress close when
 ; the pool is consumed. Check the postcondition after draining all i.
 (echo "pool.close")
