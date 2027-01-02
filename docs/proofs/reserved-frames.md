@@ -133,6 +133,31 @@ an empty plan vector and no allocation. Existing composition checks
 still exercise the constructor regions independently of the concrete
 allocation policy.
 
+## Literal socket addresses
+
+[resolve_endpoint](../../verification/llvm/mssql.resolve_endpoint.saw) parses
+canonical IPv4 text on the calling thread with the buffer cache disabled.
+Each case covers all valid decimal octets of the specified digit widths
+and every 16-bit port. The equal-width forms use one, two or three digits
+for every octet. The mixed forms use widths `3.1.1.1`, `3.3.2.1` and
+`1.2.3.2`. Each form runs as an inline string and as a separate read-only
+allocation with only the declared text readable.
+
+The compiled parser produces its first octet and next position as a pair.
+The [assembly guard](../../tools/llvm/literal_endpoint.blood) checks all
+three possible insertions of the first word and their private consumers.
+Each path completes both words before branching. The same check permits
+an inert initial value in the slow allocator's pair return.
+The numeric path retains the real allocator call without a nonnull bundle.
+
+The [independent allocator check](../../verification/llvm/reservations.saw)
+passes index zero, element width 32 and alignment eight at the same
+source site. Both roots check four address slots, a zero guard at byte
+128 and one 136-byte charge. The resolver returns exactly one initialized
+slot with the IPv4 tag, the input address in network order and the
+original port. The three controls change the allocator capacity, address
+or port. DNS fallback and malformed names are outside this direct check.
+
 ## Procedure stream storage
 
 The [procedure stream constructor](../../verification/llvm/tds.ReplyStream.for_procedure.saw)
