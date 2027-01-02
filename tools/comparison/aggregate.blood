@@ -14,11 +14,12 @@ priv fn add_measurement(total: u64, ns: u64) -> u64 fails { Failure } {
 }
 
 priv fn collect_pair(
-    mut times: QueryTimes, mut orders: [RustComparison], runs: [ClientPass], shape: str, driver: str,
+    mut times: QueryTimes, mut orders: [ComparisonTotals], runs: [ClientPass], shape: str, driver: str,
 ) fails { Failure } {
     let directions = replay_directions()
     let next = 0u64
-    for pass in runs {
+    for position in 0..runs.len() {
+        let pass = runs[position]
         if pass.shape != shape || pass.driver != driver { continue }
         if next == directions.len() || pass.direction != directions[next] {
             fail .Evidence("unexpected comparison order for $driver $shape")
@@ -34,7 +35,7 @@ priv fn collect_pair(
             times.durations.push(query.duration_ns)
         }
         record_driver(mut orders[index], .{
-            name: driver.clone(), elapsed_ns: times.elapsed_ns - start, cpu_ns: client.cpu_ns,
+            name: driver.clone(), elapsed_ns: times.elapsed_ns - start, cpu_ns: client.cpu_ns, position: position + 1,
         })
         next += 1
     }
@@ -49,7 +50,7 @@ priv fn query_percentile(sorted: [u64], percent: u64) -> u64
 }
 
 priv fn summarize_queries(
-    mut table: str, mut orders: [RustComparison], job: ReplayWorkload, driver: str, rounds: [Vec<ClientPass>],
+    mut table: str, mut orders: [ComparisonTotals], job: ReplayWorkload, driver: str, rounds: [Vec<ClientPass>],
 ) -> DriverTotals from {} fails { Failure }
 {
     let times = QueryTimes {}
@@ -74,6 +75,26 @@ priv struct ComparisonReport {
     priv aggregate: str,
     priv targets: str,
     priv orders: str,
+    priv paired: str = "",
+    priv paired_orders: str = "",
+}
+
+// Each order compares the applicable Blood methods against the same
+// fastest Rust observation. A Blood-only selection still compares APIs.
+priv fn append_order_targets(
+    mut report: ComparisonReport, shape: str, orders: [ComparisonTotals],
+) fails { Failure } {
+    let directions = replay_directions()
+    for i in 0..orders.len() {
+        let round = 1 + i / directions.len()
+        let order = directions[i % directions.len()]
+        let prefix = "$round\t$order\t"
+        append_rust_comparison(mut report.orders, shape, orders[i], prefix)?
+        if !report.paired.is_empty() {
+            report.paired_orders.push(prefix)
+            append_paired_totals(mut report.paired_orders, shape, orders[i])?
+        }
+    }
 }
 
 priv fn comparison_summary(groups: [ReplayGroup], count: u64, rounds: [Vec<ClientPass>])
@@ -84,8 +105,11 @@ priv fn comparison_summary(groups: [ReplayGroup], count: u64, rounds: [Vec<Clien
     }
     let size = 0u64
     let visit = groups[0].drivers.contains(VISIT_CLIENT)
+    let pull = groups[0].drivers.contains("blood")
+    let paired = visit && pull
     for group in groups {
-        if group.drivers.contains(VISIT_CLIENT) != visit || group.drivers.contains("blood") == visit {
+        if (!visit && !pull) || group.drivers.contains(VISIT_CLIENT) != visit ||
+            group.drivers.contains("blood") != pull || paired_clients(group.drivers) != paired {
             fail .Evidence("inconsistent Blood replay delivery")
         }
         size += group.drivers.len() * replay_directions().len()
@@ -95,17 +119,22 @@ priv fn comparison_summary(groups: [ReplayGroup], count: u64, rounds: [Vec<Clien
     }
     let table = "shape\tdriver\trounds\tprocesses\tqueries\trows\telapsed_ns\tcpu_ns\tcpu_ns_per_row\trows_per_s"
     table.push("\tp50_ns\tp95_ns\tp99_ns\tmax_ns\n")
-    let targets = rust_table(visit)
-    let orders = "round\tdirection\t$targets"
+    let targets = if paired { "driver\t${rust_table()}" } else { rust_table(visit) }
+    let report = ComparisonReport { aggregate: move table, targets: targets.clone(), orders: "round\tdirection\t$targets" }
+    if paired {
+        report.paired = paired_table()
+        report.paired_orders = "round\tdirection\tfirst_driver\t${paired_table()}"
+    }
     for group in groups {
-        let comparison = RustComparison {}
-        let processes = Vec.filled<RustComparison>(count * replay_directions().len(), .{})
+        let comparison = ComparisonTotals {}
+        let processes = Vec.filled<ComparisonTotals>(count * replay_directions().len(), .{})
         for driver in group.drivers {
-            let totals = summarize_queries(mut table, mut processes, group.job, driver, rounds)?
+            let totals = summarize_queries(mut report.aggregate, mut processes, group.job, driver, rounds)?
             record_driver(mut comparison, move totals)
         }
-        append_rust_comparison(mut targets, group.job.shape, comparison)?
-        append_order_targets(mut orders, group.job.shape, processes)?
+        append_rust_comparison(mut report.targets, group.job.shape, comparison)?
+        if paired { append_paired_totals(mut report.paired, group.job.shape, comparison)? }
+        append_order_targets(mut report, group.job.shape, processes)?
     }
-    .{ aggregate: move table, targets: move targets, orders: move orders }
+    move report
 }

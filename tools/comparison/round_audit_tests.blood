@@ -1,0 +1,94 @@
+namespace checks
+
+@tag("host")
+test "paired replay verifies one and multiple complete all-type rounds with shared process evidence" {
+    for rounds in [1u64, 2u64] {
+        provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Null, std.sys.Env.Empty } {
+            saved_comparison(.Paired, rounds)?
+            let result = audit_replay("run")?
+            assert result.contains("QueryStream.next_into and QueryStream.for_each")
+            assert result.contains("37 workloads, ${500 * rounds} processes, ${12500 * rounds} samples")
+            assert read_text("run/client-rust.tsv")?.trim().split("\n").len() == 75
+            assert read_text("run/client-rust-passes.tsv")?.trim().split("\n").len() == 1 + 148 * rounds
+            assert read_text("run/client-paired.tsv")?.trim().split("\n").len() == 38
+            assert read_text("run/client-paired-passes.tsv")?.trim().split("\n").len() == 1 + 74 * rounds
+            assert read_text("run/client-controls.tsv")?.trim().split("\n").len() == 501
+            assert read_text("run/delivery.tsv")? ==
+                "task\tmethod\tusage\nTask.Compare\tQueryStream.next_into\tpaired\nTask.Compare\tQueryStream.for_each\tpaired\n"
+            if rounds == 1 {
+                assert read_text("run/client-summary.tsv")?.trim().split("\n").len() == 501
+            } else {
+                assert !std.sys.Fs.exists("run/client-summary.tsv")?
+                assert read_text("run/client-aggregate.tsv")?.trim().split("\n").len() == 251
+                for index in 1..=rounds {
+                    let path = "run/round-$index"
+                    let runs = saved_passes(read_text("$path/client-samples.json")?)?
+                    assert runs.len() == 500
+                    assert runs[0].driver == if index == 1 { "blood" } else { "blood-visit" }
+                    assert runs[0].receipt.peak_rss_bytes == 500 * index + 1
+                    assert runs[499].receipt.peak_rss_bytes == 500 * index + 500
+                }
+            }
+        }
+    }
+}
+
+@tag("host")
+test "replay audit reads repeated pull and visit reports without requiring paired columns" {
+    for mode in [BloodClient.Pull, .Visit] {
+        provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Null, std.sys.Env.Empty } {
+            saved_comparison(mode, 2)?
+            assert audit_replay("run")?.contains("852 processes, 21300 samples, 2 rounds")
+            assert !std.sys.Fs.exists("run/client-paired.tsv")?
+            write_text("run/client-paired.tsv", "unexpected\n")?
+            assert (try audit_replay("run")) is .Err(.Evidence(_))
+        }
+    }
+}
+
+@tag("host")
+test "paired replay rejects stale aggregates, missing or relabeled rounds and a reused first order" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Null, std.sys.Env.Empty } {
+        saved_comparison(.Paired, 2)?
+        for name in ["client-paired.tsv", "client-paired-passes.tsv", "client-aggregate.tsv"] {
+            let path = "run/$name"
+            let table = read_text(path)?
+            write_text(path, table.trim())?
+            assert (try audit_replay("run")) == .Err(.Evidence("mismatched $name"))
+            write_text(path, table)?
+        }
+        for invalid in ["round-0", "round-02", "round-3", "round-17", "other"] {
+            std.sys.Fs.rename("run/round-2", "run/$invalid")?
+            assert (try audit_replay("run")) is .Err(.Evidence(_))
+            std.sys.Fs.rename("run/$invalid", "run/round-2")?
+        }
+        for name in ["client-summary.tsv", "client-samples.json"] {
+            write_text("run/$name", "extra")?
+            assert (try audit_replay("run")) is .Err(.Evidence(_))
+            std.sys.Fs.remove("run/$name")?
+        }
+        write_text("run/round-2/extra", "extra")?
+        assert (try audit_replay("run")) is .Err(.Evidence(_))
+        std.sys.Fs.remove("run/round-2/extra")?
+        for name in ["client-summary.tsv", "client-samples.json"] {
+            write_text("run/round-2/$name", read_text("run/round-1/$name")?)?
+        }
+        let assert .Err(.Evidence(detail)) = try audit_replay("run")
+        assert detail.contains("expected Forward Numeric blood-visit")
+    }
+}
+
+@tag("host")
+test "paired replay does not publish totals when the last process is missing" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Null, std.sys.Env.Empty } {
+        create_dir("data")?
+        let plan = comparison_plan(["blood", "blood-visit", "tiberius"], .Only("Numeric"))?
+        let result = provide { ReplayPeer(6, 11, .Paired) } { try measure_clients("data", "peer", plan.groups, 2) }
+        assert result == .Err(.Evidence("malformed replay receipt"))
+        assert std.sys.Fs.exists("data/round-1/client-samples.json")?
+        assert !std.sys.Fs.exists("data/round-2")?
+        for name in ["client-aggregate.tsv", "client-paired.tsv", "client-paired-passes.tsv", "client-rust.tsv", "complete"] {
+            assert !std.sys.Fs.exists("data/$name")?
+        }
+    }
+}

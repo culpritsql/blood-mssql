@@ -1,5 +1,5 @@
 /// Read only fixed receipt names, never a path from the evidence. A full
-/// run currently uses about 735 KB of samples. Tables cannot exceed their
+/// paired round uses about 860 KB of samples. Tables cannot exceed their
 /// recomputed size. Bound the read even if a file grows after stat.
 namespace checks
 
@@ -50,9 +50,7 @@ priv fn check_replay_invocation(table: str) fails { Failure } {
     }
 }
 
-// A downloaded artifact contains just the replay files. A local --reports
-// directory also has the enclosing run's standard diagnostic files.
-priv fn replay_delivery(directory: str) -> BloodClient needs { std.sys.Fs } fails { Failure } {
+priv fn replay_entries(directory: str) -> std.os.DirListing from {} needs { std.sys.Fs } fails { Failure } {
     // Strip trailing separators before lstat so a link cannot be made
     // to look like a real directory by appending a slash.
     let end = directory.len()
@@ -63,24 +61,76 @@ priv fn replay_delivery(directory: str) -> BloodClient needs { std.sys.Fs } fail
     if root.kind != .Dir { fail .Evidence("expected a replay directory") }
     let .Ok(entries) = try std.sys.Fs.list_lossless(directory) else { fail .Evidence("cannot list replay directory") }
     if !entries.invalid.is_empty() { fail .Evidence("invalid replay filename") }
-    let delivery = BloodClient.Pull
-    for entry in entries.entries {
-        if entry.kind != .File { fail .Evidence("expected only regular replay files") }
+    move entries
+}
+
+priv fn require_round_files(directory: str) needs { std.sys.Fs } fails { Failure } {
+    let files = replay_entries(directory)?
+    if files.entries.len() != 2 { fail .Evidence("expected two files per replay round") }
+    for entry in files.entries {
+        if entry.kind != .File || (entry.name != "client-samples.json" && entry.name != "client-summary.tsv") {
+            fail .Evidence("unexpected replay round file")
+        }
+    }
+}
+
+priv fn replay_round_number(name: str) -> u64 fails { Failure } {
+    let .Ok(text) = try name.strip_prefix("round-") else { fail .Evidence("unexpected replay directory") }
+    let index = try { std.num.parse_u64(text)? } catch { _ => fail .Evidence("invalid replay round") }
+    if index == 0 || index > MAX_COMPARISON_ROUNDS || text != "$index" {
+        fail .Evidence("invalid replay round number")
+    }
+    index
+}
+
+priv fn saved_delivery(directory: str) -> BloodClient needs { std.sys.Fs } fails { Failure } {
+    let table = replay_file(directory, "delivery.tsv")?
+    if table == paired_delivery_table() { return .Paired }
+    if table == delivery_table(.Compare) { return .Visit }
+    fail .Evidence("unexpected replay delivery")
+}
+
+@derive(Copy)
+priv struct ReplayArchive {
+    priv mode: BloodClient,
+    priv rounds: u64,
+}
+
+// A downloaded artifact contains just the replay files. A local --reports
+// directory also has the enclosing run's standard diagnostic files.
+priv fn replay_archive(directory: str) -> ReplayArchive needs { std.sys.Fs } fails { Failure } {
+    let files = replay_entries(directory)?
+    let mode = BloodClient.Pull
+    let rounds = 0u64
+    let last = 0u64
+    let single = false
+    let aggregate = false
+    let paired = false
+    for entry in files.entries {
+        if entry.kind == .Dir {
+            last = std.num.max(last, replay_round_number(entry.name)?)
+            rounds += 1
+            continue
+        }
+        if entry.kind != .File { fail .Evidence("expected regular replay files") }
         match entry.name {
             "compiler" | "tree" | "complete" | "client-tools.tsv" | "client-controls.tsv" |
-            "client-capabilities.tsv" | "client-rust.tsv" | "client-rust-passes.tsv" |
-            "client-summary.tsv" | "client-samples.json" => {},
-            "delivery.tsv" => {
-                match_replay_file(directory, "delivery.tsv", delivery_table(.Compare))?
-                delivery = .Visit
-            },
+            "client-capabilities.tsv" | "client-rust.tsv" | "client-rust-passes.tsv" => {},
+            "client-summary.tsv" | "client-samples.json" => single = true,
+            "client-paired.tsv" | "client-paired-passes.tsv" | "bench-visit-lint.json" => paired = true,
+            "client-aggregate.tsv" => aggregate = true,
+            "delivery.tsv" => mode = saved_delivery(directory)?,
             "architecture-edges.json" | "architecture-map.json" | "bench-lint.json" |
             "duration_ns" | "host" | "package.lock" | "phases.tsv" => {},
             "invocation.tsv" => check_replay_invocation(replay_file(directory, "invocation.tsv")?)?,
-            _ => fail .Evidence("unexpected file in single-round replay"),
+            _ => fail .Evidence("unexpected file in replay"),
         }
     }
-    delivery
+    if paired && mode != .Paired { fail .Evidence("unexpected paired replay results") }
+    if rounds != last || rounds == 1 || aggregate != (rounds > 1) || (single && aggregate) {
+        fail .Evidence("inconsistent replay round layout")
+    }
+    .{ mode, rounds: std.num.max(rounds, 1u64) }
 }
 
 priv fn check_replay_compiler(compiler: str) fails { Failure } {

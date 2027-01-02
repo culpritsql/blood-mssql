@@ -1,0 +1,135 @@
+namespace checks
+
+test "paired replay includes both Blood methods and each eligible competitor exactly once" {
+    let opts = parse_options(["compare", "--types", "--paired", "--rounds", "4"])?
+    assert opts.rounds == .Some(4) && blood_client(opts) == .Paired
+    let clients = selected_clients(opts.focus, .Paired)
+    assert clients == ["blood", "blood-visit", "sqlclient", "go", "tiberius", "mssql-rs", "tedious"]
+    let plan = comparison_plan(clients, opts.replay)?
+    assert plan.capabilities.trim().split("\n").len() == 260
+    assert replay_controls(plan.groups)?.trim().split("\n").len() == 501
+    let count = 0u64
+    let rows = 0u64
+    for group in plan.groups {
+        assert group.drivers[0] == "blood" && group.drivers[1] == "blood-visit"
+        count += group.drivers.len()
+        rows += group.drivers.len() * group.job.result.rows
+    }
+    assert count == 250 && rows * 2 * BENCHMARK_SAMPLES == 200_678_400
+    assert selected_clients(["blood"], .Paired) == ["blood", "blood-visit"]
+    assert selected_clients(["go"], .Paired) == ["blood", "blood-visit", "go"]
+    let invalid: Vec<Vec<str>> = [
+        ["compare", "--paired", "--visit"], ["compare", "--visit", "--paired"], ["compare", "--paired", "--paired"],
+        ["profile", "--paired"], ["live", "--measure-rows", "--paired"], ["audit-replay", "--from", "a", "--paired"],
+    ]
+    for args in invalid { assert (try parse_options(args)) is .Err(.Usage(_)) }
+}
+
+test "paired replay mirrors adjacent API orders and balances every slot over two rotations" {
+    let all = selected_clients([], .Paired)
+    for count in 2u64..=7 {
+        let slots = count - 1
+        let first = Vec.filled<u64>(slots, 0)
+        let second = Vec.filled<u64>(slots, 0)
+        for round in 0..(2 * slots) {
+            let forward = round_order(all[..count], round, "Forward", 3)
+            let reverse = round_order(all[..count], round, "Reverse", 3)
+            assert forward.len() == count
+            for i in 0..count { assert forward.contains(all[i]) }
+            reverse.reverse()
+            assert reverse == forward
+            for i in 0..slots {
+                if forward[i] == "blood" && forward[i + 1] == "blood-visit" { first[i] += 1 }
+                if forward[i] == "blood-visit" && forward[i + 1] == "blood" { second[i] += 1 }
+            }
+        }
+        for i in 0..slots { assert first[i] == 1 && second[i] == 1 }
+    }
+    assert round_order(all[..4], 0) == ["blood", "blood-visit", "sqlclient", "go"]
+    assert round_order(all[..4], 1) == ["blood-visit", "blood", "sqlclient", "go"]
+    assert round_order(all[..4], 2) == ["sqlclient", "go", "blood", "blood-visit"]
+    assert round_order(all[..4], 0, "Forward", 1) == ["sqlclient", "go", "blood-visit", "blood"]
+}
+
+@tag("host")
+test "paired replay runs separate rejection controls and measures only the selected APIs" {
+    provide { std.sys.Process.Test, std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Null } {
+        create_dir("data")?
+        let opts = parse_options(["compare", "--paired", "--client", "blood", "--shape", "Numeric"])?
+        assert record_selection("data", opts)?
+        let plan = comparison_plan(selected_clients(opts.focus, blood_client(opts)), opts.replay)?
+        provide { ReplayPeer(4, 4, .Paired) } { measure_clients("data", "peer", plan.groups, 1)? }
+        assert read_text("data/client-controls.tsv")? == replay_controls(plan.groups)?
+        let runs = saved_passes(read_text("data/client-samples.json")?)?
+        assert runs.len() == 4 && runs[0].driver == "blood" && runs[3].driver == "blood"
+        assert runs[1].driver == "blood-visit" && runs[2].driver == "blood-visit"
+        assert read_text("data/client-rust.tsv")?.trim().split("\n").len() == 1
+        assert read_text("data/client-paired.tsv")?.trim().split("\n").len() == 2
+        let orders = read_text("data/client-paired-passes.tsv")?.trim().split("\n")
+        assert orders.len() == 3 && orders[1].starts_with("1\tForward\tblood\tNumeric\t")
+        assert orders[2].starts_with("1\tReverse\tblood-visit\tNumeric\t")
+        assert (try audit_replay("data")) is .Err(.Evidence(_))
+    }
+}
+
+@tag("host")
+test "paired replay shares the same Rust process and keeps CPU distinct from elapsed throughput" {
+    let plan = comparison_plan(["blood", "blood-visit", "tiberius", "mssql-rs"], .Only("Numeric"))?
+    let runs = provide { std.sys.Process.Test, std.sys.Env.Empty, std.sys.Stdio.Null } {
+        provide { ReplayPeer(0, 8, .Paired) } { measure_round("peer", plan.groups, 0)?.runs }
+    }
+    for i in 0..runs.len() {
+        let (ns, cpu) = match runs[i].driver {
+            "blood" => (120u64, 900u64),
+            "blood-visit" => (60u64, 300u64),
+            "tiberius" => if i < 4 { (100u64, 200u64) } else { (300u64, 400u64) },
+            _ => (150u64, 600u64),
+        }
+        runs[i].receipt.client.cpu_ns = cpu
+        for j in 0..BENCHMARK_SAMPLES { runs[i].receipt.client.samples[j].duration_ns = ns }
+    }
+    let report = comparison_summary(plan.groups, 1, [move runs])?
+    let pooled = report.targets.trim().split("\n")
+    assert pooled.len() == 3
+    assert pooled[1].starts_with("blood\tNumeric\tmssql-rs\t2\t2\t6000\t7500\t1800\t1200\t")
+    assert pooled[2].starts_with("blood-visit\tNumeric\tmssql-rs\t2\t2\t3000\t7500\t600\t1200\t")
+    let orders = report.orders.trim().split("\n")
+    assert orders.len() == 5
+    assert orders[1].starts_with("1\tForward\tblood\tNumeric\ttiberius\t")
+    assert orders[2].starts_with("1\tForward\tblood-visit\tNumeric\ttiberius\t")
+    assert orders[3].starts_with("1\tReverse\tblood\tNumeric\tmssql-rs\t")
+    assert orders[4].starts_with("1\tReverse\tblood-visit\tNumeric\tmssql-rs\t")
+    assert report.paired.ends_with("Numeric\t6000\t3000\t1800\t600\t2.0\t3.0\n")
+}
+
+test "paired replay rejects a missing method or a competitor inserted between the Blood processes" {
+    let table = paired_table()
+    let totals = ComparisonTotals {}
+    record_driver(mut totals, .{ name: "blood", elapsed_ns: 10, cpu_ns: 9, position: 2 })
+    assert (try append_paired_totals(mut table, "Numeric", totals)) is .Err(.Evidence(_))
+    record_driver(mut totals, .{ name: "blood-visit", elapsed_ns: 5, cpu_ns: 6, position: 4 })
+    assert (try append_paired_totals(mut table, "Numeric", totals)) is .Err(.Evidence(_))
+    assert table == paired_table()
+}
+
+@tag("host")
+test "paired replay shares one private certificate directory and refuses to replace an existing link" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-paired")?
+        let root = dir.path()
+        try {
+            create_dir("$root/certificates")?
+            create_dir("$root/visitor")?
+            write_text("$root/certificates/marker", "same fixture")?
+            share_replay_certificates(root)?
+            assert std.sys.Fs.read_link("$root/visitor/certificates")? == "../certificates"
+            assert read_text("$root/visitor/certificates/marker")? == "same fixture"
+            assert (try share_replay_certificates(root)) is .Err(.Action(_))
+        } catch { failure => {
+            dir.close_quiet()
+            fail failure
+        } }
+        dir.close()?
+        assert !std.sys.Fs.exists(root)?
+    }
+}

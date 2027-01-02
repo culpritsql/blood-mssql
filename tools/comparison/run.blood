@@ -50,11 +50,25 @@ priv fn replay_diagnostic(detail: str) -> str from {} {
     }
 }
 
-priv fn replay_once(dst: str, job: ReplayWorkload, id: str, control: str = "") -> str from {}
+// The peer launches ./row-blood and reads ./certificates. Only a paired
+// visitor uses a separate working directory. Both processes use the same
+// private certificates, and no new copy of the key is made.
+priv fn visitor_directory(dst: str) -> str from {} {
+    "$dst/visitor"
+}
+
+priv fn share_replay_certificates(dst: str) needs { std.sys.Fs } fails { Failure } {
+    try {
+        std.sys.Fs.symlink("../certificates", "${visitor_directory(dst)}/certificates")?
+    } catch { _ => fail .Action("cannot share the replay certificates with the visitor") }
+}
+
+priv fn replay_once(dst: str, job: ReplayWorkload, id: str, control: str = "", paired: bool = false) -> str from {}
     needs { std.sys.Process, std.sys.Env } fails { Failure }
 {
     require_measurement_scope()?
-    let cmd = command(dst, ["$dst/peer", replay_driver(id)])?
+    let cwd = if paired && id == VISIT_CLIENT { visitor_directory(dst) } else { dst.clone() }
+    let cmd = command(cwd, ["$dst/peer", replay_driver(id)])?
     if !control.is_empty() { cmd.args.push(control.clone()) }
     let shape = job.shape
     let sql = replay_query(shape)?
@@ -85,10 +99,11 @@ priv fn validate_rejections(dst: str, groups: [ReplayGroup]) -> str from {}
     for group in groups {
         let job = group.job
         let shape = job.shape
+        let paired = paired_clients(group.drivers)
         say("Checking $shape against changed values and late errors")?
         for id in group.drivers {
             for fault in replay_faults() {
-                let proof = replay_once(dst, job, id, fault)?
+                let proof = replay_once(dst, job, id, fault, paired)?
                 if proof != "{\"rejected\":\"$fault\"}\n" { fail .Evidence("unconfirmed $fault for $id $shape") }
                 append_cells(mut table, [shape.clone(), id.clone(), fault.clone()])?
             }
@@ -103,13 +118,15 @@ priv fn measure_round(dst: str, groups: [ReplayGroup], index: u64) -> ClientRoun
     let table = client_table()
     let runs: Vec<ClientPass> = []
     for direction in replay_directions() {
-        for group in groups {
+        for i in 0..groups.len() {
+            let group = groups[i]
             let job = group.job
             let shape = job.shape
-            let order = round_order(group.drivers, index, direction)
+            let order = round_order(group.drivers, index, direction, i)
+            let paired = paired_clients(group.drivers)
             say("$direction $shape, $BENCHMARK_SAMPLES samples of ${job.result.rows} rows")?
             for driver in order {
-                let output = replay_once(dst, job, driver)?
+                let output = replay_once(dst, job, driver, "", paired)?
                 let pass = ClientPass {
                     direction: direction.clone(), shape: shape.clone(), driver: driver.clone(),
                     receipt: check_client_report(output, job, driver)?,
@@ -139,6 +156,7 @@ priv fn compare_clients(ctx: Context, opts: Options)
     create_dir(certs)?
     make_certificates(certs)?
     copy_tree("$certs/root.crt", "$certs/root.pem")?
+    if mode == .Paired { share_replay_certificates(dst)? }
     if profiles_client(mode) { profile_client(ctx.reports, dst, opts.replay, mode)? }
     else { measure_clients(ctx.reports, dst, plan.groups, opts.rounds ?? 1)? }
 }

@@ -31,7 +31,18 @@ the Blood release against the repository’s checksum file.
 
 ### Compare both streaming APIs
 
-From `tools`, run the complete replay with each delivery method.
+To compare both APIs on the same host, run this from `tools`.
+
+```sh
+blood run --frozen -- compare --types --paired --rounds 2 --reports ../.blood/evidence
+```
+
+The runner builds each Blood API separately. Each gets its own controls,
+processes and session checks. Both share the same peer, certificates and
+competitor measurements. Use `--paired --client blood` to compare only
+the two APIs. Add `--shape NAME` for a single workload.
+
+For separate runs, choose the default pull API or `--visit`.
 
 ```sh
 blood run --frozen -- compare --types --reports ../.blood/evidence
@@ -45,30 +56,30 @@ the same Rust, Go, Node.js and .NET clients. A full visitor run writes a
 `complete` marker and records its delivery method in `delivery.tsv`.
 A shape or client filter produces `focused-complete` instead.
 
-CI runs these comparisons independently and uploads `client-replay` and
-`visitor-replay` artifacts with the attempt number. Compare each Blood
-result to the Rust measurements in the same artifact. Runners may differ
-in CPU model and background load.
+Choose either `--paired` or `--visit`. A paired report lists both methods
+in `delivery.tsv`. Compare results within one report because CPU models
+and background load can differ between runners.
 
 ### Audit a saved replay
 
 From `tools`, point the command at a single unpacked CI artifact or a
 complete local `compare --types` report. The directory must contain
-`tree` and `complete` directly. Either Blood delivery method works.
+`tree` and `complete` directly. Single-method and paired comparisons
+support one to sixteen rounds. Keep the numbered round directories intact.
 
 ```sh
 blood run --frozen -- audit-replay --from /path/to/replay
 ```
 
 The audit reads files only. It checks matching source tree markers, compiler
-and tool records, the delivery label, client support and both rejection
-records for every included pair. It verifies all 10,650 samples against the
-37 workloads in both orders and rebuilds `client-summary.tsv`,
-`client-rust.tsv` and `client-rust-passes.tsv` byte for byte.
+and tool records, delivery labels, client support and both rejection
+records for every included pair. It checks the samples and scheduled order
+for all 37 workloads in every round, then rebuilds the summary, Rust and
+applicable paired and aggregate tables byte for byte.
 
 A pass establishes internal consistency. It cannot authenticate the recorded
-source, prove that the controls ran or reproduce the timings. Use a single
-round with all six clients. The three [earlier all-type runs](results/0.0.30/)
+source, prove that the controls ran or reproduce the timings. Include all
+six clients. The three [earlier all-type runs](results/0.0.30/)
 predate the required per-direction Rust table and cannot be audited with
 this command.
 
@@ -113,10 +124,17 @@ blood run --frozen -- compare --rounds 2 --reports ../.blood/evidence
 Use `--rounds` once with a whole number from 1 to 16, written without a
 sign or leading zeros. Omitting it and passing `--rounds 1` give the same
 single round and report layout. Each round measures the selected clients
-in both directions. The first round starts in table order. Each subsequent
-round moves the first selected client to the end and then measures that
-order and its reverse. With all six clients, six rounds give each client
-every starting position once in each direction.
+in both directions. With a single Blood API the first round starts in
+table order. Each subsequent round moves the first selected client to the
+end and measures that order and its reverse. With all six clients, six
+rounds give each client every starting position once in each direction.
+
+In paired mode the Blood processes run consecutively in one slot. The
+first API alternates across workloads and rounds. The workload index
+sets the starting rotation among the supported clients. The order then
+rotates by one slot every two rounds. Reverse mirrors the entire forward
+order, including the two Blood processes. Each competitor still runs once
+per direction on each supported workload.
 
 ### Profiling Blood
 
@@ -244,9 +262,13 @@ by qualified SQL type name and bytes without loading a CLR assembly. Go
 uses the public driver interfaces for the typed cases. See the [peer](replay)
 and each client implementation for the exact validation and access path.
 
-Each all-type round covers 213 client/workload pairs, 426 timed processes,
-10,650 timed queries and 170,956,800 rows. The leading 426 rejection
-controls run once. CI checks the counts and saves the measured samples.
+With all six clients, both leading controls run once per supported
+combination of API and workload, even across repeated rounds.
+
+| All 37 workloads | Controls | Processes per round | Timed queries per round | Rows per round |
+| --- | ---: | ---: | ---: | ---: |
+| Pull or visit | 426 | 426 | 10,650 | 170,956,800 |
+| Paired | 500 | 500 | 12,500 | 200,678,400 |
 
 ### Reading the Rust comparison
 
@@ -264,6 +286,13 @@ In that case a pooled 2× result may coexist with a smaller margin in
 both individual orders. Check `target` in every matched row for a
 consistent 2× result. Each row still requires every supported Rust client.
 
+In paired mode the Rust tables identify each Blood API in the `driver`
+column. Both rows use the same Rust observations and the same winner.
+The paired tables compare Blood directly. `visit_throughput_over_pull`
+divides pull elapsed time by visit elapsed time for equal row counts.
+`pull_cpu_over_visit` divides pull CPU time by visit CPU time. A ratio above
+one favors the visitor in either column.
+
 ## Reading the evidence
 
 Open the new `.blood-results.*` directory under the reports path. Check
@@ -278,6 +307,8 @@ recorded source tree, host, compiler and `client-tools.tsv` with the data.
 | `client-capabilities.tsv` | All selected pairs and reasons for exclusions. |
 | `client-rust.tsv` | Pooled throughput, CPU ratios and per-workload target status. |
 | `client-rust-passes.tsv` | Same comparison for each round and direction, with the fastest Rust client in that order. |
+| `client-paired.tsv` | Paired mode only. Compare both Blood APIs across all rounds. |
+| `client-paired-passes.tsv` | Paired mode only. Check which API ran first and compare each direction separately. |
 
 For two or more rounds, open `round-1/`, `round-2/` and so on for each
 round’s `client-summary.tsv` and `client-samples.json`. The controls and
