@@ -267,14 +267,15 @@ let command_diagnostic typed = do {
 // Include a zero guard after the capacity. The release probe uses the
 // aligned word starting at or immediately before it. A nonaligned capacity
 // also needs the final partial word of payload cleared before release.
-let guarded_release_image room payload = do {
+let guarded_release_prefix room count payload = do {
     let span = {{ room + 8 }};
     held <- llvm_symbolic_alloc false 8 span;
-    let guarded = {{ arrayCopy (arrayConstant (0:[8])) 0 payload 0 room }};
+    let guarded = {{ arrayCopy (arrayConstant (0:[8])) 0 payload 0 count }};
     let unchanged = llvm_points_to_array_prefix held guarded span;
     unchanged;
     return (held,unchanged);
 };
+let guarded_release_image room payload = guarded_release_prefix room room payload;
 let guarded_release_storage room = do {
     payload <- llvm_fresh_cryptol_var "payload" {| Array [64] [8] |};
     guarded_release_image room payload;
@@ -600,10 +601,9 @@ let close_reports io_case transfer = do {
 
 // MessageReader starts at byte 448 in the channel. The three backing
 // pointers belong to the unread queue, partial payload and receive buffer.
-let channel_slots = do {
+let channel_fields = do {
     transport <- llvm_fresh_var "transport" (llvm_array 56 (llvm_int 64));
     (queue,used,queued) <- channel_storage;
-    (payload,_,loaded) <- channel_storage;
     (scratch,_,received) <- channel_storage;
     consumed <- llvm_fresh_var "head" (llvm_int 64);
     mode <- llvm_fresh_var "packet state" (llvm_int 64);
@@ -612,12 +612,19 @@ let channel_slots = do {
     let place owner incoming assembly temporary = do {
         llvm_points_to_at_type (llvm_elem owner 0) (llvm_array 56 (llvm_int 64)) (llvm_term transport);
         llvm_points_to_at_type (llvm_elem owner 56) storage (queued incoming);
-        llvm_points_to_at_type (llvm_elem owner 59) storage (loaded assembly);
+        llvm_points_to_at_type (llvm_elem owner 59) storage assembly;
         llvm_points_to_at_type (llvm_elem owner 62) (llvm_array 2 (llvm_int 64)) (llvm_term {{ [consumed,mode] }});
         llvm_points_to_at_type (llvm_elem owner 64) storage (received temporary);
     };
     let idle = {{ (transport@41 == 0) && (consumed == used) && (drop `{48} mode == 0) }};
-    return (place,queue,payload,scratch,idle);
+    return (place,queue,scratch,idle);
+};
+
+let channel_slots = do {
+    (place,queue,scratch,idle) <- channel_fields;
+    (payload,_,loaded) <- channel_storage;
+    let channel owner incoming assembly temporary = place owner incoming (loaded assembly) temporary;
+    return (channel,queue,payload,scratch,idle);
 };
 
 // 85 bits cover every product of a u64 and one million, plus a
@@ -640,38 +647,94 @@ let terminal_statement = do {
     return (input,cursor,request,diagnostic);
 };
 
+// A queue or payload that reaches the destructor must supply the
+// zero alignment probe even for a nonaligned capacity.
+let terminal_release_storage room = do {
+    payload <- llvm_fresh_cryptol_var "released bytes" {| Array [64] [8] |};
+    (held,_) <- guarded_release_prefix room {{ room && ~7 }} payload;
+    return held;
+};
+
 // A sent statement can keep the consumed decoder queue until finish.
 // There is no pending token. Every received count covers the queue.
-let drained_queue owner retained = do {
+let drained_queue owner retained exchanged = do {
     if retained then do {
         room <- llvm_fresh_var "queue capacity" (llvm_int 64);
         used <- llvm_fresh_var "queue length" (llvm_int 64);
         received <- llvm_fresh_var "received" (llvm_int 64);
-        llvm_precond {{ (room > 0) && (room < 2^^48) && ((room && 7) == 0) }};
+        llvm_precond {{ (room > 0) && (room < 2^^48) }};
         llvm_precond {{ (used <= room) && (used <= received) && (received <= 1073741824) }};
-        bytes <- guarded_release_buffer room;
+        bytes <- if exchanged then guarded_release_buffer room else terminal_release_storage room;
         let queue = bytes_buffer bytes room used;
         llvm_points_to_at_type (llvm_elem owner 241) channel_buffer queue;
-        return {{ [0,used,received,0] : [4][64] }};
+        return (bytes,room,{{ [0,used,received,0] : [4][64] }});
     } else do {
         llvm_points_to_at_type (llvm_elem owner 241) (llvm_array 3 (llvm_int 64))
             (llvm_term {{ zero : [3][64] }});
-        return {{ zero : [4][64] }};
+        return (llvm_null,{{ 0 : [64] }},{{ zero : [4][64] }});
     };
 };
 
 // Query or Rpc, at EOM with no output plan or request frame. Only
 // the failed byte is set among the reply flags. Progress is End.
-let drained_statement owner retained = do {
+let drained_statement owner retained exchanged = do {
     (input,cursor,request,diagnostic) <- terminal_statement;
     llvm_precond {{ input@25 == 0x0000000000010000 }};
     llvm_points_to_at_type (llvm_elem owner 189) (llvm_array 52 (llvm_int 64))
         (llvm_term {{ take `{52} input }});
-    state <- drained_queue owner retained;
+    (bytes,room,state) <- drained_queue owner retained exchanged;
     let progress = {{ [1] # (zero : [26][64]) : [27][64] }};
     llvm_points_to_at_type (llvm_elem owner 244) (llvm_array 43 (llvm_int 64))
         (llvm_term {{ state # [cursor] # progress # request }});
-    return diagnostic;
+    return (diagnostic,bytes,room);
+};
+
+// An exchanged reader allocation passes to the cursor destructor. Its
+// release guard starts at the last aligned word at or before capacity.
+// An unexchanged reader provides no readable payload bytes at all.
+let terminal_payload allocated exchanged = do {
+    if allocated then do {
+        room <- llvm_fresh_var "packet capacity" (llvm_int 64);
+        used <- llvm_fresh_var "packet length" (llvm_int 64);
+        llvm_precond {{ (0 < room) && (room < 2^^48) && (used <= room) }};
+        data <- if exchanged then terminal_release_storage room else llvm_symbolic_alloc true 1 room;
+        return (data,room,used);
+    } else do {
+        let none = {{ 0 : [64] }};
+        return (llvm_null,none,none);
+    };
+};
+
+// At End the reader must be idle. Its partial payload can still block
+// the exchange, as can either allocation exceeding one packet.
+let terminal_channel owner data capacity allocated exchanged = do {
+    (place,queue,scratch,idle) <- channel_fields;
+    llvm_precond idle;
+    (storage,room,used) <- terminal_payload allocated exchanged;
+    let payload = bytes_buffer storage room used;
+    let eligible = {{ (used == 0) && (room <= 32767) && (capacity <= 32767) }};
+    llvm_precond (if exchanged then eligible else {{ ~eligible }});
+    let channel = llvm_cast_pointer (llvm_elem owner 122) (llvm_array 67 (llvm_int 64));
+    place channel queue payload scratch;
+    let restored = if exchanged then bytes_buffer data capacity {{ 0 : [64] }} else payload;
+    return (\home -> place home queue restored scratch);
+};
+
+// The barrier must observe the original queue, including spare capacity.
+// A zero-capacity queue or a refused exchange leaves the trace untouched.
+let terminal_wipe data capacity wiped = do {
+    probe <- llvm_fresh_var "wipe probe" (llvm_int 64);
+    if wiped then llvm_precond {{ probe < capacity }} else return ();
+    llvm_alloc_global "__proof_wipe_trace";
+    let clear = {{ 0 : [64] }};
+    let unseen = {{ 256 : [64] }};
+    let initial = wipe_trace data capacity probe clear unseen unseen;
+    initial;
+    if wiped then return (do {
+        wipe_trace data capacity probe {{ 1 : [64] }} clear unseen;
+        let blank = {{ arrayConstant (0 : [8]) : Array [64] [8] }};
+        llvm_points_to_array_prefix data blank {{ capacity + 8 }};
+    }) else return initial;
 };
 
 // A failed statement without ENVCHANGE makes an active transaction
@@ -684,20 +747,19 @@ let reopened_session rollback conn prior = do {
     llvm_points_to_at_type (llvm_elem conn 68) (llvm_array 54 (llvm_int 64)) (llvm_term rest);
 };
 
-let finish_drained invoke rollback report retained = verify_reader (do {
+let finish_drained invoke rollback report retained allocated exchanged = verify_reader (do {
     prior <- llvm_fresh_var "connection" connection_layout;
     let phase = session_phase {{ prior@104 }};
     llvm_precond {{ (drop `{56} (prior@0) == 0) && (phase == 3) && (drop `{56} (prior@101) < 3) }};
     owner <- llvm_alloc (llvm_array 287 (llvm_int 64));
     llvm_points_to_at_type (llvm_elem owner 0) connection_layout (llvm_term prior);
-    (place,queue,payload,scratch,idle) <- channel_slots;
-    llvm_precond idle;
-    place (llvm_cast_pointer (llvm_elem owner 122) (llvm_array 67 (llvm_int 64))) queue payload scratch;
-    diagnostic <- drained_statement owner retained;
+    (diagnostic,data,capacity) <- drained_statement owner retained exchanged;
+    restore <- terminal_channel owner data capacity allocated exchanged;
+    wiped <- terminal_wipe data capacity (if exchanged then retained else false);
     host <- llvm_alloc_readonly (llvm_int 64);
     let outcome = llvm_struct_type [llvm_int 8, llvm_array 26 (llvm_int 64)];
     out <- llvm_alloc (llvm_struct_type [connection_layout, outcome]);
-    (mask,uphold) <- release_worker retained;
+    (mask,uphold) <- release_worker (if exchanged then allocated else retained);
     llvm_alloc_global "__blood_buf_empty";
     llvm_points_to (llvm_global "__blood_buf_empty") (llvm_global_initializer "__blood_buf_empty");
     invoke out owner host;
@@ -706,12 +768,26 @@ let finish_drained invoke rollback report retained = verify_reader (do {
     let conn = llvm_elem out 0;
     let home = llvm_cast_pointer (llvm_elem conn 1) (llvm_array 67 (llvm_int 64));
     llvm_points_to_at_type (llvm_elem conn 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
-    place home queue payload scratch;
+    restore home;
+    wiped;
     reopened_session rollback conn prior;
     let failure = llvm_elem out 1;
     result_tag failure {{ 1 : [8] }};
     report failure diagnostic;
 });
+
+// Decoder reservation, reader reservation and admission. Two empty
+// descriptors cannot refuse an exchange in a completed idle stream.
+let terminal_storage_cases finish = do {
+    returned <- finish true false true;
+    replaced <- finish true true true;
+    oversized <- finish true false false;
+    blocked <- finish true true false;
+    vacant <- finish false false true;
+    consumed <- finish false true true;
+    unchanged <- finish false true false;
+    return ();
+};
 
 let statement_abort = do {
     history <- llvm_fresh_var "saved diagnostic" (llvm_array 12 (llvm_int 64));
