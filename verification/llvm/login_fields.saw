@@ -169,6 +169,13 @@ let server_name_bytes = do {
 let packed_server_name text n =
     {{ (arrayRangeLookup text 0 : [23][8]) # [(4 : [3]) # (drop `{59} n)] }};
 
+let stored_server_name text n = do {
+    room <- llvm_fresh_var "capacity" (llvm_int 63);
+    data <- llvm_symbolic_alloc true 1 n;
+    llvm_points_to_array_prefix data text n;
+    return (data,{{ (0 : [1]) # room }});
+};
+
 // Only initialize the selected field and the option discriminant.
 let server_name_input override small = do {
     (text,n) <- server_name_bytes;
@@ -183,21 +190,40 @@ let server_name_input override small = do {
         llvm_points_to_at_type base (llvm_array 24 (llvm_int 8)) (llvm_term bytes);
         return base;
     } else do {
-        room <- llvm_fresh_var "capacity" (llvm_int 63);
-        data <- llvm_symbolic_alloc true 1 n;
-        llvm_points_to_array_prefix data text n;
+        (data,capacity) <- stored_server_name text n;
         let ty = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64];
         llvm_points_to (llvm_cast_pointer base ty)
-            (llvm_struct_value [data,llvm_term n,llvm_term {{ (0 : [1]) # room }}]);
+            (llvm_struct_value [data,llvm_term n,llvm_term capacity]);
         return data;
     };
     return (config, selected, text, n);
 };
 
-let short_identity_length n = llvm_precond {{ (n > 0) && (n <= 23) }};
-let short_identity_name override small = do {
-    (config,_,_,n) <- server_name_input override small;
-    short_identity_length n;
+// The final eight bytes of the certificate field also carry its
+// discriminant. Keep the unselected name unreadable in either case.
+let short_identity_name inline_storage = do {
+    (text,n) <- server_name_bytes;
+    llvm_precond {{ (n > 0) && (n <= 23) }};
+    choice <- llvm_fresh_var "use certificate name" (llvm_int 1);
+    let alias = {{ choice@0 }};
+    config <- llvm_alloc_readonly (llvm_array 30 (llvm_int 64));
+    let place prefix_type prefix tail_type last_word = do {
+        let field i present = llvm_conditional_points_to_at_type present (llvm_elem config i);
+        field 7 {{ ~alias }} prefix_type prefix;
+        field 9 {{ ~alias }} tail_type (llvm_term last_word);
+        field 22 alias prefix_type prefix;
+        llvm_points_to_at_type (llvm_elem config 24) tail_type
+            (llvm_term {{ if alias then last_word else ~zero }});
+    };
+    if inline_storage then do {
+        let bytes = packed_server_name text n;
+        place (llvm_array 16 (llvm_int 8)) (llvm_term {{ take `{16} bytes }})
+            (llvm_array 8 (llvm_int 8)) {{ drop `{16} bytes }};
+    } else do {
+        (data,capacity) <- stored_server_name text n;
+        let prefix = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64];
+        place prefix (llvm_struct_value [data,llvm_term n]) (llvm_int 64) capacity;
+    };
     return config;
 };
 
