@@ -11,9 +11,15 @@ the same work through three public interfaces by default. `--visit` adds a fourt
 | `Conn.query_stream` | A live cursor, one event slot and the obligation to finish or cancel |
 | `QueryStream.for_each` | A borrowed event for the duration of a callback |
 
-The current pull reader uses [`next_into`](proofs/owned-stream.md#reusing-an-event-slot). The historical measurement below used `next()` with a fresh event on each read. Compare results from the same API and source tree when measuring a change.
+In the [four-interface measurements on Linux and macOS](measurements/live/2872da30/README.md#row-delivery),
+pull and visit each used eight allocations for a 65,536-row numeric query
+and nine for an 8,192-row Unicode query. The [earlier baseline](#baseline-on-a-local-sql-server)
+used `next()` with a fresh event on each read. Compare results from the
+same API and source tree when measuring a change.
 
-Use the [offline audit](testing.md#live-sql-server) to rebuild the row table from a completed measurement directory. The audit checks both orders, including the optional `Visit` series when selected.
+Use the [offline audit](testing.md#live-sql-server) to rebuild the row table
+from a completed measurement directory. The audit checks both orders,
+including the optional `Visit` series when selected.
 
 ## Reproduce the measurement
 
@@ -23,6 +29,8 @@ Run this from `tools` with the locked dependencies already fetched.
 ```sh
 ACCEPT_EULA=Y blood run --frozen -- live --measure-rows --reports ../.blood/evidence
 ```
+
+Append `--visit` for the fourth interface.
 
 The [lab runner](../tools/lab/row_timings.blood) starts a separate release
 process per interface, workload and pass. Each opens one strict TLS connection,

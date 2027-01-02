@@ -2,6 +2,12 @@
 
 The [offline driver benchmarks](performance.md) measure in-process work. The live pool benchmark measures complete calls against the same disposable SQL Server used for [L91–L93](verification.md#4-real-sql-server-end-to-end). It is opt-in. No endpoint, connection string or credential comes from the command line.
 
+The [measurements on Linux and macOS](measurements/live/2872da30/README.md)
+show the cost of each checkout pattern and all 12 pool loads. In both labs,
+the median pooled query took less than one millisecond including reset.
+Each lab recorded 1,125 successful commands, 1,125 forced refusals and
+28 socket closures during the load test.
+
 ## Run the benchmark
 
 Follow the [SQL Server lab setup and licensing instructions](testing.md#live-sql-server). From `tools`, run

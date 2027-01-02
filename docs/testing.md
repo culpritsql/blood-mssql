@@ -96,7 +96,7 @@ Add `--measure-pool` to either live command for a [release benchmark of session 
 
 On pushes to `main` and manual CI runs, the SQL Server job runs both measurements with `--visit`. It verifies the saved tables before uploading `live-measurements-<attempt>` for 14 days. Pull requests and merge groups run the same live correctness checks without the measurements.
 
-To recheck saved measurements without starting a server, run the following command from `tools`. Point it at one completed `.blood-results.*` directory or the corresponding measurement archive.
+The [samples from 2872da30](measurements/live/2872da30/README.md#recheck-the-samples) include a Linux CI run and a local macOS run. To recheck saved measurements without starting a server, run the following command from `tools`. Point it at one completed `.blood-results.*` directory or the corresponding measurement archive.
 
 ```sh
 blood run --frozen --offline -- audit-live --from /path/to/measurements
