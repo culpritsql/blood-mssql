@@ -124,6 +124,13 @@ one against the best supported peer per measure. A tie counts separately.
 A 53-workload replay with two rounds has 848 such comparisons per API.
 Only the displayed median is rounded.
 
+When a pass ties or loses, the audit prints its round, direction, workload,
+measure and best supported peer below the API summary. The two cost columns
+are exact integers. Elapsed and CPU time are totals in nanoseconds for the
+same row count, p95 is in nanoseconds per query and peak RSS is in bytes.
+If peers share the best cost, the table names the first one in the replay
+comparison order. Winning passes have no detail rows.
+
 The Rust TSV files keep the CPU time of the **fastest** Rust process beside
 its elapsed time. The CPU table in the audit independently chooses the
 lowest CPU time. [Memory and timing details](#reading-the-evidence) explain why

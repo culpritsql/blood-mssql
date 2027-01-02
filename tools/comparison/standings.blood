@@ -44,9 +44,11 @@ priv struct Standing {
     priv losses: Vec<str> = [],
 }
 
-priv fn cost_ratio(
-    totals: ComparisonTotals, visit: bool, opponent: Opponent, measure: ReplayMeasure = .Elapsed,
-) -> Option<CostRatio> fails { Failure } {
+// Keep the index of the selected peer together with the exact comparison.
+// It can differ between measures even in one pass of the same workload.
+priv fn compared_cost(
+    totals: ComparisonTotals, visit: bool, opponent: Opponent, measure: ReplayMeasure,
+) -> Option<(u64, CostRatio)> fails { Failure } {
     let blood = if visit { totals.visit } else { totals.pull }
     let .Some(api) = blood else { fail .Evidence("missing Blood measurements") }
     let (winner, _) = best_opponent(totals.competitors, opponent, measure)
@@ -54,7 +56,14 @@ priv fn cost_ratio(
     let other = measured_cost(totals.competitors[i], measure)
     let own = measured_cost(api, measure)
     if own == 0 || other == 0 { fail .Evidence("missing comparison measurement") }
-    .Some(.{ other_cost: other, blood_cost: own })
+    .Some((i, CostRatio { other_cost: other, blood_cost: own }))
+}
+
+priv fn cost_ratio(
+    totals: ComparisonTotals, visit: bool, opponent: Opponent, measure: ReplayMeasure = .Elapsed,
+) -> Option<CostRatio> fails { Failure } {
+    let .Some((_, ratio)) = compared_cost(totals, visit, opponent, measure)? else { return .None }
+    .Some(ratio)
 }
 
 // A different competitor may lead each order of each round.
@@ -147,23 +156,31 @@ priv fn append_measure(
 
 // Count one comparison against the lowest measured cost per metric.
 // A different peer can set that cost for each pass or pooled result.
-@derive(Copy)
 priv struct PassScore {
     priv measured: u64 = 0,
     priv wins: u64 = 0,
     priv ties: u64 = 0,
     priv reached: u64 = 0,
+    priv gaps: Vec<MeasureGap> = [],
 }
 
-priv fn score_measures(mut score: PassScore, totals: ComparisonTotals, visit: bool) fails { Failure } {
+priv fn score_measures(
+    mut score: PassScore, totals: ComparisonTotals, visit: bool, shape: str, pass: Option<u64> = .None,
+) fails { Failure } {
     for measure in replay_measures() {
-        let .Some(cost) = cost_ratio(totals, visit, .BestOther, measure)? else {
+        let .Some((peer, cost)) = compared_cost(totals, visit, .BestOther, measure)? else {
             fail .Evidence("missing competitor measurements")
         }
         score.measured += 1
-        if cost.blood_cost < cost.other_cost { score.wins += 1 }
-        else if cost.blood_cost == cost.other_cost { score.ties += 1 }
         if meets_comparison_target(cost.blood_cost, cost.other_cost) { score.reached += 1 }
+        if cost.blood_cost < cost.other_cost {
+            score.wins += 1
+            continue
+        }
+        if cost.blood_cost == cost.other_cost { score.ties += 1 }
+        if pass is .Some(index) {
+            score.gaps.push(.{ shape: shape.clone(), index, measure, peer: totals.competitors[peer].name.clone(), cost })
+        }
     }
 }
 
@@ -175,6 +192,7 @@ priv struct JointScore {
     priv ties: u64 = 0,
     priv tied_or_lost: Vec<str> = [],
     priv missed: Vec<str> = [],
+    priv gaps: Vec<MeasureGap> = [],
 }
 
 // Intersect within a workload. Separate throughput and CPU wins on
@@ -185,9 +203,11 @@ priv fn joint_score(jobs: [WorkloadTotals], visit: bool) -> JointScore from {} f
         if job.pooled.competitors.is_empty() { continue }
         if job.orders.is_empty() { fail .Evidence("missing comparison orders") }
         let pooled = PassScore {}
-        score_measures(mut pooled, job.pooled, visit)?
+        score_measures(mut pooled, job.pooled, visit, job.shape)?
         let individual = PassScore {}
-        for order in job.orders { score_measures(mut individual, order, visit)? }
+        for i in 0..job.orders.len() {
+            score_measures(mut individual, job.orders[i], visit, job.shape, .Some(i))?
+        }
         score.workloads += 1
         if pooled.wins == pooled.measured { score.pooled_wins += 1 }
         score.comparisons += individual.measured
@@ -195,6 +215,7 @@ priv fn joint_score(jobs: [WorkloadTotals], visit: bool) -> JointScore from {} f
         score.ties += individual.ties
         if individual.wins != individual.measured { score.tied_or_lost.push(job.shape.clone()) }
         if individual.reached != individual.measured { score.missed.push(job.shape.clone()) }
+        score.gaps.append_move(move individual.gaps)
     }
     move score
 }
@@ -216,6 +237,7 @@ priv fn append_joint_result(mut table: str, method: str, jobs: [WorkloadTotals],
         table.push(" Tied or lost a pass on $names.")
     }
     table.push("\n")
+    append_measure_gaps(mut table, score.gaps)
 }
 
 priv fn replay_measures() -> [ReplayMeasure; 4] {
