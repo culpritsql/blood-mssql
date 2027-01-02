@@ -1,0 +1,104 @@
+/// Exchanging spent storage must preserve both protocol states.
+namespace tds
+
+priv fn drained_reply(end: [u8]) -> ReplyStream
+    needs { std.test.Asserts } fails { ReplyFailure }
+{
+    let stream = ReplyStream.new(.Query)?
+    stream.push(end)?
+    assert stream.next()?.is_none()
+    move stream
+}
+
+test "every prefix of a partial token stays with its original stream" {
+    let end = reply_bytes([FIXTURE_FINAL])?
+    for cut in 1..end.len() {
+        let reader = MessageReader.new()
+        let stream = ReplyStream.new(.Query)?
+        stream.push(end[..cut])?
+        assert stream.next()?.is_none()
+        stream.exchange_buffer(mut reader)
+        assert stream.head == 0 && stream.queue.len() == cut
+        assert reader.payload.is_empty() && reader.is_idle()
+        stream.push(end[cut..])?
+        assert stream.next()?.is_none()
+        assert same_terminal(stream.finish()?, Reply {})
+    }
+}
+
+test "pending packet headers bodies and continuations keep both buffers in place" {
+    let end = reply_bytes([FIXTURE_FINAL])?
+    let wire = std.enc.hex_decode_vec("0400000a4050ff8011220401000b40500080334455")?
+    for cut in 1..wire.len() {
+        let reader = MessageReader.new()
+        let stream = drained_reply(end)?
+        reader.push(wire[..cut])?
+        assert reader.next(4096)?.is_none() && !reader.is_idle()
+        stream.exchange_buffer(mut reader)
+        assert stream.head == end.len() && stream.queue.len() == end.len()
+        reader.push(wire[cut..])?
+        assert reader.next(4096)? is .Some(bytes) && std.enc.hex_str(bytes) == "1122334455"
+        assert reader.is_idle() && same_terminal(stream.finish()?, Reply {})
+    }
+}
+
+test "storage exchange preserves the byte limit and never revives a failed stream" {
+    let end = reply_bytes([FIXTURE_FINAL])?
+    let stream = drained_reply(end)?
+    let reader = MessageReader.new()
+    stream.received = MAX_STREAM_BYTES
+    stream.exchange_buffer(mut reader)
+    assert stream.received == MAX_STREAM_BYTES
+    let assert .Err(error) = try stream.push([1u8])
+    assert error.cause is .Limit(_)
+    stream.exchange_buffer(mut reader)
+    assert stream.queue.cap() == 0 && reader.payload.is_empty()
+    require_stopped(move stream, error)
+}
+
+@tag("host")
+test "a drained buffer serves another stream and then a buffered reply without reallocating" {
+    let end = reply_bytes([FIXTURE_FINAL])?
+    let first = drained_reply(end)?
+    let reader = MessageReader.new()
+    let capacity = first.queue.cap()
+    assert capacity >= end.len()
+    first.exchange_buffer(mut reader)
+    assert first.head == 0 && first.queue.is_empty() && first.received == end.len()
+    assert reader.is_idle() && reader.payload.is_empty() && reader.payload.cap() == capacity
+    assert same_terminal(first.finish()?, Reply {})
+
+    let second = ReplyStream.new(.Query)?
+    let before = std.perf.heap_allocs()
+    second.exchange_buffer(mut reader)
+    second.push(end)?
+    let after = std.perf.heap_allocs()
+    assert before == after && second.queue.cap() == capacity
+    assert second.next()?.is_none()
+    second.exchange_buffer(mut reader)
+    assert same_terminal(second.finish()?, Reply {})
+
+    reader.push(std.enc.hex_decode_vec("0401000b40500080334455")?)?
+    assert reader.next(4096)? is .Some(bytes) && bytes.cap() == capacity && std.enc.hex_str(bytes) == "334455"
+    reader.finish()?
+}
+
+@tag("host")
+test "the retained capacity bound applies in both directions and includes one maximum packet" {
+    let limit = MAX_PACKET_SIZE.to_u64()
+    for capacity in [limit, limit + 1] {
+        for from_stream in [true, false] {
+            let stream = ReplyStream.new(.Query)?
+            let reader = MessageReader.new()
+            if from_stream {
+                stream.queue = std.bytes.Bytes.with_capacity(capacity)
+            } else {
+                reader.payload = std.bytes.Bytes.with_capacity(capacity)
+            }
+            stream.exchange_buffer(mut reader)
+            let reader_owns = from_stream == (capacity == limit)
+            assert stream.queue.cap() == (if reader_owns { 0 } else { capacity })
+            assert reader.payload.cap() == (if reader_owns { capacity } else { 0 })
+        }
+    }
+}
