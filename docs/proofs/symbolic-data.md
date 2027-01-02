@@ -100,6 +100,7 @@ size.
 | [measure_plp_bytes](../../verification/llvm/tds.measure_plp_bytes.saw) | 4 | From any initial byte count, stop on a terminator or malformed piece, either immediately or after one more complete piece. Check the final length or error class and the reader position. |
 | [copy_plp_piece](../../verification/llvm/tds.copy_plp_piece.saw) | 3 | Check any byte of the assigned piece or unused tail. With a fresh destination, check safety and read back the first byte. Allow null addresses for an empty copy. |
 | [copy_plp_bytes](../../verification/llvm/tds.copy_plp_bytes.saw) | 4 | Copy two validated nonempty pieces into a mutable slice. For all four combinations of widths through and above 16 bytes, skip the intervening count and check any byte of the result or unused tail. |
+| [decode_plp_text](../../verification/llvm/tds.decode_plp_text.saw) | 3 | Reject odd UTF-16 totals through 16 KiB for any split into two nonempty pieces. Check two ASCII splits in Windows-1252 with retained output. |
 | [read_binary_into](../../verification/llvm/tds.read_binary_into.saw) | 6 | Check short binary, rowversion and IMAGE framing. A malformed field or NULL leaves the prior cell untouched. Complete nonempty values reuse sufficient compatible private backing, preserving its address, capacity and unused bytes. |
 | [owned_payload](../../verification/llvm/tds.owned_payload.saw) | 2 | With private backing through 32,767 bytes, copy any nonempty body that fits. Check an arbitrary index across the new value and the untouched tail. |
 | [decode_lob_span](../../verification/llvm/tds.decode_lob_span.saw) | 3 | Empty binary and UDT values, fixed-width rejection and odd Unicode lengths before the first code unit is read. |
@@ -177,6 +178,15 @@ covers every 64-bit accumulated length, total and capacity. Each continuing
 piece must fit both quotas and the 16 MiB limit, grow the count without
 overflow and consume at least five bytes. Completion returns the exact
 accumulated count. Refusal reports Limit or Protocol at the checked cursor.
+
+The [fragmented text contract](../../verification/llvm/tds.decode_plp_text.saw)
+checks rejection of odd UTF-16 totals within the stack buffer. On the
+Windows-1252 path it checks two ASCII pieces of 7 and 17 bytes with
+output capacity from 24 to 72 bytes. The reverse split uses a 32-byte
+allocation and also preserves its eight unused bytes. These checks cover
+two pieces. The [runtime tests](../../tds/response/stream/fragmented_text_tests.blood)
+exercise the transition to heap storage with 16,382, 16,384 and 16,386
+bytes of UTF-16 input.
 
 After successful measurement, the [copy loop](../../verification/loops/tds.copy_plp_bytes.cfg)
 takes a private mutable destination and the immutable span from the first
