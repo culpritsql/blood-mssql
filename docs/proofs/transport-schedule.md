@@ -101,9 +101,9 @@ service calls remain external assumptions.
 
 Seven [direct contracts](../../tools/llvm/targets/local_io.blood) execute the
 compiled client and the selected stream and wire functions together.
-The 30 checks take paths that finish locally. They use no host overrides.
+The 40 checks take paths that finish locally. They use no host overrides.
 The service slot has no readable contents. Only the packet refill checks
-supply readable queue and scratch bytes. A socket operation, record
+supply readable packet queue bytes. A socket operation, record
 operation or wait would reach an unresolved function and fail the proof.
 
 * [try_send](../../verification/llvm/mssql.try_send.saw) flushes zero
@@ -134,21 +134,21 @@ operation or wait would reach an unresolved function and fail the proof.
   stream retains its protocol cause. A closed peer yields EndOfStream.
   Both clear an arbitrary scratch length, keep the descriptor and leave
   the message reader intact. Both timed callers admit every deadline.
-* [Packet refill](../../verification/llvm/mssql.refill_packet.saw) instead
-  reserves exactly the unread prefix before either local failure. When
-  scratch is already long enough, both checks retain all reader words
-  and change only scratch length for ordered queue positions and lengths
-  below 2⁴⁸. Two pointer checks admit a partial header of zero through
-  seven bytes in a 24-byte queue and any previous length in a 16-byte
-  scratch allocation. They retain the queue bytes, size and mode, and
-  check that extending scratch zeroes only the newly exposed bytes.
+* [Packet refill](../../verification/llvm/mssql.refill_packet.saw) lends
+  the packet queue directly to TLS. Peer close and inactive transport
+  preserve the exact unread suffix at offset zero. Each runs on a fresh
+  reader and on untouched, drained, disjoint and overlapping queues up
+  to the 17,043,528-byte limit. The checks include spare bytes, payload
+  storage and framing state. Two further checks retain the actual queue
+  and payload addresses at head zero for lengths below 2⁴⁸. Neither
+  needs readable backing data.
 
 Each case checks the raw words including unused state, then separately
-tracks the watch, RX, TX and ALPN addresses. The channel cases also
-track the queue, payload and scratch addresses. The raw stream cases
+tracks the watch, RX, TX and ALPN addresses. Callers borrowing the whole
+channel also track queue, payload and scratch addresses. The raw stream cases
 include defensive transmit cursors beyond the queue. The fourteen
 negative controls change a write or read status, a cleared TX cursor
-or RX length, the end-of-stream cause or the new scratch length.
+or RX length, the end-of-stream cause, the scratch length or the retained prefix.
 These checks do not model backpressure at a live socket, authenticated
 record processing, the allocator or eventual progress.
 
@@ -227,7 +227,7 @@ destructor call on each replacement path and none on the retained path.
 ## Channel input and backpressure
 
 Six [channel owners](../../tools/llvm/continuation_channel.blood) contribute
-27 checks and 17 counterexamples in 17 LLVM regions. The checked wrappers
+31 checks and 18 counterexamples in 18 LLVM regions. The checked wrappers
 pin each status branch, source and destination, and require the appropriate
 earlier proofs before using the next continuation.
 
@@ -250,15 +250,19 @@ earlier proofs before using the next continuation.
   The channel publishes true on success and preserves all four wire-error
   variants, including the diagnostic pointer, on failure.
 * [Packet refill](../../verification/continuation/mssql.refill_packet.cfg)
-  passes the reader's unread count to both scratch resize and
-  [reserved push](../../verification/llvm/tds.MessageReader.push_reserved.saw).
-  The socket receive and push use the same scratch descriptor. The
-  [status check](../../verification/continuation/mssql.refill_packet.status.saw)
-  dispatches bytes to push and waiting to the original deadline, leaving
-  the result untouched in both cases. Peer close publishes EndOfStream.
-  Push success writes only the unit success tag. Push failure preserves
-  the wire diagnostic, including its pointer. The wrapper checks the
-  resize ABI and call site. Allocation growth remains external.
+  passes the same queue to the [reader helpers](symbolic-framing.md)
+  and the socket receive. It preserves the original prefix length across
+  the call. Only [positive progress](../../verification/continuation/mssql.refill_packet.progress.saw)
+  commits an append. A [failed receive](../../verification/continuation/mssql.refill_packet.failed.saw)
+  retains all 48 diagnostic bytes, including any I/O detail pointer.
+  After queue admission the [status check](../../verification/continuation/mssql.refill_packet.status.saw)
+  forwards a failure, publishes success or EndOfStream, or leaves the
+  result untouched and waits with the original deadline.
+  [Queue rejection](../../verification/continuation/mssql.refill_packet.rejected.saw)
+  releases a pending receive failure exactly once before
+  [reporting the wire error](../../verification/continuation/mssql.refill_packet.wire.saw).
+  The wrapper checks this destructor's ABI and call site. Its body and
+  allocation growth remain external.
 * [Supply](../../verification/continuation/mssql.supply_input.wait.saw)
   waits when a read makes no progress. [Backpressure](../../verification/continuation/mssql.relieve_backpressure.wait.saw)
   also requires pending output. A positive read bypasses the queue even

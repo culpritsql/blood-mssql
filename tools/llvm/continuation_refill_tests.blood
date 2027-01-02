@@ -1,20 +1,20 @@
 namespace checks
 
 @tag("host")
-test "packet refill reserves exactly the unread prefix in the scratch owner passed to receive and push" {
+test "packet refill uses one queue for preparation, TLS append and admission" {
     provide { std.sys.Host } {
         reject_channel_edits(refill_packet_step(), [
-            ("%arg3, i64 448\n  %i10", "%arg3, i64 512\n  %i10"),
-            ("<tds.MessageReader.available.effect>\"(ptr %i9)", "<tds.MessageReader.available.effect>\"(ptr %arg3)"),
-            ("ptr %i11, i64 %i10", "ptr %i9, i64 %i10"),
-            ("i64 %i10, i8 0", "i64 0, i8 0"),
-            ("i64 %i10, i8 0", "i64 %i10, i8 1"),
-            ("ptr %i13, i8 0, ptr %arg5", "ptr %i13, i8 1, ptr %arg5"),
-            ("ptr %i13, i8 0, ptr %arg5", "ptr %i9, i8 0, ptr %arg5"),
-            ("i8 0, ptr %arg5", "i8 0, ptr %arg3"),
-            ("ptr %i27, ptr %i28", "ptr %i28, ptr %i27"),
-            ("ptr %i28, i64 %i10", "ptr %i28, i64 %arg4"),
-            ("<tds.MessageReader.push_reserved.effect>", "<tds.MessageReader.push.effect>"),
+            ("<tds.MessageReader.begin_refill.effect>\"(ptr %arg22)", "<tds.MessageReader.begin_refill.effect>\"(ptr %arg23)"),
+            ("ptr %arg23, ptr %arg22, i8 0", "ptr %arg22, ptr %arg23, i8 0"),
+            ("i8 0, ptr %arg25", "i8 1, ptr %arg25"),
+            ("i8 0, ptr %arg25", "i8 0, ptr %arg23"),
+            ("ptr %arg22, i64 %i31", "ptr %arg23, i64 %i31"),
+            ("i64 %i31, i1 %i65", "i64 %arg24, i1 %i65"),
+            ("i64 %i31, i1 %i65", "i64 %i31, i1 true"),
+            ("[ false, %codeRepl68 ]", "[ true, %codeRepl68 ]"),
+            ("[ %i56.reload, %codeRepl ]", "[ true, %codeRepl ]"),
+            ("label %codeRepl68, label %codeRepl,", "label %codeRepl, label %codeRepl68,"),
+            ("label %codeRepl70, label %codeRepl69", "label %codeRepl69, label %codeRepl70"),
         ])?
     }
 }
@@ -23,23 +23,27 @@ test "packet refill reserves exactly the unread prefix in the scratch owner pass
 test "packet refill forwards both errors and waits only with the original deadline" {
     provide { std.sys.Host } {
         reject_channel_edits(refill_packet_step(), [
-            ("icmp eq i1 %i15, false", "icmp eq i1 %i15, true"),
-            ("<status.call>\"(ptr %i6", "<status.call>\"(ptr %i7"),
-            ("switch i16 %targetBlock, label %common.ret", "switch i16 %targetBlock, label %bb26"),
-            ("i16 0, label %bb23", "i16 0, label %bb26"),
-            ("i16 1, label %bb26", "i16 1, label %bb23"),
-            ("<failed.call>\"(ptr %arg, ptr %i6)", "<failed.call>\"(ptr %arg, ptr %i7)"),
-            ("ptr %arg3, i64 %arg4)", "ptr %arg3, i64 0)"),
-            ("icmp eq i1 %i30, false", "icmp eq i1 %i30, true"),
-            ("<pushed.call>\"(ptr %i7", "<pushed.call>\"(ptr %i6"),
-            ("<wire.call>\"(ptr %i7", "<wire.call>\"(ptr %i6"),
+            ("<progress.call>\"(ptr %i29", "<progress.call>\"(ptr %i28"),
+            ("<failed.call>\"(ptr %i29", "<failed.call>\"(ptr %i28"),
+            ("[ %i61.reload, %codeRepl68 ]", "[ %i55.reload, %codeRepl68 ]"),
+            ("[ %i54.reload, %codeRepl ]", "[ %i59.reload, %codeRepl ]"),
+            ("<status.call>\"(ptr %i28, i1 %i33", "<status.call>\"(ptr %i28, i1 false"),
+            ("i8 %i64, ptr %i63", "i8 %i64, ptr %i30"),
+            ("label %bb35, label %bb41", "label %bb41, label %bb35"),
+            ("ptr %arg23, i64 %arg24)", "ptr %arg23, i64 0)"),
+            ("<rejected.call>\"(ptr %i28, ptr %i27, i1 %i33", "<rejected.call>\"(ptr %i28, ptr %i27, i1 true"),
+            ("label %bb49, label %codeRepl72", "label %codeRepl72, label %bb49"),
+            (refill_drop(), "call void @$DROP_PACKET_RECEIPT(ptr nonnull %i29)"),
+            ("<wire.call>\"(ptr %i26, ptr %i27", "<wire.call>\"(ptr %i27, ptr %i26"),
         ])?
     }
 }
 
 test "packet refill needs the reader proofs and both transport continuations" {
     let spec = refill_packet_step()
-    let sources: Vec<str> = [REFILL_PACKET.clone(), "tds.MessageReader.available", "tds.MessageReader.push_reserved", "mssql.wire_error"]
+    let sources: Vec<str> = [
+        REFILL_PACKET.clone(), READER_REFILL.clone(), BEGIN_REFILL.clone(), FINISH_REFILL.clone(), "mssql.wire_error",
+    ]
     assert continuation_sources(spec) == sources
     let checked = Map.new<str, bool>()
     for source in sources {
@@ -52,20 +56,28 @@ test "packet refill needs the reader proofs and both transport continuations" {
     require_prior_continuations(spec, ["mssql.try_receive", "mssql.wait_for_stream"])?
 }
 
-test "packet refill pins the exact immutable availability query and mutable resize ABI" {
-    let query = "declare hidden fastcc noundef i64 @\"available\"(ptr noalias nonnull readonly align 8 captures(none)) #3"
-    let name = "tds.MessageReader.available"
-    require_channel_abi(query, name, "@\"available\"")?
-    for change in ["noundef ", "readonly ", "noalias "] {
-        assert (try require_channel_abi(query.replace(change, ""), name, "@\"available\"")).is_err()
+test "packet refill pins mutable reader ownership and the exact callback decision ABI" {
+    let reader = "ptr noalias nonnull align 8 dereferenceable(64)"
+    let begin = "declare hidden fastcc noundef i64 @\"begin\"($reader) #3"
+    require_channel_abi(begin, BEGIN_REFILL, "@\"begin\"")?
+    for change in ["noundef ", "noalias ", "dereferenceable(64)"] {
+        assert (try require_channel_abi(begin.replace(change, ""), BEGIN_REFILL, "@\"begin\"")).is_err()
     }
-    let resize = scratch_resize()
-    let target = "@\"${resize.symbol}\""
-    let declaration = "declare hidden fastcc i8 $target(ptr noalias nonnull align 8 dereferenceable(24), i64 noundef, i8 noundef) #2"
-    let call = "  %done = call fastcc i8 $target(ptr %scratch, i64 %reserved, i8 0)"
-    let ir = "$declaration\ndefine void @\"owner\"() {\n$call\n  ret void\n}"
-    require_runtime_effect(ir, "owner", resize)?
-    for (old, bad) in [("(24)", "(16)"), ("i64 noundef", "i32 noundef"), (call, "$call\n$call")] {
-        assert (try require_runtime_effect(ir.replace(old, bad), "owner", resize)).is_err()
+    let out = "ptr noalias nonnull sret(%2) align 8 dereferenceable(40)"
+    let finish = "declare hidden fastcc void @\"finish\"($out, $reader, i64 noundef, i1 noundef) #2"
+    require_channel_abi(finish, FINISH_REFILL, "@\"finish\"")?
+    for (field, wrong) in [("i64 noundef", "i32 noundef"), ("i1 noundef", "i8 noundef"), ("(64)", "(24)")] {
+        assert (try require_channel_abi(finish.replace(field, wrong), FINISH_REFILL, "@\"finish\"")).is_err()
+    }
+}
+
+test "packet refill drops only a rejected transport failure and only in the checked owner" {
+    let declaration = "declare hidden void @$DROP_PACKET_RECEIPT(ptr nonnull captures(none)) #3"
+    let drop = refill_drop()
+    let ir = "$declaration\ndefine void @\"owner\"() {\n  $drop\n  ret void\n}"
+    require_refill_drop(ir, "owner")?
+    assert (try require_refill_drop(ir, "other")).is_err()
+    for (field, wrong) in [("captures(none)", "readonly"), ("declare hidden", "define hidden"), (drop, "$drop\n  $drop")] {
+        assert (try require_refill_drop(ir.replace(field, wrong), "owner")).is_err()
     }
 }

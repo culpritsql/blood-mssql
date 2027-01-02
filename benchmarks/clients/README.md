@@ -218,16 +218,16 @@ checks the same metadata, row values, order and completion.
 | --- | --- |
 | `client` or `client-visit` | The selected `mssql.QueryStream` method on the authenticated TLS connection. |
 | `decoder` | Feed one TDS packet at a time to a fresh `MessageReader`. Decode each payload and validate every event. |
-| `chunked` | Feed the same bytes in 16,384-byte chunks with a possibly shorter final chunk. Use the channel's prefix reservation sequence, then the same decoder and event checks. |
+| `chunked` | Feed the same bytes in 16,384-byte chunks with a possibly shorter final chunk. Use the channel's packet refill sequence, then the same decoder and event checks. |
 | `consumer` | Validate the events retained in a separate untimed pass. |
 
 Before the offline measurements, Blood hashes the entire response file,
 including all TDS headers. The report reader checks its length and SHA-256
 against the peer and the workload's pinned response. Both offline decoders
 start each query with an empty packet queue and use the same 8,000-byte
-packet size. The chunked run also starts with an empty scratch buffer.
-It drains complete packets before refilling, reserves space for the unread
-prefix and calls `MessageReader.push_reserved`.
+packet size. The chunked run drains complete packets before calling
+`MessageReader.refill`. Its callback appends the next chunk directly
+after any remaining partial packet.
 
 Chunk sizes are fixed for repeatability. Real socket reads can split
 differently, and the live channel retains buffers between queries. The
