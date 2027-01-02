@@ -1,14 +1,14 @@
-// Blood initializes a fixed scratch array with a single memset. Keep
-// the clear in a separately verified region, including when LLVM has
-// folded it into the entry block with the caller's stack allocations.
+// Keep escaping stack storage in the owner. Verify array initialization
+// or paired layout selection in a separate region of the entry block.
 namespace checks
 
 priv const NARROW_WRITER: str = "tds.write_narrow_utf16"
+priv const PAIRED_WRITER: str = "tds.write_utf16_pairs"
 priv const UTF16_DECODER: str = "tds.decode_utf16"
 priv const SCRATCH_BLOCK: str = "verified.scratch"
 
 @derive(Copy, Eq)
-priv enum Utf16Scratch { Order, Units }
+priv enum Utf16Scratch { Order, Units, Views }
 
 priv struct ScratchLayout {
     priv subject: str,
@@ -20,6 +20,7 @@ priv struct ScratchLayout {
 priv fn scratch_layout(owner: Utf16Scratch) -> ScratchLayout {
     match owner {
         .Order => .{ subject: NARROW_WRITER.clone(), array: "[32 x i8]", bytes: 32, alignment: 1 },
+        .Views => .{ subject: PAIRED_WRITER.clone(), array: "{ ptr, i64 }", bytes: 16, alignment: 8 },
         .Units => .{ subject: UTF16_DECODER.clone(), array: "[128 x i16]", bytes: 256, alignment: 2 },
     }
 }
@@ -34,6 +35,20 @@ priv fn scratch_slot(body: str, prefix: str, suffix: str, layout: ScratchLayout)
     slot.clone()
 }
 
+// Leave both mutable view descriptors in their caller. LLVM cannot
+// outline escaping allocas with the field length and layout checks.
+priv fn marked_utf16_views(ir: str, body: str, layout: ScratchLayout) -> str from {} fails { Failure } {
+    let descriptor = " = alloca ${layout.array}, align ${layout.alignment}\n"
+    let block = scratch_slot(body, "  ", descriptor, layout)?
+    let first = "  $block$descriptor"
+    let tail = scratch_slot(body, "$first  ", descriptor, layout)?
+    let slots = "$first  $tail$descriptor"
+    if block == tail || !body.starts_with(slots) || body[slots.len()..].contains(" = alloca ") {
+        fail .Evidence("wrong paired UTF-16 output descriptors")
+    }
+    split_after(ir, slots[..slots.len() - 1], .Utf16Scratch)?
+}
+
 // Split only the verified instruction sequence. The order writer checks
 // clear and copy together. The decoder proves the copy independently
 // for every initialized source and both destinations of the size gate.
@@ -41,6 +56,7 @@ priv fn marked_utf16_scratch(ir: str, symbol: str, owner: Utf16Scratch) -> str f
     let layout = scratch_layout(owner)
     if source_symbol(symbol) != .Some(layout.subject.clone()) { fail .Evidence("wrong UTF-16 scratch owner") }
     let body = outline_body(ir, symbol)?
+    if owner == .Views { return marked_utf16_views(ir, body, layout)? }
     let size = layout.bytes
     let lifetime = "  call void @llvm.lifetime.start.p0(i64 $size, ptr nonnull "
     let source = scratch_slot(body, lifetime, ")\n", layout)?
