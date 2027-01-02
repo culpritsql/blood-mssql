@@ -1,0 +1,101 @@
+// Both compiled close paths call the opaque provider with the same
+// public ABI. Only the checkpoint path is admitted by the timeout proof.
+namespace checks
+
+@derive(Copy, Eq)
+priv enum PendingExit { Checkpoint, Wait }
+
+priv const HANDOFF_TRACE: str = "__mssql_provider_handoff"
+priv const PROVIDER_CONTEXT: str = "ptr noalias nonnull readonly align 8 dereferenceable(8)"
+
+priv fn close_service() -> RuntimeEffect {
+    .{
+        label: "tls.Tls.close", symbol: TLS_PROVIDER_CLOSE.clone(), result: "i8",
+        arguments: "{ i64, i64 }, $PROVIDER_CONTEXT",
+    }
+}
+
+// Ignore the serialization directive only for counting executable uses.
+// The module sent to the verifier retains its original ordering metadata.
+priv fn close_service_group(ir: str) -> str from {} fails { Failure } {
+    let order = "\nuselistorder ptr @\"$TLS_PROVIDER_CLOSE\", { 1, 0 }\n"
+    let sites = replace_once(ir, order, "\n")?
+    provider_group(sites, ADVANCE_SYMBOL, close_service(), "inlinehint ", 2)?
+}
+
+priv fn moved_token(owner: str, exit: PendingExit) -> Vec<str> from {} fails { Failure } {
+    let (pending, token, wire, alias) = match exit {
+        .Checkpoint => ("%slot_4.i", "%slot_5.i", "%slot_6.i", 0u64),
+        .Wait => ("%slot_4.i144", "%slot_5.i145", "%slot_6.i146", 32u64),
+    }
+    let address = "getelementptr inbounds nuw i8, ptr $pending, i64 72"
+    let lines = growth_sequence(owner, address, 10)?
+    let field = release_value(lines[0], address)?
+    let source = if exit == .Checkpoint { "%slot_6" } else { "%areg_34" }
+    let transfer = pool_copy("memcpy", pending, source, 112)
+    let active = "ptr noundef nonnull align 8 dereferenceable(72) $pending"
+    let reset = "  call void @llvm.memset.p0.i64($active, i8 0, i64 72, i1 false)"
+    if !owner.contains("\n$transfer, !noalias !${alias + 5}\n${lines[0]}\n") ||
+        lines[1] != "${pool_copy("memcpy", token, field, 16)}, !noalias !$alias" ||
+        lines[2] != "${pool_copy("memcpy", wire, pending, 72)}, !noalias !$alias" ||
+        lines[3] != "$reset, !noalias !$alias" {
+        fail .Evidence("wrong pending handshake transfer")
+    }
+    report_slot_uses(owner, token, 6)?
+    require_private_value(owner, field)?
+    verify_token_parts(owner, lines[4..], token, alias)?
+    move lines
+}
+
+priv fn verify_token_parts(owner: str, parts: [str], token: str, alias: u64) fails { Failure } {
+    if parts.len() != 6 { fail .Evidence("wrong pending provider operands") }
+    let low = release_value(parts[0], "load i64, ptr $token, align 8, !noalias !$alias")?
+    let seed = inserted_field(parts[1], "poison", .Pair, 0)?
+    let next = release_value(parts[2], "getelementptr inbounds nuw i8, ptr $token, i64 8")?
+    let high = release_value(parts[3], "load i64, ptr $next, align 8, !noalias !$alias")?
+    let pair = inserted_field(parts[4], seed, .Pair, 1)?
+    if !parts[1].ends_with(", i64 $low, 0") || !parts[4].ends_with(", i64 $high, 1") {
+        fail .Evidence("wrong provider token order")
+    }
+    let context = "ptr nonnull readonly align 8 dereferenceable(8) %arg_3"
+    let call = "call fastcc i8 @\"$TLS_PROVIDER_CLOSE\"({ i64, i64 } $pair, $context)"
+    let unit = release_value(parts[5], "$call, !noalias !${alias + 6}")?
+    for value in [low, seed, next, high, pair] { require_private_value(owner, value)? }
+    require_local_count(owner, unit, 1)?
+}
+
+// SAW evaluates poison on the first insert. Both halves must be
+// overwritten and the complete pair must feed only the service call.
+priv fn normalized_close_token(owner: str, exit: PendingExit) -> str from {} fails { Failure } {
+    let lines = moved_token(owner, exit)?
+    let seed = lines[5]
+    let changed = replace_once(seed, " poison, ", " zeroinitializer, ")?
+    replace_once(owner, seed, changed)?
+}
+
+// Observe the moved token and the loan's identity without reading the
+// provider. State two is absorbing after a duplicate or late handoff.
+priv fn close_service_body(group: str) -> str from {} {
+    let trace = "@$HANDOFF_TRACE"
+    let args = "{ i64, i64 } %conn, $PROVIDER_CONTEXT %provider"
+    let body = "define hidden fastcc i8 @\"$TLS_PROVIDER_CLOSE\"($args) #$group {\nentry:\n"
+    body.push("  %prior = load i64, ptr $trace, align 8\n")
+    body.push("  %phase = load i32, ptr @${darwin_trace(.Close)}, align 4\n")
+    body.push("  %ready = icmp eq i64 %prior, 0\n  %live = icmp eq i32 %phase, 0\n")
+    body.push("  %first = and i1 %ready, %live\n  %next = select i1 %first, i64 1, i64 2\n")
+    body.push("  store i64 %next, ptr $trace, align 8\n")
+    let at = "ptr getelementptr inbounds ([4 x i64], ptr $trace, i64 0, i64"
+    body.push("  store { i64, i64 } %conn, $at 1), align 8\n")
+    body.push("  store ptr %provider, $at 3), align 8\n")
+    body.push("  ret i8 0\n}")
+    move body
+}
+
+priv fn bind_close_service(ir: str) -> str from {} fails { Failure } {
+    if ir.contains(HANDOFF_TRACE) { fail .Evidence("existing provider handoff trace") }
+    let group = close_service_group(ir)?
+    let trace = "@$HANDOFF_TRACE = hidden global [4 x i64] zeroinitializer, align 8"
+    let storage = replace_once(ir, "\n@__blood_rt_tls =", "\n$trace\n@__blood_rt_tls =")?
+    let declaration = runtime_declaration_prefix(close_service())
+    replace_once(storage, "\n$declaration$group\n", "\n${close_service_body(group)}\n")?
+}

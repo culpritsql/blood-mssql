@@ -1,8 +1,9 @@
 // A Shared handle points to the reference count. Its 56-byte payload
 // starts eight bytes later. The error option precedes both mutex words.
 let handshake_fault = llvm_array 4 (llvm_int 64);
-let handshake_slot = do {
+let handshake_report_slot masked = do {
     (mask,marker) <- pool_lock_ready;
+    if masked then pool_masked mask else return ();
     handle <- llvm_alloc_readonly (llvm_pointer (llvm_int 64));
     shared <- llvm_alloc (llvm_array 8 (llvm_int 64));
     refs <- llvm_fresh_var "references" (llvm_int 64);
@@ -19,6 +20,8 @@ let handshake_slot = do {
     let unlocked = do { invariant; pool_unlock mask marker; };
     return (handle,state,payload,unlocked);
 };
+
+let handshake_slot = handshake_report_slot false;
 
 let report_destination occupied = do {
     (handle,state,payload,unlocked) <- handshake_slot;
@@ -396,6 +399,34 @@ let verify_errno_address name observe = verify_reader (do {
     let current = observe before;
     llvm_points_to trace (llvm_term {{ [phase,before@1,before@2,before@3,current] }});
     llvm_return (llvm_elem trace 4);
+});
+
+// The close service borrows its context and consumes a two-word token.
+// A duplicate or a handoff after descriptor close leaves state two.
+let provider_observer prior = do {
+    llvm_alloc_global "__mssql_provider_handoff";
+    let moved = llvm_elem (llvm_global "__mssql_provider_handoff");
+    llvm_points_to (moved 0) (llvm_term prior);
+    provider <- llvm_alloc_readonly (llvm_int 64);
+    token <- llvm_fresh_var "pending client" (llvm_array 2 (llvm_int 64));
+    let observed phase value = do {
+        llvm_points_to (moved 0) (llvm_term phase);
+        llvm_points_to_at_type (moved 1) (llvm_array 2 (llvm_int 64)) (llvm_term value);
+        llvm_points_to_at_type (moved 3) (llvm_pointer (llvm_int 64)) provider;
+    };
+    return (provider,token,observed);
+};
+
+let verify_provider_handoff observe = verify_reader (do {
+    close <- seeded_darwin_trace "__mssql_close_trace";
+    prior <- llvm_fresh_var "handoff state" (llvm_int 64);
+    (provider,token,observed) <- provider_observer prior;
+    let input = llvm_struct_value [llvm_term {{ token@0 }}, llvm_term {{ token@1 }}];
+    llvm_execute_func [input,provider];
+    let phase = {{ if (prior == 0) && (close@0 == 0) then 1 else 2 : [64] }};
+    observed phase (observe token);
+    llvm_points_to socket_trace (llvm_term close);
+    llvm_return (llvm_term {{ 0 : [8] }});
 });
 
 let traced_socket_close failed = do {
