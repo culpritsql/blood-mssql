@@ -4,11 +4,11 @@ A returned host operation can change whether a result is safe to deliver. These 
 
 | Evidence | Targets | Positive SAW obligations | Altered postconditions with witnesses |
 | --- | ---: | ---: | ---: |
-| [Direct function contracts](../../tools/llvm/targets/exchanges.blood) | 29 | 107 | 46 |
-| [Returned effects](../../tools/llvm/continuation.blood) | 69 regions in 18 callers | 137 | 69 |
+| [Direct function contracts](../../tools/llvm/targets/exchanges.blood) | 29 | 117 | 47 |
+| [Returned effects](../../tools/llvm/continuation.blood) | 69 regions in 18 callers | 139 | 69 |
 | [Direct alert refusal](../../verification/llvm/mssql.notify_peer.saw) | 1 | 1 | 1 |
 
-The first row counts every registration in `exchange_contracts`, including eight [stream adapters and visitor specializations](stream-client.md) with 33 positive checks and 16 altered postconditions. The second counts all callers in the returned-effects table below, including the [pull reader](owned-stream.md) and both checked close methods. Direct and returned-effect proofs can cover different paths through the same caller. The third row belongs to the transport registry. The [clock contract for cancellation](deadlines.md#deferred-cancellation) has its own deadline registration.
+The first row counts every registration in `exchange_contracts`, including eight [stream adapters and visitor specializations](stream-client.md) with 35 positive checks and 16 altered postconditions. The second counts all callers in the returned-effects table below, including the [pull reader](owned-stream.md) and both checked close methods. Direct and returned-effect proofs can cover different paths through the same caller. The third row belongs to the transport registry. The [clock contract for cancellation](deadlines.md#deferred-cancellation) has its own deadline registration.
 
 ## Direct domains
 
@@ -17,7 +17,7 @@ The domains quantify over every assignment of the admitted input bits. Layouts a
 | [Stream cursor](../../mssql/connection/stream_cursor.blood) and [attention](../../mssql/connection/attention.blood) | Quantification and result |
 | --- | --- |
 | [open_cursor](../../verification/llvm/mssql.open_cursor.saw) | All five reply kinds and both text policies independently. No output contract, or an empty one outside a typed RPC. Check rejection stage and code, or initial grammar, policies, phase, stop flag, queue and EOM. Box allocation for an accepted named RPC has a separate [composition](../../verification/composition/tds.ReplyStream.for_procedure.cfg). |
-| [pull_reply](../../verification/llvm/mssql.pull_reply.saw) and [pull_into](../../verification/llvm/mssql.pull_into.saw) | Six checks per adapter cover the first byte, a stopped decoder, a diagnostic, a complete DONE and two retained or suppressed row cases. On the slot path the Boolean tells whether the decoder produced a new event. The DONE case checks EndSet before a possible invalid trailer. Both paths check the first failure and the delivered fields. Two more slot cases start with one or two Int values and two slots of capacity. Delivery reuses the allocation. Suppression preserves the old row. Both check pointer, live cells, width, capacity, guard word and zero heap charges. |
+| [pull_reply](../../verification/llvm/mssql.pull_reply.saw) and [pull_into](../../verification/llvm/mssql.pull_into.saw) | Seven checks per adapter cover the first byte, a stopped decoder, a diagnostic, a complete DONE, [partial controls](#incomplete-control-tokens) and two retained or suppressed row cases. On the slot path the Boolean tells whether the decoder produced a new event. The DONE case checks EndSet before a possible invalid trailer. Both paths check the first failure and the delivered fields. Two more slot cases start with one or two Int values and two slots of capacity. Delivery reuses the allocation. Suppression preserves the old row. Both check pointer, live cells, width, capacity, guard word and zero heap charges. |
 | [next_fragment](../../verification/llvm/mssql.next_fragment.saw) | The same first four cases in raw delivery mode and four VARBINARY row checks. Verify the raw absence representation and failure precedence through the caller. |
 | [raw_fragment](../../verification/llvm/mssql.raw_fragment.saw) and [raw_cell](../../verification/llvm/mssql.raw_cell.saw) | Every raw phase, 64-bit total and padding, all metadata and end-of-set shapes described below, every non-singleton row size in the compiler's 48-bit length range and a uniquely owned one-cell row in both functions. Distinguish an empty payload from absence. Charge only a published payload and preserve the padding. |
 | [cursor_error](../../verification/llvm/mssql.cursor_error.saw) | Each reply kind, with or without a saved diagnostic with static or inline strings. Preserve the six cause words, the twelve diagnostic words, stage and outcome. |
@@ -61,11 +61,32 @@ The typed caller executes the [same two-column checks](../../verification/llvm/r
 
 The [raw pull](../../verification/llvm/mssql.next_fragment.saw) starts with one nullable VARBINARY(128) column. The queue holds 32 bytes, the head is one and the scan starts at the token, the first field or the end of the field. ROW and NBCROW cover a length of zero through 24, the ROW null sentinel and the NBCROW null bit. Each prior byte count, delivery phase and padding pattern varies. Reading can deliver a non-null value within the 1 GiB limit. A true empty fragment has a zero descriptor. Refusal preserves the count, sets Invalid, starts discarding events and returns the absence sentinel after a second pull at the queue boundary. Acceptance leaves any trailing bytes unread. This entry uses the expanded LLVM inlining budget to expose the row reader behind the fragment adapter. The [allocation gate](../../tools/llvm/allocated_reader.blood) pins that budget to this reader and its raw adapter and preserves the same thread, cleanup and counter checks.
 
+### Incomplete control tokens
+
+The [prefix check](../../verification/llvm/exchanges.saw) covers every
+nonempty proper prefix of ORDER, ERROR, INFO, ENVCHANGE, RETURNSTATUS,
+DONE, DONEPROC and DONEINPROC. The sized tokens admit every little-endian
+16-bit declaration and arbitrary body bytes, including incomplete length
+fields. The largest proper prefix is 65,537 bytes. The queue head may be
+anywhere within the two-window limit of 33,619,966 bytes. The read-only
+allocation ends at the last available byte. A missing byte may take any
+value in the specification's array and cannot be read by the compiled code.
+
+The four stream grammars can be in any nonfinal phase, with either event
+disposition, an optional local diagnostic and no pending rows, procedure
+outputs or prior failure. Both pull adapters and the two compiled closures
+for [recovery and delivery](stream-client.md) return no event. All 472
+decoder bytes stay unchanged. The slot check preserves one or two prior
+INTs, the backing address, capacity and guard word. The borrowed visitor
+keeps its previous event and makes no callback. These are single-poll
+contracts. [Split-reply tests](owned-stream.md#fragmented-diagnostics-and-completion)
+exercise actual refills and settlement for one fixed batch reply.
+
 ### Synchronous borrowed visitor
 
 The [fixture](../../verification/llvm/reachable.blood) passes a closure to `QueryStream.for_each` after the first Metadata event. It records the number of calls, the last event kind and the last affected-row count. Only a successful statement result lets the fixture use that record. The [binding checks](../../tools/llvm/borrowed_callback.blood) follow the sole capture, the compiled thunk and the borrowed event payload through both call sites. SAW executes this callback in [visit_buffered](../../verification/llvm/mssql.visit_buffered.saw) with room for another visit in its counter. The claim applies to this observer. It excludes arbitrary user callback behavior and transport refills.
 
-The three decoder cases above leave the observer unchanged. A completed set invokes it once with the exact optional count. If another byte follows, its rejection clears the slot and reports Unsupported after MORE or Protocol after final DONE. The provisional observation survives that failure. Controls independently remove the counter increment and keep a stale count.
+The first-byte, stopped, diagnostic and partial-control cases leave the observer unchanged. A completed set invokes it once with the exact optional count. If another byte follows, its rejection clears the slot and reports Unsupported after MORE or Protocol after final DONE. The provisional observation survives that failure. Controls independently remove the counter increment and keep a stale count.
 
 For the two-column row cases the decoder has the 261-byte Bounded projection for INT and INTN. The input ends at the decoded boundary. A delivered row incurs one 72-byte allocation including its guard or reuses the caller’s two-slot vector with no new charge. The checks cover both prior widths, both decoded cells and the retained address. A suppressed row consumes the same budget while preserving the previous row and the observer.
 

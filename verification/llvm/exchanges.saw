@@ -2210,6 +2210,63 @@ let cursor_checkpoint observe = do {
     item_checkpoint transfer observe;
 };
 
+// The decoder may see any proper prefix of a length-prefixed control,
+// RETURNSTATUS or a DONE-family token at any valid queue position. The
+// declared size is irrelevant until both length bytes are available.
+let partial_control_window = do {
+    memory <- llvm_fresh_cryptol_var "reply queue" {| Array [64] [8] |};
+    // Two queue windows fit in 26 bits. The largest proper prefix
+    // has two length bytes, one tag and 65,534 bytes of payload.
+    cursorBits <- llvm_fresh_var "consumed bytes" (llvm_int 26);
+    prefixBits <- llvm_fresh_var "unread bytes" (llvm_int 17);
+    let headPos = {{ (zero : [38]) # cursorBits }};
+    let remaining = {{ (zero : [47]) # prefixBits }};
+    let len = {{ headPos + remaining }};
+    received <- llvm_fresh_var "received bytes" (llvm_int 64);
+    let queueLimit = {{ 2 * (2^^24 + 32767) : [64] }};
+    llvm_precond {{ (remaining > 0) && (len <= queueLimit) && (len <= received) && (received <= 2^^30) }};
+    let tag = {{ arrayLookup memory headPos }};
+    let declared = {{ arrayLookup memory (headPos + 2) # arrayLookup memory (headPos + 1) }};
+    let sized = {{ (tag == 0xa9) || (tag == 0xaa) || (tag == 0xab) || (tag == 0xe3) }};
+    llvm_precond {{ (sized && (remaining < 3 + ((zero : [48]) # declared))) ||
+                    ((tag == 0x79) && (remaining < 5)) || ((tag >= 0xfd) && (remaining < 13)) }};
+    sets <- llvm_fresh_var "closed sets" (llvm_int 64);
+    llvm_precond {{ sets <= 256 }};
+    return (memory,len,{{ [0,headPos,received,sets] }});
+};
+
+let partial_control_decoder = do {
+    (input,kind,_,_,sticky,_,diagnostic) <- terminal_image;
+    let phase = {{ take `{8} (drop `{16} (input@41)) }};
+    llvm_precond {{ (sticky == 0) && (phase < 3) }};
+    discard <- llvm_fresh_var "discard events" (llvm_int 1);
+    let mode = {{ (input@41) || ((zero : [15]) # discard # (zero : [48])) }};
+    let image = {{ take `{41} input # [mode] # take `{10} (drop `{42} input) }};
+    return (image,kind,diagnostic);
+};
+
+// An incomplete control changes no byte of the decoder or caller's
+// existing event. Leave the memory beyond the logical queue unallocated.
+let pending_control invoke = verify_yices (do {
+    (memory,len,position) <- partial_control_window;
+    src <- llvm_symbolic_alloc true 1 len;
+    llvm_points_to_array_prefix src memory len;
+    (image,_,_) <- partial_control_decoder;
+    stream <- llvm_alloc (llvm_struct_type [
+        llvm_array 52 (llvm_int 64), bytes_buffer_type, llvm_array 4 (llvm_int 64)
+    ]);
+    let stable = do {
+        llvm_points_to (llvm_elem stream 0) (llvm_term image);
+        llvm_points_to (llvm_elem stream 1) (bytes_buffer src len len);
+        llvm_points_to (llvm_elem stream 2) (llvm_term position);
+    };
+    stable;
+    out <- result_buffer 16;
+    invoke out stream;
+    result_tag out {{ 0 : [8] }};
+    stable;
+});
+
 // The caller owns EndSet immediately. A later bad token remains unread.
 let pull_end_set into completed = verify_yices (do {
     (stream,reported,trailing,more,observe) <- completed_set {{ 0 : [8] }};
@@ -2252,6 +2309,7 @@ let typed_delivery_probes precedence = do {
     enable_what4_eval;
     let cases = do {
         delivery_cases optional_event {{ False }} precedence;
+        fragment_wait <- pending_control (\out stream -> optional_event out stream {{ False }} {{ False }});
         let observe_row = row_event {{ False }};
         row <- observe_row false {{ 1 : [8] }};
         drained <- observe_row true {{ 1 : [8] }};
