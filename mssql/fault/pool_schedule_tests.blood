@@ -34,47 +34,49 @@ priv struct PermitSample {
     priv policy: pool.Stats,
 }
 
-priv fn sample_permits(
-    slots: std.sync.Mutex<pool.Pool<Conn>>, permits: std.sync.Semaphore,
-    trace: std.sync.Mutex<Vec<PermitSample>>, move point: PermitPoint,
-) {
-    let policy = slots.with(|mut entries: pool.Pool<Conn>| { entries.stats() })
-    let sample = PermitSample { point: move point, permits: permits.available_permits(), policy: move policy }
-    trace.with(|mut samples: Vec<PermitSample>| { samples.push(move sample) })
+// A worker can report an observation. Only this layer holds the
+// policy, physical capacity and output queue needed to record it.
+priv shareable service PermitTrace {
+    fn sample(move point: PermitPoint)
 }
 
-priv layer RefuseNewOwner(
+priv layer RecordPermits(
     slots: std.sync.Mutex<pool.Pool<Conn>>, permits: std.sync.Semaphore, trace: std.sync.Mutex<Vec<PermitSample>>,
-): std.sys.Dns {
+): PermitTrace {
+    fn sample(move point: PermitPoint) {
+        let policy = slots.with(|mut entries: pool.Pool<Conn>| { entries.stats() })
+        let sample = PermitSample { point: move point, permits: permits.available_permits(), policy: move policy }
+        trace.with(|mut samples: Vec<PermitSample>| { samples.push(move sample) })
+    }
+}
+
+priv layer RefuseNewOwner: std.sys.Dns needs { PermitTrace } {
     fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
-        sample_permits(slots, permits, trace, .Opening)
+        PermitTrace.sample(.Opening)
         fail .TemporaryFailure { host: host.clone() }
     }
 }
 
-priv layer ObservePoolTraffic(
-    slots: std.sync.Mutex<pool.Pool<Conn>>, permits: std.sync.Semaphore, trace: std.sync.Mutex<Vec<PermitSample>>,
-    first: i32, faults: u8,
-): std.sys.Net needs { std.sys.Net } {
+priv layer ObservePoolTraffic(first: i32, faults: u8): std.sys.Net needs { std.sys.Net, PermitTrace } {
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
         let id = fd.borrow().raw_fd()
         let result = try std.sys.Net.recv_upto(fd, mut into, max_bytes)
-        if result is .Ok(n) && n > 0 { sample_permits(slots, permits, trace, .Read(id)) }
-        if result is .Err(e) && e.kind == .WouldBlock { sample_permits(slots, permits, trace, .Quiet(id)) }
+        if result is .Ok(n) && n > 0 { PermitTrace.sample(.Read(id)) }
+        if result is .Err(e) && e.kind == .WouldBlock { PermitTrace.sample(.Quiet(id)) }
         move result?
     }
 
     fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
         let n = std.sys.Net.send_from(fd, tx, from)?
         if n > 0 && n == tx.len() - from {
-            sample_permits(slots, permits, trace, .Sent(fd.borrow().raw_fd()))
+            PermitTrace.sample(.Sent(fd.borrow().raw_fd()))
         }
         n
     }
 
     fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
         let id = fd.borrow().raw_fd()
-        sample_permits(slots, permits, trace, .Closing(id))
+        PermitTrace.sample(.Closing(id))
         std.sys.Net.close(move fd)?
         let bit = if id == first { FIRST_OWNER } else { SECOND_OWNER }
         if (faults & bit) != 0 { fail socket_release_error(id) }
@@ -99,11 +101,11 @@ priv layer PauseRelease(target: i32, reached: std.sync.WaitFlag, resumed: std.sy
     ..
 }
 
-priv fn attempt_borrow(p: view Pool, trace: std.sync.Mutex<Vec<PermitSample>>, caller: u64, expire: bool = false)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sim.ClockCtrl }
+priv fn attempt_borrow(p: view Pool, caller: u64, expire: bool = false)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sim.ClockCtrl, PermitTrace }
 {
     let result = try p.with_session<u64>(|_: PooledSession| {
-        sample_permits(p.slots, p.capacity, trace, .Borrowed(caller))
+        PermitTrace.sample(.Borrowed(caller))
         if expire { std.sim.ClockCtrl.advance(NS_PER_SECOND) }
         caller + 1
     })
@@ -111,16 +113,16 @@ priv fn attempt_borrow(p: view Pool, trace: std.sync.Mutex<Vec<PermitSample>>, c
         .Ok(receipt) => .Settled(receipt.value, move receipt.release),
         .Err(refusal) => .Returned(caller, move refusal),
     }
-    sample_permits(p.slots, p.capacity, trace, move point)
+    PermitTrace.sample(move point)
 }
 
 priv fn paused_borrow(
-    p: view Pool, trace: std.sync.Mutex<Vec<PermitSample>>, race: BorrowRace,
+    p: view Pool, race: BorrowRace,
     reached: std.sync.WaitFlag, resumed: std.sync.WaitFlag,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sim.ClockCtrl } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.sim.ClockCtrl, PermitTrace } {
     match race.pause {
-        .Write => provide { WriteBarrier(reached, resumed, 1) } { attempt_borrow(p, trace, 0, race.expire) },
-        .Close(id) => provide { PauseRelease(id, reached, resumed) } { attempt_borrow(p, trace, 0, race.expire) },
+        .Write => provide { WriteBarrier(reached, resumed, 1) } { attempt_borrow(p, 0, race.expire) },
+        .Close(id) => provide { PauseRelease(id, reached, resumed) } { attempt_borrow(p, 0, race.expire) },
     }
 }
 
@@ -136,18 +138,17 @@ priv fn observe_borrowers(
     defer reached.close()
     defer resumed.close()
     provide {
-        RefuseNewOwner(slots, permits, trace),
-        ObservePoolTraffic(slots, permits, trace, first, faults),
+        RecordPermits(slots, permits, trace), RefuseNewOwner, ObservePoolTraffic(first, faults),
     } {
         scope {
             let token = std.tasks.scope_token()
             let synchronized = std.tasks.for_n_bounded<bool>(BORROWERS, BORROWERS) { i =>
                 if i == 0 {
-                    paused_borrow(p, trace, race, reached, resumed)
+                    paused_borrow(p, race, reached, resumed)
                     resumed.is_set()
                 } else {
                     let ready = reached.wait_timeout(RENDEZVOUS_NS)
-                    if ready && race.overlap { attempt_borrow(p, trace, 1) }
+                    if ready && race.overlap { attempt_borrow(p, 1) }
                     if ready && race.cancel { token.cancel() }
                     resumed.notify_all()
                     ready
@@ -156,7 +157,7 @@ priv fn observe_borrowers(
             assert synchronized[0] && synchronized[1]
         }
         // A later checkout is outside the first borrower's cancellation scope.
-        if !race.overlap { attempt_borrow(p, trace, 1) }
+        if !race.overlap { attempt_borrow(p, 1) }
     }
 }
 
