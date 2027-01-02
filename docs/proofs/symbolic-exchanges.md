@@ -183,9 +183,9 @@ The [shared shutdown proof](../../verification/llvm/shutdown.saw) uses two bits 
 | `close_opening` | Empty with no prior report, or retained with a saved report and owned primary message | — | 8 | 4 |
 | `discard_channel` | Empty with no prior report, or retained with a saved report and typed session fields | — | 8 | 4 |
 | `establish` | Empty or retained channel with inline names, or retained channel with stored names | — | 12 | 6 |
-| `establish_integrated` | Expired deadline with either channel, or live deadline with a retained channel and host or certificate name | — | 16 | 6 |
+| `establish_integrated` | Expired deadline with either channel, or live deadline with a retained channel and inline or stored host or certificate name | — | 24 | 8 |
 | `QueryStream.close_checked` | Empty or retained channel, retained channel with a frame, or retained channel with a frame and queued bytes | All retained with four stored names and both failures | 17 | 9 |
-| **Total** | **19 inputs** | **1** | **77** | **37** |
+| **Total** | **21 inputs** | **1** | **85** | **39** |
 
 Each caller still rejects an altered socket descriptor and an altered socket error number. Those 14 counterexamples are separate from the direct checks and the model witnesses. A closed poller and a test poller remain the only poller states in scope.
 
@@ -197,7 +197,7 @@ The corresponding [failed opening](../../verification/llvm/mssql.close_opening.s
 
 The [integrated opening](../../verification/llvm/mssql.establish_integrated.saw) uses both the [sampled clock and modeled Darwin close](supplied-transport.md#direct-socket-close-with-a-modeled-host). The [guard](../../tools/llvm/opening_abort.blood) checks the original deadline at admission and publication. Only admission reads the clock on the covered paths. Cancellation is masked throughout admission.
 
-Eight cases pass an expired deadline and leave configuration and service storage unreadable. They preserve the original login timeout with empty and retained receive storage. Eight more start with time remaining and a retained channel. The compiler-generated [NoIdentity.start fixture](../../verification/llvm/reachable.blood) refuses an inline host or certificate name of 1–23 bytes. One unconstrained bit selects the name in each live check. A host selection initializes only the host field and the eight-byte absent marker in the certificate field. A certificate selection leaves the host unreadable and fills all 24 certificate bytes. The [transfer checks](../../tools/llvm/opening_identity.blood) follow the 1–15 and 16–23 byte paths. They bind the name descriptor, port and deadline passed to the fixture and the capacity guard on refusal. It makes no claim about another provider or a successful login.
+Eight cases pass an expired deadline and leave configuration and service storage unreadable. They preserve the original login timeout with empty and retained receive storage. Sixteen more start with time remaining and a retained channel. The compiler-generated [NoIdentity.start fixture](../../verification/llvm/reachable.blood) refuses a host or certificate name of 1–23 bytes. The name is inline or backed by a separate read-only allocation of exactly that length. One unconstrained bit selects the name in each live check. A host selection initializes only the host field and the eight-byte absent marker in the certificate field. A certificate selection leaves the host unreadable and fills all 24 bytes of the certificate descriptor. The [transfer checks](../../tools/llvm/opening_identity.blood) follow the 1–15 and 16–23 byte paths. They bind the name descriptor, port and deadline passed to the fixture and the capacity guard on refusal. It makes no claim about another provider or a successful login.
 
 Both paths retain every close diagnostic and the original login cause in the failed connection result. They preserve the cancellation control word. The compiled login helper still contains the later wipe sites. These cases handle no credentials or provider output.
 
