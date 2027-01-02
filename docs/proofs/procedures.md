@@ -34,8 +34,8 @@ Each domain below varies the indicated fields against the other fixed fields of 
 
 | Domain | Checked behavior |
 | --- | --- |
-| [25 typed witnesses](../../tds/requests/procedure_types_tests.blood) | Each appears in one ordinary parameter, one output initializer and one TVP cell. An independent byte layout checks the entire request. |
-| [25 × 25 declarations and returned values](../../tds/response/procedure_fields_tests.blood) | Exactly 37 matches. Nineteen types have one witness and text and binary each have three. |
+| [28 typed witnesses](../../tds/requests/procedure_types_tests.blood) | Each appears in one ordinary parameter, one output initializer and one TVP cell. An independent byte layout checks the entire request. The four variant examples cover an integer, Windows-1252 VARCHAR with an embedded zero, empty VARCHAR and typed NULL. |
+| [28 × 28 declarations and returned values](../../tds/response/procedure_fields_tests.blood) | Exactly 52 matches. Eighteen types have one witness, text and binary each have three, and variant has four. An output may change its variant base while retaining the outer SQL type. |
 | [Every u16 ordinal and flags word](../../tds/response/procedure_fields_tests.blood) | Two separate sweeps. One ordinal matches a particular named output after a positional input and another output. The flags check admits 48 words, classifies 32,768 encrypted words as unsupported and rejects the remaining 32,720. |
 | [Short names, status, UserType and rowversion](../../tds/response/procedure_fields_tests.blood) | Every byte at each of the two length and status offsets, all user types 0 through 256 and three high alias IDs on an INT, plus every 7–9 byte declaration and data length pairing for binary rowversion. |
 | [Name and argument limits](../../tds/requests/procedure_limits_tests.blood) | Procedure names of 2–524 UTF-16 units and parameter names of 3–129 units end with a supplementary code point. Separate fixtures exercise shorter names, ambiguous bindings and 2,100 versus 2,101 arguments. |
