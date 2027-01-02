@@ -54,6 +54,11 @@ Each count below measures executions of a stated comparison against shipping Blo
 
 The first four rows account for 3,133,135 probes. The remaining eight account for 850,461. The model states, output checks, trigger fixtures, [example responses](../../tds/response/decoder_tests.blood), [malformed fixtures](../../tds/response/invalid_tests.blood), [capacity checks](../../tds/response/capacity_tests.blood) and [fuzz inputs](../../tds/response/response_fuzz_tests.blood) are separate evidence.
 
+The [drained storage checks](symbolic-streams.md#drained-reply-storage)
+cover the handoff between a streaming reply and its packet reader,
+including refusal on partial input and erasure of spare queue bytes
+before reuse.
+
 ## Negative controls and reproduction
 
 The grammar and aggregation models challenge premature completion, invented attention acknowledgment, stale nested RPC status, duplicate summaries and lost diagnostics. For both RPC modes, substituting the corresponding batch decoder must yield an incorrectly accepted transition. Publication refinement must additionally catch five kinds of output mutations. They drop INFO on failure, reverse changes, overwrite the first error, expose cancelled status in either cancellation mode or trust an invalid diagnostic.
@@ -67,6 +72,8 @@ blood test tds/response --frozen --engine native --dev
 blood test tds/response --frozen --engine native --guard
 blood test tds/response --frozen --engine vm --skip-tag large
 blood lint tds/response --frozen
+blood test tds/transfer --frozen --engine native --guard
+blood test tds/transfer --frozen --engine vm --skip-tag host
 blood test mssql/fault/racing_rpc_tests.blood --frozen --engine native --guard
 ```
 

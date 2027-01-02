@@ -1,6 +1,6 @@
 # Compiled reply and procedure decisions
 
-The [symbolic runner](../../verification/llvm/README.md) applies 28 postcondition checks to 18 emitted functions. Each specification also changes one expected result and requires a concrete counterexample on its first partition. The contracts use the existing LLVM 21 optimizer pipelines, SAW 1.6 and Z3, with What4 for symbolic byte arrays. No callee receives an assumed behavioral contract. The checks concern the extracted, optimized Blood 0.0.30 definitions with the measured 64-bit little-endian layout. Enum tags, field offsets, alignment, vector-length bounds and read-only or writable memory are part of these specifications.
+The [symbolic runner](../../verification/llvm/README.md) applies 38 postcondition checks to 19 emitted functions. Each specification also requires concrete counterexamples to one or more altered expectations. The contracts use the existing LLVM 21 optimizer pipelines, SAW 1.6 and Z3, with What4 for symbolic byte arrays. Driver callees execute their compiled bodies. The storage exchange has a separate compiler barrier assumption. The checks concern the extracted, optimized Blood 0.0.30 definitions with the measured 64-bit little-endian layout. Enum tags, field offsets, alignment, vector-length bounds and read-only or writable memory are part of these specifications.
 
 ## Incremental state
 
@@ -43,6 +43,48 @@ byte for either buffer.
 For a failed stream, any signed-size input may be unreadable. The prior
 error wins even if a fresh push would exceed a limit. The proofs exclude
 growth, shared backing, runtime allocation and heap-backed diagnostics. The [fragment tests and scanner induction](stream-decoder.md) cover complementary observations.
+
+## Drained reply storage
+
+The [ReplyStream.exchange_buffer proof](../../verification/llvm/tds.ReplyStream.exchange_buffer.saw)
+covers both outcomes of the [handoff](../../tds/transfer/input_buffer.blood)
+for all four pairs of null and allocated storage. Each buffer is the
+null descriptor from `Bytes.new` or owns a distinct private allocation
+of positive capacity below 2⁶³. Lengths fit their buffers and the
+compiler's 48-bit range. Neither cursor can exceed its queue length.
+
+Exchange requires a drained stream with no recorded failure, a drained
+packet queue with no pinned packet size, an empty payload and both
+capacities at most 32,767. A separate law compares that decision with
+unread counts and the high bits of the two capacities. Refusal preserves
+all 472 stream bytes and 64 reader bytes with no access to the backing
+bytes. Admission swaps the exact pointers and capacities, leaves both
+lengths and the stream head at zero and preserves every other field,
+including the received count and procedure handle.
+
+For a positive stream capacity the [site checks](../../tools/llvm/exchange_barrier.blood)
+retain the compiled volatile zero fill before head reset and exchange.
+After optimization they replace only the empty assembly barrier with
+the [observer](../../tools/llvm/wipe_barrier.blood). The assumption is
+that the barrier observes the address in order and preserves application
+memory. The observer must see zero at an arbitrary byte of the allocation
+exactly once, even when the used length is zero. A zero capacity or
+refusal produces no event. Two further checks initialize the whole
+allocation and eight trailing guard bytes, then require zero throughout
+the allocation and an unchanged guard.
+The two altered expectations replace capacity with used length and
+leave spare bytes uncleared.
+
+The [transfer tests](../../tds/transfer/input_buffer_tests.blood)
+exercise partial tokens, packet continuations and reuse by another reply.
+The local proof assumes private ownership and valid descriptors. It does
+not establish caller sequencing, shared or borrowed storage behavior,
+or erasure in the final machine code.
+
+To reproduce from `tools`, run
+`blood run --frozen -- symbolic --target aarch64-apple-darwin --jobs 1 --subject tds.ReplyStream.exchange_buffer`.
+The [source controls](../../tools/proofs/input_storage_mutants.blood)
+run with `blood run --frozen -- mutations --jobs 1 --source tds/transfer/input_buffer.blood`.
 
 ## Row and metadata guards
 
