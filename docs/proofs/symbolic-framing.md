@@ -22,6 +22,56 @@ During development, a conditional whole-array expectation failed to distinguish 
 * [Borrowed streaming](../../verification/llvm/tds.MessageReader.next_packet_view.saw) checks all eight streaming outcomes at arbitrary queue offsets. The payload allocation, its extent and contents stay with the reader. A present view has the packet's EOM flag, length `count − 8` and each byte from the queue at `cursor + 8`. The altered claim shifts the start back one byte. Three additional successful cases prove pointer identity with queue offset eight when the cursor is zero, including the empty final packet. At a symbolic cursor the contract checks contents and length. It does not assert pointer identity there. Blood's borrow checker enforces the lifetime separately.
 * [Public buffered reading](../../verification/llvm/tds.MessageReader.next.saw) separately checks refusal and waiting from queue offset zero before a whole admissible packet, and the empty final packet with an accumulated payload. The single-step proof covers a continuation with data.
 
+### Direct packet refill
+
+The [reader](../../tds/framing/packet.blood) lends its queue to an
+append-only callback after draining complete packets. The callback
+returns a commit bit. A false result rolls back the visible length.
+The unread suffix survives even if the callback appended bytes.
+Rollback can leave those bytes in spare capacity.
+
+* Five [begin checks](../../verification/llvm/tds.MessageReader.begin_refill.saw)
+  cover the null descriptor, a zero cursor in private storage, a drained
+  queue and both disjoint and overlapping moves. For every ordered cursor
+  and length up to 17,043,528, they require a zero cursor, the exact old
+  unread length as both return value and new length, and the complete
+  allocation image after compaction.
+* Eight [finish checks](../../verification/llvm/tds.MessageReader.finish_refill.saw)
+  start with that cursor reset and any subsequent length below 2⁴⁸
+  within its current capacity. The original unread count ranges from
+  zero through the queue limit. The queue bytes are inaccessible.
+  Shortening the prefix clears the queue and reports Value. An empty
+  commit also reports Value. An oversized commit restores the prefix
+  length and reports Limit. An interrupted append restores the prefix
+  length and succeeds. A positive commit within the bound succeeds.
+  The checks include exact static diagnostics and retain the current
+  storage descriptor's pointer and capacity.
+* Nine [public entry checks](../../verification/llvm/tds.MessageReader.refill.saw)
+  execute a [compiled callback](../../verification/llvm/reachable.blood)
+  that appends a disjoint slice and returns either decision. The
+  [binding checks](../../tools/llvm/refill_callback.blood) follow its
+  function pointer and captured state. Each call increments the callback
+  count exactly once. The result, diagnostics, descriptor, cursor and
+  every physical byte must agree with the compacted prefix followed by
+  the callback's writes. The payload descriptor, packet size, mode and
+  padding stay unchanged across all three contracts.
+
+The callback proof needs enough private capacity below 2⁶³ for both the
+old queue and the compacted prefix plus the arrival. The latter length
+must fit the compiler's 48-bit range. The null queue therefore admits
+only an empty arrival. A separate law checks the five shapes against the
+cursor's position relative to the midpoint and uses a 65-bit sum to
+check admission and the final length.
+
+The six altered expectations change the prefix length, compacted bytes,
+rollback after overflow, error kind, call count and publication after
+interruption. The [source mutations](../../tools/proofs/refill_mutants.blood)
+exercise the [refill tests](../../tds/framing/refill_tests.blood)
+and [packet splits](../../tds/framing/packet_stream_tests.blood).
+The public entry proof excludes allocation growth and assumes the
+callback leaves every original prefix byte intact. Length checks alone
+cannot detect an overwrite.
+
 ### Buffered reader handoff
 
 The [emitted loop](../../verification/continuation/tds.MessageReader.next.cfg)
