@@ -151,7 +151,9 @@ Buffered queries return independently owned values under explicit limits. A call
 
 ### Refilling a packet reader
 
-After `next_packet_view` needs more input, the channel reserves `reader.available()` bytes at the front of its scratch buffer. The transport appends new bytes after that space. A blocked or failed read leaves the reader untouched. On success, `push_reserved` checks the reservation and total size, then copies the shorter of the unread prefix and the new suffix. The reader always supplies the prefix itself. For a transfer, the old queue becomes empty scratch. A short arrival leaves scratch in place.
+After `next_packet_view` needs more input, `MessageReader.refill` discards consumed bytes and lends the unread prefix to a synchronous append-only receiver. The channel asks TLS to append directly to this queue. Only a positive read commits new bytes. A wait, close or failure restores the original prefix length. The receiver must preserve every existing byte. The reader can reject a shorter prefix but cannot detect or undo an overwrite.
+
+Drain complete packets before refilling. This lets a partial packet move at most once before it is consumed. The total queued input remains limited to 17,043,528 bytes. Callers with a separate mutable input buffer may still use `push_reserved` to append or exchange storage.
 
 Packet validation still runs in `next_packet_view`. A checkpoint separates receipt from delivery, so cancellation can drain bytes already received without publishing a packet. Callers with an immutable chunk can continue to use `push`.
 

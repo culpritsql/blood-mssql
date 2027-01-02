@@ -72,7 +72,7 @@ priv layer RefusePacketReceive: std.sys.Net needs { std.sys.Net } {
 }
 
 @tag("fault")
-test "an OS error between fragments cannot promote reserved scratch bytes to packet input" {
+test "an OS error between fragments preserves the received packet prefix" {
     provide { SimulatedNetwork, tls.Unaudited } {
         with_packet_channel(|mut ch, mut peer| {
             let frame = response_packet(SINGLE_ROW)?
@@ -82,6 +82,57 @@ test "an OS error between fragments cannot promote reserved scratch bytes to pac
                 assert kind == .Io(std.sys.io(.Denied, "packet receive"))
             }
             assert ch.messages.available() == 8
+        })?
+    }
+}
+
+// Exercise the rollback after the provider has written real plaintext.
+priv layer FailAfterPacketAppend: tls.Tls needs { tls.Tls } {
+    fn open_record(
+        conn: tls.Conn, mut rx: Vec<u8>, mut plain: Vec<u8>, mut tx: Vec<u8>,
+    ) -> tls.Opened fails { tls.Error } {
+        let before = plain.len()
+        let opened = tls.Tls.open_record(conn, mut rx, mut plain, mut tx)?
+        if plain.len() > before { fail .Protocol { rule: .SeqOverflow, at: .Connected } }
+        move opened
+    }
+    ..
+}
+
+@tag("fault")
+test "a failed TLS receive rolls back its appended bytes without replacing the packet prefix" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        with_packet_channel(|mut ch, mut peer| {
+            let frame = response_packet(SINGLE_ROW)?
+            suspend_packet(mut ch, mut peer, frame[..8])?
+            peer_write(mut peer, frame[8..])?
+            provide { FailAfterPacketAppend } {
+                let result = try read_packet(mut ch, 512, after_ms(1))
+                assert result is .Err(.Tls(.Protocol { rule: .SeqOverflow, at: .Connected }))
+            }
+            assert ch.messages.available() == 8
+            assert ch.messages.next_packet_view(512)?.is_none()
+        })?
+    }
+}
+
+@tag("fault")
+test "a maximum packet crossing TLS records resumes without using the channel scratch buffer" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        with_packet_channel(|mut ch, mut peer| {
+            let frame = Vec.filled<u8>(32_767, 0x51)
+            frame.copy_from_slice(0, [4, 1, 0x7f, 0xff, 0, 17, 1, 0], 0, 8)
+            frame[16_383] = 0xff
+            frame[16_384] = 0x00
+            ch.scratch.push_bytes([0x41, 0x42])
+            peer_write(mut peer, frame[..16_384])?
+            assert (try read_packet(mut ch, 32_767, after_ms(1))) is .Err(.Timeout)
+            assert ch.messages.available() == 16_384
+            peer_write(mut peer, frame[16_384..])?
+            let packet = read_packet(mut ch, 32_767, after_ms(1))?
+            assert packet.eom && packet.payload == frame[8..]
+            assert ch.scratch.view_of() == [0x41u8, 0x42]
+            require_boundary(mut ch)?
         })?
     }
 }
