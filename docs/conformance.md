@@ -19,8 +19,8 @@ from the connection lifecycle test L12.
 
 | ID | Sections | Owner | Required behavior | Evidence |
 | --- | --- | --- | --- | --- |
-| O01 | 1.7, 2.1, 3.2.2–4 | Transport | Validate endpoint, DNS and trust. Each failure, cancellation and timeout releases the current owner. One shared connection deadline. | M F L01 L02 L12 L28 L29 L34 L46 L52 |
-| O02 | 1.7, 1.9, 3.2.5.1 | Transport | TLS before any TDS. Identity and chain verified. Offer `tds/8.0`. Exercise correct, absent and unexpected ALPN. Reject downgrades and incorrect trust. | M F L01 L02 |
+| O01 | 1.7, 2.1, 3.2.2–4 | Transport | Validate endpoint, DNS and trust. Each failure, cancellation and timeout releases the current owner. One shared connection deadline. | M F L01 L02 L12 L28 L29 L34 L46 L52 L98 |
+| O02 | 1.7, 1.9, 3.2.5.1 | Transport | TLS before any TDS. Identity and chain verified. Offer `tds/8.0`. Exercise correct, absent and unexpected ALPN. Reject downgrades and incorrect trust. | M F L01 L02 L98 |
 | O03 | 2.2.1.1, 2.2.2.1, 2.2.6.5 | Login | VERSION first. Check option offsets, overlap, length, terminator and response direction. No MARS. No second TLS negotiation. | V P F L01 |
 | O04 | 2.2.1.2, 2.2.6.4 | Login | SQL authentication. Check field offsets, UTF-16 code units, empty fields, non-BMP text, wire password transformation and redaction on all failure paths. | V P F L01 L02 |
 | O05 | 2.2.2.2, 2.2.7.9–14, 3.2.5.4, 3.2.5.10 | Session | Publish only after login acknowledgment and clean completion. Acknowledge valid routes through the O07 outcome. Reject login errors and unexpected feature negotiation. | M V F L01 L02 L52 |

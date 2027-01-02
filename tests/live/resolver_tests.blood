@@ -1,0 +1,46 @@
+/// Exercise the host resolver without allowing an unrelated hosts entry or
+/// a service on the IPv6 loopback port to receive a fixture connection.
+namespace mssql.sql
+
+priv layer LabResolver(lookups: std.sync.Mutex<u64>): std.sys.Dns needs { std.sys.Dns } {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        if host != "localhost" { return [] }
+        let answers = std.sys.Dns.resolve(host)?
+        lookups.with(|mut count: u64| { count += 1 })
+        for ip in move answers {
+            if ip == LIVE_SQL_IP { return [move ip] }
+        }
+        []
+    }
+}
+
+priv fn check_resolved_identity(move config: mssql.Config, lookups: std.sync.Mutex<u64>)
+    needs {
+        std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll,
+        std.sys.Clock, std.sys.Random, tls.Tls, std.test.Asserts,
+    }
+    fails { MissingFixtureSetting, FixtureFailure, mssql.Error }
+{
+    provide { LabResolver(lookups) } {
+        config.host = "localhost"
+        config.certificate_name = .Some("wrong.test")
+        let mismatch = refused_login(config, fixture_roots()?)?
+        assert mismatch.stage == .Handshake && mismatch.kind is .Tls(.Cert { fault: .NameMismatch, .. })
+        config.certificate_name = .None
+        let c = mssql.connect_with_roots(config, fixture_roots()?)?
+        defer c.close()
+        check_login_identity(mut c)?
+    }
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L98 the host resolver supplies the lab address while the certificate name stays independent" {
+    provide { LiveHost } {
+        let config = fixture_config()?
+        let lookups = std.sync.Mutex.new<u64>(0)
+        errdefer { let _ = std.sync.Mutex.into_inner(move lookups) }
+        check_resolved_identity(move config, lookups)?
+        assert std.sync.Mutex.into_inner(move lookups) == 2
+    }
+}
