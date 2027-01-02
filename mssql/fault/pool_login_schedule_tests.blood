@@ -1,0 +1,235 @@
+/// The first public borrower dials a real TLS peer on the simulated
+/// network. Only its competitor sees the temporary DNS failure.
+namespace mssql
+
+@derive(Copy, Eq, Show)
+priv enum LoginArrival { Registered, Reply, PollReleased, SocketReleased, Later }
+
+@derive(Copy, Eq, Show)
+priv enum LoginCloseFault { None, Poll, Socket, Both }
+
+@derive(Copy, Show)
+priv struct LoginSchedule {
+    priv path: OpenPath,
+    priv capacity: u64,
+    priv arrival: LoginArrival,
+    priv fault: LoginCloseFault,
+}
+
+priv fn pause_login(reached: std.sync.WaitFlag, resumed: std.sync.WaitFlag) fails { std.sys.IoError } {
+    reached.notify_all()
+    if !resumed.wait_timeout(RENDEZVOUS_NS) { fail std.sys.io(.TimedOut, "resume pool opening") }
+}
+
+priv layer PoolLoginDns: std.sys.Dns needs { std.sys.Dns, PermitTrace } {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        PermitTrace.sample(.Opening)
+        std.sys.Dns.resolve(host)?
+    }
+}
+
+priv layer PoolLoginSocket(
+    schedule: LoginSchedule, reached: std.sync.WaitFlag, resumed: std.sync.WaitFlag,
+): std.sys.Net needs { std.sys.Net, PermitTrace } {
+    fn connect(addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Net.connect(addr, timeout)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        let socket = simulated_socket_id(fd.borrow().virtual_id())?
+        PermitTrace.sample(.Connected(fd.borrow().raw_fd(), socket))
+        move fd
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let id = fd.borrow().raw_fd()
+        PermitTrace.sample(.Closing(id))
+        std.sys.Net.close(move fd)?
+        PermitTrace.sample(.SocketReleased(id))
+        if schedule.arrival == .SocketReleased { pause_login(reached, resumed)? }
+        if schedule.fault is .Socket | .Both { fail socket_release_error(id) }
+    }
+    ..
+}
+
+priv fn opening_registration() -> i32 needs { std.sim.NetCtrl } fails { std.sys.IoError } {
+    let .Some(id) = single_registration() else { fail std.sys.io(.Invalid, "opening registration") }
+    id
+}
+
+priv layer PoolLoginPoll(
+    schedule: LoginSchedule, reached: std.sync.WaitFlag, resumed: std.sync.WaitFlag,
+    listener: std.os.Fd, state: std.sync.Mutex<OpeningPeer>, gate: std.sync.Mutex<NextRead>,
+    cancel_at_reply: std.sync.WaitFlag,
+): std.sys.Poll needs {
+    std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sim.NetCtrl, std.sim.ClockCtrl, tls.Tls, PermitTrace,
+} {
+    fn register(mut p: std.sys.Poller, fd: i32, key: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.register(mut p, fd, key, interest)?
+        PermitTrace.sample(.Registered(opening_registration()?))
+        if schedule.arrival == .Registered { pause_login(reached, resumed)? }
+    }
+
+    fn wait(
+        mut p: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        let login = state.with(|mut current: OpeningPeer| { current is .Options(_) })
+        let cancel = serve_opening_wait(listener, state, schedule.path, gate)?
+        let n = std.sys.Poll.wait(mut p, mut events, timeout)?
+        if login {
+            let id = opening_registration()?
+            if n == 0 || std.sim.NetCtrl.readable(id, std.sim.ClockCtrl.peek_ns())? == 0 {
+                fail std.sys.io(.Invalid, "LOGIN7 reply missing")
+            }
+            PermitTrace.sample(.LoginReady(id))
+            if schedule.arrival == .Reply { pause_login(reached, resumed)? }
+            // The real poll has delivered a readable event. Cancellation
+            // now races with consumption of that successful login reply.
+            if cancel { cancel_dial_here(cancel_at_reply) }
+        }
+        n
+    }
+
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        let registered = try opening_registration()
+        std.sys.Poll.close(mut p)?
+        PermitTrace.sample(.PollReleased(registered?))
+        if schedule.arrival == .PollReleased { pause_login(reached, resumed)? }
+        if schedule.fault is .Poll | .Both { fail poll_fault(.Close) }
+    }
+    ..
+}
+
+priv fn attempt_login(p: view Pool, token: std.tasks.CancelToken)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, tls.Tls, PermitTrace }
+{
+    let attempt = try p.with_session<Result<tds.QueryResult, Error>>(|s: PooledSession| {
+        PermitTrace.sample(.Borrowed(0))
+        let query = try s.simple_query(open_statement())
+        token.cancel()
+        move query
+    })
+    match move attempt {
+        .Ok(receipt) => PermitTrace.sample(.QuerySettled(move receipt.value, move receipt.release)),
+        .Err(failed) => PermitTrace.sample(.Returned(0, move failed)),
+    }
+}
+
+// Cancellation belongs to the first borrower. It cannot reach the
+// competing checkout or prevent the controller from resuming teardown.
+priv fn first_login(
+    p: view Pool, schedule: LoginSchedule, listener: std.os.Fd, script: OpeningScript,
+    reached: view std.sync.WaitFlag, resumed: view std.sync.WaitFlag, cancel_at_reply: view std.sync.WaitFlag,
+) -> bool needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sim.ClockCtrl, std.sim.NetCtrl, std.tasks.Tasks, tls.Tls, PermitTrace,
+} {
+    scope {
+        provide {
+            DelayedDns(5 * NS_PER_MS), PoolLoginDns, PoolLoginSocket(schedule, reached, resumed),
+            OpeningInput(script.gate),
+            PoolLoginPoll(schedule, reached, resumed, listener, script.state, script.gate, cancel_at_reply),
+        } {
+            let token = std.tasks.scope_token()
+            if schedule.path != .Cancelled {
+                attempt_login(p, token)
+                true
+            } else {
+                let cancel = fork { cancel_pending_poll(cancel_at_reply, token) }
+                attempt_login(p, token)
+                cancel.join_ok()
+            }
+        }
+    }
+}
+
+priv fn observe_login_race(
+    p: Pool, slots: view std.sync.Mutex<pool.Pool<Conn>>, permits: view std.sync.Semaphore,
+    samples: view std.sync.Mutex<Vec<PermitSample>>, schedule: LoginSchedule, listener: std.os.Fd, script: OpeningScript,
+) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sim.ClockCtrl, std.sim.NetCtrl, std.tasks.Tasks, tls.Tls, std.test.Asserts,
+} {
+    let cancel_at_reply = std.sync.WaitFlag.new()
+    defer cancel_at_reply.close()
+    let reached = std.sync.WaitFlag.new()
+    let resumed = std.sync.WaitFlag.new()
+    defer reached.close()
+    defer resumed.close()
+    let complete = provide { RecordPermits(slots, permits, samples) } {
+        std.tasks.for_n_bounded<bool>(BORROWERS, BORROWERS) { i =>
+            if i == 0 {
+                let completed = first_login(p, schedule, listener, script, reached, resumed, cancel_at_reply)
+                if schedule.arrival == .Later { reached.notify_all() }
+                completed
+            } else {
+                let ready = reached.wait_timeout(RENDEZVOUS_NS)
+                if ready {
+                    provide { RefuseNewOwner } { attempt_borrow(p, 1) }
+                }
+                resumed.notify_all()
+                ready
+            }
+        }
+    }
+    assert complete[0] && complete[1]
+}
+
+priv fn replay_pool_login(cert: TestAuthority, schedule: LoginSchedule)
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.DnsTable, std.sys.Poll, std.sys.Clock, std.sys.Random,
+        std.sim.ClockCtrl, std.sim.NetCtrl, std.tasks.Tasks, tls.Tls, std.test.Asserts,
+    } fails { PeerError, std.sys.IoError, PoolError, tls.CertRejected }
+{
+    let listener = open_listener()?
+    defer std.sys.Net.close_quiet(move listener)
+    let p = Pool.open_with_roots(opening_config(listener)?, .{ max_size: schedule.capacity }, simulated_roots(cert)?)?
+    errdefer { let _ = p.close() }
+    let script = opening_script(schedule.path, test_listener_identity(cert, ["tds/8.0"])?)
+    let samples = std.sync.Mutex.new<Vec<PermitSample>>([])
+    let start = std.sim.ClockCtrl.peek_ns()
+    observe_login_race(p, p.slots, p.capacity, samples, schedule, listener, script)
+    let elapsed = std.sim.ClockCtrl.peek_ns() - start
+    std.sim.ClockCtrl.set_step(0)
+    let trace = std.sync.Mutex.into_inner(move samples)
+    assert network_resources() == NetworkResources { sockets: 2, pollers: 0 }
+    inspect_opening_script(move script)?
+    check_login_trace(move trace, schedule, p.config.host)
+    match schedule.path {
+        .Ready => assert elapsed == OPENING_LOGIN_NS + 20 * NS_PER_MS,
+        .CleanClose => assert elapsed == OPENING_OPTIONS_NS,
+        .LoginTimeout => assert elapsed == OPENING_LIMIT_MS * NS_PER_MS,
+        .Expires => assert elapsed >= OPENING_LIMIT_MS * NS_PER_MS,
+        _ => assert elapsed == OPENING_LOGIN_NS,
+    }
+    assert p.capacity.available_permits() == schedule.capacity
+    assert p.close().is_empty()
+}
+
+priv fn login_schedules() -> Vec<LoginSchedule> {
+    let schedules: Vec<LoginSchedule> = []
+    let arrivals = [LoginArrival.Registered, .Reply, .PollReleased, .SocketReleased, .Later]
+    for path in [OpenPath.Cancelled, .Denied, .LoginTimeout, .Expires, .CleanClose, .Ready] {
+        for capacity in [1u64, 2u64] {
+            for arrival in arrivals {
+                for fault in [LoginCloseFault.None, .Poll, .Socket, .Both] {
+                    schedules.push(.{ path, capacity, arrival, fault })
+                }
+            }
+        }
+    }
+    move schedules
+}
+
+@tag("fault")
+@timeout(ms: 60000)
+test "pool opening retains the ticket and permit through LOGIN7 and both release calls" {
+    provide { SimulatedNetwork, tls.Unaudited, std.tasks.PoolTasks } {
+        let cert = simulated_certificate()?
+        defer std.mem.volatile_zero(mut cert.signing_key)
+        let schedules = login_schedules()
+        assert schedules.len() == 240
+        for schedule in schedules {
+            replay_pool_login(cert, schedule)?
+            assert_no_handles()
+        }
+    }
+}

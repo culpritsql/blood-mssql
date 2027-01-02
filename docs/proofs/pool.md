@@ -34,7 +34,39 @@ Deliberately duplicating a loan, returning a permit too early, returning a dirty
 
 The [service observers](../../mssql/fault/pool_schedule_tests.blood) take snapshots at network calls, callback entry and borrower return. Both callers use `Pool.with_session`. A bounded barrier holds one borrower still while the other runs. This keeps the policy and semaphore stable between reads.
 
-The [replay](../../mssql/pool/permit_replay_tests.blood) starts in the model's fully idle state. It checks each action against the enabled set and the ownership invariant after each transfer. It derives occupancy and permits from the resulting state and counts policy events independently. The observed trace must match all nine policy fields, available permits and the exact boundary or return value at each step. The model ends with every permit free. The fixture consumes the pool and all peer endpoints, then checks for leaked sockets and pollers.
+The [replay](../../mssql/pool/permit_replay_tests.blood) starts with either an empty pool or one idle owner per slot. It checks each action against the enabled set and the ownership invariant after each transfer. It derives occupancy and permits from the resulting state and counts policy events independently. The observed trace must match all nine policy fields, available permits and the exact boundary or return value at each step. The model ends with every permit free. The fixture consumes the pool and all peer endpoints, then checks for leaked sockets and pollers.
+
+#### Opening a session
+
+The [login schedules](../../mssql/fault/pool_login_schedule_tests.blood)
+start with an empty pool and a TLS peer on the simulated network.
+The first borrower goes through DNS, TCP, TLS and LOGIN7. The test crosses
+six outcomes with two capacities, five arrival points and four combinations
+of poller and socket close failures. It checks all 240 schedules.
+
+| First borrower | Expected result |
+| --- | --- |
+| Cancel while a successful LOGIN7 reply is readable | Cancellation at login, no callback |
+| SQL Server rejects the login | Server error 2627 with the original diagnostic |
+| The final reply byte never arrives | Timeout at the connection deadline |
+| The deadline expires as the reply arrives | Timeout before transfer |
+| The peer closes the TLS stream | End of stream at login |
+| Successful login and first query, then cancellation | The row containing 42 and a cancelled release |
+
+The second borrower arrives after poll registration, at the readable reply,
+after releasing the poller, after consuming the socket or after the first
+borrower returns. The first four pauses keep both the ticket and the
+physical permit. A pool of size one must refuse the competing checkout
+before DNS. With a spare slot or after settlement, the other caller can
+reserve a ticket and a permit. Its separate DNS failure must return both.
+
+The [expected trace](../../mssql/pool/login_replay_tests.blood) follows
+the same socket from connection through poll registration and release.
+The test injects errors after the simulated resources have been consumed.
+When both releases report an error, the borrower must see the poller
+failure first and the socket failure second. The controls change the
+descriptor, cleanup reports, server diagnostic or invalidation count.
+Each change must fail at the affected observation.
 
 #### Idle expiry
 
@@ -61,7 +93,7 @@ Four additional schedules start with two idle owners. While the first socket clo
 
 Controls alter one observation at a time. They drop the final sample, return a permit early, change a ticket or idle count, add an invalidation, substitute a socket or callback value, let cancellation hide a close error, mark an uncertain reset complete, publish a failed owner or drop a shutdown report. The replay must detect the missing step or the changed field at the changed step.
 
-These checks use real TLS over simulated services on seeded post-login connections. They cover the listed schedules. Arbitrary races between instructions, successful login and server-side session reset remain separate obligations.
+The expiry and reset fixtures start with established sessions. The opening fixture performs a fresh login. All three use real TLS over simulated services. These schedules leave arbitrary races between instructions and server-side session reset as separate obligations.
 
 ## Emitted code
 

@@ -1,0 +1,108 @@
+/// An unused pool starts with all permits free. Login consumes one
+/// physical permit before dialing and one ticket until final discard.
+namespace mssql
+
+priv fn login_cleanup(fault: LoginCloseFault, fd: i32) -> Option<ErrorKind> from {} {
+    match fault {
+        .None => .None,
+        .Poll => .Some(.Io(poll_fault(.Close))),
+        .Socket => .Some(.Io(socket_release_error(fd))),
+        .Both => .Some(.CleanupFailures(CleanupFailures {
+            causes: [.Io(poll_fault(.Close)), .Io(socket_release_error(fd))],
+        })),
+    }
+}
+
+priv fn expected_login_return(schedule: LoginSchedule, fd: i32) -> PermitPoint from {}
+    needs { std.test.Asserts }
+{
+    let cleanup = login_cleanup(schedule.fault, fd)
+    if schedule.path == .Ready {
+        let assert .Rows(rows) = move expected_row(false)
+        return .QuerySettled(.Ok(move rows), .Closed { reason: .Cancelled, rollback: .None, shutdown: move cleanup })
+    }
+    let kind: ErrorKind = match schedule.path {
+        .Denied => .Server,
+        .LoginTimeout | .Expires => .Timeout,
+        .CleanClose => .EndOfStream,
+        .Cancelled => .Cancelled,
+        _ => { assert false; .NoProgress },
+    }
+    let server: Option<tds.ServerMessage> = if schedule.path == .Denied { .Some(expected_duplicate_key()) } else { .None }
+    let error = Error { stage: .Login, kind: move kind, outcome: .NotSent, server: move server, cleanup: move cleanup }
+    .Returned(0, .{ reason: .Driver(move error) })
+}
+
+priv fn expected_login_trace(schedule: LoginSchedule, host: str, fd: i32, socket: i32)
+    -> Vec<PermitSample> from {} needs { std.test.Asserts }
+{
+    let replay = start_permit_replay(schedule.capacity, 0)
+    step_permits(mut replay, .Attempt(0, .Reserve))
+    step_permits(mut replay, .Attempt(0, .Dial))
+    expect_permits(mut replay, .Opening)
+    expect_permits(mut replay, .Connected(fd, socket))
+    expect_permits(mut replay, .Registered(socket))
+    if schedule.arrival == .Registered { expect_competing_refusal(mut replay, host) }
+    expect_permits(mut replay, .LoginReady(socket))
+    if schedule.arrival == .Reply { expect_competing_refusal(mut replay, host) }
+    if schedule.path == .Ready {
+        step_permits(mut replay, .Attempt(0, .Admit))
+        expect_permits(mut replay, .Borrowed(0))
+    }
+    step_permits(mut replay, .Attempt(0, .Retire))
+    expect_permits(mut replay, .PollReleased(socket))
+    if schedule.arrival == .PollReleased { expect_competing_refusal(mut replay, host) }
+    expect_permits(mut replay, .Closing(fd))
+    expect_permits(mut replay, .SocketReleased(fd))
+    if schedule.arrival == .SocketReleased { expect_competing_refusal(mut replay, host) }
+    step_permits(mut replay, .Attempt(0, .Dispose))
+    step_permits(mut replay, .Attempt(0, .Discard))
+    expect_permits(mut replay, expected_login_return(schedule, fd))
+    if schedule.arrival == .Later { expect_competing_refusal(mut replay, host) }
+    finish_replay(move replay)
+}
+
+priv fn challenge_login_return(
+    mut actual: Vec<PermitSample>, expected: [PermitSample], i: u64, schedule: LoginSchedule, fd: i32,
+) needs { std.test.Asserts } {
+    actual[i].policy.invalidated -= 1
+    assert permit_drift(actual.view_of(), expected) == .Some(.Policy(i))
+    actual[i].policy.invalidated += 1
+    reject_permit_point(mut actual, expected, i, .Returned(0, .{ reason: .Cancelled }))
+    if schedule.path == .Denied {
+        let assert .Returned(0, failed) = expected[i].point
+        let assert .Driver(refusal) = failed.reason
+        let redacted = refusal.clone()
+        redacted.server = .None
+        reject_permit_point(mut actual, expected, i, .Returned(0, .{ reason: .Driver(move redacted) }))
+    }
+    for fault in [LoginCloseFault.None, .Poll, .Socket, .Both] {
+        if fault == schedule.fault { continue }
+        let altered = schedule
+        altered.fault = fault
+        reject_permit_point(mut actual, expected, i, expected_login_return(altered, fd))
+    }
+}
+
+priv fn check_login_trace(move actual: Vec<PermitSample>, schedule: LoginSchedule, host: str)
+    needs { std.test.Asserts }
+{
+    assert actual.len() > 1
+    let assert .Connected(fd, socket) = actual[1].point
+    let expected = expected_login_trace(schedule, host, fd, socket)
+    check_permit_trace(mut actual, expected.view_of())
+    for i in 0..expected.len() {
+        let altered: PermitPoint = match expected[i].point {
+            .Registered(id) => .Registered(id ^ 1),
+            .LoginReady(id) => .LoginReady(id ^ 1),
+            .PollReleased(id) => .PollReleased(id ^ 1),
+            .SocketReleased(id) => .SocketReleased(id ^ 1),
+            .Returned(0, _) | .QuerySettled(_, _) => {
+                challenge_login_return(mut actual, expected.view_of(), i, schedule, fd)
+                continue
+            },
+            _ => continue,
+        }
+        reject_permit_point(mut actual, expected.view_of(), i, move altered)
+    }
+}
