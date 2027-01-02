@@ -1,0 +1,153 @@
+/// Follow the same TLS channel across callback, pull and buffered replies.
+namespace mssql
+
+// A small second reply fits in the first reply's storage. If the second
+// stream starts with an empty allocation, its capacity will be too small.
+priv fn after_large_stream() -> (Conn, Peer, u64) from {}
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, std.sim.NetCtrl,
+        tls.Tls, std.test.Asserts,
+    }
+    fails { PeerError, std.sys.IoError, ErrorKind, tls.CertRejected, Error }
+{
+    let (transport, peer) = connected_pair()?
+    errdefer close_peer(move peer)
+    let client = transport.stream.borrow_fd().virtual_id()
+    let c = ready_connection(move transport)
+    errdefer c.close()
+    let rows = 64u64
+    let packet = integer_reply(1, rows)
+    let last = rows - 1
+    let query = "SELECT value AS A FROM GENERATE_SERIES(0,$last) ORDER BY value"
+    peer_write(mut peer, packet.view_of())?
+    let sizes: Vec<u64> = [encrypted_bytes(c)?]
+    let seen = DeliveredRows {}
+    let result = provide { ScriptedDelivery(move sizes) } {
+        c.stream(.Batch(query), |move event: tds.ReplyEvent| -> StreamAction {
+            observe_row(mut seen, event)
+            .Continue
+        })?
+    }
+    assert seen.valid && seen.columns == 1 && seen.rows == rows && seen.count == .Some(rows)
+    assert result.sets.is_empty() && result.counts == [rows]
+    let assert .Some(ch) = c.channel.view_of()
+    assert client.is_some() && ch.transport.stream.borrow_fd().virtual_id() == client
+    assert ch.messages.is_idle()
+    expect_batch(mut peer, query, 0)?
+    assert encrypted_bytes(c)? == 0 && queued_ciphertext(peer)? == 0
+    // Only the bytes after the TDS header enter the decoder queue.
+    (move c, move peer, packet.len() - 8)
+}
+
+// An empty EOM contributes no payload. MessageReader.next hands out
+// exactly the idle payload allocation and replaces it with an empty one.
+priv fn take_idle_capacity(mut c: Conn) -> u64
+    needs { std.sys.Net, std.sys.Poll, tls.Tls, std.test.Asserts } fails { PeerError }
+{
+    let .Some(ch) = c.channel.take() else { fail .End }
+    defer replace_channel(mut c, .Some(move ch))
+    assert ch.messages.is_idle()
+    let eom = response_packet("")?
+    let assert .Ok(()) = try ch.messages.push(eom.view_of())
+    let assert .Ok(.Some(bytes)) = try ch.messages.next(c.packet_size())
+    assert ch.messages.is_idle() && bytes.is_empty()
+    bytes.cap()
+}
+
+priv fn pull_after_callback(move c: Conn, mut peer: Peer, end: PullSettlement)
+    -> (Conn, Result<tds.QueryResult, Error>) from {}
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl,
+        tls.Tls, std.test.Asserts,
+    }
+    fails { PeerError, Error }
+{
+    let sizes = {
+        errdefer c.close()
+        if end is .Finish { queue_replies(c, mut peer, [SINGLE_ROW])? }
+        else { queue_split_row(c, mut peer)? }
+    }
+    provide { ScriptedDelivery(move sizes) } {
+        let s = require_stream(c.query_stream(.Batch(STREAM_BATCH)))?
+        reach_pull(mut s, .Complete, .Row)
+        let id = s.channel.transport.stream.borrow_fd().virtual_id()
+        let (owner, result) = settle_pulled_statement(move s, end)
+        let assert .Some(ch) = owner.channel.view_of()
+        assert id.is_some() && id == ch.transport.stream.borrow_fd().virtual_id()
+        assert ch.messages.is_idle()
+        (move owner, move result)
+    }
+}
+
+@tag("fault")
+test "a smaller pull reuses the callback buffer and returns empty storage to the same channel" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (c, peer, payload) = after_large_stream()?
+        errdefer close_peer(move peer)
+        let (conn, result) = pull_after_callback(move c, mut peer, .Finish)?
+        errdefer conn.close()
+        let assert .Ok(summary) = result
+        assert summary.sets.is_empty() && summary.counts == [1u64]
+        expect_batch(mut peer, STREAM_BATCH, 0)?
+        let retained = take_idle_capacity(mut conn)?
+        assert retained >= payload && retained <= tds.MAX_PACKET_SIZE
+        assert conn.close_checked().is_none()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
+
+priv fn buffered_after_stream(remove_buffer: bool) -> (u64, u64)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, std.sim.NetCtrl,
+        tls.Tls, std.test.Asserts,
+    }
+    fails { PeerError, std.sys.IoError, ErrorKind, tls.CertRejected, Error }
+{
+    let (c, peer, payload) = after_large_stream()?
+    errdefer close_peer(move peer)
+    errdefer c.close()
+    if remove_buffer { assert take_idle_capacity(mut c)? >= payload }
+    let sizes = queue_replies(c, mut peer, [SINGLE_ROW])?
+    let cost = provide { ScriptedDelivery(move sizes) } {
+        let allocations = std.perf.heap_allocs()
+        let bytes = std.perf.heap_bytes()
+        check_sentinel(mut c)?
+        (std.perf.heap_allocs() - allocations, std.perf.heap_bytes() - bytes)
+    }
+    expect_batch(mut peer, STREAM_BATCH, 0)?
+    assert encrypted_bytes(c)? == 0 && queued_ciphertext(peer)? == 0
+    assert c.close_checked().is_none()
+    close_peer(move peer)
+    assert_no_handles()
+    cost
+}
+
+@tag("fault")
+test "a buffered query reuses the idle stream allocation for its reply" {
+    provide { tls.Unaudited } {
+        let (reused_allocations, reused_bytes) = provide { SimulatedNetwork } { buffered_after_stream(false)? }
+        let (fresh_allocations, fresh_bytes) = provide { SimulatedNetwork } { buffered_after_stream(true)? }
+        // The hex fixture represents two digits per response byte.
+        assert reused_allocations < fresh_allocations
+        assert reused_bytes + SINGLE_ROW.len() / 2 <= fresh_bytes
+    }
+}
+
+@tag("fault")
+test "a split row interrupted after a prior stream leaves the next buffered reply intact" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (c, peer, _) = after_large_stream()?
+        errdefer close_peer(move peer)
+        let (conn, result) = pull_after_callback(move c, mut peer, .Cancel)?
+        errdefer conn.close()
+        let assert .Err(error) = result
+        assert error.stage == .Receive && error.kind == .Cancelled && error.outcome == .Unknown && error.cleanup.is_none()
+        expect_batch(mut peer, STREAM_BATCH, 0)?
+        expect_attention(mut peer)?
+        drive_exchange(mut conn, mut peer, .Batch, true, 0)?
+        assert conn.close_checked().is_none()
+        close_peer(move peer)
+        assert_no_handles()
+    }
+}
