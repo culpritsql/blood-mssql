@@ -75,6 +75,17 @@ Each requires the existing `after_ms` clock handoff. The checked wrapper
 loads the connect budget once and sends the resulting deadline unchanged
 through target selection, opening and the matching login helper.
 
+The [standard](../../verification/llvm/mssql.connect_with_stream.saw)
+and [integrated](../../verification/llvm/mssql.connect_integrated_with_stream.saw)
+direct checks run each system-root constructor through two early refusals.
+An omitted TCP port leaves the authentication field unreadable. A nonzero
+port and an incompatible authentication tag leave the rest of the login
+data unreadable. Both cases take one external clock sample and close the
+moved nonnegative descriptor exactly once under the Darwin model above.
+Each checks successful close and reported failure, the exact Configure
+diagnostic, the optional cleanup cause and the unchanged thread and heap
+counters. The proofs use the joint assumption and stop before root lookup.
+
 For system roots, seven regions per caller check the descriptor and name,
 [the saved identity](../../verification/continuation/mssql.connect_with_stream.name.saw)
 across root lookup, early rejection, both trust outcomes and the opening result. Both trust outcomes reach `open_supplied` so that the
