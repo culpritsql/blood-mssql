@@ -1,0 +1,110 @@
+namespace checks
+
+test "spent connection requires an unconditional storage-only profile" {
+    let proof = spent_close_contract()
+    require_reader_allocation(proof)?
+    let wrong = proof.clone()
+    wrong.thread = .Some(string_release_thread())
+    assert (try require_reader_allocation(wrong)).is_err()
+    wrong = proof.clone()
+    wrong.assumption = .Clock
+    assert (try require_reader_allocation(wrong)).is_err()
+    wrong = proof.clone()
+    wrong.helpers.push(DROP_STRING.clone())
+    assert (try require_reader_allocation(wrong)).is_err()
+    wrong = proof.clone()
+    wrong.partition_law = .None
+    assert (try require_reader_allocation(wrong)).is_err()
+    wrong = proof.clone()
+    wrong.secondary_control = .None
+    assert (try require_reader_allocation(wrong)).is_err()
+}
+
+test "spent connection disposes each database and language by its own capacity" {
+    let code: Vec<str> = [
+        "entry:",
+        "  %end = getelementptr inbounds nuw i8, ptr %p, i64 16",
+        "  %room = load i64, ptr %end, align 8",
+        "  %local = icmp slt i64 %room, 1",
+        "  br i1 %local, label %next, label %first, !prof !0",
+        "",
+        "first:",
+        "  %db = load ptr, ptr %p, align 8",
+        "  %db_bits = ptrtoint ptr %db to i64",
+        "  %a = call fastcc i8 @\"$STRING_FREE\"(i64 %db_bits, i64 %room) #18",
+        "  br label %next",
+        "",
+        "next:",
+        "  %tail = getelementptr inbounds nuw i8, ptr %p, i64 40",
+        "  %cap = load i64, ptr %tail, align 8",
+        "  %inline = icmp slt i64 %cap, 1",
+        "  br i1 %inline, label %done, label %second, !prof !0",
+        "",
+        "second:",
+        "  %field = getelementptr inbounds nuw i8, ptr %p, i64 24",
+        "  %lang = load ptr, ptr %field, align 8",
+        "  %lang_bits = ptrtoint ptr %lang to i64",
+        "  %b = call fastcc i8 @\"$STRING_FREE\"(i64 %lang_bits, i64 %cap) #18",
+        "  br label %done",
+        "",
+        "done:",
+        "  ret void",
+    ]
+    let body = std.text.join(code, "\n")
+    require_environment_drop(body)?
+    for (before, after) in [
+        ("i64 16", "i64 8"), ("i64 40", "i64 32"), ("i64 24", "i64 16"),
+        ("slt i64 %room", "ult i64 %room"), ("slt i64 %cap, 1", "eq i64 %cap, 0"),
+        ("i64 %lang_bits,", "i64 %db_bits,"), ("i64 %cap) #18", "i64 %room) #18"),
+        ("label %done, label %second", "label %second, label %done"),
+        ("br label %next", "br label %done"), ("ptr %field,", "ptr %p,"),
+    ] {
+        let changed = replace_once(body, before, after)?
+        assert (try require_environment_drop(changed)).is_err()
+    }
+}
+
+test "spent connection binds the session move to its source, single release and saved report" {
+    let move_owner = std.text.join([
+        "entry:",
+        "  %gep_f_3 = getelementptr inbounds nuw i8, ptr %slot_2, i64 760",
+        pool_copy("memcpy", "%slot_4", "%gep_f_3", 80),
+        row_clear("%gep_f_3", 80),
+        "  br label %eddn_6",
+        "",
+        "eddn_6:",
+        close_drop(DROP_LOGIN_SESSION, "%slot_4"),
+        "  br label %bb_8",
+        "",
+        "bb_8:",
+        pool_copy("memcpy", "%__sret", "%slot_5", 56),
+        close_drop(DROP_CONNECTION, "%slot_2"),
+        "  ret void",
+    ], "\n")
+    require_spent_transfer(move_owner)?
+    for (before, after) in [
+        ("i64 760", "i64 840"), ("i8 0, i64 80", "i8 0, i64 72"),
+        ("ptr nonnull %slot_4", "ptr nonnull %slot_2"), ("i64 56", "i64 48"),
+        (DROP_LOGIN_SESSION, DROP_LOGIN_ENVIRONMENT), (DROP_CONNECTION, DROP_CHANNEL),
+    ] {
+        let changed = replace_once(move_owner, before, after)?
+        assert (try require_spent_transfer(changed)).is_err()
+    }
+}
+
+test "spent connection keeps compiler use order separate from session calls" {
+    let order = "{ 2, 1, 0 }"
+    let release = close_drop(DROP_LOGIN_SESSION, "%slot")
+    let owner = "define internal void @$DROP_LOGIN_SESSION(ptr nonnull captures(none) %p) #2 {\nentry:\n  ret void\n}"
+    let body = "\n$owner\n$release\n$release\n$release\n"
+    let serialized = "uselistorder ptr @$DROP_LOGIN_SESSION, $order\n"
+    let full = "$body$serialized"
+    let _ = storage_destructor(full, DROP_LOGIN_SESSION, 3, order)?
+    assert (try storage_destructor(full, DROP_LOGIN_SESSION, 3)).is_err()
+    for changed in [
+        body.clone(), "$full$serialized", "$full$release\n", full.replace(order, "{ 0, 1, 2 }"),
+        full.replace("%slot)", "%slot), ptr @$DROP_LOGIN_SESSION"),
+    ] {
+        assert (try storage_destructor(changed, DROP_LOGIN_SESSION, 3, order)).is_err()
+    }
+}
