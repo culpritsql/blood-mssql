@@ -1,5 +1,36 @@
-// Shared endpoint for interrupting startup, challenge and release.
+// Shared endpoint and identity observations for encrypted login schedules.
 namespace mssql
+
+@derive(Copy, Eq)
+priv enum FixturePrincipal { Reader, Operator }
+
+// SQL error 18456 with synthetic credential text in its message.
+priv const FIXTURE_DENIAL: str = "aa1a0018480000010e0400620065007400610001730001700078563412fd020000000000000000000000"
+
+priv fn check_fixture_denial(error: Error) needs { std.test.Asserts } {
+    assert error.stage == .Login && error.kind == .Server && error.outcome == .NotSent
+    assert error.server is .Some(message) && message.number == 18456 && message.message == "beta"
+    assert !std.text.show(error).contains("beta")
+}
+
+priv fn serve_fixture_principal(
+    move peer: Peer, principal: FixturePrincipal,
+) -> OpeningPeer needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    errdefer close_peer(move peer)
+    expect_batch(mut peer, "SELECT USER_ID() AS i", 0)?
+    let operator = "81010000000000000038016900d12b000000fd100000000100000000000000"
+    respond(mut peer, if principal == .Operator { operator } else { SINGLE_ROW })?
+    .Finished(move peer, .Receive)
+}
+
+priv fn check_fixture_principal(mut c: Conn, expected: FixturePrincipal)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts } fails { Error }
+{
+    let result = c.simple_query("SELECT USER_ID() AS i")?
+    let principal_id = if expected == .Reader { 42i32 } else { 43i32 }
+    assert result.sets.len() == 1 && result.sets[0].rows.len() == 1
+    assert result.sets[0].rows[0] == [tds.Value.Int(principal_id)]
+}
 
 priv fn provider_fixture(
     flow: SecurityCase,
@@ -23,7 +54,7 @@ priv fn provider_fixture(
 }
 
 @derive(Copy, Eq)
-priv enum LoginScript { Integrated, Token(TokenReply) }
+priv enum LoginScript { Integrated, Token(TokenReply), Overlap(OverlappingLogin) }
 
 priv layer LoginPoll(
     listener: std.os.Fd, state: std.sync.Mutex<OpeningPeer>, script: LoginScript,
@@ -38,6 +69,7 @@ priv layer LoginPoll(
             match script {
                 .Integrated => serve_named_login(move previous, listener)?,
                 .Token(reply) => serve_token_login(move previous, listener, reply)?,
+                .Overlap(login) => serve_overlapping_login(move previous, listener, login)?,
             }
         } catch { e => OpeningPeer.Fault(move e) }
         let failed = next is .Fault(_)

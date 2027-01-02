@@ -1,0 +1,273 @@
+// O08. Hold one provider call open while another connection to the same
+// server starts, authenticates or fails, and releases its own context.
+namespace mssql
+
+@derive(Copy, Eq)
+priv enum OverlappingLogin { Reader, Operator, Refused, Cancelled, Expired, Denied }
+
+@derive(Copy, Eq)
+priv enum ProviderCall { Start(u64), Advance(u64, u64), Release(u64) }
+
+// Contexts are opaque. Two handles with equal low words must remain distinct.
+priv const READER_CONTEXT: u64 = 73
+priv const OPERATOR_CONTEXT: u64 = 0x8000000000000049
+priv const OPERATOR_TIMEOUT_MS: u64 = 50
+
+priv layer SharedSecurity(
+    port: u16, second: OverlappingLogin, calls: std.sync.Mutex<Vec<ProviderCall>>,
+    paused: std.sync.WaitFlag, resumed: std.sync.WaitFlag,
+): IntegratedSecurity needs { std.sim.ClockCtrl } {
+    fn start(host: str, selected: u16, deadline_ns: u64) -> SecurityStart fails { SecurityFailure } {
+        if host != "sql.example.test" || selected != port { fail SecurityFailure {} }
+        let first = calls.with(|mut history: Vec<ProviderCall>| {
+            let empty = history.is_empty()
+            history.push(.Start(deadline_ns))
+            empty
+        })
+        if first { return SecurityStart { context: READER_CONTEXT, first: fixture_step([0xa1, 0xb2], false) } }
+        SecurityStart { context: OPERATOR_CONTEXT, first: fixture_step([0xb1, 0xc2], false) }
+    }
+
+    fn advance(context: u64, challenge: [u8], deadline_ns: u64) -> SecurityStep fails { SecurityFailure } {
+        calls.with(|mut history: Vec<ProviderCall>| { history.push(.Advance(context, deadline_ns)) })
+        if context == READER_CONTEXT {
+            paused.notify_all()
+            // Read the borrowed challenge only after the other context has
+            // consumed its own challenge and been released.
+            if !resumed.wait_timeout(RENDEZVOUS_NS) || !std.bytes.eq(challenge, [0xa6, 0xb7]) {
+                fail SecurityFailure {}
+            }
+            return fixture_step([0xc3, 0xd4], true)
+        }
+        if context != OPERATOR_CONTEXT || !std.bytes.eq(challenge, [0xd5, 0xe6, 0xf7]) || second == .Refused {
+            fail SecurityFailure {}
+        }
+        if second == .Expired {
+            let now = std.sim.ClockCtrl.peek_ns()
+            if now < deadline_ns { std.sim.ClockCtrl.advance(deadline_ns - now) }
+        }
+        fixture_step([0x62, 0x65, 0x74, 0x61], true)
+    }
+
+    fn release(context: u64) {
+        calls.with(|mut history: Vec<ProviderCall>| { history.push(.Release(context)) })
+    }
+}
+
+priv layer CancelOperator(
+    reached: std.sync.WaitFlag, cancelled: std.sync.WaitFlag,
+): IntegratedSecurity needs { IntegratedSecurity } {
+    fn advance(context: u64, challenge: [u8], deadline_ns: u64) -> SecurityStep fails { SecurityFailure } {
+        let step = IntegratedSecurity.advance(context, challenge, deadline_ns)?
+        reached.notify_all()
+        if !cancelled.wait_timeout(RENDEZVOUS_NS) {
+            step.bytes.zeroize()
+            fail SecurityFailure {}
+        }
+        move step
+    }
+    ..
+}
+
+priv fn serve_overlapping_login(
+    move state: OpeningPeer, listener: std.os.Fd, login: OverlappingLogin,
+) -> OpeningPeer needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, tls.Tls } fails { PeerError } {
+    match move state {
+        .Options(peer) => {
+            errdefer close_peer(move peer)
+            let body = expect_message(mut peer, 0x10, 4096)?
+            defer body.zeroize()
+            if login == .Reader {
+                expect_auth_fields(body, .Continue)?
+                respond(mut peer, TEST_CHALLENGE)?
+            } else {
+                expect_auth_fields(body, .Continue, .Some("b1c2"))?
+                respond(mut peer, "ed0300d5e6f7")?
+            }
+            if login is .Refused | .Cancelled | .Expired { return .Finished(move peer, .Login) }
+            .LoggedIn(move peer)
+        },
+        .LoggedIn(peer) => {
+            errdefer close_peer(move peer)
+            let proof = expect_message(mut peer, 0x11, 4096)?
+            defer proof.zeroize()
+            let expected = if login == .Reader { "c3d4" } else { "62657461" }
+            if std.enc.hex_str(proof) != expected { fail .Payload }
+            let ack = "$AUTH_OK$ENCODING_OK$FINAL_DONE"
+            respond(mut peer, if login == .Denied { FIXTURE_DENIAL } else { ack })?
+            .Finished(move peer, .Login)
+        },
+        .Finished(peer, .Login) => {
+            if !(login is .Reader | .Operator) {
+                close_peer(move peer)
+                fail PeerError.Assertion("unexpected request after interrupted login")
+            }
+            let principal = if login == .Reader { FixturePrincipal.Reader } else { FixturePrincipal.Operator }
+            serve_fixture_principal(move peer, principal)?
+        },
+        other => serve_named_login(move other, listener)?,
+    }
+}
+
+priv fn check_operator_refusal(login: OverlappingLogin, error: Error) needs { std.test.Asserts } {
+    assert error.cleanup == .Some(reported_closes())
+    assert !std.text.show(error).contains("socket was released")
+    if login == .Denied { return check_fixture_denial(error) }
+    let expected = match login {
+        .Cancelled => ErrorKind.Cancelled,
+        .Expired => ErrorKind.Timeout,
+        _ => ErrorKind.Authentication,
+    }
+    assert error.stage == .Login && error.kind == expected && error.outcome == .NotSent
+    assert error.server.is_none()
+}
+
+priv fn check_provider_handoff(
+    history: [ProviderCall], login: OverlappingLogin, deadline: u64,
+) needs { std.test.Asserts } {
+    if login == .Reader {
+        assert history.len() == 6
+        assert history[0] == .Start(deadline) && history[1] == .Advance(READER_CONTEXT, deadline)
+        assert history[5] == .Release(READER_CONTEXT)
+    } else {
+        assert history.len() == 5 && history[0] != .Start(deadline)
+        assert history[2] == .Start(deadline) && history[3] == .Advance(OPERATOR_CONTEXT, deadline)
+        assert history[4] == .Release(OPERATOR_CONTEXT)
+    }
+}
+
+priv fn connect_overlapping_login(
+    config: Config, move roots: tls.TrustStore, login: OverlappingLogin, calls: std.sync.Mutex<Vec<ProviderCall>>,
+) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, IntegratedSecurity, std.test.Asserts,
+} fails { Error } {
+    let deadline = std.sys.Clock.now() + config.connect_timeout_ms * NS_PER_MS
+    let result = if login is .Reader | .Operator {
+        try connect_integrated_with_roots(config, move roots)
+    } else {
+        provide { ReportClosedSocket, RejectPoll(.Close) } { try connect_integrated_with_roots(config, move roots) }
+    }
+    calls.with(|mut history: Vec<ProviderCall>| { check_provider_handoff(history.view_of(), login, deadline) })
+    match move result {
+        .Err(error) => {
+            if login is .Reader | .Operator { fail error }
+            check_operator_refusal(login, error)
+        },
+        .Ok(c) => {
+            errdefer c.close()
+            assert login is .Reader | .Operator
+            let expected = if login == .Reader { FixturePrincipal.Reader } else { FixturePrincipal.Operator }
+            check_fixture_principal(mut c, expected)?
+            assert c.close_checked().is_none()
+        },
+    }
+}
+
+priv fn inspect_overlapping_login(
+    config: Config, move roots: tls.TrustStore, login: OverlappingLogin, calls: std.sync.Mutex<Vec<ProviderCall>>,
+    listener: std.os.Fd, state: view std.sync.Mutex<OpeningPeer>,
+) -> Result<(), Error> from {} needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl,
+    tls.Tls, IntegratedSecurity, std.test.Asserts,
+} {
+    provide { LoginPoll(listener, state, .Overlap(login)) } {
+        try connect_overlapping_login(config, move roots, login, calls)
+    }
+}
+
+priv fn run_overlapping_login(
+    listener: std.os.Fd, cert: TestAuthority, login: OverlappingLogin, calls: std.sync.Mutex<Vec<ProviderCall>>,
+) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, std.sim.NetCtrl,
+    tls.Tls, IntegratedSecurity, std.test.Asserts,
+} fails { PeerError } {
+    let port = try { std.sys.Net.local_port(listener)? } catch { e => fail PeerError.Io(move e) }
+    let config = Config {
+        host: BROWSER_ALIAS.clone(), port, auth: .Integrated, instance: "DEV",
+        connect_timeout_ms: if login == .Reader { OPENING_LIMIT_MS } else { OPERATOR_TIMEOUT_MS },
+    }
+    security_target(mut config)
+    let roots = try { simulated_roots(cert)? } catch { _ => fail PeerError.Setup }
+    let identity = test_listener_identity(cert, [TDS_ALPN])?
+    let state = std.sync.Mutex.new<OpeningPeer>(.Listening(move identity))
+    let result = inspect_overlapping_login(config, move roots, login, calls, listener, state)
+    let path = if login is .Reader | .Operator { OpenPath.Ready } else { OpenPath.Denied }
+    try { inspect_open_peer(std.sync.Mutex.into_inner(move state), path)? } catch {
+        std.sys.IoError { kind, .. } => fail PeerError.Assertion("inspecting peer failed ($kind)"),
+        e => fail e,
+    }
+    if result is .Err(reason) { fail PeerError.Assertion("unexpected login failure ($reason)") }
+    let remaining = if login == .Reader { NetworkResources { sockets: 1, pollers: 0 } } else {
+        NetworkResources { sockets: 3, pollers: 1 }
+    }
+    assert network_resources() == remaining
+}
+
+priv fn cancel_operator_login(
+    listener: std.os.Fd, cert: TestAuthority, calls: std.sync.Mutex<Vec<ProviderCall>>,
+    reached: std.sync.WaitFlag, cancelled: std.sync.WaitFlag,
+) -> Result<(), PeerError> from {} needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, std.sim.NetCtrl,
+    tls.Tls, IntegratedSecurity, std.test.Asserts,
+} {
+    provide { CancelOperator(reached, cancelled) } { try run_overlapping_login(listener, cert, .Cancelled, calls) }
+}
+
+priv fn run_operator(
+    listener: std.os.Fd, cert: TestAuthority, second: OverlappingLogin, calls: std.sync.Mutex<Vec<ProviderCall>>,
+) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, std.sim.NetCtrl,
+    tls.Tls, IntegratedSecurity, std.tasks.Tasks, std.test.Asserts,
+} fails { PeerError } {
+    if second != .Cancelled { return run_overlapping_login(listener, cert, second, calls)? }
+    let result = cancel_operation_on_signal<Result<(), PeerError>>(|reached, cancelled| {
+        cancel_operator_login(listener, cert, calls, reached, cancelled)
+    })
+    result?
+}
+
+priv fn overlap_provider_calls(
+    listener: std.os.Fd, cert: TestAuthority, second: OverlappingLogin, calls: view std.sync.Mutex<Vec<ProviderCall>>,
+    paused: view std.sync.WaitFlag, resumed: view std.sync.WaitFlag,
+) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, std.sim.NetCtrl,
+    tls.Tls, std.tasks.Tasks, std.test.Asserts,
+} fails { PeerError, std.sys.IoError } {
+    let port = std.sys.Net.local_port(listener)?
+    provide { SharedSecurity(port, second, calls, paused, resumed) } {
+        scope {
+            let worker = fork {
+                defer resumed.notify_all()
+                if !paused.wait_timeout(RENDEZVOUS_NS) { fail PeerError.Assertion("reader did not pause") }
+                run_operator(listener, cert, second, calls)?
+            }
+            let primary = try run_overlapping_login(listener, cert, .Reader, calls)
+            worker.join()?
+            primary?
+        }
+    }
+}
+
+@tag("fault")
+@timeout(ms: 30000)
+test "overlapping integrated logins isolate identities, deadlines, cancellation and release" {
+    for second in [OverlappingLogin.Operator, .Refused, .Cancelled, .Expired, .Denied] {
+        provide { SimulatedNetwork, tls.Unaudited, std.tasks.PoolTasks } {
+            defer assert_no_handles()
+            std.sim.ClockCtrl.set_wall_base(SIMULATED_WALL_NS)
+            std.sys.DnsTable.set(BROWSER_ALIAS, ["127.0.0.1"])
+            let cert = issue_test_certificate("sql.example.test")?
+            defer std.mem.volatile_zero(mut cert.signing_key)
+            let listener = open_listener()?
+            defer std.sys.Net.close_quiet(move listener)
+            let paused = std.sync.WaitFlag.new()
+            defer paused.close()
+            let resumed = std.sync.WaitFlag.new()
+            defer resumed.close()
+            let calls = std.sync.Mutex.new<Vec<ProviderCall>>([])
+            errdefer { let _ = std.sync.Mutex.into_inner(move calls) }
+            overlap_provider_calls(listener, cert, second, calls, paused, resumed)?
+            assert std.sync.Mutex.into_inner(move calls).len() == 6
+        }
+    }
+}

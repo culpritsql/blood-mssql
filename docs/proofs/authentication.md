@@ -19,6 +19,10 @@ The [startup schedules](../../mssql/fault/provider_start_tests.blood) stop an in
 
 The [challenge schedules](../../mssql/fault/challenge_tests.blood) check interrupted continuations and the round limit. The [release schedules](../../mssql/fault/provider_release_tests.blood) stop the provider after LOGINACK and require the client to abandon the session.
 
+The [overlapping logins](../../mssql/fault/provider_overlap_tests.blood) run through one provider and one simulated TLS endpoint. The provider pauses the reader's first challenge while the operator opens a second connection. The two context handles differ only in their high bit. Each has a separate login budget, initial token, challenge and continuation. The reader checks its borrowed challenge after the operator has released its context and closed its connection.
+
+Five schedules cover operator success, provider refusal, cancellation in the operator's task scope, expiry of its shorter budget and a server denial. Each failure also injects poller and socket close errors. Both cleanup reports must survive in order alongside the primary failure. The peer checks the exact proofs and answers `SELECT USER_ID()` with the scripted IDs 43 for the successful operator and 42 for the reader in every schedule. These observations cover driver isolation with the fixture provider. A deployed provider must independently protect its own credentials and concurrent state.
+
 ## Application-managed access tokens
 
 The application obtains an access token for the selected principal and SQL target before opening a physical connection. It supplies the redacted value through [Config.auth](../../mssql/config.blood). The driver receives no expiration metadata and never requests a replacement. A denial ends that attempt. To change the credentials of a [pool](../pool.md), construct a separate pool and retire the old one.
