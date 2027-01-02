@@ -66,3 +66,31 @@ blood test mssql/fault/resolution_tests.blood mssql/fault/routing_tests.blood --
 ```
 
 These fixtures use an isolated test certificate, a simulated network and a test security provider. They cannot establish production DNS availability, physical descriptor reclamation, actual identity-provider behavior or agreement with a live SQL Server.
+
+## Following an approved destination
+
+The [SQL login peer](../../mssql/peer/redirect_tests.blood) keeps IPv4 and IPv6 listeners open on each of two ports. It offers a TCP route from `db.example.test` to `replica.east.example.test`. The caller waits for `connect_with_roots` to return `Routed` and checks both replica listeners for unexpected connections. Its test policy accepts only the exact host and port after clean release. A separate call uses a new SQL user, password, application, database and trust anchor.
+
+On each call the [client trace](../../mssql/fault/candidate_trace_tests.blood) requires one lookup and one completion across two pending sockets. The racing poller and losing socket must close before the winning socket enters TLS. The other peer must receive EOF without data. Each LOGIN7 must carry the expected logical host, read-only intent, SQL identity and application settings. The peer checks the transformed password slot against a fixed vector and searches the whole message for the other password's wire bytes.
+
+The [simulated schedules](../../mssql/fault/redirect_tests.blood) choose IPv4 on the first hop and IPv6 on the second. They exercise these boundaries under virtual time.
+
+| Observation | Required outcome |
+| --- | --- |
+| A different host or port in a valid route | Return the exact typed address. The caller declines it. |
+| A server denial after the route or another packet buffered after DONE | Preserve server diagnostic 2627 or report a protocol error. Neither reply yields a route. |
+| The poll returns a readable route exactly at the deadline | Return a login timeout. Cancellation wins a tie and retains both injected close failures. |
+| The TLS poller and winning socket report release errors after a valid route | Preserve the route and both failures in order. The caller declines this handoff. |
+| The replica's losing socket reports a close error | Revoke the winner before TLS. The loser error remains primary and the winner error appears in cleanup. Both peers see silent EOF. |
+| The original certificate or the new certificate under the original trust store | Reject the old name or the new issuer during the handshake. |
+| The approved replica with its own certificate and trust anchor | Open one nanosecond before the new 100 ms deadline. Read 42 after another 20 ms under the query budget. |
+
+Each explicit call has its own opening budget. Within a call, DNS, dialing, TLS, PRELOGIN and LOGIN7 share that budget. The tests count releases before disposing of the fixtures and require zero remaining simulated sockets and pollers afterward.
+
+The [kernel loopback race](parallel-dial.md#two-reachable-loopback-listeners) also runs the approved redirect, both identity failures and the successful query. It leaves the winning address family to the host on every call. These are isolated DNS answers and scripted TDS peers. External DNS, separate physical subnets, live SQL Server routing policy and availability-group failover remain open.
+
+Eleven one-at-a-time changes to disposable copies each failed a guarded native check. Eight driver changes performed an extra lookup, substituted the listener port, reused the first TLS name, ignored a trailing packet, gave timeout priority over cancellation, dropped the cleanup report, sent one byte to the losing socket or transferred a winner after release failed. A ninth appended the original password's wire bytes to an otherwise correct replica login and updated the message length. Two fixture changes accepted the other host and reused the listener's password on the replica. These manual controls are separate from the shared mutation inventory.
+
+```text
+blood test mssql/fault/redirect_tests.blood mssql/peer/redirect_tests.blood --engine native --guard --db "$ENDPOINT_DB" --frozen
+```

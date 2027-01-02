@@ -1,0 +1,214 @@
+// O01, O02, O05 and O07. Both TCP candidates connect on both hops.
+// The listener selects IPv4 and the caller's new connection selects IPv6.
+namespace mssql
+
+priv const REDIRECT_QUERY_NS: u64 = 20 * NS_PER_MS
+
+priv fn redirect_winner(hop: RedirectHop) -> u64 { if hop is .Listener(_, _) { 0 } else { 1 } }
+
+priv fn fail_redirect_shutdown(hop: RedirectHop) -> bool {
+    hop is .Listener(.ReleaseFailure, _) | .Listener(.Cancelled, _)
+}
+
+priv fn redirect_response(
+    move state: OpeningPeer, listener: std.os.Fd, gate: std.sync.Mutex<NextRead>, hop: RedirectHop,
+) -> OpeningPeer needs {
+    std.sys.Net, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls,
+} fails { PeerError } {
+    match move state {
+        .Options(peer) => {
+            errdefer close_peer(move peer)
+            std.sim.ClockCtrl.advance(OPENING_LOGIN_NS - OPENING_OPTIONS_NS)
+            answer_redirect_login(mut peer, hop)?
+            if hop == .Replica { return .LoggedIn(move peer) }
+            .Finished(move peer, .Login)
+        },
+        .LoggedIn(peer) => {
+            errdefer close_peer(move peer)
+            expect_batch(mut peer, "SELECT 42 AS i", 0)?
+            std.sim.ClockCtrl.advance(REDIRECT_QUERY_NS)
+            respond(mut peer, SINGLE_ROW)?
+            .Finished(move peer, .Receive)
+        },
+        other => opening_response(move other, listener, .Ready, gate)?,
+    }
+}
+
+priv layer RedirectPoll(
+    trace: std.sync.Mutex<CandidateTrace>, listener: std.os.Fd, state: std.sync.Mutex<OpeningPeer>,
+    gate: std.sync.Mutex<NextRead>, hop: RedirectHop, reached: std.sync.WaitFlag,
+): std.sys.Poll needs {
+    std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls,
+} {
+    fn wait(
+        mut p: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        if trace.with(|mut t: CandidateTrace| t.pollers_closed == 0) {
+            let count = std.sys.Poll.wait(mut p, mut events, timeout)?
+            if count > 0 { order_completions(mut events, redirect_winner(hop))? }
+            return count
+        }
+        let previous = state.with(|mut current: OpeningPeer| { std.mem.replace(mut current, .Empty) })
+        let next = try { redirect_response(move previous, listener, gate, hop)? } catch {
+            e => OpeningPeer.Fault(move e),
+        }
+        let failed = next is .Fault(_)
+        let login = next is .Finished(_, .Login)
+        state.with(|mut current: OpeningPeer| { std.mem.swap(mut current, mut next) })
+        close_opening_peer(move next)
+        if failed { fail std.sys.io(.Invalid, "redirect peer") }
+        let count = std.sys.Poll.wait(mut p, mut events, timeout)?
+        // A complete reply is readable before either interruption.
+        if login && count > 0 && hop is .Listener(offer, _) {
+            if offer is .Expired | .Cancelled { std.sim.ClockCtrl.advance(1) }
+            if offer == .Cancelled { cancel_dial_here(reached) }
+        }
+        count
+    }
+
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        std.sys.Poll.close(mut p)?
+        if fail_redirect_shutdown(hop) && trace.with(|mut t: CandidateTrace| !t.watches.is_empty()) {
+            fail poll_fault(.Close)
+        }
+    }
+    ..
+}
+
+priv layer RedirectNet(trace: std.sync.Mutex<CandidateTrace>, hop: RedirectHop): std.sys.Net needs { std.sys.Net } {
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let id = fd.borrow().raw_fd()
+        std.sys.Net.close(move fd)?
+        if hop == .FailedRace { fail socket_release_error(id) }
+        if fail_redirect_shutdown(hop) && trace.with(|mut t: CandidateTrace| t.watches.contains(id)) {
+            fail reported_socket_error()
+        }
+    }
+    ..
+}
+
+priv fn run_redirect_hop(
+    config: Config, move roots: tls.TrustStore, listener: std.os.Fd, script: OpeningScript,
+    trace: view std.sync.Mutex<CandidateTrace>, hop: RedirectHop, reached: view std.sync.WaitFlag,
+) -> Result<(), Error> from {} needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, std.sim.NetCtrl,
+    tls.Tls, std.tasks.Tasks, std.test.Asserts,
+} {
+    provide {
+        CandidateDns(trace, config.host, loopback_answers(.V4)), DelayedDns(RACE_DNS_MS * NS_PER_MS),
+        DialDelays(RACE_TCP_MS, RACE_TCP_MS), CandidateNet(trace, config.port), CandidatePoll(trace),
+        RedirectNet(trace, hop), RedirectPoll(trace, listener, script.state, script.gate, hop, reached),
+    } {
+        if !(hop is .Listener(.Cancelled, _)) { return try connect_race(config, move roots) }
+        scope {
+            let token = std.tasks.scope_token()
+            let sibling = fork { cancel_pending_poll(reached, token) }
+            let result = try connect_race(config, move roots)
+            assert sibling.join_ok()
+            result
+        }
+    }
+}
+
+priv fn check_redirect_result(
+    result: Result<(), Error>, report: CandidateTrace, hop: RedirectHop, elapsed: u64,
+) needs { std.test.Asserts } {
+    match hop {
+        .FailedRace => {
+            assert elapsed == (RACE_DNS_MS + RACE_TCP_MS) * NS_PER_MS
+            let assert .Err(error) = result
+            assert error.stage == .Dial && error.outcome == .NotSent && error.server.is_none()
+            assert error.kind == .Io(socket_release_error(report.registered[0]))
+            assert error.cleanup == .Some(.Io(socket_release_error(report.registered[1])))
+        },
+        .Replica => assert elapsed == OPENING_LOGIN_NS + REDIRECT_QUERY_NS,
+        .Listener(.Cancelled, _) | .Listener(.Expired, _) => assert elapsed == OPENING_LIMIT_MS * NS_PER_MS,
+        _ => assert elapsed == OPENING_LOGIN_NS,
+    }
+}
+
+priv fn replay_redirect(
+    cluster: FailoverCluster, cert: TestAuthority, hop: RedirectHop,
+) -> Result<(), Error> from {} needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, std.sim.NetCtrl,
+    tls.Tls, std.tasks.Tasks, std.test.Asserts,
+} fails { PeerError, tls.CertRejected, std.sys.IoError, std.Malformed } {
+    let baseline = network_resources()
+    let roots = simulated_roots(cert)?
+    let path = if hop == .Replica { OpenPath.Ready } else { OpenPath.Denied }
+    let script = opening_script(path, test_listener_identity(cert, [TDS_ALPN])?)
+    let trace = std.sync.Mutex.new<CandidateTrace>(.{})
+    let reached = std.sync.WaitFlag.new()
+    defer reached.close()
+    let listener: view std.os.Fd = if hop is .Listener(_, _) { cluster.ipv4 } else { cluster.ipv6 }
+    let start = std.sim.ClockCtrl.peek_ns()
+    let result = run_redirect_hop(cluster.config, move roots, listener, script, trace, hop, reached)
+    let elapsed = std.sim.ClockCtrl.peek_ns() - start
+    let report = std.sync.Mutex.into_inner(move trace)
+    let order = if hop == .FailedRace { CandidateRelease.BeforeWatch } else { CandidateRelease.WatchFirst }
+    check_cluster_peer(move script, listener, order)?
+    if hop is .Listener(_, _) { check_unused_listener(cluster.ipv6)? }
+    else { check_unused_listener(cluster.ipv4)? }
+    check_cluster_attempt(report, cluster.config, loopback_answers(.V4), redirect_winner(hop), order)?
+    check_redirect_result(result, report, hop, elapsed)
+    assert network_resources() == baseline
+    move result
+}
+
+priv fn request_replica(
+    source: TestAuthority, port: u16, offer: RedirectOffer,
+) -> Option<Config> from {} needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, std.sim.NetCtrl,
+    tls.Tls, std.tasks.Tasks, std.test.Asserts,
+} fails { PeerError, tls.CertRejected, std.sys.IoError, std.Malformed, ErrorKind } {
+    let cluster = open_cluster()?
+    defer close_cluster(move cluster)
+    set_opening_budgets(mut cluster.config)
+    cluster.config.read_only = true
+    assert cluster.config.port != port
+    let advertised = if offer == .OtherPort { cluster.config.port } else { port }
+    let result = replay_redirect(cluster, source, .Listener(offer, advertised))?
+    check_redirect_offer(result, offer, advertised, port)
+}
+
+@tag("fault")
+@timeout(ms: 30000)
+test "a routed parallel login requires caller approval and a fresh verified identity before the first query" {
+    provide { SimulatedNetwork, tls.Unaudited, std.tasks.PoolTasks } {
+        defer assert_no_handles()
+        let source = simulated_certificate()?
+        defer std.mem.volatile_zero(mut source.signing_key)
+        let target = issue_test_certificate(REPLICA_HOST)?
+        defer std.mem.volatile_zero(mut target.signing_key)
+        assert source.root != target.root
+        let replica = open_cluster()?
+        defer close_cluster(move replica)
+        let assert .Some(config) = request_replica(source, replica.config.port, .Approved)?
+        require_idle_listeners(replica)?
+        replica.config = move config
+        set_opening_budgets(mut replica.config)
+        failover_round(replica, .WrongName, source, simulated_roots(source)?)?
+        failover_round(replica, .StaleTrust, target, simulated_roots(source)?)?
+        let _ = replay_redirect(replica, target, .FailedRace)?
+        (replay_redirect(replica, target, .Replica)?)?
+    }
+}
+
+@tag("fault")
+@timeout(ms: 30000)
+test "a rejected or interrupted redirect closes both candidates and preserves ordered cleanup failures" {
+    provide { SimulatedNetwork, tls.Unaudited, std.tasks.PoolTasks } {
+        defer assert_no_handles()
+        let source = simulated_certificate()?
+        defer std.mem.volatile_zero(mut source.signing_key)
+        let replica = open_cluster()?
+        defer close_cluster(move replica)
+        for offer in [
+            RedirectOffer.OtherHost, .OtherPort, .Denied, .Trailing, .Expired, .Cancelled, .ReleaseFailure,
+        ] {
+            assert request_replica(source, replica.config.port, offer)?.is_none()
+            require_idle_listeners(replica)?
+            assert network_resources() == NetworkResources { sockets: 2, pollers: 0 }
+        }
+    }
+}

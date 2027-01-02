@@ -1,0 +1,159 @@
+// The first listener can offer a destination. Only the fixture caller
+// owns the allowlist and the second SQL identity.
+namespace mssql
+
+priv const REPLICA_HOST: str = "replica.east.example.test"
+priv const OTHER_REPLICA: str = "replica.west.example.test"
+
+@derive(Copy, Eq, Show)
+priv enum RedirectOffer { Approved, OtherHost, OtherPort, Denied, Trailing, Expired, Cancelled, ReleaseFailure }
+
+@derive(Copy, Eq, Show)
+priv enum RedirectHop { Listener(RedirectOffer, u16), Replica, FailedRace }
+
+// Each name occupies 25 UTF-16 units. The new value is a TCP address
+// with a little-endian port. The old value must have length zero.
+priv fn redirect_token(offer: RedirectOffer, port: u16) -> str fails { PeerError } {
+    let token = bytes_of("e33c0014370000")?
+    token.push_u16_le(port)
+    token.push_u16_le(25)
+    let host = if offer == .OtherHost { OTHER_REPLICA } else { REPLICA_HOST }
+    for unit in std.utf16.utf8_to_utf16(host) { token.push_u16_le(unit) }
+    token.push_u16_le(0)
+    std.enc.hex_str(token)
+}
+
+priv fn redirect_password(replica: bool) -> Vec<u8> fails { PeerError } {
+    bytes_of(if replica { "a2a582a553a583a5f3a5" } else { "c3a533a522a5e2a5f2a582a5f3a5" })?
+}
+
+// Check the selected password slot and exclude the other identity's
+// transformed password anywhere in LOGIN7, including undeclared data.
+priv fn redirect_password_matches(body: [u8], replica: bool) -> bool fails { PeerError } {
+    let start = std.bytes.load_u16_le(body, 44).to_u64()
+    let bytes = 2 * std.bytes.load_u16_le(body, 46).to_u64()
+    let expected = redirect_password(replica)?
+    defer expected.zeroize()
+    if start < 94 || start + bytes > body.len() || !std.bytes.eq(body[start..start + bytes], expected.view_of()) {
+        return false
+    }
+    let forbidden = redirect_password(!replica)?
+    defer forbidden.zeroize()
+    for offset in 0..body.len() {
+        if offset + forbidden.len() > body.len() { break }
+        if std.bytes.eq(body[offset..offset + forbidden.len()], forbidden.view_of()) { return false }
+    }
+    true
+}
+
+priv fn expect_redirect_login(
+    mut peer: Peer, replica: bool,
+) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    let body = expect_message(mut peer, 0x10, 4096)?
+    defer body.zeroize()
+    if body.len() < 94 || std.bytes.load_u32_le(body, 0).to_u64() != body.len() ||
+        body[25] != 3 || body[26] != 0x20 || !redirect_password_matches(body, replica)? ||
+        !login_matches(body, 40, if replica { "reader" } else { "test_driver" }) ||
+        !login_matches(body, 48, if replica { "read probe" } else { "probe 🧪" }) ||
+        !login_matches(body, 52, if replica { REPLICA_HOST } else { "db.example.test" }) ||
+        !login_matches(body, 68, if replica { "reports" } else { "s" }) { fail .Payload }
+}
+
+priv fn answer_redirect_login(
+    mut peer: Peer, hop: RedirectHop,
+) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    if hop == .FailedRace { fail .Assertion("a failed race reached LOGIN7") }
+    expect_redirect_login(mut peer, hop == .Replica)?
+    let .Listener(offer, port) = hop else { return respond(mut peer, LOGIN_OK)? }
+    let route = redirect_token(offer, port)?
+    let final = if offer == .Denied { DUPLICATE } else { FINAL_DONE }
+    let packet = response_packet("$AUTH_OK$route$final")?
+    if offer == .Trailing { packet.push_bytes(response_packet(SINGLE_ROW)?.view_of()) }
+    peer_write(mut peer, packet.view_of())?
+}
+
+priv fn approved_replica(error: Error, port: u16) -> Option<Config> from {} {
+    let .Routed(route) = error.kind else { return .None }
+    if error.cleanup.is_some() || route.host != REPLICA_HOST || route.port != port { return .None }
+    .Some(Config {
+        host: route.host.clone(), port: route.port, multi_subnet_failover: true,
+        database: "reports", application_name: "read probe", read_only: true,
+        auth: .Sql { user: "reader", password: std.Redacted.new<str>("probe") },
+    })
+}
+
+priv fn require_no_dial(listener: std.os.Fd) needs { std.sys.Net } fails { PeerError } {
+    loop {
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Err(e) => {
+                if e.kind == .WouldBlock { return }
+                if !e.is_interrupted() { fail .Io(move e) }
+            },
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                fail .Assertion("unexpected additional connection")
+            },
+        }
+    }
+}
+
+priv fn require_idle_listeners(cluster: FailoverCluster) needs { std.sys.Net } fails { PeerError } {
+    require_no_dial(cluster.ipv4)?
+    require_no_dial(cluster.ipv6)?
+}
+
+priv fn check_redirect_offer(
+    result: Result<(), Error>, offer: RedirectOffer, advertised: u16, allowed: u16,
+) -> Option<Config> from {} needs { std.test.Asserts } {
+    let assert .Err(error) = result
+    assert error.stage == .Login && error.outcome == .NotSent
+    assert !std.text.show(error).contains("replica.")
+    if offer is .ReleaseFailure | .Cancelled { assert error.cleanup == .Some(reported_closes()) }
+    else { assert error.cleanup.is_none() }
+    if offer != .Denied { assert error.server.is_none() }
+    match offer {
+        .Denied => check_open_error(error, .Denied),
+        .Trailing => assert error.kind == .Wire(.Protocol("unrequested bytes after response")),
+        .Expired => assert error.kind == .Timeout,
+        .Cancelled => assert error.kind == .Cancelled,
+        _ => {
+            let host = if offer == .OtherHost { OTHER_REPLICA } else { REPLICA_HOST }
+            assert error.kind == .Routed(tds.Route { host, port: advertised })
+        },
+    }
+    let authorized = approved_replica(error, allowed)
+    assert authorized.is_some() == (offer == .Approved)
+    move authorized
+}
+
+@tag("peer")
+@timeout(ms: 60000)
+test "a loopback redirect leaves both replica listeners idle until the caller starts a second TCP race" {
+    provide { PeerHost } {
+        let listener = open_cluster()?
+        defer close_cluster(move listener)
+        set_cluster_budgets(mut listener.config)
+        listener.config.read_only = true
+        let replica = open_cluster()?
+        defer close_cluster(move replica)
+        let port = replica.config.port
+        assert listener.config.port != port
+
+        let source = issue_test_certificate(listener.config.host)?
+        defer std.mem.volatile_zero(mut source.signing_key)
+        let result = observe_loopbacks(listener, .V4, source, simulated_roots(source)?, .Listener(port))?
+        require_idle_listeners(replica)?
+        let assert .Some(config) = check_redirect_offer(result, .Approved, port, port)
+        replica.config = move config
+        set_cluster_budgets(mut replica.config)
+
+        let target = issue_test_certificate(REPLICA_HOST)?
+        defer std.mem.volatile_zero(mut target.signing_key)
+        assert source.root != target.root
+        race_loopbacks(replica, .V6, source, simulated_roots(source)?, .Open(.WrongName))?
+        race_loopbacks(replica, .V4, target, simulated_roots(source)?, .Open(.Untrusted))?
+        race_loopbacks(replica, .V6, target, simulated_roots(target)?, .Replica)?
+        require_idle_listeners(listener)?
+        require_idle_listeners(replica)?
+    }
+}

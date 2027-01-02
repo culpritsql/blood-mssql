@@ -66,9 +66,12 @@ priv fn select_peer(
     (move selected, family)
 }
 
+@derive(Copy, Eq, Show)
+priv enum ClusterLogin { Query, Open(OpenCase), Listener(u16), Replica }
+
 priv fn serve_race(
     v4_listener: std.os.Fd, v6_listener: std.os.Fd, cert: TestAuthority,
-    end_ns: u64, accepted: std.sync.WaitFlag, scenario: Scenario,
+    end_ns: u64, accepted: std.sync.WaitFlag, scenario: ClusterLogin,
 ) -> std.sys.IpFamily needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } fails { PeerError } {
     let identity = test_listener_identity(cert, ["tds/8.0"])?
     defer tls.Tls.close_server(move identity)
@@ -77,12 +80,23 @@ priv fn serve_race(
     peer_key(mut seed)?
     let (selected, family) = select_peer(v4_listener, v6_listener, end_ns, accepted)?
     let connection = try accept_tls(identity, move selected, end_ns, seed)
-    let .Some(peer) = expect_peer_handshake(move connection, scenario)? else { return family }
+    let handshake = if scenario is .Open(expected) { Scenario.Open(expected) } else { Scenario.Query }
+    let .Some(peer) = expect_peer_handshake(move connection, handshake)? else { return family }
     defer close_peer(move peer)
     expect_open_prelogin(mut peer)?
     respond(mut peer, SERVER_OPTIONS)?
-    expect_open_login(mut peer)?
-    respond(mut peer, LOGIN_OK)?
+    match scenario {
+        .Listener(port) => {
+            answer_redirect_login(mut peer, .Listener(.Approved, port))?
+            await_abandon(mut peer)?
+            return family
+        },
+        .Replica => answer_redirect_login(mut peer, .Replica)?,
+        _ => {
+            expect_open_login(mut peer)?
+            respond(mut peer, LOGIN_OK)?
+        },
+    }
     expect_batch(mut peer, "SELECT 42 AS i", 0)?
     respond(mut peer, SINGLE_ROW)?
     if (try peer_fill(mut peer, 1)) != .Err(.End) { fail .Assertion("expected graceful TLS shutdown") }
@@ -113,25 +127,12 @@ priv fn trace_race(
     }
 }
 
-priv fn check_race_client(
-    move client: Result<(), Error>, scenario: Scenario,
-) -> CandidateRelease needs { std.test.Asserts } fails { Error } {
-    if scenario is .Open(expected) {
-        let assert .Err(error) = client
-        assert error.cleanup.is_none() && error.server.is_none()
-        check_open_error(error, expected)
-        return .SocketFirst
-    }
-    client?
-    .WatchFirst
-}
-
-priv fn race_loopbacks(
+priv fn observe_loopbacks(
     cluster: FailoverCluster, first: std.sys.IpFamily, cert: TestAuthority, move roots: tls.TrustStore,
-    scenario: Scenario = .Query,
-) needs {
+    scenario: ClusterLogin,
+) -> Result<(), Error> from {} needs {
     std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, tls.Tls, std.test.Asserts,
-} fails { Error, PeerError, std.Malformed } {
+} fails { std.Malformed } {
     let trace = std.sync.Mutex.new<CandidateTrace>(.{})
     let answers = loopback_answers(first)
     let ipv4: view std.os.Fd = cluster.ipv4
@@ -152,10 +153,30 @@ priv fn race_loopbacks(
         if client is .Err(err) { detail.push(" ($err)") }
         std.test.fail_msg(detail)
     }
-    let observed = server?
+    let assert .Ok(observed) = move server
     let selected = if observed == first { 0u64 } else { 1u64 }
-    let order = check_race_client(move client, scenario)?
+    let order = if scenario is .Open(_) { CandidateRelease.SocketFirst } else { CandidateRelease.WatchFirst }
     check_cluster_attempt(report, cluster.config, answers, selected, order)?
+    move client
+}
+
+priv fn race_loopbacks(
+    cluster: FailoverCluster, first: std.sys.IpFamily, cert: TestAuthority, move roots: tls.TrustStore,
+    scenario: ClusterLogin = .Query,
+) needs {
+    std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, tls.Tls, std.test.Asserts,
+} fails { Error, std.Malformed } {
+    let client = observe_loopbacks(cluster, first, cert, move roots, scenario)?
+    if scenario is .Open(expected) {
+        let assert .Err(error) = client
+        assert error.cleanup.is_none() && error.server.is_none()
+        check_open_error(error, expected)
+    } else { client? }
+}
+
+priv fn set_cluster_budgets(mut config: Config) {
+    config.connect_timeout_ms = PEER_CONNECT_MS
+    config.request_timeout_ms = PEER_REQUEST_MS
 }
 
 @tag("peer")
@@ -164,8 +185,7 @@ test "dual-stack TCP accepts both candidates but only one receives verified TLS,
     provide { PeerHost } {
         let cluster = open_cluster()?
         defer close_cluster(move cluster)
-        cluster.config.connect_timeout_ms = PEER_CONNECT_MS
-        cluster.config.request_timeout_ms = PEER_REQUEST_MS
+        set_cluster_budgets(mut cluster.config)
         let cert = issue_test_certificate(cluster.config.host)?
         defer std.mem.volatile_zero(mut cert.signing_key)
         race_loopbacks(cluster, .V4, cert, simulated_roots(cert)?)?

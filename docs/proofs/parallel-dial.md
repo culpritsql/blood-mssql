@@ -52,6 +52,8 @@ The server identifies the selected family from queued bytes without consuming th
 * Each address order must complete one verified handshake, negotiate `tds/8.0`, exchange PRELOGIN and LOGIN7 with the original logical host, and return 42 from the first encrypted batch. The client checks shutdown and the server waits for the TLS stream to end.
 * Two further calls present a trusted certificate for a different name and a correctly named certificate with a different trust root. Each must fail during the handshake, before TDS or any retry. The losing socket still has to deliver a clean EOF.
 
+The [redirect test](endpoint-choice.md#following-an-approved-destination) holds two such listener pairs open on different ports. Only the caller can start a new race for the approved destination. The client must reject the original certificate for the new host and reject the replica certificate under the old trust anchor. A fresh login with the replica's name, trust anchor and SQL credentials must then return the expected row.
+
 A disposable driver copy sent a single byte to the losing socket before closing it. The guarded run failed at the peer's unexpected-data assertion. This sensitivity check is separate from the registered mutation suite.
 
 The host must support both loopback families and return two pending nonblocking connects. The [simulated constructor](../../mssql/fault/parallel_open_tests.blood) covers immediate success, which legitimately ends launch early. Connecting has a three-second budget and the query has two seconds. Each server worker uses one eight-second limit for its nonblocking waits and joins before the next call. Exact deadline and cancellation interleavings use the simulated tests above.
@@ -59,7 +61,7 @@ The host must support both loopback families and return two pending nonblocking 
 This exercises the host TCP stack with a scripted TLS and TDS peer. It leaves external DNS, independent subnets, SQL Server authentication and availability-group failover to separate environment tests.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 blood test mssql/peer/dual_stack_tests.blood --engine native --guard --db "$DIAL_DB" --frozen
+BLOOD_NO_VERDICT_CACHE=1 blood test mssql/peer/dual_stack_tests.blood mssql/peer/redirect_tests.blood --engine native --guard --db "$DIAL_DB" --frozen
 ```
 
 ## One refused address and a live SQL Server
