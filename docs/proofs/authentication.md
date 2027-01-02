@@ -38,6 +38,10 @@ The [token renewal example](../../mssql/fault/token_refresh_tests.blood) uses on
 | Change principal before expiry | The peer receives the other grant and returns user ID 43. |
 | Receive a denial for a time-valid grant | Error 18456 remains available to the caller. The display omits the echoed fixture token and the driver closes the connection without retrying. |
 
+The [multi-packet example](../../mssql/fault/token_write_tests.blood) sends a synthetic token containing 10,800 bytes of UTF-16LE in three LOGIN7 packets. After each packet reaches the simulated socket, the fixture triggers cancellation, expiry of the connection deadline or both. Cancellation wins a tie. The peer checks the exact prefix it received and observes no further credential traffic. A login error reports `NotSent` for the application request even when all three credential packets arrived. The caller retains both cleanup errors.
+
+The application explicitly opens another connection with the original grant and reads the expected principal. It keeps the grant while the remaining lifetime exceeds its connection budget by one nanosecond. At equality the application selects a replacement, and the peer checks the new grant on the next connection. The synthetic grant exercises encoding and lifecycle behavior. Its contents have no meaning to an identity service.
+
 ## Live prerequisites
 
 The credential provider is part of the trusted base. An encrypted peer with synthetic provider data establishes message order, redaction, error behavior and lifetime observations. The [live SQL fixture](../../tests/live/fixture_tests.blood) uses SQL authentication. It cannot qualify Windows, Unix integrated or Entra login.

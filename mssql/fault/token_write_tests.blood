@@ -1,0 +1,191 @@
+// O06. A caller-owned grant spans three LOGIN7 packets at the initial
+// packet size. It stays valid throughout all interrupted physical opens.
+namespace mssql
+
+priv const GRANT_REPETITIONS: u64 = 1_800
+priv const GRANT_PACKETS: u64 = 3
+
+// Read the extension offset independently from LOGIN7. The caller requests
+// 8192-byte packets, but login still uses the initial 4096-byte limit.
+priv fn grant_feature_offset(body: [u8]) -> u64 fails { PeerError } {
+    if body.len() < 94 || std.bytes.load_u32_le(body, 8) != 8192 || body[25] != 3 || body[27] != 0x10 ||
+        std.bytes.load_u64_le(body, 40) != 0 || std.bytes.load_u32_le(body, 78) != 0 ||
+        !login_matches(body, 52, BROWSER_ALIAS) || std.bytes.load_u16_le(body, 58) != 4 { fail .Payload }
+    let pointer = std.bytes.load_u16_le(body, 56).to_u64()
+    if pointer < 94 || pointer + 4 > body.len() { fail .Payload }
+    let start = std.bytes.load_u32_le(body, pointer).to_u64()
+    if start < pointer + 4 || start + 10 > body.len() { fail .Payload }
+    start
+}
+
+// Check the FEDAUTH record independently, including its UTF-16LE length,
+// an explicit positive echo and the optional UTF-8 capability after it.
+priv fn expect_large_grant(body: [u8], complete: bool) fails { PeerError } {
+    let start = grant_feature_offset(body)?
+    let unit: [u8; 6] = [0x54, 0, 0x3d, 0xd8, 0x10, 0xdd] // T and U+1F510
+    let size = GRANT_REPETITIONS * unit.len()
+    let first = start + 10
+    let end = first + size
+    let suffix: [u8; 7] = [10, 1, 0, 0, 0, 1, 255]
+    if body[start] != 2 || body[start + 5] != 3 ||
+        std.bytes.load_u32_le(body, start + 1).to_u64() != size + 5 ||
+        std.bytes.load_u32_le(body, start + 6).to_u64() != size ||
+        std.bytes.load_u32_le(body, 0).to_u64() != end + suffix.len() { fail .Payload }
+    for i in first..std.num.min(body.len(), end) {
+        if body[i] != unit[(i - first) % unit.len()] { fail .Payload }
+    }
+    if complete {
+        if body.len() != end + suffix.len() || !std.bytes.eq(body[end..], suffix) { fail .Payload }
+    } else if body.len() >= end { fail .Payload }
+}
+
+priv fn check_grant_prefix(
+    mut peer: Peer, packets: u64,
+) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    if packets == GRANT_PACKETS {
+        let body = expect_message(mut peer, 0x10, 4096)?
+        defer body.zeroize()
+        return expect_large_grant(body, true)?
+    }
+    let prefix = std.bytes.Bytes.new()
+    defer prefix.zeroize()
+    for number in 1..=packets {
+        peer_fill(mut peer, 4096)?
+        let header: [u8; 8] = [0x10, 0, 0x10, 0, 0, 0, number.to_u8(), 0]
+        if !std.bytes.eq(peer.inbox.view_range(0, 8), header) { fail .Framing }
+        prefix.push_bytes(peer.inbox.view_range(8, 4096))
+        peer.inbox.consume(4096)
+    }
+    expect_large_grant(prefix.view_of(), false)?
+}
+
+@derive(Copy, Eq)
+priv enum GrantStop { Deadline, Cancel, Both }
+
+@derive(Copy)
+priv struct GrantBoundary {
+    priv packets: u64,
+    priv expires_at: Option<u64>,
+}
+
+// Count completed TLS writes only while the peer awaits LOGIN7. The
+// underlying socket accepts the entire selected packet before the stop.
+priv layer InterruptGrant(
+    state: std.sync.Mutex<OpeningPeer>, count: std.sync.Mutex<u64>, boundary: GrantBoundary,
+    ready: std.sync.WaitFlag, delivered: std.sync.WaitFlag,
+): std.sys.Net needs { std.sys.Net, std.sim.ClockCtrl } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.send_from(fd, tx, from)?
+        if n == 0 || n != tx.len() - from || !state.with(|mut current: OpeningPeer| current is .Options(_)) {
+            return n
+        }
+        let sent = count.with(|mut value: u64| { value += 1; value })
+        if sent != boundary.packets { return n }
+        if boundary.expires_at is .Some(end) {
+            let now = std.sim.ClockCtrl.peek_ns()
+            if now < end { std.sim.ClockCtrl.advance(end - now) }
+        }
+        ready.notify_all()
+        if !delivered.wait_timeout(RENDEZVOUS_NS) { fail std.sys.io(.TimedOut, "cancel token send") }
+        n
+    }
+    ..
+}
+
+priv fn stop_grant_write(
+    config: Config, roots: tls.TrustStore, listener: std.os.Fd, state: view std.sync.Mutex<OpeningPeer>,
+    count: view std.sync.Mutex<u64>, boundary: GrantBoundary,
+    ready: view std.sync.WaitFlag, delivered: view std.sync.WaitFlag,
+) -> Result<(), Error> from {} needs {
+    std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, tls.Tls, std.sim.ClockCtrl,
+} {
+    let opened = provide {
+        LoginPoll(listener, state, .Token(.Large)), InterruptGrant(state, count, boundary, ready, delivered),
+        ReportClosedSocket, RejectPoll(.Close),
+    } { try connect_with_roots(config, roots.clone()) }
+    match move opened {
+        .Err(reason) => .Err(move reason),
+        .Ok(c) => { c.close(); .Ok(()) },
+    }
+}
+
+priv fn inspect_grant_peer(move state: OpeningPeer, packets: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls, std.test.Asserts }
+    fails { PeerError, std.sys.IoError }
+{
+    match move state {
+        .Options(peer) => {
+            defer close_peer(move peer)
+            check_grant_prefix(mut peer, packets)?
+            assert peer.inbox.is_empty() && peer.stream.buffered_read() == 0 && queued_ciphertext(peer)? == 0
+            await_abandon(mut peer)?
+        },
+        .Fault(e) => fail e,
+        other => { close_opening_peer(move other); fail PeerError.Assertion("unexpected grant replay") },
+    }
+}
+
+priv fn interrupt_grant(
+    listener: std.os.Fd, cert: TestAuthority, login: IssuedLogin, packets: u64, stop: GrantStop,
+) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll, tls.Tls,
+    std.sim.ClockCtrl, std.sim.NetCtrl, std.tasks.Tasks, std.test.Asserts,
+} fails { PeerError, std.sys.IoError, tls.CertRejected } {
+    let roots = simulated_roots(cert)?
+    let identity = test_listener_identity(cert, [TDS_ALPN])?
+    let state = std.sync.Mutex.new<OpeningPeer>(.Listening(move identity))
+    let deadline = std.sys.Clock.now() + login.config.connect_timeout_ms * NS_PER_MS
+    assert deadline < login.expires_ns
+    let count = std.sync.Mutex.new<u64>(0)
+    let boundary = GrantBoundary { packets, expires_at: if stop == .Cancel { .None } else { .Some(deadline) } }
+    let result = cancel_operation_on_signal<Result<(), Error>>(|ready, delivered| {
+        stop_grant_write(login.config, roots, listener, state, count, boundary, ready, delivered)
+    }, stop != .Deadline)
+    assert std.sync.Mutex.into_inner(move count) == packets
+    let assert .Err(error) = result
+    assert error.stage == .Login && error.outcome == .NotSent
+    assert error.kind == (if stop == .Deadline { ErrorKind.Timeout } else { ErrorKind.Cancelled })
+    assert error.server.is_none() && error.cleanup == .Some(reported_closes())
+    assert !std.text.show(error).contains("T🔐")
+    assert (std.sim.ClockCtrl.peek_ns() == deadline) == (stop != .Cancel)
+    assert network_resources() == NetworkResources { sockets: 2, pollers: 0 }
+    inspect_grant_peer(std.sync.Mutex.into_inner(move state), packets)?
+    assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+}
+
+// Exercise the example application's renewal rule on both sides of the
+// last nanosecond that covers the complete connection budget.
+priv fn renew_before_budget(mut login: IssuedLogin)
+    needs { std.sys.Clock, std.sim.ClockCtrl, std.test.Asserts }
+{
+    let expiry = login.expires_ns
+    let renew_at = expiry - login.config.connect_timeout_ms * NS_PER_MS
+    let now = std.sim.ClockCtrl.peek_ns()
+    assert now < renew_at
+    std.sim.ClockCtrl.advance(renew_at - now - 1)
+    select_login(mut login, .Reader)
+    assert login.expires_ns == expiry
+    std.sim.ClockCtrl.advance(1)
+    select_login(mut login, .Reader)
+    assert login.expires_ns == renew_at + NS_PER_SECOND
+}
+
+@tag("fault")
+@timeout(ms: 30000)
+test "cancellation and expiry after each federated LOGIN7 packet leave no further credential traffic" {
+    provide { SimulatedNetwork, tls.Unaudited, std.tasks.PoolTasks } {
+        defer assert_no_handles()
+        let (cert, listener) = simulated_login_listener()?
+        defer std.mem.volatile_zero(mut cert.signing_key)
+        defer std.sys.Net.close_quiet(move listener)
+        let grant = std.Redacted.new(std.text.repeat("T🔐", GRANT_REPETITIONS))
+        let login = issue_login(std.sys.Net.local_port(listener)?, .Reader, move grant)
+        for packets in 1..=GRANT_PACKETS {
+            for stop in [GrantStop.Cancel, .Deadline, .Both] { interrupt_grant(listener, cert, login, packets, stop)? }
+        }
+        // Only a new application call authorizes reuse of the grant.
+        token_session(listener, cert, login, .Large)?
+        renew_before_budget(mut login)
+        token_session(listener, cert, login, .Refreshed)?
+    }
+}
