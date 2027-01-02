@@ -6,7 +6,7 @@ priv fn require_pool_clock(ir: str, modules: Modules, name: str, symbol: str) fa
     if ir.split("@\"$symbol\"").len() != 2 { fail .Evidence("unexpected pool clock owner") }
     let owner = anonymous_body(ir, "@\"$symbol\"")?
     if name == PUBLISH_SESSION { return require_publication_clock(owner)? }
-    if name == RESERVE_CONNECTION { return require_admission_clock(owner)? }
+    if name == RESERVE_CONNECTION { return require_admission_clock(owner, .Promoted)? }
     let .Ok(reservation) = try modules.primary.get(RESERVE_CONNECTION) else {
         fail .Evidence("missing connection reservation")
     }
@@ -25,7 +25,7 @@ priv fn require_pool_clock(ir: str, modules: Modules, name: str, symbol: str) fa
         require_loan_instance(name, symbol)?
         require_loan_reservation(owner, target)?
     }
-    require_admission_clock(anonymous_body(ir, target)?)?
+    require_admission_clock(anonymous_body(ir, target)?, .Spilled)?
 }
 
 priv fn require_publication_clock(owner: str) fails { Failure } {
@@ -104,23 +104,30 @@ priv fn require_loan_reservation(owner: str, target: str) fails { Failure } {
     }
 }
 
-// This is the same byte offset and unsigned depth/floor comparison as
-// pool_masked. The only preceding writes initialize local stack slots.
-priv fn require_admission_mask(entry: str) fails { Failure } {
-    let operations = row_operations(entry)?
-    if !entry.split("\n").contains("  %r_01.i.reg2mem = alloca i1, align 1") {
+// The allocating reader promotes the cancellation flag and the three
+// payload pointers. Checkout and loan callers retain their stack slots.
+@derive(Copy, Eq)
+priv enum AdmissionStorage { Spilled, Promoted }
+
+priv fn admission_prelude(entry: str, storage: AdmissionStorage) -> Vec<str> from {} fails { Failure } {
+    let spilled = storage == .Spilled
+    if entry.split("\n").contains("  %r_01.i.reg2mem = alloca i1, align 1") != spilled {
         fail .Evidence("unexpected cancellation prefix")
     }
-    let prelude = [
-        "  %areg_16 = getelementptr inbounds nuw i8, ptr %slot_14, i64 16",
-        "  store ptr %areg_16, ptr %areg_16.reg2mem, align 8",
-        "  %areg_15 = getelementptr inbounds nuw i8, ptr %slot_14, i64 24",
-        "  store ptr %areg_15, ptr %areg_15.reg2mem, align 8",
-        "  %areg_19 = getelementptr inbounds nuw i8, ptr %slot_14, i64 16",
-        "  store ptr %areg_19, ptr %areg_19.reg2mem, align 8",
-        row_clear("%slot_4", 1032), row_clear("%slot_14", 1000),
-    ]
-    let start = require_transfer_prefix(operations, prelude, 8)?
+    let lines: Vec<str> = []
+    for (slot, offset) in [("%areg_16", 16u64), ("%areg_15", 24u64), ("%areg_19", 16u64)] {
+        lines.push("  $slot = getelementptr inbounds nuw i8, ptr %slot_14, i64 $offset")
+        if spilled { lines.push("  store ptr $slot, ptr $slot.reg2mem, align 8") }
+    }
+    lines.append_move([row_clear("%slot_4", 1032), row_clear("%slot_14", 1000)])
+    move lines
+}
+
+// This is the same byte offset and unsigned depth/floor comparison as
+// pool_masked. The only preceding writes initialize local stack slots.
+priv fn require_admission_mask(entry: str, storage: AdmissionStorage) fails { Failure } {
+    let operations = row_operations(entry)?
+    let start = require_transfer_prefix(operations, admission_prelude(entry, storage)?, 8)?
     let tls = release_value(operations[start], "getelementptr i8, ptr @__blood_rt_tls, i64 0")?
     let slot = release_value(operations[start + 1], "getelementptr inbounds nuw i8, ptr $tls, i64 280")?
     let word = release_value(operations[start + 2], "load i64, ptr $slot, align 1")?
@@ -133,25 +140,32 @@ priv fn require_admission_mask(entry: str) fails { Failure } {
     }
 }
 
-// Only masked callers are in the direct contract. Check their entire
-// route to the sole clock call and rule out any later edge back into it.
-priv fn require_admission_clock(owner: str) fails { Failure } {
-    let prefix = clock_read_prefix(owner)?
-    let arms = prefix.split("\n\n")
-    require_admission_mask(arms[0])?
-    let join = "\"$SCOPE_CANCELLED.exit\""
+priv fn require_masked_dispatch(prefix: str, storage: AdmissionStorage) fails { Failure } {
     let masked = row_operations(continuation_arm(prefix, "bb_6.i.i")?)?
+    if !continuation_arm(prefix, "bb_4")?.is_empty() { fail .Evidence("unexpected code before sampling") }
+    if storage == .Promoted {
+        if masked != ["  br label %bb_4"] { fail .Evidence("masked admission can skip its clock") }
+        return
+    }
+    let join = "\"$SCOPE_CANCELLED.exit\""
     if masked != ["  store i1 false, ptr %r_01.i.reg2mem, align 1", "  br label %$join"] {
         fail .Evidence("masked admission can cancel")
     }
     let choice = continuation_arm(prefix, join)?.split("\n")
-    if choice.len() != 2 || !continuation_arm(prefix, "bb_4")?.is_empty() {
-        fail .Evidence("unexpected cancellation fallback")
-    }
+    if choice.len() != 2 { fail .Evidence("unexpected cancellation fallback") }
     let cancelled = release_value(choice[0], "load i1, ptr %r_01.i.reg2mem, align 1")?
     if choice[1] != "  br i1 $cancelled, label %bb_2, label %bb_4" {
         fail .Evidence("admission can skip its clock")
     }
+}
+
+// Only masked callers are in the direct contract. Check their entire
+// route to the sole clock call and rule out any later edge back into it.
+priv fn require_admission_clock(owner: str, storage: AdmissionStorage) fails { Failure } {
+    let prefix = clock_read_prefix(owner)?
+    let arms = prefix.split("\n\n")
+    require_admission_mask(arms[0], storage)?
+    require_masked_dispatch(prefix, storage)?
     let .Ok(clock) = try std.text.split_once(owner, "call i64 @$CLOCK_PRIMITIVE(") else {
         fail .Evidence("missing admission clock")
     }

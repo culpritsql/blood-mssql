@@ -24,12 +24,13 @@ test "publication clock follows one complete ticket transfer and cannot be skipp
     }
 }
 
-priv fn masked_admission_path() -> str {
+priv fn masked_admission_path(storage: AdmissionStorage) -> str {
     let join = "\"$SCOPE_CANCELLED.exit\""
-    let prefix = "  %r_01.i.reg2mem = alloca i1, align 1\n"
+    let prefix = ""
+    if storage == .Spilled { prefix.push("  %r_01.i.reg2mem = alloca i1, align 1\n") }
     for (slot, offset) in [("%areg_16", 16u64), ("%areg_15", 24u64), ("%areg_19", 16u64)] {
         prefix.push("  $slot = getelementptr inbounds nuw i8, ptr %slot_14, i64 $offset\n")
-        prefix.push("  store ptr $slot, ptr $slot.reg2mem, align 8\n")
+        if storage == .Spilled { prefix.push("  store ptr $slot, ptr $slot.reg2mem, align 8\n") }
     }
     prefix.push(row_clear("%slot_4", 1032))
     prefix.push("\n")
@@ -42,21 +43,48 @@ priv fn masked_admission_path() -> str {
     prefix.push("  %floor = and i64 %high, 2147483647\n")
     prefix.push("  %masked = icmp samesign ugt i64 %active, %floor\n")
     prefix.push("  br i1 %masked, label %bb_6.i.i, label %bb_7.i.i\n\n")
-    prefix.push("bb_6.i.i:\n  store i1 false, ptr %r_01.i.reg2mem, align 1\n  br label %$join\n\n")
-    prefix.push("bb_7.i.i:\n  ret void\n\n")
-    prefix.push("$join:\n  %stop = load i1, ptr %r_01.i.reg2mem, align 1\n")
-    prefix.push("  br i1 %stop, label %bb_2, label %bb_4\n\n")
+    if storage == .Spilled {
+        prefix.push("bb_6.i.i:\n  store i1 false, ptr %r_01.i.reg2mem, align 1\n  br label %$join\n\n")
+        prefix.push("bb_7.i.i:\n  ret void\n\n")
+        prefix.push("$join:\n  %stop = load i1, ptr %r_01.i.reg2mem, align 1\n")
+        prefix.push("  br i1 %stop, label %bb_2, label %bb_4\n\n")
+    } else {
+        prefix.push("bb_6.i.i:\n  br label %bb_4\n\nbb_7.i.i:\n  ret void\n\n")
+    }
     prefix.push("bb_2:\n  ret void\n\nbb_4:\n  %tick = call i64 @clock_gettime_nsec_np(i32 8)")
     move prefix
 }
 
+test "admission clock binds promoted mask to a direct jump to the sole clock" {
+    let modules = Modules { directory: "", triple: DARWIN_ARM64 }
+    let body = clock_fixture(masked_admission_path(.Promoted))
+    check_clock_origin(body, modules, RESERVE_CONNECTION, "clock_owner")?
+    let spilled = clock_fixture(masked_admission_path(.Spilled))
+    assert (try check_clock_origin(spilled, modules, RESERVE_CONNECTION, "clock_owner")).is_err()
+    for (before, after) in [
+        ("ptr %slot_14, i64 24", "ptr %slot_14, i64 16"),
+        ("i64 280", "i64 288"), ("ptr @__blood_rt_tls", "ptr %caller"),
+        ("ugt i64", "uge i64"), ("i1 %masked,", "i1 %stop,"),
+        ("br label %bb_4", "br label %bb_2"), ("br label %bb_4", "call void @other()\n  br label %bb_4"),
+        ("bb_4:\n", "bb_4:\n  call void @another_effect()\n"),
+        ("ret i64 %tick", "br label %bb_4"), ("ret i64 %tick", "br label %bb_6.i.i"),
+    ] {
+        let changed = replace_once(body, before, after)?
+        assert (try check_clock_origin(changed, modules, RESERVE_CONNECTION, "clock_owner")).is_err()
+    }
+}
+
 test "admission clock binds the calling thread mask, false edge and single sample" {
     let modules = Modules { directory: "", triple: DARWIN_ARM64 }
-    let body = clock_fixture(masked_admission_path())
-    check_clock_origin(body, modules, RESERVE_CONNECTION, "clock_owner")?
+    modules.primary.insert(RESERVE_CONNECTION.clone(), Definition { shard: "", symbol: "clock_owner" })
+    let caller = checkout_clock_caller("@\"clock_owner\"")
+    let body = clock_fixture(masked_admission_path(.Spilled))
+    check_clock_origin("$body$caller", modules, CHECKOUT, "owner")?
+    let promoted = clock_fixture(masked_admission_path(.Promoted))
+    assert (try check_clock_origin("$promoted$caller", modules, CHECKOUT, "owner")).is_err()
     let order = "  uselistorder label %\"$SCOPE_CANCELLED.exit\", { 1, 2, 0 }"
     let ordered = replace_once(body, "ret i64 %tick", "ret i64 %tick\n$order")?
-    check_clock_origin(ordered, modules, RESERVE_CONNECTION, "clock_owner")?
+    check_clock_origin("$ordered$caller", modules, CHECKOUT, "owner")?
     for (before, after) in [
         ("ptr %slot_14, i64 24", "ptr %slot_14, i64 16"),
         ("ptr %areg_15.reg2mem, align 8", "ptr %areg_19.reg2mem, align 8"),
@@ -70,13 +98,12 @@ test "admission clock binds the calling thread mask, false edge and single sampl
         ("ret i64 %tick", "br label %\"$SCOPE_CANCELLED.exit\""),
     ] {
         let changed = replace_once(body, before, after)?
-        assert (try check_clock_origin(changed, modules, RESERVE_CONNECTION, "clock_owner")).is_err()
+        assert (try check_clock_origin("$changed$caller", modules, CHECKOUT, "owner")).is_err()
     }
     assert (try check_clock_origin(body, modules, CHECKOUT, "clock_owner")).is_err()
 }
 
-test "checkout clock requires the original pool and service pointer at the reservation" {
-    let target = "@\"reserve\""
+priv fn checkout_clock_caller(target: str) -> str {
     let args = "ptr sret($RESERVED_RESULT) align 8 %areg_45, ptr %arg_0, ptr %arg_1"
     let call = "  call fastcc void $target($args)"
     let clear = row_clear("%slot_2", 1008)
@@ -92,6 +119,13 @@ test "checkout clock requires the original pool and service pointer at the reser
     owner.push("  %areg_28 = getelementptr inbounds nuw i8, ptr %areg_29, i64 8\n")
     owner.push("  store ptr %areg_28, ptr %areg_28.reg2mem, align 8\n")
     owner.push("$clear\n$call\n  ret void\n}\n")
+    move owner
+}
+
+test "checkout clock requires the original pool and service pointer at the reservation" {
+    let target = "@\"reserve\""
+    let owner = checkout_clock_caller(target)
+    let clear = row_clear("%slot_2", 1008)
     require_reservation_dispatch(owner, target)?
     for (before, after) in [
         ("%arg_0", "%arg_1"), ("%arg_1", "%other"), ("align 8 %areg_45", "align 8 %other"),

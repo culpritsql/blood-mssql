@@ -72,13 +72,17 @@ let shutdown_image prefix shape owner stored = do {
 
 let pool_shutdown_image = shutdown_image local_shutdown_prefix;
 
-let shutdown_entry prefix shape = do {
+let reportable_owner prefix shape = do {
     (owner,_,stored) <- pool_retired_fields pool_droppable;
     (place,at,saved) <- shutdown_image prefix shape owner stored;
     let report out index = if saved then do {
         at out index;
         return (eval_int {{ `index + 6 : [64] }});
     } else return index;
+    return (place,report,saved);
+};
+let shutdown_entry prefix shape = do {
+    (place,report,_) <- reportable_owner prefix shape;
     return (place,report);
 };
 
@@ -103,13 +107,16 @@ let retired_report storage grouped = do {
     return (c,prior,rollback,report);
 };
 
-let shutdown_errors earlier later = do {
-    uncached_counters {{ 1 : [64] }} {{ 200 : [64] }};
+let shutdown_reports earlier later = do {
     out <- llvm_alloc (llvm_array 25 (llvm_int 64));
     llvm_points_to (llvm_elem out 24) (llvm_term {{ 0 : [64] }});
     next <- earlier out 0;
     words <- later out next;
-    let failures = {{ (`words : [64]) / 6 }};
+    return (out,{{ (`words : [64]) / 6 }});
+};
+let shutdown_errors earlier later = do {
+    uncached_counters {{ 1 : [64] }} {{ 200 : [64] }};
+    (out,failures) <- shutdown_reports earlier later;
     llvm_return (llvm_struct_value [out,llvm_term failures,llvm_term {{ 4 : [64] }}]);
 };
 
@@ -268,34 +275,42 @@ let pool_zero_request = do {
 let slot_expired start limit now =
     {{ (limit != 0) && ((if now > start then now - start else 0) >= limit) }};
 
-// One unexpired slot with a borrowed issuer. Preserve the backing
-// descriptor after its sole live connection has been taken.
-let reusable_slot p entry now = do {
+// A full idle buffer. Every live slot is removed by a borrow or expiry.
+// The policy keeps the backing storage and drains the retirement list.
+let occupied_admission p source capacity times now = do {
     config <- llvm_fresh_var "configuration" (llvm_array 5 (llvm_int 64));
     ledger <- llvm_fresh_var "counters" (llvm_array 9 (llvm_int 64));
-    let born = {{ entry@122 }};
-    let stale = slot_expired born {{ config@3 }} now;
-    let idle = slot_expired {{ entry@123 }} {{ config@2 }} now;
+    let stale = slot_expired {{ times@0 }} {{ config@3 }} now;
+    let idle = slot_expired {{ times@1 }} {{ config@2 }} now;
     llvm_precond {{ (config@1 == 0) && (ledger@1 < config@0) && (drop `{56} (ledger@8) == 0) }};
-    llvm_precond {{ ~stale && ~idle && (ledger@2 != ~zero) }};
-    source <- llvm_alloc_readonly (llvm_array 124 (llvm_int 64));
-    llvm_points_to source (llvm_term entry);
+    llvm_precond {{ capacity <= config@0 - ledger@1 }};
     let account remaining totals = do {
         llvm_points_to_at_type (llvm_elem p 30) (llvm_array 5 (llvm_int 64)) (llvm_term config);
-        retain_vector p 35 36 37 source remaining {{ 1 : [64] }};
-        request_empty_vector p 38;
+        retain_vector p 35 36 37 source remaining capacity;
         llvm_points_to_at_type (llvm_elem p 41) (llvm_array 11 (llvm_int 64)) (llvm_term {{ totals # [0,0] }});
     };
-    account {{ 1 : [64] }} ledger;
-    let removed totals = account {{ 0 : [64] }} totals;
+    account capacity ledger;
+    let removed totals = do {
+        account {{ 0 : [64] }} totals;
+        request_empty_vector p 38;
+    };
+    return (config,ledger,stale,idle,removed);
+};
+
+let reusable_slot p entry now = do {
+    source <- llvm_alloc_readonly (llvm_array 124 (llvm_int 64));
+    llvm_points_to source (llvm_term entry);
+    (_,ledger,stale,idle,removed) <- occupied_admission p source {{ 1 : [64] }} {{ drop `{122} entry }} now;
+    llvm_precond {{ ~stale && ~idle && (ledger@2 != ~zero) }};
+    request_empty_vector p 38;
     return (ledger,removed);
 };
 
 // A reservation checks the policy before touching physical capacity.
 // Keep the original mutex and every calling-thread byte observable.
-let admission_scope words arguments = do {
+let admission_scope_with caller words arguments = do {
     extra <- arguments;
-    (mask, marker) <- pool_lock_ready;
+    (mask, marker) <- caller;
     pool_masked mask;
     p <- llvm_alloc (llvm_array 71 (llvm_int 64));
     services <- llvm_alloc_readonly (llvm_int 64);
@@ -306,6 +321,7 @@ let admission_scope words arguments = do {
     };
     return (p, out, enter_pool);
 };
+let admission_scope = admission_scope_with pool_lock_ready;
 
 let admission_semaphore p = do {
     fields <- llvm_fresh_var "semaphore" (llvm_array 4 (llvm_int 64));

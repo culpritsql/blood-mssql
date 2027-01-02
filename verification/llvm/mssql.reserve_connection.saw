@@ -33,3 +33,134 @@ reused <- with_clock (\now -> do {
     granted_ticket out p {{ [ledger@0, entry@122] }} {{ 1 : [8] }};
     llvm_points_to_at_type (llvm_elem out 5) connection_layout (llvm_term {{ take `{122} entry }});
 });
+
+// A retained buffer can take one more owner after the expired slot.
+let retained_retirement p = do {
+    retired <- llvm_alloc (llvm_array 255 (llvm_int 64));
+    let room = {{ 2 : [64] }};
+    llvm_points_to (llvm_elem retired 244) (llvm_term {{ 0 : [64] }});
+    retain_vector p 38 39 40 (llvm_elem retired 0) {{ 0 : [64] }} room;
+    return (return retired,room,244,{{ 0 : [64] }},{{ 0 : [64] }});
+};
+
+// The first push charges a rounded size class and one guard word.
+// The guard follows the last whole slot, before the unused class tail.
+let new_retirement p = do {
+    request_empty_vector p 38;
+    let room = {{ 4 : [64] }};
+    let payload = {{ room * 976 }};
+    let charge = {{ reserved_capacity payload + 8 }};
+    let allocated = llvm_alloc (llvm_array (eval_int {{ charge / 8 }}) (llvm_int 64));
+    return (allocated,room,eval_int {{ payload / 8 }},{{ 1 : [64] }},charge);
+};
+
+// The disposer must see an empty list after the connection is consumed.
+let retirement_buffer storage p place deferred = do {
+    let active = if deferred then {{ 1 : [1] }} else {{ 0 : [1] }};
+    (clean,state,queue) <- empty_drop_queue active;
+    (buffer,room,guard,allocs,charge) <- storage p;
+    let queued = do {
+        retired <- buffer;
+        let base = llvm_elem retired 0;
+        state {{ 1 : [64] }};
+        pending_drop queue 0 base {{ 0 : [64] }} room retired_disposer;
+        place (llvm_cast_pointer base connection_layout);
+        llvm_points_to (llvm_elem retired guard) (llvm_term {{ 0 : [64] }});
+    };
+    return (if deferred then queued else clean,allocs,charge);
+};
+
+let idle_image source offset place = do {
+    place (llvm_cast_pointer (llvm_elem source offset) connection_layout);
+    times <- llvm_fresh_var "birth and return times" (llvm_array 2 (llvm_int 64));
+    let stamps = eval_int {{ `offset + 122 : [64] }};
+    llvm_points_to_at_type (llvm_elem source stamps) (llvm_array 2 (llvm_int 64)) (llvm_term times);
+    return times;
+};
+
+// The top slot expires. A second slot, when present, is still eligible.
+let expired_admission p now source slots times saved = do {
+    (config,ledger,stale,idle,removed) <- occupied_admission p source slots times now;
+    let hit = {{ slots - 1 }};
+    llvm_precond {{ (stale || idle) && (if hit == 1 then ledger@2 != ~zero else ledger@3 != ~zero) }};
+    llvm_precond {{ if stale then ledger@5 != ~zero else ledger@4 != ~zero }};
+    if saved then llvm_precond {{ ledger@6 != ~zero }} else return ();
+    let veto = if saved then {{ 1 : [64] }} else {{ 0 : [64] }};
+    let after = {{ [ledger@0, ledger@1 + 1 - veto, ledger@2 + hit, ledger@3 + (1 - hit),
+        ledger@4 + (if stale then 0 else 1), ledger@5 + (if stale then 1 else 0),
+        ledger@6 + veto, ledger@7, ledger@8] }};
+    return (config,{{ ledger@0 }},removed after);
+};
+
+let fresh_after_expiry p out now place saved = do {
+    source <- llvm_alloc_readonly (llvm_array 124 (llvm_int 64));
+    times <- idle_image source 0 place;
+    (_,issuer,removed) <- expired_admission p now source {{ 1 : [64] }} times saved;
+    let grant = granted_ticket out p {{ [issuer,now] }} {{ 0 : [8] }};
+    let no_later_error errors next = return next;
+    return ({{ 1 : [64] }},removed,grant,no_later_error);
+};
+
+let reuse_after_expiry candidate p out now place saved = do {
+    source <- llvm_alloc_readonly (llvm_array 248 (llvm_int 64));
+    times <- idle_image source 124 place;
+    (config,issuer,removed) <- expired_admission p now source {{ 2 : [64] }} times saved;
+    (selected,later) <- candidate;
+    kept <- idle_image source 0 selected;
+    let stale = slot_expired {{ kept@0 }} {{ config@3 }} now;
+    let idle = slot_expired {{ kept@1 }} {{ config@2 }} now;
+    llvm_precond {{ ~stale && ~idle }};
+    let grant = do {
+        granted_ticket out p {{ [issuer,kept@0] }} {{ 1 : [8] }};
+        selected (llvm_cast_pointer (llvm_elem out 5) connection_layout);
+    };
+    let returned = if saved then {{ 2 : [64] }} else {{ 1 : [64] }};
+    return (returned,removed,grant,later);
+};
+
+let retired_failure out earlier later = do {
+    llvm_points_to_at_type (llvm_elem out 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+    llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8) (llvm_term {{ 4 : [8] }});
+    (errors,n) <- shutdown_reports earlier later;
+    retain_vector out 28 29 30 errors n {{ 4 : [64] }};
+};
+
+// Spent channels require no host call other than the admission clock.
+// A saved shutdown cause vetoes only the ticket, never the permit return.
+let retire_during_admission storage setup deferred cause now = do {
+    let caller = lock_ready (mutex_runtime {{ take `{240} uncached_flags }});
+    (p,out,enter_pool) <- admission_scope_with caller 127 (return []);
+    (count,wake) <- pool_held_permit (pool_permits p);
+    (place,report,saved) <- reportable_owner local_shutdown_prefix cause;
+    (returned,removed,grant,later) <- setup p out now place saved;
+    llvm_precond {{ count <= ~zero - returned }};
+    (disposed,allocs,charge) <- retirement_buffer storage p place deferred;
+    let limit = {{ allocs + 1 }};
+    start_heap_counters limit;
+    enter_pool;
+    removed;
+    disposed;
+    llvm_points_to (pool_permits p) (pool_semaphore {{ count + returned }} wake);
+    if saved then do {
+        check_heap_counters limit {{ allocs + 1 }} {{ charge + 200 }};
+        retired_failure out report later;
+    } else do {
+        check_heap_counters limit allocs charge;
+        grant;
+    };
+};
+let fresh_ticket = retire_during_admission retained_retirement fresh_after_expiry;
+expired <- with_clock (fresh_ticket false (simple_shutdown false));
+queued <- with_clock (fresh_ticket true (simple_shutdown false));
+failed <- with_clock (fresh_ticket false (simple_shutdown true));
+grouped <- with_clock (fresh_ticket true grouped_shutdown);
+
+let reuse_ticket cause = retire_during_admission retained_retirement (reuse_after_expiry (shutdown_owner cause));
+hit <- with_clock (reuse_ticket grouped_shutdown false (simple_shutdown false));
+vetoed <- with_clock (reuse_ticket (simple_shutdown false) true grouped_shutdown);
+both <- with_clock (reuse_ticket grouped_shutdown true grouped_shutdown);
+
+let grown_ticket = retire_during_admission new_retirement fresh_after_expiry;
+allocated <- with_clock (grown_ticket true (simple_shutdown false));
+reported <- with_clock (grown_ticket false grouped_shutdown);
+growth_arithmetic;
