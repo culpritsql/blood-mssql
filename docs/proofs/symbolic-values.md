@@ -113,8 +113,12 @@ The writer contracts start with a private, initialized allocation of up to 16 Mi
 
 ## SQL_VARIANT
 
-The base reader treats DECIMAL and NUMERIC as a separate case once the
-two-byte header is available. The partition law assigns each tag and
+The base reader reads the physical tag and property count together
+when both bytes are present. A lone tag advances the cursor by one
+and reports a truncated byte, even if the tag would be unsupported.
+Only a complete header can select a fixed descriptor or a property
+reader. The DECIMAL and NUMERIC property bytes advance separately.
+The partition law assigns each tag and
 remaining length to one case, with a truncated DECIMAL pair and an INT
 header as witnesses. Both cases check cursor progress even on failure.
 
