@@ -1,0 +1,90 @@
+/// D08. Keep the procedure and its dispatch counter local to this session.
+namespace mssql.sql
+
+priv const VARIANT_COPY: str = "#copy_variant"
+
+priv fn western_variant(text: str) -> tds.Value from {} {
+    .Variant {
+        base: std.Box.new(tds.Value.Text(text.clone())), tag: 0xa7,
+        max_bytes: 64, collation: .Some([9, 4, 0xd0, 0, 52]),
+    }
+}
+
+priv fn create_variant_copy(mut c: mssql.Conn)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls } fails { mssql.Error }
+{
+    let _ = c.simple_query("CREATE TABLE #copies (n int NOT NULL)")?
+    let sql = "CREATE PROCEDURE $VARIANT_COPY @source sql_variant, @dest sql_variant OUTPUT AS "
+    sql.push("BEGIN SET NOCOUNT ON; INSERT #copies VALUES (1); SELECT @source, @dest, ")
+    sql.push("CONVERT(nvarchar(32), SQL_VARIANT_PROPERTY(@source,'BaseType')), ")
+    sql.push("CONVERT(int, SQL_VARIANT_PROPERTY(@source,'MaxLength')), ")
+    sql.push("CONVERT(nvarchar(128), SQL_VARIANT_PROPERTY(@source,'Collation')), ")
+    sql.push("CONVERT(varbinary(64), CONVERT(varchar(64), @source)); SET @dest = @source; RETURN 96; END")
+    let _ = c.simple_query(sql)?
+}
+
+priv fn variant_arguments(source: tds.Value, initial: tds.Value) -> Vec<tds.ProcedureParam> from {} {
+    [
+        .Input { name: "@source", value: source.clone() },
+        .Output { column: .{ name: "@dest", sql_type: .Variant, nullable: true }, initial: initial.clone() },
+    ]
+}
+
+priv fn copy_variant(mut c: mssql.Conn, source: tds.Value, initial: tds.Value, octets: [u8]) -> tds.Value from {}
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.test.Asserts }
+    fails { mssql.Error, FixtureFailure }
+{
+    let call = c.call(VARIANT_COPY, variant_arguments(source, initial))?
+    assert call.result.return_status == .Some(96) && call.outputs.len() == 1
+    let row = only_row(move call.result)?
+    assert row.len() == 6 && row[0] == source && row[1] == initial
+    if source is .Null(.Variant) {
+        assert row[2..] == [tds.Value.Null(.Text), .Null(.Int), .Null(.Text), .Null(.Binary)]
+    } else {
+        assert row[2..] == [
+            tds.Value.Text("varchar"), .Int(64), .Text("SQL_Latin1_General_CP1_CI_AS"), .Binary(octets.to_vec()),
+        ]
+    }
+    let assert .Some(output) = call.outputs.try_pop()
+    assert output.ordinal == 1 && output.column.name == "@dest"
+    assert output.column.sql_type == .Variant && output.column.descriptor.tag == 0x62
+    assert output.value == source
+    move output.value
+}
+
+priv fn reject_variant_argument(mut c: mssql.Conn, source: tds.Value, initial: tds.Value)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.test.Asserts }
+{
+    let assert .Err(error) = try c.call(VARIANT_COPY, variant_arguments(source, initial))
+    assert error.stage == .Bind && error.outcome == .NotSent && error.kind is .Wire(.Value(_))
+    assert error.server.is_none() && error.cleanup.is_none()
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L96 Windows-1252 variants survive repeated procedure calls, empty values and typed NULL" {
+    provide { LiveHost } {
+        let (c, id) = identified_session()?
+        errdefer c.close()
+        create_variant_copy(mut c)?
+        let original = western_variant(std.text.repeat("café €–Œ", 4))
+        let octets = std.enc.hex_decode_vec(std.text.repeat("636166e92080968c", 4))?
+        let first = copy_variant(mut c, original, .Null(.Variant), octets)?
+        reject_variant_argument(mut c, western_variant("😀"), first)
+        reject_variant_argument(mut c, first, western_variant(std.text.repeat("€", 65)))
+        reject_variant_argument(mut c, first, .Null(.Text))
+        let second = copy_variant(mut c, first, western_variant(""), octets)?
+        let empty = copy_variant(mut c, western_variant(""), second, [])?
+        let missing = copy_variant(mut c, .Null(.Variant), empty, [])?
+        assert scalar_int(mut c, "SELECT COUNT(*) FROM #copies")? == 4
+
+        // The portable contract has no carrier for the base type and collation.
+        let absent = query(mut c, "SELECT CAST(NULL AS sql_variant)", [])?
+        assert absent.items.len() == 1 && absent.items[0].vals == [sql.Val.Null]
+        let sql = "SELECT CONVERT(sql_variant, CONVERT(varchar(64), ? COLLATE SQL_Latin1_General_CP1_CI_AS))"
+        assert (try query(mut c, sql, [.Text("café €")])) is .Err(Error { code: .Decode, driver: .None })
+        assert_clean(mut c, id)?
+        c.close()
+        assert first == original && second == original && empty == western_variant("") && missing == .Null(.Variant)
+    }
+}

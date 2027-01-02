@@ -26,7 +26,7 @@ This is the design baseline for [MS-TDS revision 42.0, June 2026](https://learn.
 | Q03 | 2.2.5.3.2, 2.2.7.9 | Session | Only current transaction descriptor travels in headers. Autocommit uses zero. One request outstanding. | M V F L08 |
 | Q04 | 2.2.1.7, 2.2.2.9, 2.2.4.3, 3.2.5.9 | Session | Cancel before send, abort incomplete sends, interrupt complete sends once. Refuse early reuse until acknowledgment and EOM. Test delayed, absent and malformed acknowledgment. | M V F L09 L13 L60–L63 |
 | Q05 | 2.2.1.8, 2.2.6.9, 2.2.7.9 | Transaction | Type 0x0E control messages. Begin with current or chosen isolation. Save and undo only on a committable pin. Enforce the name bound, preserve the current descriptor and retire on control ambiguity. | M V F L08 L14 L53 |
-| Q06 | 2.2.1.6, 2.2.5.5, 2.2.6.6, 2.2.7.19 | RPC | Named procedures with input, by-reference output and table-valued parameters. Match each RETURNVALUE, including its type and ordinal. Reject missing or extra results. | V F L19 L20 L32 L33 L64–L67 |
+| Q06 | 2.2.1.6, 2.2.5.5, 2.2.6.6, 2.2.7.19 | RPC | Named procedures with input, by-reference output and table-valued parameters. Match each RETURNVALUE, including its type and ordinal. Reject missing or extra results. | V F L19 L20 L32 L33 L64–L67 L96 |
 | Q07 | 2.2.1.5, 2.2.6.1, 4.12 | Bulk | Typed INSERT BULK and BulkLoadBCP. Quote each identifier and validate projected column metadata. Stream rows under one owner and deadline. Keep submitted and reported counts distinct. Require a synchronized terminal before reuse. | V P F L24–L27 L30 L31 L36–L39 L49–L51 L53 |
 | Q08 | 2.2.5.3, 2.2.5.3.1 | Notifications | One header per requested batch or RPC. UTF-16 byte lengths and entire header fit packet one. Keep the transaction descriptor. Preserve a received message through the commit decision. | V P F L88–L90 |
 
@@ -49,7 +49,7 @@ This is the design baseline for [MS-TDS revision 42.0, June 2026](https://learn.
 | D05 | 2.2.5.5.1.6–7 | Codec | Exact DECIMAL and NUMERIC up to precision 38 with sign and scale. UNIQUEIDENTIFIER field byte order. No floating-point detour. | V P L04 |
 | D06 | 2.2.5.5.1.8 | Codec | DATE, TIME, DATETIME2 and DATETIMEOFFSET. Validate calendar bounds, scales 0–7 and offset bounds. Preserve 100 ns units. SMALLDATETIME uses minutes and DATETIME uses signed days plus 1/300-second ticks. | V P L04 |
 | D07 | 2.2.5.1.2, 2.2.5.5, 2.2.7.4 | Codec | Serialized XML and XML NULL, legacy TEXT, NTEXT and IMAGE with table metadata, UDT bytes and identity. Reject malformed, oversized and truncated lengths. | V P F L15 L16 L49–L51 |
-| D08 | 2.2.5.1.2, 2.2.5.5.4 | Codec | Preserve sql_variant metadata, payload and typed NULL. No nested variants. Check declared collations and unsupported code pages. | V P L17 L18 L31 |
+| D08 | 2.2.5.1.2, 2.2.5.5.4 | Codec | Preserve sql_variant metadata, payload and typed NULL. No nested variants. Check declared collations and unsupported code pages. | V P L17 L18 L31 L96 |
 | D09 | 2.2.5.4, 2.2.5.5, 2.2.6.4, 2.2.7.11 | Codec and login | Require an explicit offer and matching feature acknowledgment for [native JSON and float32 VECTOR](proofs/native-types.md). Check JSON encoding, raw bytes and bulk conversion. Check vector headers, finite elements, dimensions 1–1,998, exact field length and NULL. Keep textual fallback distinct. | V P F L70–L72 L78 |
 
 ## Application semantics
@@ -61,7 +61,7 @@ This is the design baseline for [MS-TDS revision 42.0, June 2026](https://learn.
 | S03 | Connection | Every constructor failure, close, timeout and provider exit releases each resource exactly once. No global secret-bearing state. | M F L02 L12 |
 | S04 | [Connection pool](pool.md) | Bound physical sessions including retiring owners. Preserve exclusive checkout, reject unsafe reuse, separate the caller’s result from settlement and close every owner. [Evidence and remaining obligations](proofs/pool.md). | M F C L91 L92 L93 |
 | A01 | Adapter | Genuine dialect, lexical handling of placeholders, typed bindings and identifier quoting. Reject unsupported generated SQL before execution. | V P L11 C |
-| A02 | Adapter | Validate shape and numeric range, preserve column order, apply explicit null policy, reject silent precision loss, map errors by number. | V P L04 L07 L11 |
+| A02 | Adapter | Validate shape and numeric range, preserve column order, apply explicit null policy, reject silent precision loss, map errors by number. | V P L04 L07 L11 L96 |
 | A03 | Adapter | Pin transactions, preserve batch order, refuse wrong or stale IDs and close on scope exit. | M F L08 L09 L11 |
 | P01 | Workspace | Fetch the codec alone with zero capabilities, the driver alone, adapter with transitive driver and both directly at one revision. Verify `allow_ffi` is false and test packages stay out of consumers. | C L12 |
 
