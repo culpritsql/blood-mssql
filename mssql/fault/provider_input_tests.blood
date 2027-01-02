@@ -1,0 +1,153 @@
+// The peer is quiet at the end of PRELOGIN. It sends a record only
+// once the security service has control, before the next credential write.
+namespace mssql
+
+@derive(Copy, Eq)
+priv enum ProviderWrite { Initial, Continuation }
+
+@derive(Copy, Eq)
+priv enum ProviderInput { LoginAck, Challenge, Close, Prefix(u64) }
+
+priv fn await_provider_proof(
+    move state: OpeningPeer, listener: std.os.Fd,
+) -> OpeningPeer needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, tls.Tls } fails { PeerError } {
+    match move state {
+        .Options(peer) => {
+            errdefer close_peer(move peer)
+            issue_login_challenge(mut peer)?
+            .Finished(move peer, .Login)
+        },
+        other => serve_named_login(move other, listener)?,
+    }
+}
+
+priv fn send_login_prefix(
+    mut peer: Peer, prefix: u64,
+) needs { std.sys.Net, tls.Tls } fails { PeerError } {
+    let packet = response_packet("$AUTH_OK$ENCODING_OK$FINAL_DONE")?
+    let sent = peer.stream.sent_bytes()
+    let current: tls.io.Stream = move peer.stream
+    let (stream, flow) = provide { WritablePrefix(prefix) } { current.write(packet.view_of()) }
+    peer.stream = stream
+    if !(flow is .Moved { n } && n == packet.len()) || peer.stream.sent_bytes() != sent + prefix ||
+        !peer.stream.wants_write() { fail .Framing }
+}
+
+priv fn send_provider_input(
+    move peer: Peer, input: ProviderInput,
+) -> OpeningPeer needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError } {
+    if input == .Close {
+        let Peer { stream, .. } = move peer
+        let wire = stream.close_notify()
+        if !(wire.flush() is .Done) { wire.close(); fail .Setup }
+        return .Closed(move wire)
+    }
+    errdefer close_peer(move peer)
+    if input is .Prefix(n) { send_login_prefix(mut peer, n)? }
+    else if input == .Challenge { respond(mut peer, TEST_CHALLENGE)? }
+    else { respond(mut peer, "$AUTH_OK$ENCODING_OK$FINAL_DONE")? }
+    .Finished(move peer, .Login)
+}
+
+priv fn pending_provider_peer(
+    move previous: OpeningPeer, write: ProviderWrite,
+) -> Peer needs { std.sys.Net, tls.Tls } fails { PeerError } {
+    match move previous {
+        .Options(peer) => {
+            if write == .Initial { return move peer }
+            close_peer(move peer)
+            fail .Assertion("missing challenge")
+        },
+        .Finished(peer, stage) => {
+            if write == .Continuation && stage == .Login { return move peer }
+            close_peer(move peer)
+            fail .Assertion("unexpected challenge")
+        },
+        other => { close_opening_peer(move other); fail .Assertion("provider ran outside login") },
+    }
+}
+
+priv fn inject_provider_input(
+    state: std.sync.Mutex<OpeningPeer>, write: ProviderWrite, input: ProviderInput,
+) needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { SecurityFailure } {
+    let previous = state.with(|mut current: OpeningPeer| { std.mem.replace(mut current, .Empty) })
+    let next = try {
+        let peer = pending_provider_peer(move previous, write)?
+        send_provider_input(move peer, input)?
+    } catch { e => OpeningPeer.Fault(move e) }
+    let failed = next is .Fault(_)
+    state.with(|mut current: OpeningPeer| { std.mem.swap(mut current, mut next) })
+    close_opening_peer(move next)
+    if failed { fail SecurityFailure {} }
+}
+
+priv layer InterruptProviderWrite(
+    state: std.sync.Mutex<OpeningPeer>, write: ProviderWrite, input: ProviderInput,
+): IntegratedSecurity needs { IntegratedSecurity, std.sys.Net, std.sys.Clock, tls.Tls } {
+    fn start(host: str, port: u16, deadline_ns: u64) -> SecurityStart fails { SecurityFailure } {
+        if write == .Initial { inject_provider_input(state, write, input)? }
+        IntegratedSecurity.start(host, port, deadline_ns)?
+    }
+    fn advance(context: u64, challenge: [u8], deadline_ns: u64) -> SecurityStep fails { SecurityFailure } {
+        if write == .Continuation { inject_provider_input(state, write, input)? }
+        IntegratedSecurity.advance(context, challenge, deadline_ns)?
+    }
+    ..
+}
+
+priv fn race_provider_write(
+    config: Config, move roots: tls.TrustStore, listener: std.os.Fd, state: view std.sync.Mutex<OpeningPeer>,
+    write: ProviderWrite, input: ProviderInput,
+) -> Result<(), Error> from {} needs {
+    std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.Clock, std.sys.Poll,
+    tls.Tls, IntegratedSecurity, std.sim.ClockCtrl,
+} {
+    let script = if write == .Initial { LoginScript.Integrated } else { LoginScript.AwaitProof }
+    provide { InterruptProviderWrite(state, write, input), ReportClosedSocket, RejectPoll(.Close) } {
+        open_provider_connection(config, move roots, listener, state, script)
+    }
+}
+
+priv fn check_provider_write(write: ProviderWrite, input: ProviderInput)
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.DnsTable, std.sys.Random, std.sys.Clock, std.sys.Poll,
+        std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls, std.test.Asserts,
+    } fails { PeerError, std.sys.IoError, ErrorKind, tls.CertRejected }
+{
+    let flow = if write == .Initial { SecurityCase.Immediate } else { SecurityCase.Continue }
+    let (config, roots, listener, state) = provider_fixture(flow)?
+    defer std.sys.Net.close_quiet(move listener)
+    let log = std.sync.Shared.new_mutex<SecurityLog>(.{})
+    defer std.sync.Shared.release_mutex<SecurityLog>(move log)
+    let result = provide { TestSecurity(flow, log) } {
+        race_provider_write(config, move roots, listener, state, write, input)
+    }
+    let assert .Err(error) = result
+    let expected = match input {
+        .Prefix(_) => ErrorKind.Timeout,
+        .Close => ErrorKind.EndOfStream,
+        .Challenge | .LoginAck => ErrorKind.Wire(.Protocol("unsolicited response")),
+    }
+    assert error.stage == .Login && error.kind == expected && error.outcome == .NotSent
+    assert error.server.is_none() && error.cleanup == .Some(reported_closes())
+    let calls = security_counts(log)
+    assert calls.starts == 1 && calls.releases == 1
+    assert calls.advances == (if write == .Initial { 0u64 } else { 1u64 })
+    assert (std.sim.ClockCtrl.peek_ns() == calls.deadline) == (input is .Prefix(_))
+    assert network_resources() == NetworkResources { sockets: 2, pollers: 0 }
+    let path = if input == .Close { OpenPath.CleanClose } else { OpenPath.Denied }
+    inspect_open_peer(std.sync.Mutex.into_inner(move state), path)?
+}
+
+@tag("fault")
+@timeout(ms: 30000)
+test "integrated credentials stay private when TLS input arrives during provider calls" {
+    for write in [ProviderWrite.Initial, .Continuation] {
+        for input in [ProviderInput.LoginAck, .Challenge, .Close, .Prefix(1), .Prefix(12)] {
+            provide { SimulatedNetwork, tls.Unaudited } {
+                defer assert_no_handles()
+                check_provider_write(write, input)?
+            }
+        }
+    }
+}
