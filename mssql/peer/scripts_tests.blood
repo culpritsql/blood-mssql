@@ -8,6 +8,9 @@ priv layer PeerHost = {
 @derive(Copy, Eq, Show)
 priv enum Scenario { Query, Open(OpenCase), Result(ResultCase), Tx(TxCase), Cancel(CancelCase), Security(SecurityCase) }
 
+priv const PEER_TIMEOUT_NS: u64 = 8 * NS_PER_SECOND
+priv const PEER_CONNECT_MS: u64 = 3000
+priv const PEER_REQUEST_MS: u64 = 2000
 priv const SERVER_OPTIONS: str = "00000b00060100110001ff11000001000001"
 priv const LOGIN_OK: str = "e311000403350031003200043400300039003600ad0c00017400000401530011000001fd000000000000000000000000"
 priv const SINGLE_ROW: str = "81010000000000000038016900d12a000000fd100000000100000000000000"
@@ -28,29 +31,37 @@ priv fn expect_rpc(mut peer: Peer) needs { std.sys.Net, std.sys.Clock, tls.Tls }
     for index in 0..bytes.len() { peer_write(mut peer, bytes[index..index + 1])? }
 }
 
+priv fn expect_peer_handshake(
+    move connection: Result<Peer, PeerError>, scenario: Scenario,
+) -> Option<Peer> needs { std.sys.Net, tls.Tls } fails { PeerError } {
+    let peer = match move connection {
+        .Ok(open) => open,
+        .Err(reason) => {
+            if rejects_identity(scenario) && (reason is .Tls(_) || reason is .End) { return .None }
+            fail reason
+        }
+    }
+    errdefer close_peer(move peer)
+    if rejects_identity(scenario) { fail .Assertion("untrusted connection reached TDS") }
+    if scenario != .Open(.NoAlpn) && peer.stream.alpn() != .Some("tds/8.0") { fail .Assertion("missing ALPN") }
+    .Some(move peer)
+}
+
 priv fn act_as_server(
     listener: std.os.Fd, cert: TestAuthority, scenario: Scenario, started: std.sync.WaitFlag,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } fails { PeerError } {
     let protocols: Vec<str> = if scenario == .Open(.NoAlpn) { [] } else { ["tds/8.0"] }
     let identity = test_listener_identity(cert, move protocols)?
     defer tls.Tls.close_server(move identity)
-    let end_ns = std.sys.Clock.now() + 8_000_000_000
+    let end_ns = std.sys.Clock.now() + PEER_TIMEOUT_NS
     let seed: [u8; 32] = [0; 32]
     defer std.mem.volatile_zero(mut seed)
     peer_key(mut seed)?
     let fd = accept_peer(listener, end_ns)?
     if scenario == .Open(.NoTls) { std.sys.Net.close_quiet(move fd); return }
     let connection: Result<Peer, PeerError> = try accept_tls(identity, move fd, end_ns, seed)
-    let peer = match move connection {
-        .Ok(open) => open,
-        .Err(reason) => {
-            if rejects_identity(scenario) && (reason is .Tls(_) || reason is .End) { return }
-            fail reason
-        }
-    }
+    let .Some(peer) = expect_peer_handshake(move connection, scenario)? else { return }
     defer close_peer(move peer)
-    if rejects_identity(scenario) { fail .Assertion("untrusted connection reached TDS") }
-    if scenario != .Open(.NoAlpn) && peer.stream.alpn() != .Some("tds/8.0") { fail .Assertion("missing ALPN") }
     if scenario is .Security(flow) { serve_security(mut peer, flow)?; return }
     if !exchange_login(mut peer, scenario)? { return }
     match scenario {
@@ -114,7 +125,7 @@ priv fn run_peer(scenario: Scenario)
     let config = Config {
         host: "127.0.0.1", port: std.sys.Net.local_port(listener)?,
         auth: .Sql { user: "test_driver", password: std.Redacted.new<str>("fake loopback credential") },
-        connect_timeout_ms: 3000, request_timeout_ms: 2000, cleanup_timeout_ms: 1000,
+        connect_timeout_ms: PEER_CONNECT_MS, request_timeout_ms: PEER_REQUEST_MS, cleanup_timeout_ms: 1000,
     }
     if scenario is .Security(flow) { security_config(mut config, flow) }
     if scenario is .Cancel(example) {

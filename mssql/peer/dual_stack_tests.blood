@@ -2,17 +2,30 @@
 // candidates, but neither the server nor the client orders their readiness.
 namespace mssql
 
-priv const RACE_PEER_NS: u64 = 8 * NS_PER_SECOND
+// Closing a pending socket can abort its handshake before the host listener
+// can accept it. Let both accepts finish before polling. Spend only the
+// caller's current wait slice and deliver the kernel's events unchanged.
+priv layer PollAfterAccepts(accepted: std.sync.WaitFlag): std.sys.Poll needs { std.sys.Poll } {
+    fn wait(
+        mut p: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        if timeout.is_none() { fail std.sys.io(.Invalid, "unbounded TCP race wait") }
+        if accepted.is_set() { return std.sys.Poll.wait(mut p, mut events, timeout)? }
+        if !accepted.wait_cancel(timeout) { events.clear(); return 0 }
+        std.sys.Poll.wait(mut p, mut events, .Some(0))?
+    }
+    ..
+}
 
 // Inspect the receive queues without consuming the TLS ClientHello.
-// Both listeners must accept, even if the losing connection is already shut.
 priv fn accept_race(
-    v4_listener: std.os.Fd, v6_listener: std.os.Fd, end_ns: u64,
+    v4_listener: std.os.Fd, v6_listener: std.os.Fd, end_ns: u64, accepted: std.sync.WaitFlag,
 ) -> (std.os.Fd, std.os.Fd, std.sys.IpFamily) needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
     let ipv4 = accept_peer(v4_listener, end_ns)?
     errdefer std.sys.Net.close_quiet(move ipv4)
     let ipv6 = accept_peer(v6_listener, end_ns)?
     errdefer std.sys.Net.close_quiet(move ipv6)
+    accepted.notify_all()
     loop {
         let (v4, v6) = try {
             (std.sys.Net.readable(ipv4)?, std.sys.Net.readable(ipv6)?)
@@ -43,18 +56,28 @@ priv fn require_silent_eof(
     }
 }
 
+priv fn select_peer(
+    v4_listener: std.os.Fd, v6_listener: std.os.Fd, end_ns: u64, accepted: std.sync.WaitFlag,
+) -> (std.os.Fd, std.sys.IpFamily) needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
+    let (selected, other, family) = accept_race(v4_listener, v6_listener, end_ns, accepted)?
+    errdefer std.sys.Net.close_quiet(move selected)
+    defer std.sys.Net.close_quiet(move other)
+    require_silent_eof(other, end_ns)?
+    (move selected, family)
+}
+
 priv fn serve_race(
-    v4_listener: std.os.Fd, v6_listener: std.os.Fd, cert: TestAuthority, end_ns: u64,
+    v4_listener: std.os.Fd, v6_listener: std.os.Fd, cert: TestAuthority,
+    end_ns: u64, accepted: std.sync.WaitFlag, scenario: Scenario,
 ) -> std.sys.IpFamily needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } fails { PeerError } {
     let identity = test_listener_identity(cert, ["tds/8.0"])?
     defer tls.Tls.close_server(move identity)
     let seed: [u8; 32] = [0; 32]
     defer std.mem.volatile_zero(mut seed)
     peer_key(mut seed)?
-    let (selected, other, family) = accept_race(v4_listener, v6_listener, end_ns)?
-    defer std.sys.Net.close_quiet(move other)
-    try { require_silent_eof(other, end_ns)? } catch { e => { std.sys.Net.close_quiet(move selected); fail e } }
-    let peer = accept_tls(identity, move selected, end_ns, seed)?
+    let (selected, family) = select_peer(v4_listener, v6_listener, end_ns, accepted)?
+    let connection = try accept_tls(identity, move selected, end_ns, seed)
+    let .Some(peer) = expect_peer_handshake(move connection, scenario)? else { return family }
     defer close_peer(move peer)
     expect_open_prelogin(mut peer)?
     respond(mut peer, SERVER_OPTIONS)?
@@ -77,47 +100,79 @@ priv fn connect_race(config: Config, move roots: tls.TrustStore) needs {
 }
 
 priv fn trace_race(
-    config: Config, move roots: tls.TrustStore, trace: view std.sync.Mutex<CandidateTrace>, answers: Vec<str>,
+    config: Config, move roots: tls.TrustStore, trace: view std.sync.Mutex<CandidateTrace>,
+    answers: Vec<str>, accepted: view std.sync.WaitFlag,
 ) -> Result<(), Error> from {} needs {
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, tls.Tls, std.test.Asserts,
 } {
-    provide { CandidateDns(trace, config.host, answers), CandidateNet(trace, config.port), CandidatePoll(trace) } {
+    provide {
+        CandidateDns(trace, config.host, answers), CandidateNet(trace, config.port),
+        CandidatePoll(trace), PollAfterAccepts(accepted),
+    } {
         try connect_race(config, move roots)
     }
 }
 
-priv fn race_loopbacks(cluster: FailoverCluster, cert: TestAuthority, first: std.sys.IpFamily) needs {
+priv fn check_race_client(
+    move client: Result<(), Error>, scenario: Scenario,
+) -> CandidateRelease needs { std.test.Asserts } fails { Error } {
+    if scenario is .Open(expected) {
+        let assert .Err(error) = client
+        assert error.cleanup.is_none() && error.server.is_none()
+        check_open_error(error, expected)
+        return .SocketFirst
+    }
+    client?
+    .WatchFirst
+}
+
+priv fn race_loopbacks(
+    cluster: FailoverCluster, first: std.sys.IpFamily, cert: TestAuthority, move roots: tls.TrustStore,
+    scenario: Scenario = .Query,
+) needs {
     std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, tls.Tls, std.test.Asserts,
-} fails { Error, PeerError, tls.CertRejected, std.Malformed } {
-    let roots = simulated_roots(cert)?
+} fails { Error, PeerError, std.Malformed } {
     let trace = std.sync.Mutex.new<CandidateTrace>(.{})
     let answers = loopback_answers(first)
     let ipv4: view std.os.Fd = cluster.ipv4
     let ipv6: view std.os.Fd = cluster.ipv6
-    let end_ns = std.sys.Clock.now() + RACE_PEER_NS
+    let accepted = std.sync.WaitFlag.new()
+    defer accepted.close()
+    let end_ns = std.sys.Clock.now() + PEER_TIMEOUT_NS
     let (client, server) = scope {
-        let worker = fork { serve_race(ipv4, ipv6, cert, end_ns)? }
-        let outcome = trace_race(cluster.config, move roots, trace, answers)
+        let worker = fork { serve_race(ipv4, ipv6, cert, end_ns, accepted, scenario)? }
+        let outcome = trace_race(cluster.config, move roots, trace, answers, accepted)
         (move outcome, worker.join())
     }
     let report = std.sync.Mutex.into_inner(move trace)
+    if server is .Err(reason) {
+        let detail = "dual-stack peer for $scenario with $first first failed with $reason"
+        detail.push(" after ${report.starts.len()} starts, ${report.registered.len()} registrations")
+        detail.push(" and ${report.closed.len()} closes")
+        if client is .Err(err) { detail.push(" ($err)") }
+        std.test.fail_msg(detail)
+    }
     let observed = server?
-    client?
     let selected = if observed == first { 0u64 } else { 1u64 }
-    check_cluster_attempt(report, cluster.config, answers, selected, .WatchFirst)?
+    let order = check_race_client(move client, scenario)?
+    check_cluster_attempt(report, cluster.config, answers, selected, order)?
 }
 
 @tag("peer")
-@timeout(ms: 30000)
+@timeout(ms: 60000)
 test "dual-stack TCP accepts both candidates but only one receives verified TLS, LOGIN7 and the query" {
     provide { PeerHost } {
         let cluster = open_cluster()?
         defer close_cluster(move cluster)
-        cluster.config.connect_timeout_ms = 3000
-        cluster.config.request_timeout_ms = 2000
+        cluster.config.connect_timeout_ms = PEER_CONNECT_MS
+        cluster.config.request_timeout_ms = PEER_REQUEST_MS
         let cert = issue_test_certificate(cluster.config.host)?
         defer std.mem.volatile_zero(mut cert.signing_key)
-        race_loopbacks(cluster, cert, .V4)?
-        race_loopbacks(cluster, cert, .V6)?
+        race_loopbacks(cluster, .V4, cert, simulated_roots(cert)?)?
+        race_loopbacks(cluster, .V6, cert, simulated_roots(cert)?)?
+        let other = issue_test_certificate("other.example.test")?
+        defer std.mem.volatile_zero(mut other.signing_key)
+        race_loopbacks(cluster, .V4, other, simulated_roots(other)?, .Open(.WrongName))?
+        race_loopbacks(cluster, .V6, cert, simulated_roots(other)?, .Open(.Untrusted))?
     }
 }
