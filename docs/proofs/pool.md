@@ -122,7 +122,7 @@ The expiry and reset fixtures start with established sessions. The opening fixtu
 | [refuse_slot](../../verification/llvm/mssql.refuse_slot.saw) | A ticket without an owner leaves the semaphore untouched. With a spent owner it returns exactly one permit. The original failure and earlier shutdown reports survive. |
 | [retire_session](../../verification/llvm/mssql.retire_session.saw) | The combined path returns the Closed report in order, releases the permit and discards the ticket. |
 | [publish_session](../../verification/llvm/mssql.publish_session.saw) | A matching ticket returns one logical loan. A live connection moves to the next idle slot with both timestamps, including the first allocation and growth from four to eight entries. A closed policy or expired owner takes the shutdown path on a connection without a channel. |
-| [settle_session](../../verification/llvm/mssql.settle_session.saw) | For all seven legal phases and all three transaction states with an absent channel and cancellation masked, the owner is unavailable. Reset and publication are unreachable. Both reports and both capacity transitions are checked. |
+| [settle_session](../../verification/llvm/mssql.settle_session.saw) | For all seven phases and all three transaction states, a missing channel makes the owner unavailable. Separate masked and unmasked empty-scope checks cover both reports and both capacity transitions. |
 
 The [permit checks](../../verification/llvm/pool.saw) run the emitted semaphore logic on the calling thread. The direct refusal case has no available permit. The [opening regions](#opening-on-a-reserved-ticket) cover the full unsigned count range. Disposal starts with any count below the unsigned 64-bit maximum, no waiting task and a healthy semaphore. The wake sequence is arbitrary. The actual atomic compare and exchange increments the count and leaves the other semaphore words unchanged. The caller's eight defer-mask bytes are arbitrary, the rest of the runtime slot starts clear, and the complete slot is restored. These checks cover one uninterrupted transition. The ownership model handles interleavings separately.
 
@@ -275,6 +275,10 @@ The [shared checks](../../verification/llvm/statement_scopes.saw) exercise each 
 These checks cover the driver's actual pin, callback and deferred return for those callbacks. They do not establish the validity of arbitrary connection images, the provenance of raw words, general user callback behavior, unwinding or service effects. Checkout and settlement remain separate obligations.
 
 ### Choosing a destination for the returned session
+
+The [direct settlement checks](../../verification/llvm/mssql.settle_session.saw) run the first cancellation sample through retirement when the owner has no channel. Four cases cross masked or unmasked interrupts with a simple or grouped shutdown report. Both task slots start empty. The proof checks Unavailable, the rollback and shutdown diagnostics, one permit return, one ticket invalidation and restoration of the calling thread. Controls change the retirement reason or omit the permit return.
+
+The [settlement address check](../../tools/llvm/pool_scope.blood) identifies both pairs of guarded task reads in the compiled function. It keeps all three policy counter increments and the semaphore arithmetic intact. Only the first pair of reads executes in these direct unmasked cases. Reaching the second sample would require a successful reset.
 
 The [settlement caller](../../verification/continuation/mssql.settle_session.cfg) has nine regions, 27 symbolic checks and nine altered postconditions. The [runner](../../tools/llvm/continuation_settlement.blood) requires the existing direct checks for settlement, reuse, reset and retirement, plus the publication continuation.
 
