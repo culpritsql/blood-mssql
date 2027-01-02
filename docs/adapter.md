@@ -6,7 +6,7 @@
 
 `mssql.sql` depends on the public `mssql` API and `tds` value types, Blood’s [`sql` package](https://github.com/anomalyco/blood/tree/v0.0.30/pkg/sql) and `tls` for opening connections. The driver owns the socket, SQL authentication, TDS, value representation, synchronization and transaction descriptor. The adapter owns the mapping to Blood’s database contract. It cannot reach into a socket, token reader or private transaction field.
 
-An adapter call borrows one SQL Server connection. A pool would need separate proofs for reset, lease ownership and session isolation.
+An adapter call borrows one SQL Server connection. The [driver pool](pool.md) lends a scoped session and keeps its underlying connection private. The adapter does not provide its own pool.
 
 ## Upstream dependency
 

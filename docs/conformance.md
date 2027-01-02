@@ -59,7 +59,7 @@ This is the design baseline for [MS-TDS revision 42.0, June 2026](https://learn.
 | S01 | Connection | Exclusive execution, ordered multi-set results, independent returned values and no reuse before a verified boundary. [Idle inspection](proofs/liveness.md) preserves partial input and a round trip preserves the transaction. [Reset](proofs/reset.md) requires an idle owner and a verified acknowledgement. | M P F L05 L07 L83 L84 L85–L90 |
 | S02 | Transactions | Commit only own transaction. Caller errors and cancellation roll back or retire. Preserve lost-commit uncertainty. | M F L08 L09 L10 L13 L66 L88–L90 |
 | S03 | Connection | Every constructor failure, close, timeout and provider exit releases each resource exactly once. No global secret-bearing state. | M F L02 L12 |
-| S04 | [Connection pool](pool.md) | Bound physical sessions including retiring owners. Preserve exclusive checkout, reject unsafe reuse, separate the caller’s result from settlement and close every owner. [Evidence and remaining obligations](proofs/pool.md). | M F C L91 L92 L93 |
+| S04 | [Connection pool](pool.md) | Bound physical sessions including retiring owners. Preserve exclusive checkout, reject unsafe reuse, separate the caller’s result from settlement and close every owner. [Evidence and remaining obligations](proofs/pool.md). | M F C L91 L92 L93 L95 |
 | A01 | Adapter | Genuine dialect, lexical handling of placeholders, typed bindings and identifier quoting. Reject unsupported generated SQL before execution. | V P L11 C |
 | A02 | Adapter | Validate shape and numeric range, preserve column order, apply explicit null policy, reject silent precision loss, map errors by number. | V P L04 L07 L11 L96 |
 | A03 | Adapter | Pin transactions, preserve batch order, refuse wrong or stale IDs and close on scope exit. | M F L08 L09 L11 |
@@ -70,8 +70,8 @@ This is the design baseline for [MS-TDS revision 42.0, June 2026](https://learn.
 Use negative tests for unsupported wire features that can be observed. Absence of an API is checked by inspection of the public interface and the dependency graph.
 
 * **X01** · Legacy TDS 7.x and TLS 1.2, unverified TLS, alternate transports and automatic redirection. Reject or fail the handshake without a second credential attempt.
-* **X02** · Integrated and federated token acquisition, encrypted columns, session recovery after disconnection, MARS, data classification and a built-in connection pool. Applications provide identity tokens or a service context. Never claim unsupported negotiation.
+* **X02** · Integrated and federated token acquisition, encrypted columns, session recovery after disconnection, MARS and data classification. Applications provide identity tokens or a service context. Never claim unsupported negotiation.
 * **X03** · Alternate metadata, unnegotiated native JSON and VECTOR, unsupported vector layouts or element widths, CLR object execution and unsupported nested or vendor-defined value encodings. Reject unknown types without guessing payload widths. See the [type matrix](proofs/extended-types.md) for direction-specific support.
-* **X04** · Pooling, statement caching, automatic reconnect or replay, unbounded results, stored streaming cursors, nested transactions and migrations. An unsupported adapter request fails before side effects wherever the unsupported request is known locally.
+* **X04** · Adapter-managed pooling, statement caching, automatic reconnect or replay, unbounded results, stored streaming cursors, nested transactions and migrations. The driver exposes a separate [scoped pool](pool.md). An unsupported adapter request fails before side effects wherever the unsupported request is known locally.
 
 This inventory covers the proposed profile. It is not a claim that every optional extension or normative sentence in MS-TDS has been implemented. Review differences when the specification changes.
