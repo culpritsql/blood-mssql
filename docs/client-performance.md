@@ -14,6 +14,12 @@ used the same 53 workloads on a different runner. The callback reached
 The [paired results](../benchmarks/clients/results/0.0.30/paired/README.md)
 include both sets of raw samples.
 
+The [allocation and CPU profiles](../benchmarks/clients/results/0.0.30/profile/README.md)
+compare both revisions on one Apple M4 Pro. Per query, `NCHAR` fell from
+32,778 heap allocations to 11 and fragmented `NVARCHAR(MAX)` from 781 to 13.
+These are Blood runtime counters. The Linux client replay measures
+throughput against other drivers separately.
+
 In a [previous 37-workload replay](../benchmarks/clients/results/0.0.30/paired/37-workloads.md),
 both streaming APIs were fastest against other clients on **36 of 37
 workloads**. Callback streaming reached a median **2.04×** the faster

@@ -223,7 +223,9 @@ rejected by the client.
 
 ### Checking a saved profile
 
-From `tools`, point the auditor at one profile directory.
+From `tools`, point the auditor at one profile directory. The
+[allocation and CPU report](results/0.0.30/profile/README.md) includes
+eight saved profiles and commands for both streaming methods.
 
 ```sh
 blood run --frozen -- audit-profile --from /path/to/profile
