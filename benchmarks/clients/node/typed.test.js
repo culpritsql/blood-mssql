@@ -11,9 +11,10 @@ const western = '0904d00034';
 const packet = 'f020000962006c006f006f0064005f006c006100620003640062006f00' +
   '0b5000610063006b0065007400420079007400650073000000';
 
-function metadata(info, userType = 0, colName = 'v') {
+function metadata(info, userType = 0, colName = 'v', flags = 0) {
   const descriptor = Buffer.from('000000000000' + info, 'hex');
   descriptor.writeUInt32LE(userType);
+  descriptor.writeUInt16LE(flags, 4);
   const { offset, value } = readMetadata(descriptor, 0, options);
   assert.equal(offset, descriptor.length);
   return { ...value, colName };
@@ -57,6 +58,9 @@ const shapes = {
   SmallDateTime: wire('3a', 'e78e3e00', '57b20205'),
   DateTime: wire('3d', 'e78e0000080b1100', '57b2000024386001'),
   Guid: wire('2410', '1033221100554477668899aabbccddeeff', '1098badcfe547610320123456789abcdef'),
+  Char: wire('af2000' + western, '2000' + '41e980f1'.repeat(8), '2000' + '42c5a3f8'.repeat(8)),
+  NChar: wire('ef4000' + western, '4000' + 'bb03ea963cd83fdf'.repeat(8), '4000' + 'b203346c3dd8b2de'.repeat(8)),
+  RowVersion: wire('ad0800', '08000102030405060708', '0800fffefdfcfbfaf9f8', 80),
   Binary: binary('ad2000', 8, 8),
   VarBinary: binary('a50001', 32, 48),
   VarChar: { column: metadata('a70001' + western), odd: 'café £'.repeat(16), even: 'naïve €'.repeat(24) },
@@ -75,6 +79,44 @@ const shapes = {
   UnicodeMax: { column: metadata('e7ffff' + western), count: 256,
     odd: 'λz'.repeat(2500), even: '東京🌍'.repeat(1750) }
 };
+
+shapes.BinaryPlp = shapes.BinaryMax;
+shapes.UnicodePlp = shapes.UnicodeMax;
+
+for (const [base, info, a, b] of [
+  ['Bit', '6801', '0101', '0100'],
+  ['TinyInt', '2601', '0107', '01fb'],
+  ['SmallInt', '2602', '02c7cf', '02a05b'],
+  ['Int', '2604', '04eb32a4f8', '04d2029649'],
+  ['BigInt', '2608', '0835fb048ee0feffff', '08c0da778b27040000'],
+  ['Real', '6d04', '040040f6c2', '040040e443'],
+  ['Float', '6d08', '08000000a087d632c1', '08000000400c242e41'],
+  ['SmallMoney', '6e04', '046e36edff', '04aefd3c03'],
+  ['Money', '6e08', '08fdffffff26ee2320', '0802000000420fb04c'],
+  ['SmallDateTime', '6f04', '04e78e3e00', '0457b20205'],
+  ['DateTime', '6f08', '08e78e0000080b1100', '0857b2000024386001']
+]) {
+  test('Nullable' + base + ' checks zero-length NULL and both scalar payloads', () => {
+    const column = metadata(info, 0, 'v', 1);
+    const check = workload('Nullable' + base)();
+    assert.equal(check.count, 16_384);
+    assert.ok(check.columns([integer, column]));
+    assert.equal(check.columns([integer, { ...column, flags: 0 }]), false);
+    assert.equal(check.columns([integer, { ...column, dataLength: column.dataLength + 1 }]), false);
+    const odd = decode(column, a);
+    const even = decode(column, b);
+    const empty = decode(column, '00');
+    assert.equal(empty, null);
+    for (const [i, value] of [odd, empty, odd, even].entries()) {
+      const first = { value: i + 1 };
+      const before = check.result;
+      assert.equal(check.row([first, { value: value === null ? even : null }], i + 1), false);
+      assert.equal(check.result, before);
+      assert.ok(check.row([first, { value }], i + 1));
+    }
+    assert.equal(check.result, 16);
+  });
+}
 
 function observe(name, columns, odd, even, count = 16_384) {
   const check = workload(name)();
@@ -119,6 +161,7 @@ test('MixedRow rejects a wrong value or label at every position before crediting
 
 test('metadata includes declared length, scale, precision, encoding and native type details', () => {
   for (const [name, edit] of [
+    ['RowVersion', { userType: 0 }], ['Char', { dataLength: 31 }], ['NChar', { dataLength: 32 }],
     ['Decimal', { precision: 17 }], ['Decimal', { scale: 3 }], ['Time', { scale: 6 }],
     ['VarBinary', { dataLength: 257 }], ['UnicodeMax', { dataLength: 8000 }],
     ['Utf8', { collation: shapes.VarChar.column.collation }], ['Vector', { dimensions: 5 }],

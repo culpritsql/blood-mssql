@@ -79,7 +79,26 @@ function largeValue(name) {
   }
 }
 
+const nullableScalars = new Map([
+  ['NullableBit', ['Bit', 'BitN', 1]],
+  ['NullableTinyInt', ['TinyInt', 'IntN', 1]],
+  ['NullableSmallInt', ['SmallInt', 'IntN', 2]],
+  ['NullableInt', ['Int', 'IntN', 4]],
+  ['NullableBigInt', ['BigInt', 'IntN', 8]],
+  ['NullableReal', ['Real', 'FloatN', 4]],
+  ['NullableFloat', ['Float', 'FloatN', 8]],
+  ['NullableSmallMoney', ['SmallMoney', 'MoneyN', 4]],
+  ['NullableMoney', ['Money', 'MoneyN', 8]],
+  ['NullableSmallDateTime', ['SmallDateTime', 'DateTimeN', 4]],
+  ['NullableDateTime', ['DateTime', 'DateTimeN', 8]]
+]);
+
 function expected(name) {
+  const descriptor = nullableScalars.get(name);
+  if (descriptor) {
+    const [base, type, dataLength] = descriptor;
+    return { ...expected(base), type, dataLength, nullable: true };
+  }
   switch (name) {
     case 'Bit': return pair(name, true, false);
     case 'TinyInt': return pair(name, 7, 251);
@@ -98,6 +117,15 @@ function expected(name) {
     case 'Guid':
       return pair('UniqueIdentifier', '00112233-4455-6677-8899-AABBCCDDEEFF',
         'FEDCBA98-7654-3210-0123-456789ABCDEF', { dataLength: 16 });
+    case 'Char':
+      return pair('Char', 'Aé€ñ'.repeat(8), 'BÅ£ø'.repeat(8), { dataLength: 32, codepage: western });
+    case 'NChar':
+      return pair('NChar', 'λ雪🌿'.repeat(8), 'β水🚲'.repeat(8), { dataLength: 64, codepage: western });
+    case 'RowVersion':
+      return pair('Binary', Buffer.from('0102030405060708', 'hex'), Buffer.from('fffefdfcfbfaf9f8', 'hex'),
+        { dataLength: 8, userType: 80, matches: sameBytes });
+    case 'BinaryPlp': return largeValue('BinaryMax');
+    case 'UnicodePlp': return largeValue('UnicodeMax');
     case 'Binary': return binary(name, 32, 32, { dataLength: 32 });
     case 'VarBinary': return binary(name, 128, 192, { dataLength: 256 });
     case 'VarChar':
@@ -136,7 +164,7 @@ function packetBytes(info) {
 
 function matchesColumn(field, spec) {
   if (field?.colName !== spec.label || field.type?.name !== spec.type ||
-      field.userType !== (spec.userType ?? 0) || field.flags !== 0 ||
+      field.userType !== (spec.userType ?? 0) || field.flags !== (spec.nullable ? 1 : 0) ||
       field.dataLength !== spec.dataLength || field.precision !== spec.precision ||
       field.scale !== spec.scale || field.collation?.codepage !== spec.codepage) return false;
   if (spec.type === 'Vector') return field.baseType === 'float32' && field.dimensions === 4;
@@ -162,7 +190,9 @@ export function typedWorkload(name) {
       const index = (ordinal - 1) & 1;
       for (let i = 0; i < columns.length; i++) {
         const spec = columns[i];
-        if (!spec.matches(fields[i + 1].value, spec.values[index])) return false;
+        const value = fields[i + 1].value;
+        const expectedNull = spec.nullable && ordinal % 4 === 2;
+        if (expectedNull ? value !== null : !spec.matches(value, spec.values[index])) return false;
       }
       this.result += ordinal + index + 1;
       return true;
