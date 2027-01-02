@@ -5,7 +5,7 @@ A returned host operation can change whether a result is safe to deliver. These 
 | Evidence | Targets | Positive SAW obligations | Altered postconditions with witnesses |
 | --- | ---: | ---: | ---: |
 | [Direct function contracts](../../tools/llvm/targets/exchanges.blood) | 29 | 96 | 45 |
-| [Returned effects](../../tools/llvm/continuation.blood) | 69 regions in 18 callers | 135 | 69 |
+| [Returned effects](../../tools/llvm/continuation.blood) | 69 regions in 18 callers | 137 | 69 |
 | [Direct alert refusal](../../verification/llvm/mssql.notify_peer.saw) | 1 | 1 | 1 |
 
 The first row counts every registration in `exchange_contracts`, including eight [stream adapters and visitor specializations](stream-client.md) with 33 positive checks and 16 altered postconditions. The second counts all callers in the returned-effects table below, including the [pull reader](owned-stream.md) and both checked close methods. Direct and returned-effect proofs can cover different paths through the same caller. The third row belongs to the transport registry. The [clock contract for cancellation](deadlines.md#deferred-cancellation) has its own deadline registration.
@@ -143,6 +143,8 @@ The post-effect inputs describe memory **after** the operation returns. Success 
 The [read handoff](../../verification/continuation/mssql.receive_response.copy.saw) tracks distinct allocations for sets, counts, messages, environment changes and outputs. The wrapper moves the 208-byte reply to its own slot and clears that prefix, preserving the trailing output descriptor. [Publication](../../verification/continuation/mssql.receive_response.publish.saw) checks the three query vectors, final status and output vector together. Independent checks retain the output address on intake and publication.
 
 The two [receive error checks](../../verification/llvm/exchanges.saw) keep the server message, server name and procedure name in separate buffers. Each text length is at least 24 bytes and at most its capacity, which is below 2⁴⁸ bytes. The bytes themselves are unreadable. After a [cleanup failure](../../verification/continuation/mssql.receive_response.failed.saw), a Timeout or Cancelled primary keeps its Unknown outcome and a separate I/O detail with the same length bounds. A [completed Server failure](../../verification/continuation/mssql.receive_response.withhold.saw) has no cleanup and clears the static output descriptor.
+
+A [decoding failure](../../verification/continuation/mssql.receive_response.recover.saw) can retain the same three server strings and a fourth, borrowed wire detail. All four TDS cause tags skip ATTENTION even for a statement in Reading. The selection step leaves the session unchanged. The separate return step preserves each address and length, the nested wire tag and the Unknown outcome. These checks start with an error returned by the decoder.
 
 The drain is a conditional step proof. After any finite number of admissible present events the same next-read site is reached. The only other admitted outcomes are failure or the terminal path. Induction uses the wrapper backedge and the same quantified post-read premise at each step. Eventual return, the invariant supplied by an actual network read and dynamic disposal of nonempty owned vectors require additional evidence.
 
