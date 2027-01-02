@@ -1,0 +1,94 @@
+// No LOGIN7 may leave the socket if start finishes outside the budget
+// or fails after allocating a private mechanism context.
+namespace mssql
+
+@derive(Copy, Eq)
+priv enum StartEvent { Expire, Cancel, Both, Refuse, RefuseAfterStop, Empty }
+
+priv layer InterruptSecurityStart(
+    event: StartEvent, cancellation: std.tasks.CancelToken,
+): IntegratedSecurity needs { IntegratedSecurity, std.sim.ClockCtrl, std.tasks.Tasks } {
+    fn start(host: str, port: u16, deadline_ns: u64) -> SecurityStart fails { SecurityFailure } {
+        let start = IntegratedSecurity.start(host, port, deadline_ns)?
+        if event is .Expire | .Both | .RefuseAfterStop {
+            let now = std.sim.ClockCtrl.peek_ns()
+            if now < deadline_ns { std.sim.ClockCtrl.advance(deadline_ns - now) }
+        }
+        if event is .Cancel | .Both | .RefuseAfterStop { cancellation.cancel() }
+        if event is .Refuse | .RefuseAfterStop {
+            // The context has not crossed the service boundary. A driver
+            // release here would be a second release in the shared log.
+            start.first.bytes.zeroize()
+            IntegratedSecurity.release(start.context)
+            fail SecurityFailure {}
+        }
+        if event == .Empty {
+            start.first.bytes.zeroize()
+            start.first = fixture_step([], true)
+        }
+        move start
+    }
+    ..
+}
+
+priv fn check_start_error(event: StartEvent, error: Error) needs { std.test.Asserts } {
+    let expected = match event {
+        .Expire => ErrorKind.Timeout,
+        .Cancel | .Both => ErrorKind.Cancelled,
+        .Refuse | .RefuseAfterStop => ErrorKind.Authentication,
+        .Empty => ErrorKind.Wire(.Value("missing integrated security data")),
+    }
+    assert error.stage == .Login && error.kind == expected && error.outcome == .NotSent
+    assert error.server.is_none()
+    if event == .RefuseAfterStop {
+        assert error.cleanup == .Some(.Io(reported_socket_error()))
+    } else { assert error.cleanup.is_none() }
+}
+
+priv fn check_start_interruption(event: StartEvent, log: std.sync.Shared<std.sync.Mutex<SecurityLog>>)
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.DnsTable, std.sys.Random, std.sys.Clock, std.sys.Poll,
+        std.sim.ClockCtrl, std.sim.NetCtrl, IntegratedSecurity, tls.Tls, std.test.Asserts,
+    } fails { PeerError, std.sys.IoError, ErrorKind, tls.CertRejected }
+{
+    let (config, roots, listener, state) = provider_fixture(.Immediate)?
+    defer std.sys.Net.close_quiet(move listener)
+    let assert .Err(reason) = open_provider_connection(config, move roots, listener, state)
+    check_start_error(event, reason)
+    let counts = security_counts(log)
+    assert counts.starts == 1 && counts.advances == 0 && counts.releases == 1
+    assert counts.deadline == OPENING_LIMIT_MS * NS_PER_MS
+    let expired = event is .Expire | .Both | .RefuseAfterStop
+    assert (std.sim.ClockCtrl.peek_ns() == counts.deadline) == expired
+    assert network_resources() == NetworkResources { sockets: 2, pollers: 0 }
+    match std.sync.Mutex.into_inner(move state) {
+        .Options(peer) => {
+            defer close_peer(move peer)
+            assert peer.inbox.is_empty() && peer.stream.buffered_read() == 0
+            assert queued_ciphertext(peer)? == 0
+            await_abandon(mut peer)?
+        },
+        .Fault(e) => fail e,
+        other => { close_opening_peer(move other); fail PeerError.Assertion("unexpected login after interrupted start") },
+    }
+}
+
+@tag("fault")
+@timeout(ms: 15000)
+test "interrupted or refused integrated start releases one context before LOGIN7" {
+    for event in [StartEvent.Expire, .Cancel, .Both, .Refuse, .RefuseAfterStop, .Empty] {
+        provide { SimulatedNetwork, tls.Unaudited, std.tasks.Tasks.Deterministic } {
+            defer assert_no_handles()
+            let log = std.sync.Shared.new_mutex<SecurityLog>(.{})
+            defer std.sync.Shared.release_mutex<SecurityLog>(move log)
+            scope {
+                let token = std.tasks.scope_token()
+                provide { TestSecurity(.Immediate, log), InterruptSecurityStart(event, token) } {
+                    if event == .RefuseAfterStop {
+                        provide { ReportClosedSocket } { check_start_interruption(event, log)? }
+                    } else { check_start_interruption(event, log)? }
+                }
+            }
+        }
+    }
+}

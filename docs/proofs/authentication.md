@@ -13,4 +13,10 @@ The owner validates endpoint, options and credential choice before opening, auth
 
 Review findings include a potential credential leak through derived formatting of a redirect host, ambiguity between a missing feature and false, and a final SSPI token followed by ordinary login tokens. Errors display categories only. Feature validation and the integrated dialogue have distinct state transitions. Authentication bytes cannot enter error text, evidence files or the persistent session.
 
+## Provider ownership checks
+
+The [startup schedules](../../mssql/fault/provider_start_tests.blood) stop an integrated provider before LOGIN7. Cancellation wins a tie with the original login deadline. A successful start transfers one context to the driver, including when its first output is empty or arrives too late. A refused start leaves cleanup with the provider. The simulated peer checks that no login bytes arrive. A separate close failure stays in the cleanup diagnostic alongside the refusal.
+
+The [challenge schedules](../../mssql/fault/challenge_tests.blood) check interrupted continuations and the round limit. The [release schedules](../../mssql/fault/provider_release_tests.blood) stop the provider after LOGINACK and require the client to abandon the session.
+
 The credential provider is part of the trusted base. An encrypted peer with synthetic provider data establishes message order, redaction, error behavior and lifetime observations. Qualifying Windows or Entra interoperability additionally needs an authorized domain or tenant, corresponding credentials and a configured SQL Server. The local SQL-login-only Developer instance cannot supply that evidence.
