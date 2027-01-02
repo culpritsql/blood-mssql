@@ -1,5 +1,5 @@
-; Ten partitions in tds.MessageReader.push.saw. Physical buffer indices
-; correspond to an abstract sequence of unread bytes.
+; Ten push partitions and eleven reserved-input partitions. Physical
+; buffer indices correspond to an abstract sequence of unread bytes.
 (set-logic QF_LIA)
 (define-fun limit () Int 17043528)
 (define-fun domain ((u Int) (h Int) (n Int)) Bool
@@ -151,5 +151,130 @@
 ; An extra byte of head advancement would consume the final unread byte.
 (assert (= (+ head consumed tail 1) used))
 (check-sat)
+(pop 1)
+(pop 1)
+
+; The arithmetic result is independent of the emitted Bytes.len load,
+; whose metadata further restricts a compiled length to below 2^48.
+(push 1)
+(declare-const total Int)
+(declare-const consumed Int)
+(assert (<= 0 consumed total 18446744073709551615))
+(define-fun remaining () Int (- total consumed))
+(echo "queue.availability")
+(check-sat)
+(push 1)
+(assert (not (and
+    (<= 0 remaining total)
+    (= (+ remaining consumed) total)
+    (= (= remaining 0) (= consumed total))
+    (=> (< total 281474976710656) (< remaining 281474976710656)))))
+(check-sat)
+(pop 1)
+(push 1)
+; Reporting the total length counts consumed bytes again.
+(assert (not (= total remaining)))
+(check-sat)
+(pop 1)
+(pop 1)
+
+; Reserved input supplies an entire second buffer. Its first unread
+; bytes are caller-owned scratch until the reader overwrites them.
+; As in the slice lemmas above, the mathematical length ranges through
+; 2^63 - 1. This includes every Bytes length below 2^48. The length
+; includes the reservation. A null buffer has zero capacity and length.
+(push 1)
+(declare-const reserved Int)
+(assert (<= 0 reserved 18446744073709551615))
+(define-fun reservation ((u Int) (h Int) (n Int) (r Int)) Int
+    (let ((prefix (- u h)) (extra (- n (- u h))))
+        (ite (not (= r prefix)) 0
+        (ite (< n prefix) 1
+        (ite (> n limit) 2
+        (ite (< extra prefix)
+            (ite (= extra 0) 3
+            (ite (not (compact u h extra)) 4 (ite (>= h prefix) 5 6)))
+            (ite (= n 0) 7 (ite (= prefix 0) 8 (ite (= extra prefix) 9 10)))))))))
+(define-fun inhabit ((u Int) (h Int) (n Int) (r Int) (p Int)) Bool
+    (and (domain u h n) (<= 0 r 18446744073709551615) (= (reservation u h n r) p)))
+(define-fun action () Int (reservation used head incoming reserved))
+(define-fun admitted () Bool (and (= unread reserved) (<= reserved incoming limit)))
+(define-fun added () Int (- incoming unread))
+(define-fun exchange () Bool (>= action 7))
+(define-fun appended () Bool (<= 3 action 6))
+(define-fun start () Int (ite (or exchange (compact used head added)) 0 head))
+
+(echo "queue.reservations")
+(check-sat)
+(push 1)
+(assert (not (and
+    (inhabit 0 0 0 1 0) (inhabit 1 0 0 1 1)
+    (inhabit 0 0 (+ limit 1) 0 2) (inhabit 1 0 1 1 3)
+    (inhabit 2 0 3 2 4) (inhabit 4 2 3 2 5)
+    (inhabit limit 1 limit (- limit 1) 6)
+    (inhabit 0 0 0 0 7) (inhabit 0 0 1 0 8)
+    (inhabit 2 1 2 1 9) (inhabit 2 1 3 1 10)
+    (<= 0 action 10)
+    (=> (= used 0) (or (= action 0) (= action 2) (= action 7) (= action 8)))
+    (=> (= incoming 0) (or (= action 0) (= action 1) (= action 7)))
+    (=> (and (= used 0) (= incoming 0)) (or (= action 0) (= action 7)))
+    (= admitted (or appended exchange))
+    (not (and appended exchange)))))
+(check-sat)
+(pop 1)
+(push 1)
+; Omitting equal-length handoff loses a nonempty case.
+(assert (= action 9))
+(check-sat)
+(pop 1)
+
+; Each admission obeys the same logical and physical bounds as push.
+; Between the two buffers a short arrival copies only the new suffix,
+; and an exchange copies only the old prefix. Compaction is separate.
+(push 1)
+(assert admitted)
+(define-fun copied () Int (ite exchange unread added))
+(echo "queue.handoff")
+(check-sat)
+(push 1)
+(assert (not (and
+    (fits used head added)
+    (= exchange (<= unread added))
+    (<= 0 copied added)
+    (<= copied unread)
+    (<= 0 start (+ start incoming) limit)
+    (= (- (+ start incoming) start) (+ unread added))
+    (=> (and appended (not (= start 0))) (= start head)))))
+(check-sat)
+(pop 1)
+(push 1)
+; Always exchanging would copy more prior data than this read added.
+(assert (< 0 added unread))
+(check-sat)
+(pop 1)
+
+; An arbitrary output index selects exactly one source. In the received
+; suffix the source offset includes the reservation even on a short read.
+(push 1)
+(declare-const pos Int)
+(assert (<= 0 pos))
+(assert (< pos incoming))
+(echo "queue.source")
+(check-sat)
+(push 1)
+(assert (not (and
+    (< (+ start pos) limit)
+    (ite (< pos unread)
+        (and (<= head (+ head pos)) (< (+ head pos) used))
+        (and (<= reserved pos) (= pos (+ reserved (- pos unread)))
+            (< (- pos unread) added))))))
+(check-sat)
+(pop 1)
+(push 1)
+; Treating the reserved bytes as data aliases the first output suffix.
+(assert (and (> reserved 0) (= pos unread)))
+(check-sat)
+(pop 1)
+(pop 1)
 (pop 1)
 (pop 1)

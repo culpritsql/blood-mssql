@@ -1,0 +1,121 @@
+// The queue and supplied buffer own disjoint allocations. The reserved
+// byte count is arbitrary. Fallback appends assume retained capacity as
+// in the push contract. A transfer retains both buffer owners.
+// Bytes.len loads carry !range [0,2^48). The comparison against the
+// caller's reservation remains over every possible 64-bit word.
+// Check each pair of input owners twice, while idle or pinned with
+// no assembled bytes and with a live buffered payload.
+enable_what4_eval;
+set_path_sat_solver "yices";
+let input_case which exchanged failed emptyQueue emptyInput assembled = verify_reader (do {
+    used <- llvm_fresh_var "queue length" (llvm_int 64);
+    cursor <- llvm_fresh_var "head" (llvm_int 64);
+    incoming <- llvm_fresh_var "supplied length including prefix" (llvm_int 64);
+    offered <- llvm_fresh_var "mismatched reservation" (llvm_int 64);
+    space <- llvm_fresh_var "queue capacity" (llvm_int 64);
+    room <- llvm_fresh_var "supplied capacity" (llvm_int 64);
+    llvm_precond {{ (cursor <= used) && (used <= 17043528) &&
+        (used <= space) && (space <= 0x7fffffffffffffff) &&
+        (incoming < 0x0001000000000000) && (incoming <= room) && (room <= 0x7fffffffffffffff) }};
+    let unread = {{ used - cursor }};
+    // The failed match ranges over all other reservations. In the ten
+    // matching partitions pass the computed value directly so the size
+    // of an array transfer is syntactically identical on both sides.
+    let reserved = {{ if which == 0 then offered else unread }};
+    let extra = {{ incoming - unread }};
+    let compact = {{ (cursor > 0) && ((cursor >= unread) || (used + extra > 17043528)) }};
+    let part = {{ (if reserved != unread then 0 else if incoming < unread then 1
+        else if incoming > 17043528 then 2
+        else if extra < unread then (if extra == 0 then 3 else if ~compact then 4
+            else if cursor >= unread then 5 else 6)
+        else if incoming == 0 then 7 else if unread == 0 then 8
+        else if extra == unread then 9 else 10) : [8] }};
+    llvm_precond {{ part == which }};
+    let refused = {{ which <= 2 }};
+    let fallback = {{ (which >= 3) && (which <= 6) }};
+    let moved = {{ fallback && compact }};
+    let kept = {{ if moved then 0 else cursor }};
+    let after = {{ if fallback then kept + incoming else used }};
+    llvm_precond {{ after <= space }};
+    if emptyQueue then llvm_precond {{ space == 0 }} else llvm_precond {{ space > 0 }};
+    if emptyInput then llvm_precond {{ room == 0 }} else llvm_precond {{ room > 0 }};
+    queueData <- llvm_symbolic_alloc false 1 space;
+    chunkData <- llvm_symbolic_alloc false 1 room;
+    let queue = if emptyQueue then llvm_null else queueData;
+    let chunk = if emptyInput then llvm_null else chunkData;
+    old <- llvm_fresh_cryptol_var "previous bytes" {| Array [64] [8] |};
+    supplied <- llvm_fresh_cryptol_var "new bytes" {| Array [64] [8] |};
+    llvm_points_to_array_prefix queueData old space;
+    llvm_points_to_array_prefix chunkData supplied room;
+    let staged = {{ if moved then arrayCopy old 0 old cursor unread else old }};
+    let received = {{ if fallback && (extra > 0) then
+        arrayCopy staged (kept + unread) supplied unread extra else staged }};
+    let adopted = {{ if (which >= 9) then arrayCopy supplied 0 old cursor unread else supplied }};
+    cap <- llvm_fresh_var "assembled payload capacity" (llvm_int 64);
+    len <- llvm_fresh_var "assembled payload length" (llvm_int 64);
+    size <- llvm_fresh_var "pinned size" (llvm_int 16);
+    mode <- llvm_fresh_var "delivery mode" (llvm_int 8);
+    llvm_precond {{ (mode <= 1) && (len <= 16777216) && (len <= cap) &&
+        (cap <= 0x7fffffffffffffff) &&
+        (if size == 0 then mode == 0 else (size >= 512) && (size <= 32767)) }};
+    if assembled then llvm_precond {{ (len > 0) && (size != 0) && (mode == 0) }}
+    else llvm_precond {{ cap == 0 }};
+    prior <- llvm_symbolic_alloc false 1 cap;
+    contents <- llvm_fresh_cryptol_var "assembled bytes" {| Array [64] [8] |};
+    llvm_points_to_array_prefix prior contents cap;
+    reader <- llvm_alloc message_reader_type;
+    input <- llvm_alloc bytes_buffer_type;
+    let zero = {{ 0 : [64] }};
+    let payload = if assembled then bytes_buffer prior cap len else bytes_buffer llvm_null zero zero;
+    let bind storage start = llvm_points_to reader (llvm_struct_value [
+        storage,payload,llvm_term start,llvm_term size,llvm_term mode
+    ]);
+    bind (bytes_buffer queue space used) cursor;
+    llvm_points_to input (bytes_buffer chunk room incoming);
+    out <- result_buffer 4;
+    llvm_execute_func [out,reader,input,llvm_term reserved];
+    result_tag out {{ (if refused then 1 else 0) : [8] }};
+    let error = llvm_cast_pointer (llvm_elem out 1) (llvm_int 8);
+    if failed then llvm_points_to error (llvm_term {{ (if which == 2 then 2 else 3) : [8] }}) else return ();
+    if exchanged then do {
+        bind (bytes_buffer chunk room incoming) zero;
+        llvm_points_to input (bytes_buffer queue space zero);
+    } else do {
+        bind (bytes_buffer queue space after) kept;
+        llvm_points_to input (bytes_buffer chunk room incoming);
+    };
+    llvm_points_to_array_prefix queueData received space;
+    llvm_points_to_array_prefix chunkData adopted room;
+    llvm_points_to_array_prefix prior contents cap;
+});
+
+let owner_cases which exchanged failed emptyQueue emptyInput = do {
+    vacant <- input_case which exchanged failed emptyQueue emptyInput false;
+    buffered <- input_case which exchanged failed emptyQueue emptyInput true;
+    return ();
+};
+let accept_input which exchanged failed = owner_cases which exchanged failed false false;
+equal <- accept_input {{ 9 : [8] }} true false;
+larger <- accept_input {{ 10 : [8] }} true false;
+empty <- accept_input {{ 7 : [8] }} true false;
+fresh <- accept_input {{ 8 : [8] }} true false;
+no_input <- accept_input {{ 3 : [8] }} false false;
+append <- accept_input {{ 4 : [8] }} false false;
+disjoint <- accept_input {{ 5 : [8] }} false false;
+overlap <- accept_input {{ 6 : [8] }} false false;
+mismatch <- accept_input {{ 0 : [8] }} false true;
+short <- accept_input {{ 1 : [8] }} false true;
+overflow <- accept_input {{ 2 : [8] }} false true;
+
+// A zero-capacity owner from Bytes.new has a null address. Exercise
+// initial delivery, a drained queue, and both empty owners, along with
+// each type of refusal reachable without a backing buffer.
+empty_scratch <- owner_cases {{ 7 : [8] }} true false true false;
+bad_initial <- owner_cases {{ 0 : [8] }} false true true false;
+bad_drained <- owner_cases {{ 0 : [8] }} false true false true;
+initial <- owner_cases {{ 8 : [8] }} true false true false;
+drained <- owner_cases {{ 7 : [8] }} true false false true;
+both_new <- owner_cases {{ 7 : [8] }} true false true true;
+bad_reservation <- owner_cases {{ 0 : [8] }} false true true true;
+no_space <- owner_cases {{ 1 : [8] }} false true false true;
+too_large <- owner_cases {{ 2 : [8] }} false true true false;

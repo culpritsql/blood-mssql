@@ -46,7 +46,7 @@ The [manifest](../../tools/proofs/solver.blood) lists every property and negativ
 | [Prepared statements](prepared.smt2) | 9 | 9 | 9 | Handle, pin, scope, execution and cleanup | [Lifecycle](../../docs/proofs/prepared.md) |
 | [Dynamic updates](update.smt2) | 7 | 7 | 7 | Identifier quoting, parameter order, predicate placement and budgets | [Update builder](../../docs/proofs/updates.md) |
 | [Offset arithmetic](clock_offset.smt2) | 2 | 2 | 2 | Signed minute interpretation, displacement and both calendar boundaries | [Scalar readers](../../docs/proofs/symbolic-values.md) |
-| [Queue writes](queue.smt2) | 6 | 6 | 6 | Append, compaction, overlap and access to the prior queue suffix | [Evidence and limitations](../../docs/proofs/symbolic-framing.md) |
+| [Queue writes](queue.smt2) | 10 | 10 | 10 | Availability, append, compaction, overlap, reserved input and byte origins | [Evidence and limitations](../../docs/proofs/symbolic-framing.md) |
 | [Packet](packet.smt2) | 10 | 10 | 8 | [Framing and reader](../../tds/framing/packet.blood) count, contiguous partition, EOM, exact allocation, sequence wrap, queue compaction and consumption | [Fixtures](../../tds/framing/packet_tests.blood), [reader model](../../tds/framing/packet_model_tests.blood) |
 | [Lengths](lengths.smt2) | 8 | 8 | 5 | [NBCROW bitmap and row budgets](../../tds/response/rows.blood), [PLP markers, chunks and terminator](../../tds/codec/data.blood), [SQLBatch](../../tds/requests/request.blood), [text and binary RPC lengths](../../tds/codec/parameter.blood) | [ROW and NBCROW input partitions](../../tds/response/fields/bitmap_tests.blood), [row limits](../../tds/response/boundary_tests.blood), [data](../../tds/codec/data_tests.blood), [PLP model](../../tds/codec/plp_model_tests.blood), [requests](../../tds/requests/request_tests.blood) |
 | [Login](login.smt2) | 11 | 11 | 11 | [LOGIN7](../../tds/opening/login.blood) fixed writes, field offsets, UTF-8 and UTF-16 scalar widths, compact string lengths, feature masks, unit counts and allocation. [PRELOGIN](../../tds/opening/login_prelogin.blood) table, interval overlap, token bound and exact coverage | [Login layouts and malformed input](../../tds/opening/login_tests.blood) |
@@ -65,7 +65,7 @@ The [manifest](../../tools/proofs/solver.blood) lists every property and negativ
 | [Adapter iteration](adapter-iteration.smt2) | 5 | 5 | 5 | Cursor, capacity and byte preservation across row decoding | [Iteration proof](../../docs/proofs/symbolic-adapter.md) |
 | [REAL conversion](adapter-widen.smt2) | 3 | 3 | 3 | Exact widening of finite binary32 values to binary64 | [Value conversion](../../docs/proofs/symbolic-adapter.md) |
 | [Adapter](adapter.smt2) | 4 | 4 | 3 | [Affected count](../../mssql.sql/rows.blood), [statement and slots](../../mssql.sql/binding.blood), [parameter budget](../../mssql.sql/parameters.blood), [comment depth](../../mssql.sql/lexer.blood) | [Rows](../../mssql.sql/rows_tests.blood), [binding](../../mssql.sql/binding_tests.blood), [slot model](../../mssql.sql/slot_model_tests.blood) |
-| **Total** | 347 | 347 | 327 | 45 suites | 1021 solver queries |
+| **Total** | 351 | 351 | 331 | 45 suites | 1033 solver queries |
 
 ## Assumptions and composition
 

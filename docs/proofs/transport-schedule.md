@@ -85,12 +85,12 @@ service calls remain external assumptions.
 
 ## Direct checks through the local stream operations
 
-Six [direct contracts](../../tools/llvm/targets/local_io.blood) execute the
+Seven [direct contracts](../../tools/llvm/targets/local_io.blood) execute the
 compiled client and the selected stream and wire functions together.
-The 26 checks take paths that finish locally. They use no host overrides.
-The service slot and all granted backing allocations have no readable
-contents. A socket operation, record operation or wait would reach an
-unresolved function and fail the proof.
+The 30 checks take paths that finish locally. They use no host overrides.
+The service slot has no readable contents. Only the packet refill checks
+supply readable queue and scratch bytes. A socket operation, record
+operation or wait would reach an unresolved function and fail the proof.
 
 * [try_send](../../verification/llvm/mssql.try_send.saw) flushes zero
   offered bytes when the TX cursor is at or beyond the logical length.
@@ -112,14 +112,21 @@ unresolved function and fail the proof.
   stream retains its protocol cause. A closed peer yields EndOfStream.
   Both clear an arbitrary scratch length, keep the descriptor and leave
   the message reader intact. Both timed callers admit every deadline.
+* [Packet refill](../../verification/llvm/mssql.refill_packet.saw) instead
+  reserves exactly the unread prefix before either local failure. When
+  scratch is already long enough, both checks retain all reader words
+  and change only scratch length for ordered queue positions and lengths
+  below 2⁴⁸. Two pointer checks admit a partial header of zero through
+  seven bytes in a 24-byte queue and any previous length in a 16-byte
+  scratch allocation. They retain the queue bytes, size and mode, and
+  check that extending scratch zeroes only the newly exposed bytes.
 
 Each case checks the raw words including unused state, then separately
 tracks the watch, RX, TX and ALPN addresses. The channel cases also
-track the queue, payload and scratch addresses. The pointer cases model
-unreadable, distinct allocations. The raw cases include defensive cursor
-states beyond the queue, which need no assumption of reachability.
-The twelve negative controls change a write or read status, a cleared
-TX cursor or RX length, the end-of-stream cause or the scratch-length reset.
+track the queue, payload and scratch addresses. The raw stream cases
+include defensive transmit cursors beyond the queue. The fourteen
+negative controls change a write or read status, a cleared TX cursor
+or RX length, the end-of-stream cause or the new scratch length.
 These checks do not model backpressure at a live socket, authenticated
 record processing, the allocator or eventual progress.
 
@@ -190,8 +197,8 @@ destructor call on each replacement path and none on the retained path.
 
 ## Channel input and backpressure
 
-Five [channel owners](../../tools/llvm/continuation_channel.blood) contribute
-21 checks and 13 counterexamples in 13 LLVM regions. The checked wrappers
+Six [channel owners](../../tools/llvm/continuation_channel.blood) contribute
+27 checks and 17 counterexamples in 17 LLVM regions. The checked wrappers
 pin each status branch, source and destination, and require the appropriate
 earlier proofs before using the next continuation.
 
@@ -213,6 +220,16 @@ earlier proofs before using the next continuation.
   direct prerequisite with its own disjoint storage and capacity conditions.
   The channel publishes true on success and preserves all four wire-error
   variants, including the diagnostic pointer, on failure.
+* [Packet refill](../../verification/continuation/mssql.refill_packet.cfg)
+  passes the reader's unread count to both scratch resize and
+  [reserved push](../../verification/llvm/tds.MessageReader.push_reserved.saw).
+  The socket receive and push use the same scratch descriptor. The
+  [status check](../../verification/continuation/mssql.refill_packet.status.saw)
+  dispatches bytes to push and waiting to the original deadline, leaving
+  the result untouched in both cases. Peer close publishes EndOfStream.
+  Push success writes only the unit success tag. Push failure preserves
+  the wire diagnostic, including its pointer. The wrapper checks the
+  resize ABI and call site. Allocation growth remains external.
 * [Supply](../../verification/continuation/mssql.supply_input.wait.saw)
   waits when a read makes no progress. [Backpressure](../../verification/continuation/mssql.relieve_backpressure.wait.saw)
   also requires pending output. A positive read bypasses the queue even
@@ -222,7 +239,7 @@ earlier proofs before using the next continuation.
   precedes the queue end. The wrapper retains the borrowed descriptor,
   watch, original deadline and result slot at the `wait_ready` call.
 
-All four fallible transfers preserve the earlier failure's 48 bytes.
+All five fallible transfers preserve the earlier failure's 48 bytes.
 A separate obligation in each tracks the original I/O detail allocation.
 The altered postconditions cover flags, error tags, scratch length,
 inverted readiness and equality at the output cursor. [Control tests](../../tools/llvm/continuation_channel_tests.blood)
@@ -417,13 +434,15 @@ metadata describing the status tags.
   so zero capacity still denotes a present empty message. The packet
   wrapper rejects any drop of borrowed storage. Neither valid outer
   result tag reaches the owned message's unresolved destructor.
-* Only an absent payload can reach input supply, using the same channel,
-  deadline and service argument. A supply failure returns its cause,
-  including an independent check on the address of an I/O diagnostic.
+* Only an absent payload can request more input. Packet views use
+  [packet refill](../../tools/llvm/continuation_refill.blood) and owned
+  messages use `supply_input`. Both retain the same channel, deadline
+  and service argument. A failure returns its cause, including an
+  independent check on the address of an I/O diagnostic.
 
 [Routing tests](../../tools/llvm/continuation_read_tests.blood) change the
 reader, slot order, extent, deadline and branches. The runner requires
-the input-supply continuation and the corresponding
+the matching input continuation and the corresponding
 [framing checks](symbolic-framing.md). At these caller boundaries the
 actual returns are external inputs, with valid tags and disjoint live
 storage. The typed pointer proofs do not require reading payload bytes.

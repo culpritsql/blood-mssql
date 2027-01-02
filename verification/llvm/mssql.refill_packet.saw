@@ -1,0 +1,70 @@
+set_path_sat_solver "z3";
+enable_what4_hash_consing;
+enable_what4_eval;
+
+// A partial header remains in the queue. Receiving must resize the
+// existing scratch allocation before a local TLS refusal or peer close.
+let reserve_partial ch = do {
+    used <- llvm_fresh_var "queued" (llvm_int 64);
+    cursor <- llvm_fresh_var "already read" (llvm_int 64);
+    stale <- llvm_fresh_var "scratch length" (llvm_int 64);
+    llvm_precond {{ (cursor <= used) && (used <= 24) && (used <= cursor + 7) && (stale <= 16) }};
+    let size = {{ used - cursor }};
+    queue <- llvm_alloc_readonly (llvm_array 24 (llvm_int 8));
+    pending <- llvm_fresh_var "queue contents" (llvm_array 24 (llvm_int 8));
+    payload <- retained_addresses [59];
+    bounds <- llvm_fresh_var "payload length and capacity" (llvm_array 2 (llvm_int 64));
+    framing <- llvm_fresh_var "packet size, mode and padding" (llvm_int 64);
+    data <- llvm_alloc (llvm_array 16 (llvm_int 8));
+    initial <- llvm_fresh_var "scratch bytes" (llvm_array 16 (llvm_int 8));
+    let bind n bytes = do {
+        llvm_points_to queue (llvm_term pending);
+        llvm_points_to_at_type (llvm_elem ch 56) bytes_buffer_type (bytes_buffer (llvm_elem queue 0) {{ 24 : [64] }} used);
+        payload ch;
+        llvm_points_to_at_type (llvm_elem ch 60) (llvm_array 2 (llvm_int 64)) (llvm_term bounds);
+        llvm_points_to (llvm_elem ch 62) (llvm_term cursor);
+        llvm_points_to (llvm_elem ch 63) (llvm_term framing);
+        llvm_points_to_at_type (llvm_elem ch 64) bytes_buffer_type (bytes_buffer (llvm_elem data 0) {{ 16 : [64] }} n);
+        llvm_points_to data (llvm_term bytes);
+    };
+    bind stale initial;
+    let resized = {{ [if (stale <= i) && (i < size) then 0 else initial@i | i <- [0 .. 15] : [16][64]] }};
+    return (bind size resized);
+};
+
+// For any already-long-enough scratch area, shrinking touches only its
+// length. All other words of both descriptors and of the reader survive.
+let reserve_in_place ch = do {
+    words <- llvm_fresh_var "message reader and scratch owner" (llvm_array 11 (llvm_int 64));
+    let used = {{ words@1 }};
+    let cursor = {{ words@6 }};
+    let stale = {{ words@9 }};
+    llvm_precond {{ (cursor <= used) && (used <= words@2) && (used < 2^^48) }};
+    llvm_precond {{ (stale <= words@10) && (stale < 2^^48) && (used - cursor <= stale) }};
+    let bind state = llvm_points_to_at_type (llvm_elem ch 56) (llvm_array 11 (llvm_int 64)) (llvm_term state);
+    bind words;
+    return (bind {{ (take `{9} words) # [used - cursor] # [words@10] }});
+};
+
+let stopped_refill typed prepare observe = verify_reader (do {
+    ch <- llvm_alloc (llvm_array 67 (llvm_int 64));
+    check <- prepare typed ch;
+    reserved <- if typed then reserve_partial ch else reserve_in_place ch;
+    services <- llvm_alloc_readonly (llvm_int 64);
+    deadline <- llvm_fresh_var "deadline" (llvm_int 64);
+    out <- result_buffer 6;
+    llvm_execute_func [out,ch,llvm_term deadline,services];
+    check;
+    reserved;
+    observe out;
+});
+
+let closed_refill out = do {
+    result_tag out {{ 1 : [8] }};
+    llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8) (llvm_term {{ 6 : [8] }});
+};
+let invalid_refill = inactive_error {{ [3,6] : [2][8] }};
+closed <- stopped_refill false (ended_stream {{ 0 : [64] }}) closed_refill;
+failed <- stopped_refill false inactive_stream invalid_refill;
+closed_owned <- stopped_refill true (ended_stream {{ 0 : [64] }}) closed_refill;
+failed_owned <- stopped_refill true inactive_stream invalid_refill;

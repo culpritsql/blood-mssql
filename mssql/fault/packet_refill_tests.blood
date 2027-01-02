@@ -1,0 +1,140 @@
+/// Check partial and coalesced packets across the real TLS stream while
+/// controlling exactly when network reads can succeed.
+namespace mssql
+
+@inline
+priv fn with_packet_channel(exercise: |mut Channel, mut Peer| -> () fails E)
+    needs {
+        std.sim.ClockCtrl, std.sim.NetCtrl, std.sys.Net, std.sys.Clock, std.sys.Poll,
+        std.sys.Random, tls.Tls, std.test.Asserts,
+    }
+    fails { PeerError, tls.CertRejected, std.sys.IoError, ErrorKind, E }
+{
+    let (transport, peer) = connected_pair()?
+    let ch = open_channel(move transport)
+    defer {
+        close_peer(move peer)
+        assert release_channel(move ch, false).is_none()
+        assert_no_handles()
+    }
+    exercise(mut ch, mut peer)?
+}
+
+priv fn suspend_packet(mut ch: Channel, mut peer: Peer, prefix: [u8])
+    needs { std.sim.ClockCtrl, std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.test.Asserts }
+    fails { PeerError }
+{
+    peer_write(mut peer, prefix)?
+    let deadline = after_ms(1)
+    assert (try read_packet(mut ch, 512, deadline)) is .Err(.Timeout)
+    assert std.sim.ClockCtrl.peek_ns() == deadline.end_ns
+    assert ch.messages.available() == prefix.len()
+}
+
+@tag("fault")
+test "packet refill can block at every split and resume from exactly the received prefix" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        with_packet_channel(|mut ch, mut peer| {
+            let frame = response_packet(SINGLE_ROW)?
+            for cut in 0..frame.len() {
+                suspend_packet(mut ch, mut peer, frame[..cut])?
+                peer_write(mut peer, frame[cut..])?
+                let packet = read_packet(mut ch, 512, after_ms(1))?
+                assert packet.eom && packet.payload == frame[8..]
+                require_boundary(mut ch)?
+            }
+        })?
+    }
+}
+
+@tag("fault")
+test "packet refill reports clean transport closure without publishing another packet" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        let (transport, peer) = connected_pair()?
+        let ch = open_channel(move transport)
+        errdefer { let _ = release_channel(move ch, false) }
+        let wire = close_after_reply(move peer, SINGLE_ROW)?
+        errdefer wire.close()
+        assert read_packet(mut ch, 512, after_ms(1))?.eom
+        assert (try read_packet(mut ch, 512, after_ms(1))) is .Err(.EndOfStream)
+        assert ch.messages.is_idle()
+        wire.close()
+        assert release_channel(move ch, false).is_none()
+        assert_no_handles()
+    }
+}
+
+priv layer RefusePacketReceive: std.sys.Net needs { std.sys.Net } {
+    fn recv_upto(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _limit: u64) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "packet receive")
+    }
+    ..
+}
+
+@tag("fault")
+test "an OS error between fragments cannot promote reserved scratch bytes to packet input" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        with_packet_channel(|mut ch, mut peer| {
+            let frame = response_packet(SINGLE_ROW)?
+            suspend_packet(mut ch, mut peer, frame[..8])?
+            provide { RefusePacketReceive } {
+                let assert .Err(kind) = try read_packet(mut ch, 512, after_ms(1))
+                assert kind == .Io(std.sys.io(.Denied, "packet receive"))
+            }
+            assert ch.messages.available() == 8
+        })?
+    }
+}
+
+// Hold the task inside the network receive until another task cancels.
+// The next checkpoint must run after queue admission and before delivery.
+priv layer CancelAtReceipt(received: std.sync.WaitFlag, cancelled: std.sync.WaitFlag): std.sys.Net
+    needs { std.sys.Net }
+{
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, limit: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Net.recv_upto(fd, mut into, limit)?
+        if n > 0 {
+            received.notify_all()
+            if !cancelled.wait_timeout(2 * NS_PER_SECOND) { fail std.sys.io(.TimedOut, "cancel packet") }
+        }
+        n
+    }
+    ..
+}
+
+priv fn read_at_receipt(
+    mut ch: Channel, received: std.sync.WaitFlag, cancelled: std.sync.WaitFlag,
+) -> Result<bool, ErrorKind> from {} needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    provide { CancelAtReceipt(received, cancelled) } {
+        try {
+            let packet = read_packet(mut ch, 512, after_ms(1))?
+            packet.eom
+        }
+    }
+}
+
+@tag("fault")
+test "cancellation after receipt leaves a complete packet and its successor for recovery" {
+    provide { SimulatedNetwork, tls.Unaudited, std.tasks.PoolTasks } {
+        with_packet_channel(|mut ch, mut peer| {
+            let frame = response_packet(SINGLE_ROW)?
+            suspend_packet(mut ch, mut peer, frame[..8])?
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(frame[8..])
+            rest.push_bytes(frame.view_of())
+            peer_write(mut peer, rest.view_of())?
+            let outcome = cancel_operation_on_signal<Result<bool, ErrorKind>>(|received, cancelled| {
+                read_at_receipt(mut ch, received, cancelled)
+            })
+            assert outcome == .Err(.Cancelled)
+            assert ch.messages.available() == frame.len() * 2
+            provide { RefusePacketReceive } {
+                for _ in 0..2 {
+                    let packet = read_packet(mut ch, 512, after_ms(1))?
+                    assert packet.eom && packet.payload == frame[8..]
+                }
+            }
+            require_boundary(mut ch)?
+        })?
+    }
+}

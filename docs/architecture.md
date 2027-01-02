@@ -149,6 +149,12 @@ sequenceDiagram
 
 Buffered queries return independently owned values under explicit limits. A callback stream borrows the connection for the call. A [pull stream](proofs/owned-stream.md) takes ownership until the caller consumes it. Both expose provisional events. A connection can be reused only after terminal completion or a successful bounded drain.
 
+### Refilling a packet reader
+
+After `next_packet_view` needs more input, the channel reserves `reader.available()` bytes at the front of its scratch buffer. The transport appends new bytes after that space. A blocked or failed read leaves the reader untouched. On success, `push_reserved` checks the reservation and total size, then copies the shorter of the unread prefix and the new suffix. The reader always supplies the prefix itself. For a transfer, the old queue becomes empty scratch. A short arrival leaves scratch in place.
+
+Packet validation still runs in `next_packet_view`. A checkpoint separates receipt from delivery, so cancellation can drain bytes already received without publishing a packet. Callers with an immutable chunk can continue to use `push`.
+
 ## Resource ownership
 
 | Resource | Acquired by | Handoff and terminal action |

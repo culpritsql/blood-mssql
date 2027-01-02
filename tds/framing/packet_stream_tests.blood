@@ -72,15 +72,33 @@ priv fn borrow_packet(mut r: MessageReader, size: u16) -> Option<ResponsePacketV
     r.next_packet_view(size)?
 }
 
-test "W02 borrowed packets expose only complete bodies through every pair of cuts" {
+@derive(Copy)
+priv enum PacketSource { Slice, Reserved }
+
+priv fn deliver_bytes(
+    mut reader: MessageReader, mut input: std.bytes.Bytes, source: PacketSource, bytes: [u8],
+) fails { Error } {
+    if source is .Slice { return reader.push(bytes)? }
+    let pending = reader.available()
+    input.clear()
+    input.resize(pending, 0xa5)
+    input.push_bytes(bytes)
+    reader.push_reserved(mut input, pending)?
+    // No unread byte may alias the scratch returned to the caller.
+    input.clear()
+    input.resize(32, 0xd1)
+}
+
+priv fn check_borrowed_packets(source: PacketSource) needs { std.test.Asserts } fails { Error } {
     let count = PACKET_EXAMPLE.len()
     for a in 0..(count + 1) {
         for b in a..(count + 1) {
             let r = MessageReader.new()
+            let input = std.bytes.Bytes.new()
             let observed = 0u64
             let start = 0u64
             for end in [a, b, count] {
-                r.push(PACKET_EXAMPLE[start..end])?
+                deliver_bytes(mut r, mut input, source, PACKET_EXAMPLE[start..end])?
                 start = end
                 let expected = if end < 9 { 0u64 } else if end < 17 { 1u64 } else if end < count { 2u64 } else { 3u64 }
                 loop {
@@ -97,6 +115,89 @@ test "W02 borrowed packets expose only complete bodies through every pair of cut
             r.finish()?
         }
     }
+}
+
+test "W02 borrowed packets expose only complete bodies through every pair of cuts" {
+    check_borrowed_packets(.Slice)?
+}
+
+test "W02 reserved reads preserve fragments and coalesced packets through every pair of cuts" {
+    check_borrowed_packets(.Reserved)?
+}
+
+test "W02 the reserved prefix must match the pending bytes before an exchange" {
+    for reservation in [3u64, 4, 5] {
+        let r = MessageReader.new()
+        r.push(PACKET_EXAMPLE[..4])?
+        let input = std.bytes.Bytes.zeroed(if reservation == 4 { 3u64 } else { 6u64 })
+        assert (try r.push_reserved(mut input, reservation)) is .Err(.Value(_))
+        assert r.available() == 4
+        assert r.queue.view_of() == PACKET_EXAMPLE[..4]
+        assert input.len() == (if reservation == 4 { 3u64 } else { 6u64 })
+    }
+}
+
+test "W02 a reserved refill cannot replace a validated header or change the reader pin" {
+    let r = MessageReader.new()
+    let input = std.bytes.Bytes.new()
+    r.push(PACKET_EXAMPLE[..8])?
+    assert r.next_packet_view(512)?.is_none()
+    deliver_bytes(mut r, mut input, .Reserved, PACKET_EXAMPLE[8..])?
+    assert (try r.next_packet_view(4096)) is .Err(.Value(_))
+
+    let invalid = MessageReader.new()
+    invalid.push([6u8])?
+    assert invalid.next_packet_view(512)?.is_none()
+    deliver_bytes(mut invalid, mut input, .Reserved, PACKET_EXAMPLE[1..])?
+    assert (try invalid.next_packet_view(512)) is .Err(.Protocol(_))
+}
+
+@budget(max_heap_allocs: 0, runtime: true)
+priv fn exchange_packet_input(
+    mut reader: MessageReader, mut input: std.bytes.Bytes, reserved: u64,
+) fails { Error } {
+    reader.push_reserved(mut input, reserved)?
+}
+
+test "W02 short reads append in place and equal or larger reads exchange ownership" {
+    for count in [0u64, 1, 3, 4, 5] {
+        let r = MessageReader.new()
+        r.push(PACKET_EXAMPLE[..13])?
+        assert r.next_packet_view(512)? is .Some(packet) && !packet.eom
+        assert r.available() == 4 && r.next_packet_view(512)?.is_none()
+        let input = std.bytes.Bytes.zeroed(4)
+        input.push_bytes(PACKET_EXAMPLE[13..13 + count])
+        if count < 4 { r.push_reserved(mut input, 4)? }
+        else { exchange_packet_input(mut r, mut input, 4)? }
+        assert input.len() == (if count < 4 { 4 + count } else { 0u64 })
+        assert r.available() == 4 + count
+        assert r.queue.view_range(r.head, r.queue.len()) == PACKET_EXAMPLE[9..13 + count]
+        r.push(PACKET_EXAMPLE[13 + count..])?
+        assert r.next_packet_view(512)? is .Some(packet) && packet.eom && packet.payload.is_empty()
+        assert r.next(4096)? is .Some(body) && body.view_of() == [0x32u8]
+        r.finish()?
+    }
+}
+
+test "W02 an empty refill after a continuation does not release its packet size or mode" {
+    let r = MessageReader.new()
+    let input = std.bytes.Bytes.new()
+    r.push(PACKET_EXAMPLE[..9])?
+    assert r.next_packet_view(512)? is .Some(first) && !first.eom
+    r.push_reserved(mut input, 0)?
+    assert !r.is_idle() && r.available() == 0
+    assert (try r.next(512)) is .Err(.Value(_))
+}
+
+test "W02 assembly survives a backing buffer exchange between packets" {
+    let r = MessageReader.new()
+    let input = std.bytes.Bytes.new()
+    r.push(PACKET_EXAMPLE[..13])?
+    assert r.next(512)?.is_none() && r.available() == 4
+    deliver_bytes(mut r, mut input, .Reserved, PACKET_EXAMPLE[13..])?
+    assert r.next(512)? is .Some(body) && body.view_of() == [0x31u8]
+    assert r.next_packet_view(4096)? is .Some(packet) && packet.eom && packet.payload == [0x32u8]
+    r.finish()?
 }
 
 test "W02 borrowed and owned packet reads share a pin without sharing an allocation" {
