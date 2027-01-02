@@ -270,10 +270,10 @@ runs first. Unlisted subjects use the structural estimate. The shard
 planner allows 15% above the mean load to keep prerequisites together.
 
 The estimates use elapsed job durations from four Linux x86-64 runs
-([one](https://github.com/culpritsql/blood-mssql/actions/runs/53193743184),
-[two](https://github.com/culpritsql/blood-mssql/actions/runs/53197022134),
-[three](https://github.com/culpritsql/blood-mssql/actions/runs/53211263635),
-[four](https://github.com/culpritsql/blood-mssql/actions/runs/53214419710)).
+([one](https://github.com/culpritsql/blood-mssql/actions/runs/53220435550),
+[two](https://github.com/culpritsql/blood-mssql/actions/runs/53229327783),
+[three](https://github.com/culpritsql/blood-mssql/actions/runs/53234879437),
+[four](https://github.com/culpritsql/blood-mssql/actions/runs/53241994815)).
 To refresh them, use `proof-shard-jobs.tsv` from successful collectors.
 Take the median duration of each job across duplicate dispatches within
 one run and sum those durations by source owner. Use owners observed in
