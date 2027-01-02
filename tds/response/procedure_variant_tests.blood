@@ -1,0 +1,107 @@
+/// D08. Rebind the actual RETURNVALUE and compare each direction with
+/// the same independent SQL_VARIANT field, including the five C1 controls.
+namespace tds
+
+priv fn western_witness(text: str, prefix: str, octets: [u8]) -> ProcedureWitness from {} fails { std.Malformed } {
+    let sample = variant_witness(text_variant(text, 0xa7, 8000, WESTERN_VARIANT_COLLATION), prefix)?
+    sample.wire.push_bytes(octets)
+    move sample
+}
+
+priv fn rebound_variant(sample: ProcedureWitness, policy: InvalidText) -> Value from {}
+    needs { std.test.Asserts } fails { Error, std.Malformed, ReplyFailure }
+{
+    let request = typed_request(sample)?
+    assert std.bytes.eq(expected_procedure_payload(sample)?, request.payload.view_of())
+    request.payload.zeroize()
+    let bytes = typed_return_bytes(sample.wire)?
+    let decoding = TextDecoding { code_page: policy }
+    let race = decode_procedure(bytes, .CancelRpc, request.expected, decoding)?
+    assert !race.reply.attention_ack && !race.reply.failed
+    assert race.outputs.is_empty() && race.reply.result == QueryResult {}
+    let decoded = decode_procedure(bytes, .Rpc, request.expected, decoding)?
+    for i in 0..bytes.len() { bytes[i] = 0xff }
+    assert decoded.reply.result.return_status == .Some(1) && decoded.outputs.len() == 1
+    let assert .Some(output) = decoded.outputs.try_pop()
+    assert output.ordinal == 1 && output.value == sample.value
+    move output.value
+}
+
+priv fn check_variant_bulk(sample: ProcedureWitness) needs { std.test.Asserts } fails { Error } {
+    let layout = BulkLayout.new([bulk_column(.Variant, 0x62, 8009)])?
+    let row = layout.row([sample.value.clone()])?
+    assert row.byte(0) == 0xd1 && row.view_of()[1..] == sample.wire[sample.header..]
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(layout.header())
+    body.push_bytes(row.view_of())
+    row.zeroize()
+    body.push_bytes(bulk_done())
+    let decoded = decode_reply(body.view_of(), .Query)?
+    body.zeroize()
+    assert decoded.result.sets.len() == 1
+    assert decoded.result.sets[0].rows == [[sample.value.clone()]]
+}
+
+priv fn check_variant_rebinding(move sample: ProcedureWitness)
+    needs { std.test.Asserts } fails { Error, std.Malformed, ReplyFailure }
+{
+    let original = sample.value.clone()
+    for policy in [InvalidText.Reject, .Replace] {
+        let next = rebound_variant(sample, policy)?
+        let prior = std.mem.replace(mut sample.value, move next)
+        let assert .Variant { base, .. } = move prior
+        base.set(.Int(-42))
+        assert sample.value == original
+        check_variant_bulk(sample)?
+    }
+}
+
+test "all CP1252 octets and a full 8009 byte variant survive procedure rebinding and bulk rows" {
+    let octets = Vec.with_capacity<u8>(256)
+    let text = ""
+    for n in 0u64..256 {
+        octets.push(n.to_u8())
+        text.push_scalar(windows_code_point(n).to_u32())
+    }
+    check_variant_rebinding(western_witness(text, "09010000a7070904d00034401f", octets)?)?
+    let full = western_witness(std.text.repeat("€", 8000), "491f0000a7070904d00034401f", Vec.filled<u8>(8000, 0x80))?
+    check_variant_rebinding(move full)?
+}
+
+test "variant requests reject a bad base independently in each argument and bulk cell" {
+    let column = Column { name: "@o", sql_type: .Variant, nullable: true }
+    let layout = BulkLayout.new([bulk_column(.Variant, 0x62, 8009)])?
+    let western = WESTERN_VARIANT_COLLATION
+    let invalid: Vec<Value> = [
+        text_variant("😀", 0xa7, 8, western),
+        text_variant(std.text.repeat("€", 8001), 0xa7, 8000, western),
+        .Variant { base: std.Box.new(Value.Null(.Text)), tag: 0xa7, max_bytes: 8, collation: .Some(western) },
+        .Variant { base: std.Box.new(Value.Binary([0x80])), tag: 0xa7, max_bytes: 8, collation: .Some(western) },
+    ]
+    for value in invalid {
+        reject_parameter(value)
+        let input = ProcedureParam.Input { name: "@i", value: value.clone() }
+        let output = ProcedureParam.Output { column: column.clone(), initial: value.clone() }
+        let table = TableParameter { columns: [column.clone()], rows: [[.Null(.Variant)], [value.clone()]] }
+        assert (try encode_procedure("p", [move input], 0)) is .Err(.Value(_))
+        assert (try encode_procedure("p", [move output], 0)) is .Err(.Value(_))
+        assert (try encode_procedure("p", [.Table { name: "@t", table }], 0)) is .Err(.Value(_))
+        assert (try layout.row([value.clone()])) is .Err(.Value(_))
+    }
+}
+
+test "malformed variant outputs fail even during cancellation or replacement decoding" {
+    let request = typed_request(variant_witness(.Null(.Variant), "00000000")?)?
+    request.payload.zeroize()
+    let wide = typed_return_bytes(std.enc.hex_decode_vec("62491f00000b000000a7070904d000340100aabb")?)?
+    let unknown = typed_return_bytes(std.enc.hex_decode_vec("62491f00000a000000a7070000000000010080")?)?
+    for kind in [ReplyKind.Rpc, .CancelRpc] {
+        for policy in [InvalidText.Reject, .Replace] {
+            let decoding = TextDecoding { code_page: policy }
+            let assert .Err(width) = try decode_procedure(wide, kind, request.expected, decoding)
+            assert width.cause == .Protocol("sql_variant exceeds base width") && width.server.is_none()
+            let assert .Err(page) = try decode_procedure(unknown, kind, request.expected, decoding)
+            assert page.cause == .Unsupported("VARCHAR locale") && page.server.is_none()
+        }
+    }
+}
