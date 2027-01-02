@@ -11,7 +11,13 @@ priv fn check_wide_text(wire: [u8], expected: [u8]) needs { std.test.Asserts } f
     let retained = prior.clone()
     assert decode_utf16(wire, .Replace, move prior)? == strict
     assert retained.len() == room
-    for byte in retained { assert byte == 0xff }
+    let sentinel = [0xffu8; 256]
+    let start = 0u64
+    while start < room {
+        let count = std.num.min(sentinel.len(), room - start)
+        assert std.bytes.eq(retained[start..start + count], sentinel[..count])
+        start += count
+    }
 }
 
 // Cross the full short-field width before checking the last overlap.
@@ -237,22 +243,50 @@ test "UTF-16 long dense fields preserve every final overlap and reuse prior capa
     assert one_allocation_utf16(wire[1..], .Replace)? == text
 }
 
+// The two unchanged parts are valid under either policy. Convert the
+// edited block independently, then check both decoders on the whole wire.
+priv fn check_dense_edit(wire: [u8], window: [u16], prefix: str, suffix: str)
+    needs { std.test.Asserts } fails { Error }
+{
+    let repaired = std.utf16.utf16_to_utf8_lossy(window)
+    let expected = "$prefix$repaired$suffix"
+    let strict = try decode_utf16(wire)
+    match try std.utf16.utf16_to_utf8_strict(window) {
+        .Ok(valid) => {
+            assert valid == repaired
+            assert strict is .Ok(actual) && actual == expected
+        },
+        .Err(_) => assert strict is .Err(.Protocol("unpaired UTF-16 surrogate")),
+    }
+    assert decode_utf16(wire, .Replace)? == expected
+}
+
 priv fn check_long_dense_edits(positions: [u64]) needs { std.test.Asserts } fails { Error } {
+    let block = 8u64
     let words = Vec.filled<u16>(4101, 0x800)
-    for i in 0..words.len() / 8 {
-        words[8 * i + 3] = 0xdbff
-        words[8 * i + 4] = 0xdfff
+    for i in 0..words.len() / block {
+        words[block * i + 3] = 0xdbff
+        words[block * i + 4] = 0xdfff
     }
     let wire = Vec.with_capacity<u8>(2 * words.len() + 1)
     wire.push(0xfa)
     for word in words { wire.push_u16_le(word) }
     for i in positions {
+        // A single edit can affect its neighbours, including an
+        // existing surrogate pair. Each unchanged adjacent block
+        // ends or begins with U+0800, so no pair can cross either cut.
+        let first = i - i % block
+        let end = std.num.min(words.len(), first + block)
+        assert first == 0 || words[first - 1] == 0x800
+        assert end == words.len() || words[end] == 0x800
+        let assert .Ok(prefix) = try std.utf16.utf16_to_utf8_strict(words[..first])
+        let assert .Ok(suffix) = try std.utf16.utf16_to_utf8_strict(words[end..])
         let saved = words[i]
         let offset = 1 + 2 * i
         for word in [0u16,0x7ff,0xd7ff,0xd800,0xdbff,0xdc00,0xdfff,0xe000,0xffff] {
             words[i] = word
             std.bytes.store_u16_le_slice(mut wire, offset, word)
-            compare_utf16_field(words, wire[1..])?
+            check_dense_edit(wire[1..], words[first..end], prefix, suffix)?
         }
         words[i] = saved
         std.bytes.store_u16_le_slice(mut wire, offset, saved)
