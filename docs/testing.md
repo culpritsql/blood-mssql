@@ -10,7 +10,8 @@
 | --- | --- | --- |
 | Native tests and SMT | Ubuntu ARM64 | `blood run --frozen -- quick --jobs 3` |
 | Package installation | Ubuntu ARM64 | `blood run --frozen -- published` on `main`, `blood run --frozen -- consumers` before merge |
-| Offline verification | Ubuntu ARM64 | `blood run --frozen -- verify --jobs 3` |
+| Offline parts | Ubuntu ARM64 | `blood run --frozen --offline -- verify --jobs 3 --offline-part I/2` for each I from 1 to 2 |
+| Offline verification | Ubuntu ARM64 | `blood run --frozen --offline -- verify-merge --from DIRECTORY` |
 | Function coverage | Ubuntu ARM64 | `blood run --frozen -- coverage` |
 | SQL Server | Ubuntu x86-64 | `ACCEPT_EULA=Y blood run --frozen -- live --with-dialect` |
 | [Client replay](../benchmarks/clients/README.md) | Ubuntu x86-64 | `blood run --frozen -- compare --types --paired` |
@@ -19,7 +20,7 @@
 
 The replay job builds both Blood clients on the same runner. Each competitor runs once per workload and order, giving both Blood APIs the same comparison. The job checks the exact files queued for upload with `audit-replay` before publishing them.
 
-The [workflow](../.github/workflows/ci.yml) uses a read-only checkout and a fresh package cache. Each job checks that its report matches the event's Git tree. The [compiled proof workers](proofs/proof-scheduling.md#parallel-ci) produce focused reports. Only the collector can mark their union complete. GitHub keeps their evidence tables for three days and the client replay samples for fourteen days. Other raw reports stay on the disposable runners.
+The [workflow](../.github/workflows/ci.yml) uses a read-only checkout and a fresh package cache. Each job checks that its report matches the event's Git tree. The [offline workers](offline-performance.md#two-host-verification) and [compiled proof workers](proofs/proof-scheduling.md#parallel-ci) produce focused reports. Only the corresponding collector can mark each combined run complete. GitHub keeps the worker evidence for three days and the client replay samples for fourteen days. Other raw reports stay on the disposable runners.
 
 The [toolchain installer](../.github/actions/toolchain/action.yml) reads the compiler version from [the workspace](../workspace.blood). Update the [archive checksums](../.github/actions/toolchain/SHA256SUMS) when changing a pinned release. Linux coverage uses the corresponding Clang profile runtime and `llvm-profdata`. The compiled proofs run on Linux and verify [Apple ARM64 IR](../verification/llvm/README.md#running-the-suite). They check the target in the compiler manifest, each module’s layout and target, and the OS error constants. This evidence covers only the selected compiler target. The [live job](#live-sql-server) accepts the Developer terms for the disposable test container only.
 

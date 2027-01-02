@@ -25,8 +25,68 @@ Use `--jobs 1` for one job at a time. The range is 1 through 12 on
 `quick`, `audit`, `mutations`, `consumers` and `verify`. A single job
 can use multiple threads in its compiler. For a memory-constrained host,
 start with fewer concurrent jobs. `symbolic` uses up to ten workers
-and accepts `--jobs 1` through `--jobs 10`. No command accepts a filter
-on a full `verify` run.
+and accepts `--jobs 1` through `--jobs 10`. A full `verify` always covers
+the entire inventory. The two-worker option produces focused reports.
+
+## Two-host verification
+
+Use ordinary `verify` for one complete run on a single host. To spread the
+same work across two runners, run `verify --offline-part 1/2` and
+`verify --offline-part 2/2` on clean copies of the same tree. Each runner
+checks architecture, source and lint before executing its selection.
+`--jobs` bounds local concurrency. The plan always uses three VM groups
+and three mutation groups for these selections, even with fewer slots.
+
+| Part | Work owned by the runner |
+| --- | --- |
+| `1/2` | Default native tests, release, guards and sanitizers. Stock adapter and function audit, proposed dialect, consumers, preflight, verifier tests, ownership refusals and SMT. |
+| `2/2` | VM groups, full native LLVM baseline, seed and fuzz campaigns, mutations with passing controls and restored listings. |
+
+Each part writes only `focused-complete` after source revalidation and
+cleanup. Transfer the eight files below from each successful report.
+`offline.json` contains the typed listings and verdicts needed to check
+the two parts together. Mutation failures retain the registered assertion
+site and line number. Keep raw diagnostics, process output, scratch
+workspaces and credentials on their original host. Put incoming evidence
+outside the source tree or under the ignored `.blood` directory.
+
+To exercise the transfer locally, run this Bash example from `tools` on a
+clean checkout. It runs the workers sequentially and keeps reports in a
+new private directory.
+
+```bash
+set -euo pipefail
+shopt -s nullglob
+work=$(mktemp -d)
+mkdir "$work/parts"
+for i in 1 2; do
+  blood run --frozen --offline -- verify --jobs 3 \
+    --offline-part "$i/2" --reports "$work/worker-$i"
+  results=("$work/worker-$i"/.blood-results.*)
+  test "${#results[@]}" -eq 1
+  result="${results[0]}"
+  git rev-parse 'HEAD^{tree}' | cmp - "$result/focused-complete"
+  test ! -e "$result/complete"
+  mkdir "$work/parts/offline-part-$i"
+  cp "$result"/{tree,compiler,package.lock,focused-complete,focus.tsv,duration_ns,jobs.tsv,offline.json} \
+    "$work/parts/offline-part-$i/"
+done
+blood run --frozen --offline -- verify-merge \
+  --from "$work/parts" --reports "$work/merged"
+results=("$work"/merged/.blood-results.*)
+test "${#results[@]}" -eq 1
+git rev-parse 'HEAD^{tree}' | cmp - "${results[0]}/complete"
+```
+
+The [collector](../tools/offline/merge.blood) checks the source in a fresh
+compiler store and rebuilds the plan, workspace and exclusion listings.
+It requires both directories and checks the file inventories, source tree,
+compiler, lockfile, selection, completion and ordered job timings. It
+validates the test projections and mutation witnesses, then runs the full
+[inventory comparisons](#independent-inventory-checks). Only the collector
+can mark the combined run complete. Its `offline-jobs.tsv` keeps each
+worker's clock separate. Include toolchain setup, transfers and collection
+when measuring elapsed CI time. Report queue delays separately.
 
 ## Scheduling and ownership
 
@@ -115,8 +175,8 @@ baseline. Missing tags cannot silently shrink a campaign.
 ## Reading timings
 
 Each retained run has its own hidden directory beneath `--reports`.
-Require `complete` to equal the Git tree ID in `tree`. The owner writes
-`complete` after source revalidation and successful workspace cleanup.
+For a full run, require `complete` to equal the Git tree ID in `tree`.
+The owner writes it after source revalidation and successful cleanup.
 An interrupted run or partial report cannot satisfy this check.
 
 Use repeated `--source`, `--subject` or `--case` flags to check several
@@ -124,8 +184,8 @@ names on the same invocation of the corresponding command. The runner
 checks every name and writes each requested selection to `focus.tsv`. Such runs
 write only `focused-complete` as a success marker and never count as a
 complete campaign. Standalone `mutations` still checks all requested
-edits with local controls. Only `verify` cross-checks them against both
-full native executions.
+edits with local controls. Full `verify` and `verify-merge` cross-check
+them against both native executions.
 
 * `workspace-check.json`, `adapter-check.json`, `dialect-check.json`,
   `consumer-<name>-check.json` and `live-check.json` hold each compiler
