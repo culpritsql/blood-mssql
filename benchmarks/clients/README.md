@@ -74,8 +74,9 @@ blood run --frozen -- audit-replay --from /path/to/replay
 The audit reads files only. It checks matching source tree markers, compiler
 and tool records, delivery labels, client support and both rejection
 records for every included pair. It checks the samples and scheduled order
-for all 37 workloads in every round, then rebuilds the summary, Rust and
-applicable paired and aggregate tables byte for byte.
+for the complete 53-workload catalog or its 37-workload predecessor. It
+then rebuilds each applicable summary, Rust, paired and aggregate table
+byte for byte. Partial catalogs and mixed rounds fail the audit.
 
 A pass establishes internal consistency. It cannot authenticate the recorded
 source, prove that the controls ran or reproduce the timings. Include all
@@ -238,17 +239,19 @@ the same byte length and digest.
 ## Comparing all value families
 
 The default run preserves the original four workloads. Add `--types --reports /reports`
-to the Docker command for all 37. To inspect one shape with the two Rust
+to the Docker command for all 53. To inspect one shape with the two Rust
 drivers, run the following from `tools` with the native prerequisites.
 
 ```sh
 blood run --frozen -- compare --shape Decimal38 --client mssql-rs --client tiberius --rounds 3 --reports ../.blood/evidence
 ```
 
-The [extended catalog](../../tools/comparison/types.blood) pins 33 more
-replies. Each has an INT ordinal and alternating typed values. The clients
-check the column names, available type metadata and every value. They add
-the ordinal and a 1 for the first value or 2 for the second to the checksum.
+The [extended catalog](../../tools/comparison/types.blood) pins 49 more
+replies. Each has an INT ordinal starting at 1. Most alternate two typed
+values, A and B. The eleven nullable scalar workloads repeat A, NULL, A,
+B to exercise both non-null values and a typed NULL. Clients check names,
+available metadata and every value. They add the ordinal plus 1 for an odd
+row or 2 for an even row to the checksum, including rows with a NULL.
 The wrong-value control changes the last field to a different valid value.
 The late-error control sends an error after all the data.
 
@@ -261,13 +264,20 @@ The late-error control sends an error after all the data.
 | Encoded text | VarChar (Windows-1252), Utf8 | 16,384 |
 | Other types | Variant, Udt, Json, Vector | 16,384 |
 | Legacy and XML | LegacyText, NText, Image, Xml | 1,024 |
+| Fixed-width strings and row versions | Char, NChar, RowVersion | 16,384 |
+| Nullable integers and bits | NullableBit, NullableTinyInt, NullableSmallInt, NullableInt, NullableBigInt | 16,384 |
+| Nullable real numbers and money | NullableReal, NullableFloat, NullableSmallMoney, NullableMoney | 16,384 |
+| Nullable dates | NullableSmallDateTime, NullableDateTime | 16,384 |
 | Multi-packet values | BinaryMax, UnicodeMax | 256 |
+| Fragmented values with unknown total length | BinaryPlp, UnicodePlp | 256 |
 | Multiple fields | MixedRow | 16,384 |
 
 MixedRow contains an ordinal, BIGINT, BIT, DECIMAL(18,4), DATETIME2(7),
 UNIQUEIDENTIFIER, VARBINARY and NVARCHAR. Decimal38 uses NUMERIC(38,8).
 Variant wraps INT. Udt carries opaque bytes. Vector has four float32
-elements. These cases exercise every driver value family. Other widths,
+elements. The [type coverage table](type-coverage.md) maps each workload to
+its wire tag, payload size, framing and decoded value. The catalog exercises
+all 37 supported column tags and all 27 logical SQL types. Other widths,
 precision and scale combinations, collations, NULL patterns, nested
 values and packet splits still need independent testing.
 
@@ -278,7 +288,7 @@ VECTOR. Tedious lost precision on Decimal38, dropped the offset from
 DateTimeOffset and lacked native JSON decoding. These nine pairs have
 no score. A new failure on any included pair stops the run.
 
-SqlClient uses sequential reads for the two MAX cases and checks the UDT
+SqlClient uses sequential reads for the four MAX cases and checks the UDT
 by qualified SQL type name and bytes without loading a CLR assembly. Go
 uses the public driver interfaces for the typed cases. See the [peer](replay)
 and each client implementation for the exact validation and access path.
@@ -286,10 +296,10 @@ and each client implementation for the exact validation and access path.
 With all six clients, both leading controls run once per supported
 combination of API and workload, even across repeated rounds.
 
-| All 37 workloads | Controls | Processes per round | Timed queries per round | Rows per round |
+| All 53 workloads | Controls | Processes per round | Timed queries per round | Rows per round |
 | --- | ---: | ---: | ---: | ---: |
-| Pull or visit | 426 | 426 | 10,650 | 170,956,800 |
-| Paired | 500 | 500 | 12,500 | 200,678,400 |
+| Pull or visit | 618 | 618 | 15,450 | 239,923,200 |
+| Paired | 724 | 724 | 18,100 | 281,139,200 |
 
 ### Reading the Rust comparison
 
