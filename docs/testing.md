@@ -75,6 +75,8 @@ ACCEPT_EULA=Y blood run --frozen -- live --with-dialect --reports ../.blood/evid
 
 Add `--measure-pool` to either live command for a [release benchmark of session reuse, concurrent checkouts and forced saturation](pool-performance.md). Add `--measure-rows` for [buffered, callback and pull delivery](row-performance.md). Both options can run in the same lab. Add `--visit` with `--measure-rows` to include `QueryStream.for_each` in both orders.
 
+On pushes to `main` and manual CI runs, the SQL Server job runs both measurements with `--visit`. It verifies the saved tables before uploading `live-measurements-<attempt>` for 14 days. Pull requests and merge groups run the same live correctness checks without the measurements.
+
 To recheck saved measurements without starting a server, run the following command from `tools`. Point it at one completed `.blood-results.*` directory or the corresponding measurement archive.
 
 ```sh
