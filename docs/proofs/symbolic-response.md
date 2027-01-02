@@ -118,8 +118,9 @@ of lengths, longer Unicode data and heap-backed results remain open.
 The [UTF-16 contracts](symbolic-utf16.md) use the same scalar oracle for
 the conversion routines.
 
-The [diagnostic reader profile](../../tools/llvm/diagnostic_reader.blood)
-uses only the linked program and standard LLVM passes. The simpler
+The [UTF-16 reader profile](../../tools/llvm/utf16_reader.blood) checks
+the conversion shared by diagnostics and [sql_variant](symbolic-values.md).
+It uses only the linked program and standard LLVM passes. The simpler
 profile leaves a call to the short non-ASCII conversion unresolved.
 Retaining that path without separate normalization exposes intermediate
 poison fields in aggregate returns that SAW 1.6 cannot evaluate.
