@@ -102,7 +102,25 @@ The [recovery contract](../../verification/llvm/mssql.recover_interruption.saw) 
 
 The compiled nested call covers the [three preflight failures](../../verification/llvm/mssql.interrupt_request.saw). An unsupported reply grammar fails immediately. Query and RPC allow either no cursor or an allocation-free cursor before EOM. A session outside Reading rejects the transition. Reading reaches packet construction with any invalid 16-bit packet size. Neither the channel nor host services have readable contents. On every covered failure the complete original diagnostic, outcome and primary cause survive. The cleanup stores the exact wire error tag, message bytes and length. The transaction pin clears, the session retires, and the calling thread's original control word is restored. The controls retain the original session or misclassify the malformed packet as a protocol error.
 
-The EOM cases run the typed decoder on a complete statement. Separate Query and Rpc simulations each have one application transcript per path. The connection is Reading and the message reader is idle on a plaintext channel. The decoder owns no queue, pending tokens, output parameters or metadata. The saved cancellation depth is at least the active cancellation threshold, so the nested shield protects the drain. The error starts with a timeout or cancellation and no cleanup cause. Either diagnostic can be absent or contain local strings. A saved diagnostic takes precedence over the reply's diagnostic.
+The EOM cases run the typed decoder on a complete statement, an
+empty boundary before final DONE or an
+[incomplete control token](symbolic-exchanges.md#incomplete-control-tokens).
+Each Query and Rpc path has its own transcript. The session is Reading and
+the message reader is idle on a plaintext channel. The complete response
+has an empty decoder queue. The partial token occupies a guarded,
+uncached allocation. Neither case has pending events, output parameters
+or metadata. The saved cancellation depth is at least the active
+cancellation threshold, so the nested shield protects the drain.
+
+The original Receive error starts with a timeout or cancellation and
+no cleanup cause. Either diagnostic may be absent or contain local
+strings. A saved diagnostic takes precedence over the reply's diagnostic.
+An incomplete token retires the session and leaves the original outcome
+Unknown. Expiry before or after the pull stores a cleanup timeout. With
+time remaining the decoder instead reports the exact protocol string
+`truncated response token`. At an empty boundary before completion
+it reports `missing final DONE`. The three channel buffers, prior error,
+thread state and empty slab range survive the drain.
 
 The [clock origin gate](../../tools/llvm/terminal_clock_origin.blood) checks the fresh budget, deadline forwarding through both decoder edges and the typed pull, the two distinct clock users and all four checkpoint sites. The [scope check](../../tools/llvm/recovery_aliases.blood) resolves each call’s alias list to the compiled checkpoint result. Each nested pair must also name the same cursor guard for its input and result. The four samples must have distinct scopes. LLVM can renumber the records without changing those relationships. The [clock binding](../../tools/llvm/recovery_samples.blood) samples a fresh cleanup budget and counts each use on every path with a proof-local ordinal. It assumes nondecreasing samples over the full unsigned 64-bit range. Equality with the saturated deadline expires the budget. The [transcript check](../../tools/llvm/transcript.blood) independently requires the registered number of applications for each simulation, including controls.
 
@@ -111,12 +129,18 @@ The [clock origin gate](../../tools/llvm/terminal_clock_origin.blood) checks the
 | 1 | ATTENTION preflight rejection | Keep the prior outcome and retire. |
 | 2 | Timeout before the decoder pull | Keep Unknown, add the cleanup timeout and retire. |
 | 3 | Timeout after the terminal pull | Keep Unknown, add the cleanup timeout and retire. |
+| 3 | Incomplete control token at EOM inside the budget | Keep Unknown, add the wire error and retire. |
+| 3 | EOM before final DONE at a token boundary | Keep Unknown, add the missing-DONE error and retire. |
 | 4 | Timeout after accepting the ordinary response | Set Completed, add the cleanup timeout and retire. |
 | 4 | Completion inside the budget | Set Completed, restore Ready and mark an active transaction rollback-only. |
 
 Both [interrupt_query](../../verification/llvm/mssql.interrupt_query.saw) and [QueryStream.cancel](../../verification/llvm/mssql.QueryStream.cancel.saw) execute the timely case through release. Failed progress retains its original timeout or cancellation. Reading and End report cancellation. The returned connection receives the same channel, including all three backing pointers, sizes and capacities. The cancellation wrapper moves the full 2,296-byte stream through both local slots, clears the intermediate slot and forwards the same output pointer and service table. The receive stage, prior transaction descriptor, cancellation shield, diagnostic precedence and empty cleanup slot are checked independently.
 
-These scopes exclude socket traffic, disposal of a retired channel, heap-backed decoder storage, replacement of an earlier cleanup cause and a valid ATTENTION send. The [separate continuation](../../verification/continuation/mssql.recover_interruption.failed.saw) starts after an arbitrary cleanup error returns and checks storage and retirement independently.
+These scopes exclude socket traffic, disposal of a retired channel, active
+allocator caches, host memory reclamation, replacement of an earlier
+cleanup cause and a valid ATTENTION send. The [separate continuation](../../verification/continuation/mssql.recover_interruption.failed.saw)
+starts after an arbitrary cleanup error returns and checks storage and
+retirement independently.
 
 ~~~text
 blood run --frozen -- symbolic --jobs 1 --target aarch64-apple-darwin --subject mssql.recover_interruption --subject mssql.interrupt_query --subject mssql.QueryStream.cancel

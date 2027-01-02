@@ -36,14 +36,47 @@ failed <- with_clock (\now -> do {
         (llvm_term {{ "packet size outside the TDS range" }});
 });
 
+let drained_cursor statement grammar = do {
+    (input,flags,image,diagnostic) <- statement;
+    llvm_precond {{ (drop `{56} flags) == grammar }};
+    cursor <- llvm_alloc (llvm_array 61 (llvm_int 64));
+    llvm_points_to cursor (llvm_term {{ [1] # input # [flags] }});
+    return (cursor,image,diagnostic);
+};
+
+let fragmented_cursor grammar = do {
+    cursor <- llvm_alloc (llvm_struct_type [llvm_int 64, retained_cursor_type]);
+    llvm_points_to (llvm_elem cursor 0) (llvm_term {{ 1 : [64] }});
+    (input,kind,diagnostic) <- truncated_cursor (llvm_elem cursor 1);
+    llvm_precond {{ kind == grammar }};
+    image <- statement_request input kind;
+    return (cursor,image,diagnostic);
+};
+
+let no_cleanup word =
+    llvm_points_to_at_type (word 12) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+
+let cleanup_failure word kind = do {
+    llvm_points_to_at_type (word 12) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+    llvm_points_to_at_type (word 13) (llvm_int 8) (llvm_term kind);
+};
+
+let protocol_cleanup width text word = do {
+    cleanup_failure word {{ 11 : [8] }};
+    llvm_points_to_at_type (word 14) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    request_text_at (word 15) width text;
+};
+
 // Check each reachable handoff independently. Expiry has precedence
 // before and after the decoder, and again after accepting the response.
-let terminal_recovery samples timely grammar = with_cleanup_clock samples (\readings -> do {
+let terminal_recovery response samples inBudget grammar = with_cleanup_clock samples (\readings -> do {
+    let (receive,retained,cleanup) = response;
     budget <- llvm_fresh_var "cleanup milliseconds" (llvm_int 64);
     let end = cleanup_deadline readings budget;
     let expired = {{ [readings@1 >= end, readings@2 >= end, readings@3 >= end] }};
+    let timely = if inBudget then {{ True }} else {{ False }};
     let reached = {{ if samples == 2 then expired@0 else if samples == 3 then
-                    ~expired@0 && expired@1 else ~expired@1 && (expired@2 != timely) }};
+                    ~expired@0 && (expired@1 != timely) else ~expired@1 && (expired@2 != timely) }};
     llvm_precond reached;
     (session,prior,phase,_) <- session_input;
     llvm_precond {{ phase == 3 }};
@@ -51,22 +84,20 @@ let terminal_recovery samples timely grammar = with_cleanup_clock samples (\read
     llvm_precond idle;
     ch <- llvm_alloc (llvm_array 67 (llvm_int 64));
     place ch queue payload scratch;
-    (input,flags,image,diagnostic) <- terminal_statement;
-    llvm_precond {{ (drop `{56} flags) == grammar }};
-    cursor <- llvm_alloc (llvm_array 61 (llvm_int 64));
-    llvm_points_to cursor (llvm_term {{ [1] # input # [flags] }});
+    (cursor,image,diagnostic) <- receive grammar;
     request <- llvm_alloc_readonly (llvm_array 11 (llvm_int 64));
     llvm_points_to request (llvm_term image);
     (saved,_,history) <- statement_abort;
     original <- llvm_alloc (llvm_array 26 (llvm_int 64));
     llvm_points_to original (llvm_term saved);
-    restored <- terminal_runtime;
+    restored <- terminal_worker retained;
     runtime <- llvm_alloc_readonly (llvm_int 64);
     llvm_execute_func [ch,session,request,llvm_term budget,cursor,original,runtime];
     llvm_return (llvm_term {{ 0 : [8] }});
     restored;
     place ch queue payload scratch;
-    llvm_points_to session (llvm_term (cleaned_session prior timely));
+    let ready = {{ timely && (samples == 4) }};
+    llvm_points_to session (llvm_term (cleaned_session prior ready));
     let word index = llvm_elem original index;
     let message = {{ if drop `{56} (history@0) == 1 then history else diagnostic }};
     llvm_points_to_at_type (word 0) (llvm_array 12 (llvm_int 64)) (llvm_term message);
@@ -74,17 +105,28 @@ let terminal_recovery samples timely grammar = with_cleanup_clock samples (\read
     llvm_points_to_at_type (word 25) (llvm_array 2 (llvm_int 8)) (llvm_term {{ [9,updated] }});
     llvm_points_to_at_type (word 19) (llvm_array 6 (llvm_int 64))
         (llvm_term {{ take `{6} (drop `{19} saved) }});
-    llvm_points_to_at_type (word 12) (llvm_int 8) (llvm_term {{ if timely then 0 else 1 : [8] }});
-    llvm_conditional_points_to_at_type {{ ~timely }} (word 13) (llvm_int 8) (llvm_term {{ 13 : [8] }});
+    if inBudget then cleanup word
+    else cleanup_failure word {{ 13 : [8] }};
 });
 
-let recover_statements samples timely = do {
-    query <- terminal_recovery samples timely {{ 1 : [8] }};
-    rpc <- terminal_recovery samples timely {{ 2 : [8] }};
+let recover_statements response count timely = do {
+    let samples = {{ `count : [8] }};
+    query <- terminal_recovery response samples timely {{ 1 : [8] }};
+    rpc <- terminal_recovery response samples timely {{ 2 : [8] }};
     return ();
 };
 
-recover_statements {{ 2 : [8] }} {{ False }};
-recover_statements {{ 3 : [8] }} {{ False }};
-recover_statements {{ 4 : [8] }} {{ False }};
-recover_statements {{ 4 : [8] }} {{ True }};
+// Pair the input, queue ownership and exact error on a timely drain.
+let complete = (drained_cursor terminal_statement, false, no_cleanup);
+let missing = (drained_cursor (empty_statement {{ False }}), false,
+               protocol_cleanup 18 {{ "missing final DONE" }});
+let truncated = (fragmented_cursor, true, protocol_cleanup 24 {{ "truncated response token" }});
+recover_statements complete 2 false;
+recover_statements complete 3 false;
+recover_statements complete 4 false;
+recover_statements complete 4 true;
+recover_statements truncated 2 false;
+recover_statements truncated 3 false;
+recover_statements truncated 3 true;
+recover_statements missing 3 true;
+growth_arithmetic;
