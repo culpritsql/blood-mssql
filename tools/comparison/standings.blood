@@ -145,31 +145,75 @@ priv fn append_measure(
     }
 }
 
-// Different peers can set the minimum for each measure and order.
-// Intersect by workload so two different sets of wins cannot look like
-// one simultaneous win on the same workload.
-priv fn append_joint_result(mut table: str, method: str, jobs: [WorkloadTotals], visit: bool) fails { Failure } {
-    let compared = 0u64
-    let led = 0u64
-    let missed: Vec<str> = []
+// Count one comparison against the lowest measured cost per metric.
+// A different peer can set that cost for each pass or pooled result.
+@derive(Copy)
+priv struct PassScore {
+    priv measured: u64 = 0,
+    priv wins: u64 = 0,
+    priv ties: u64 = 0,
+    priv reached: u64 = 0,
+}
+
+priv fn score_measures(mut score: PassScore, totals: ComparisonTotals, visit: bool) fails { Failure } {
+    for measure in replay_measures() {
+        let .Some(cost) = cost_ratio(totals, visit, .BestOther, measure)? else {
+            fail .Evidence("missing competitor measurements")
+        }
+        score.measured += 1
+        if cost.blood_cost < cost.other_cost { score.wins += 1 }
+        else if cost.blood_cost == cost.other_cost { score.ties += 1 }
+        if meets_comparison_target(cost.blood_cost, cost.other_cost) { score.reached += 1 }
+    }
+}
+
+priv struct JointScore {
+    priv workloads: u64 = 0,
+    priv pooled_wins: u64 = 0,
+    priv comparisons: u64 = 0,
+    priv wins: u64 = 0,
+    priv ties: u64 = 0,
+    priv tied_or_lost: Vec<str> = [],
+    priv missed: Vec<str> = [],
+}
+
+// Intersect within a workload. Separate throughput and CPU wins on
+// different workloads cannot count as a simultaneous win.
+priv fn joint_score(jobs: [WorkloadTotals], visit: bool) -> JointScore from {} fails { Failure } {
+    let score = JointScore {}
     for job in jobs {
         if job.pooled.competitors.is_empty() { continue }
-        compared += 1
-        let ahead = true
-        let met = true
-        for measure in replay_measures() {
-            let least = smallest_order_ratio(job.orders, visit, .BestOther, measure)?
-            if least.blood_cost >= least.other_cost { ahead = false }
-            if !meets_comparison_target(least.blood_cost, least.other_cost) { met = false }
-        }
-        if ahead { led += 1 }
-        if !met { missed.push(job.shape.clone()) }
+        if job.orders.is_empty() { fail .Evidence("missing comparison orders") }
+        let pooled = PassScore {}
+        score_measures(mut pooled, job.pooled, visit)?
+        let individual = PassScore {}
+        for order in job.orders { score_measures(mut individual, order, visit)? }
+        score.workloads += 1
+        if pooled.wins == pooled.measured { score.pooled_wins += 1 }
+        score.comparisons += individual.measured
+        score.wins += individual.wins
+        score.ties += individual.ties
+        if individual.wins != individual.measured { score.tied_or_lost.push(job.shape.clone()) }
+        if individual.reached != individual.measured { score.missed.push(job.shape.clone()) }
     }
-    let achieved = compared - missed.len()
+    move score
+}
+
+priv fn append_joint_result(mut table: str, method: str, jobs: [WorkloadTotals], visit: bool) fails { Failure } {
+    let score = joint_score(jobs, visit)?
+    let compared = score.workloads
+    let led = compared - score.tied_or_lost.len()
+    let achieved = compared - score.missed.len()
     table.push("$method led on $led/$compared, reached ${COMPARISON_TARGET}× on $achieved/$compared.")
-    if !missed.is_empty() {
-        let names = std.text.join(missed, ", ")
+    if !score.missed.is_empty() {
+        let names = std.text.join(score.missed, ", ")
         table.push(" Below target on $names.")
+    }
+    table.push("\n  Won all four pooled measures on ${score.pooled_wins}/$compared workloads.")
+    table.push(" Won ${score.wins}/${score.comparisons} individual comparisons (${score.ties} tied).")
+    if !score.tied_or_lost.is_empty() {
+        let names = std.text.join(score.tied_or_lost, ", ")
+        table.push(" Tied or lost a pass on $names.")
     }
     table.push("\n")
 }

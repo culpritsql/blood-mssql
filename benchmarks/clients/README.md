@@ -116,11 +116,13 @@ cost. Ties count separately and the last column names pooled losses.
 `wins all runs` requires a strict win in each order of every round.
 
 `pooled≥2×` counts workloads where Blood has at most half the pooled cost.
-`every pass≥2×` requires that margin in every order. The final two lines
-of a paired audit count workloads that meet the threshold **on all four
-measures at once**. For example, a throughput win on integers and a CPU
-win on strings do not count as one joint win. Comparisons use exact
-integer costs. Only the displayed median is rounded.
+`every pass≥2×` requires that margin in every order. The final summary counts workloads that meet the threshold **on all
+four measures at once**. For each API, the audit reports both the number
+of workloads that lead on all four pooled measures and the individual
+comparisons won. Each workload in each pass contributes four comparisons,
+one against the best supported peer per measure. A tie counts separately.
+A 53-workload replay with two rounds has 848 such comparisons per API.
+Only the displayed median is rounded.
 
 The Rust TSV files keep the CPU time of the **fastest** Rust process beside
 its elapsed time. The CPU table in the audit independently chooses the
