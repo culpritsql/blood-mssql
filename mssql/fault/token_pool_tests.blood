@@ -1,0 +1,138 @@
+// O06. Application code selects a new pool when the requested principal
+// changes. Both physical connections use the same simulated TLS endpoint.
+namespace mssql
+
+priv linear struct TokenPool {
+    priv owner: Pool,
+    priv peer: std.sync.Mutex<OpeningPeer>,
+}
+
+priv fn serve_token_pool(
+    move state: OpeningPeer, listener: std.os.Fd, expected: TokenReply,
+) -> OpeningPeer needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, tls.Tls } fails { PeerError } {
+    match move state {
+        .Finished(peer, .Receive) => {
+            errdefer close_peer(move peer)
+            expect_reset(mut peer)?
+            respond(mut peer, RESET_DONE)?
+            .LoggedIn(move peer)
+        },
+        other => serve_token_login(move other, listener, expected)?,
+    }
+}
+
+priv fn open_token_pool(
+    listener: std.os.Fd, cert: TestAuthority, principal: FixturePrincipal,
+) -> TokenPool from {} needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls }
+    fails { PeerError, std.sys.IoError, PoolError, tls.CertRejected }
+{
+    let login = issue_login(std.sys.Net.local_port(listener)?, .Reader, std.Redacted.new("mock"))
+    select_login(mut login, principal)
+    let IssuedLogin { config, .. } = move login
+    let owner = Pool.open_with_roots(move config, .{ max_size: 1 }, simulated_roots(cert)?)?
+    errdefer { let _ = owner.close() }
+    let identity = test_listener_identity(cert, [TDS_ALPN])?
+    TokenPool { owner, peer: std.sync.Mutex.new<OpeningPeer>(.Listening(move identity)) }
+}
+
+priv fn close_token_pool(move fixture: TokenPool, denied: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls, std.test.Asserts }
+{
+    let TokenPool { owner, peer } = move fixture
+    assert owner.close().is_empty()
+    let last = std.sync.Mutex.into_inner(move peer)
+    let path = if denied { OpenPath.Denied } else { OpenPath.Ready }
+    // A reset acknowledgment leaves the peer ready for another request.
+    // Receipt of a clean close must be the only remaining observation.
+    let finished = match move last {
+        .LoggedIn(ready) => OpeningPeer.Finished(move ready, .Receive),
+        .Finished(peer, .Login) => OpeningPeer.Finished(move peer, .Login),
+        other => { close_opening_peer(move other); assert false; return },
+    }
+    try { inspect_open_peer(move finished, path)? } catch { _ => assert false }
+}
+
+priv fn query_token_pool(
+    owner: view Pool, state: view std.sync.Mutex<OpeningPeer>, listener: std.os.Fd,
+    principal: FixturePrincipal, hits: u64,
+) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, tls.Tls, std.test.Asserts,
+} {
+    let expected = if principal == .Reader { TokenReply.Original } else { TokenReply.Changed }
+    let result = provide { LoginPoll(listener, state, .PoolToken(expected)) } {
+        try owner.with_session<Result<tds.QueryResult, Error>>(|s: PooledSession| {
+            try s.simple_query("SELECT USER_ID() AS i")
+        })
+    }
+    let assert .Ok(receipt) = result
+    assert receipt.release == .Idle
+    let assert .Ok(rows) = receipt.value
+    check_principal_rows(rows, principal)
+    let stats = owner.stats()
+    assert stats.idle == 1 && stats.in_use == 0 && stats.misses == 1 && stats.hits == hits
+}
+
+priv fn deny_token_pool(
+    owner: view Pool, state: view std.sync.Mutex<OpeningPeer>, listener: std.os.Fd,
+) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, tls.Tls, std.test.Asserts,
+} {
+    let invoked = false
+    let result = provide { LoginPoll(listener, state, .PoolToken(.Denied)), ReportClosedSocket, RejectPoll(.Close) } {
+        try owner.with_session<bool>(|_: PooledSession| { invoked = true; true })
+    }
+    assert !invoked
+    let assert .Err(error) = result
+    assert error.shutdown.is_empty() && !std.text.show(error).contains("beta")
+    let assert .Driver(login) = error.reason
+    check_fixture_denial(login)
+    assert login.cleanup == .Some(reported_closes())
+    assert_permit_returned(owner)
+    let stats = owner.stats()
+    assert stats.invalidated == 1 && stats.misses == 1 && stats.hits == 0
+}
+
+priv fn rotate_token_pool(listener: std.os.Fd, cert: TestAuthority, denied: bool)
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls,
+        std.sim.ClockCtrl, std.sim.NetCtrl, std.test.Asserts,
+    } fails { PeerError, std.sys.IoError, PoolError, tls.CertRejected }
+{
+    let reader = open_token_pool(listener, cert, .Reader)?
+    errdefer close_token_pool(move reader, false)
+    assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+    query_token_pool(reader.owner, reader.peer, listener, .Reader, 0)
+    let replacement = open_token_pool(listener, cert, .Operator)?
+    defer close_token_pool(move replacement, denied)
+    assert network_resources() == NetworkResources { sockets: 3, pollers: 1 }
+    if denied {
+        deny_token_pool(replacement.owner, replacement.peer, listener)
+        assert network_resources() == NetworkResources { sockets: 4, pollers: 1 }
+    } else {
+        query_token_pool(replacement.owner, replacement.peer, listener, .Operator, 0)
+        assert network_resources() == NetworkResources { sockets: 5, pollers: 2 }
+    }
+    // The old session stays idle through both outcomes.
+    let old = reader.owner.stats()
+    assert old.misses == 1 && old.hits == 0 && old.idle == 1
+    close_token_pool(move reader, false)
+    if !denied {
+        assert network_resources() == NetworkResources { sockets: 3, pollers: 1 }
+        query_token_pool(replacement.owner, replacement.peer, listener, .Operator, 1)
+    }
+}
+
+@tag("fault")
+@timeout(ms: 15000)
+test "changing the pooled access token selects a fresh principal without fallback to the old idle session" {
+    provide { SimulatedNetwork, tls.Unaudited, std.tasks.Tasks.Deterministic } {
+        defer assert_no_handles()
+        let (cert, listener) = simulated_login_listener()?
+        defer std.mem.volatile_zero(mut cert.signing_key)
+        defer std.sys.Net.close_quiet(move listener)
+        for denied in [true, false] {
+            rotate_token_pool(listener, cert, denied)?
+            assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+        }
+    }
+}

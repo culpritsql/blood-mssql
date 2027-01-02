@@ -42,6 +42,8 @@ The [multi-packet example](../../mssql/fault/token_write_tests.blood) sends a sy
 
 The application explicitly opens another connection with the original grant and reads the expected principal. It keeps the grant while the remaining lifetime exceeds its connection budget by one nanosecond. At equality the application selects a replacement, and the peer checks the new grant on the next connection. The synthetic grant exercises encoding and lifecycle behavior. Its contents have no meaning to an identity service.
 
+The [pool rotation example](../../mssql/fault/token_pool_tests.blood) uses two pools, each limited to one connection. The application opens the second pool for a new principal while the first pool still holds an idle session for user ID 42. A successful replacement yields ID 43. After the first pool closes, the new pool reuses its reset session and returns ID 43 again without another login. In the denial case the callback never runs, the permit returns and the login error retains both cleanup failures. The old session stays idle through both outcomes.
+
 ## Live prerequisites
 
 The credential provider is part of the trusted base. An encrypted peer with synthetic provider data establishes message order, redaction, error behavior and lifetime observations. The [live SQL fixture](../../tests/live/fixture_tests.blood) uses SQL authentication. It cannot qualify Windows, Unix integrated or Entra login.
