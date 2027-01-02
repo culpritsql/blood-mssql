@@ -1,0 +1,69 @@
+// The first reading checks the winner. The second follows the disposal
+// of the poller and its empty but possibly reserved loser vector.
+namespace checks
+
+priv const LOSER_VECTOR_OFFSET: u64 = 344
+priv const SOCKET_STRIDE: u64 = 4
+
+priv fn socket_release_exit(body: str, capacity: str, data: str) -> str from {} fails { Failure } {
+    let gate = growth_sequence(body, "icmp eq i64 $capacity, 0", 2)?
+    let decision = release_value(gate[0], "icmp eq i64 $capacity, 0")?
+    let (done, release) = status_edges(gate[1], decision, false)?
+    let freed = storage_arm(body, release, 3)?
+    let bits = release_value(freed[0], "ptrtoint ptr $data to i64")?
+    require_release_call(freed[1], .SizedBuffer, capacity, bits, SOCKET_STRIDE)?
+    if freed[2] != "  br label %$done" { fail .Evidence("wrong socket release exit") }
+    require_local_count(body, capacity, 3)?
+    require_private_value(body, bits)?
+    require_private_value(body, decision)?
+    move done
+}
+
+// LLVM split the three Vec fields into registers. The extracted loop
+// consumes the live count. Only the original capacity may size the free.
+priv fn loser_storage_exit(body: str, symbol: str) -> str from {} fails { Failure } {
+    let fields = growth_sequence(body, "getelementptr inbounds nuw i8, ptr %arg_0, i64 $LOSER_VECTOR_OFFSET", 6)?
+    let base = storage_field(fields[0], "%arg_0", LOSER_VECTOR_OFFSET)?
+    let data = release_value(fields[1], "load ptr, ptr $base, align 8")?
+    let size = storage_field(fields[2], "%arg_0", LOSER_VECTOR_OFFSET + 8)?
+    let used = release_value(fields[3], "load i64, ptr $size, align 8")?
+    let room = storage_field(fields[4], "%arg_0", LOSER_VECTOR_OFFSET + 16)?
+    let capacity = release_value(fields[5], "load i64, ptr $room, align 8")?
+    let consume = "  call void @\"$symbol.bb_20\"(i64 $used, ptr $data, "
+    let .Ok(loop_call) = try std.text.split_once(body, consume) else { fail .Evidence("wrong socket loop inputs") }
+    let lines = loop_call.after.split("\n")
+    if lines.len() < 2 || !lines[1].ends_with(" = icmp eq i64 $capacity, 0") {
+        fail .Evidence("detached socket release")
+    }
+    for value in [base, size, room, used] { require_private_value(body, value)? }
+    require_local_count(body, data, 3)?
+    socket_release_exit(body, capacity, data)?
+}
+
+priv fn require_race_resume(body: str, released: str) fails { Failure } {
+    require_stream_arm(body, released, ["br i1 %cond249, label %bb_32, label %bb_50"])?
+    require_stream_arm(body, "bb_32", [
+        "%r_7.i = load i8, ptr %slot_7, align 1, !range !9, !noundef !10",
+        "%cond71.not = icmp eq i8 %r_7.i, 0",
+        "br i1 %cond71.not, label %bb_35, label %bb_45",
+    ])?
+    return_arm(body, "bb_35", "  %r_69.i.i.i.i93 = call i64 @$CLOCK_PRIMITIVE(i32 8), !noalias !17\n")?
+}
+
+priv fn require_finish_race_clock(ir: str, modules: Modules, owner: str, symbol: str) fails { Failure } {
+    if ir.split(symbol).len() != 4 || ir.contains("blockaddress(") { fail .Evidence("unexpected race owner") }
+    let body = owner.split("\n  uselistorder ")[0]
+    let .Ok(clock) = try modules.primary.get("mssql.time_left") else { fail .Evidence("missing race deadline") }
+    let checks: Vec<DialSample> = [
+        checkpoint_site(0), .{ alias: 17, compare: "bb_3.i.i.i128", remaining: "bb_7.i.i.i132", exit: ".exit.i137" },
+    ]
+    for step in checks {
+        let read = "call i64 @$CLOCK_PRIMITIVE(i32 8), !noalias !${step.alias}"
+        let site = growth_sequence(body, read, 1)?
+        let now = release_value(site[0], read)?
+        require_dial_duration(body, step, now, "%arg_2", "\"${clock.symbol}${step.exit}\"")?
+    }
+    let _ = replace_once(body, "  call void @$DROP_POLLER(ptr nonnull %slot_4)", "<drop poller>")?
+    require_release_uses(ir, FREE_PAYLOAD_SYMBOL, 9)?
+    require_race_resume(body, loser_storage_exit(body, symbol)?)?
+}
