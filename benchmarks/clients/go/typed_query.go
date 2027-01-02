@@ -93,7 +93,7 @@ func (s *sample) acceptTyped(job workload, cells []driver.Value) bool {
 	}
 	choice := (n - 1) & 1
 	for i := range job.fields {
-		if !job.fields[i].matches(cells[i+1], choice) {
+		if !job.fields[i].matchesRow(cells[i+1], n, choice) {
 			return false
 		}
 	}

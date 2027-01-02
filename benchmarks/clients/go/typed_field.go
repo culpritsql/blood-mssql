@@ -19,6 +19,7 @@ const (
 type typedField struct {
 	label            string
 	kind             string
+	nullable         bool
 	scan             reflect.Type
 	length           int64
 	precision, scale int64
@@ -43,7 +44,7 @@ func (f typedField) accepts(rows typedRows, label string, i int) bool {
 	if label != f.label || rows.ColumnTypeDatabaseTypeName(i) != f.kind || rows.ColumnTypeScanType(i) != f.scan {
 		return false
 	}
-	if nullable, known := rows.ColumnTypeNullable(i); !known || nullable {
+	if nullable, known := rows.ColumnTypeNullable(i); !known || nullable != f.nullable {
 		return false
 	}
 	// The pinned driver panics in ColumnTypeLength on a custom UDT.
@@ -56,6 +57,14 @@ func (f typedField) accepts(rows typedRows, label string, i int) bool {
 	}
 	precision, scale, ok := rows.ColumnTypePrecisionScale(i)
 	return ok == (f.precision > 0 || f.scale > 0) && precision == f.precision && scale == f.scale
+}
+
+func (f typedField) matchesRow(cell driver.Value, ordinal, choice int64) bool {
+	// Every second row of four carries a zero-length scalar.
+	if f.nullable && ordinal%4 == 2 {
+		return cell == nil
+	}
+	return f.matches(cell, choice)
 }
 
 func (f typedField) named(label string) typedField {

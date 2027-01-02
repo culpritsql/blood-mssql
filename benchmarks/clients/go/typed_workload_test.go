@@ -19,7 +19,7 @@ func clockValue(t *testing.T, value string) time.Time {
 	return parsed
 }
 
-func sqlGUID(t *testing.T, wire string) []byte {
+func hexBytes(t *testing.T, wire string) []byte {
 	t.Helper()
 	value, err := hex.DecodeString(wire)
 	if err != nil {
@@ -54,7 +54,7 @@ func fieldCases(t *testing.T) []fieldCase {
 		{"DateTimeOffset", "DATETIMEOFFSET", 16384, clockValue(t, "2000-02-29T01:02:03.125+05:30"), clockValue(t, "2024-12-31T21:22:23.875-03:30")},
 		{"SmallDateTime", "SMALLDATETIME", 16384, clockValue(t, "2000-02-29T01:02:00Z"), clockValue(t, "2024-12-31T21:22:00Z")},
 		{"DateTime", "DATETIME", 16384, clockValue(t, "2000-02-29T01:02:03.120Z"), clockValue(t, "2024-12-31T21:22:23.480Z")},
-		{"Guid", "UNIQUEIDENTIFIER", 16384, sqlGUID(t, "33221100554477668899aabbccddeeff"), sqlGUID(t, "98badcfe547610320123456789abcdef")},
+		{"Guid", "UNIQUEIDENTIFIER", 16384, hexBytes(t, "33221100554477668899aabbccddeeff"), hexBytes(t, "98badcfe547610320123456789abcdef")},
 		{"Binary", "BINARY", 16384, bytes.Repeat(a, 8), bytes.Repeat(b, 8)},
 		{"VarBinary", "VARBINARY", 16384, bytes.Repeat(a, 32), bytes.Repeat(b, 48)},
 		{"VarChar", "VARCHAR", 16384, strings.Repeat("café £", 16), strings.Repeat("naïve €", 24)},
@@ -64,6 +64,11 @@ func fieldCases(t *testing.T) []fieldCase {
 		{"NText", "NTEXT", 1024, strings.Repeat("λz", 96), strings.Repeat("東京🌍", 64)},
 		{"Image", "IMAGE", 1024, bytes.Repeat(a, 64), bytes.Repeat(b, 128)},
 		{"Xml", "XML", 1024, "<r id=\"1\">café</r>", "<r id=\"2\">東京</r>"},
+		{"Char", "CHAR", 16384, strings.Repeat("Aé€ñ", 8), strings.Repeat("BÅ£ø", 8)},
+		{"NChar", "NCHAR", 16384, strings.Repeat("λ雪🌿", 8), strings.Repeat("β水🚲", 8)},
+		{"RowVersion", "BINARY", 16384, hexBytes(t, "0102030405060708"), hexBytes(t, "fffefdfcfbfaf9f8")},
+		{"BinaryPlp", "VARBINARY", 256, bytes.Repeat(a, 2500), bytes.Repeat(b, 3500)},
+		{"UnicodePlp", "NVARCHAR", 256, strings.Repeat("λz", 2500), strings.Repeat("東京🌍", 1750)},
 		{"BinaryMax", "VARBINARY", 256, bytes.Repeat(a, 2500), bytes.Repeat(b, 3500)},
 		{"UnicodeMax", "NVARCHAR", 256, strings.Repeat("λz", 2500), strings.Repeat("東京🌍", 1750)},
 	}
@@ -80,6 +85,45 @@ func TestTypedFields(t *testing.T) {
 			odd, even := []driver.Value{test.odd}, []driver.Value{test.even}
 			checkAlternatingRows(t, job, odd, even)
 		})
+	}
+}
+
+func TestNullableFields(t *testing.T) {
+	fields := make(map[string]fieldCase)
+	for _, field := range fieldCases(t) {
+		fields[field.name] = field
+	}
+	for _, name := range []string{"Bit", "TinyInt", "SmallInt", "Int", "BigInt", "Real", "Float", "SmallMoney", "Money", "SmallDateTime", "DateTime"} {
+		t.Run(name, func(t *testing.T) {
+			spec := fields[name]
+			job, err := selectWorkload("Nullable" + name)
+			if err != nil || len(job.fields) != 1 || job.rows != spec.count || job.fields[0].kind != spec.kind || !job.fields[0].nullable {
+				t.Fatal("nullable metadata mismatch")
+			}
+			var result sample
+			for i, want := range []driver.Value{spec.odd, nil, spec.odd, spec.even} {
+				ordinal := int64(i + 1)
+				var wrong driver.Value
+				if want == nil {
+					wrong = spec.even
+				}
+				before := result
+				if result.acceptTyped(job, []driver.Value{ordinal, wrong}) || result != before {
+					t.Fatalf("wrong NULL pattern committed row %d", ordinal)
+				}
+				if !result.acceptTyped(job, []driver.Value{ordinal, want}) {
+					t.Fatalf("rejected row %d", ordinal)
+				}
+			}
+			if result.Rows != 4 || result.Digest != 16 {
+				t.Fatal("wrong nullable tally")
+			}
+		})
+	}
+	for _, invalid := range []string{"NullableNullableInt", "NullableXml", "NullableMixedRow", "NullableVariant"} {
+		if _, err := selectWorkload(invalid); err == nil {
+			t.Fatalf("accepted %q", invalid)
+		}
 	}
 }
 

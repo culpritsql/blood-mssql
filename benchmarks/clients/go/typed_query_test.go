@@ -21,6 +21,25 @@ type typedCursor struct {
 	lengthRead                []int
 }
 
+func TestDeclaredNullability(t *testing.T) {
+	job, err := selectWorkload("NullableBit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := bitCursor()
+	if job.matchesColumns(rows) {
+		t.Fatal("accepted a nonnullable column")
+	}
+	rows.columns[1].nullable = true
+	if !job.matchesColumns(rows) {
+		t.Fatal("rejected the declared nullable column")
+	}
+	rows.columns[0].nullable = true
+	if job.matchesColumns(rows) {
+		t.Fatal("accepted a nullable ordinal")
+	}
+}
+
 func bitCursor() *typedCursor {
 	return &typedCursor{
 		columns: []typedField{
@@ -42,7 +61,9 @@ func (r *typedCursor) Columns() []string {
 
 func (r *typedCursor) ColumnTypeScanType(i int) reflect.Type   { return r.columns[i].scan }
 func (r *typedCursor) ColumnTypeDatabaseTypeName(i int) string { return r.columns[i].kind }
-func (r *typedCursor) ColumnTypeNullable(i int) (bool, bool)   { return r.nullable, !r.unknown }
+func (r *typedCursor) ColumnTypeNullable(i int) (bool, bool) {
+	return r.nullable || r.columns[i].nullable, !r.unknown
+}
 func (r *typedCursor) ColumnTypeLength(i int) (int64, bool) {
 	r.lengthRead = append(r.lengthRead, i)
 	length := r.columns[i].length

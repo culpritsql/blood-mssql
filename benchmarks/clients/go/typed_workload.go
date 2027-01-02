@@ -37,6 +37,25 @@ func mixedRow() workload {
 }
 
 func selectTypedWorkload(name string) (workload, error) {
+	base, nullable := strings.CutPrefix(name, "Nullable")
+	if !nullable {
+		return typedValues(name)
+	}
+	switch base {
+	case "Bit", "TinyInt", "SmallInt", "Int", "BigInt", "Real", "Float",
+		"SmallMoney", "Money", "SmallDateTime", "DateTime":
+		job, err := typedValues(base)
+		if err != nil {
+			return workload{}, err
+		}
+		job.fields[0].nullable = true
+		return job, nil
+	default:
+		return workload{}, errors.New("unknown nullable scalar")
+	}
+}
+
+func typedValues(name string) (workload, error) {
 	switch name {
 	case "Bit":
 		return singleValue(scalarRows, bitField()), nil
@@ -107,6 +126,12 @@ func temporalField(name string) (typedField, bool) {
 
 func variableWorkload(name string) (workload, error) {
 	switch name {
+	case "Char":
+		return singleValue(scalarRows, text("CHAR", 32, strings.Repeat("Aé€ñ", 8), strings.Repeat("BÅ£ø", 8))), nil
+	case "NChar":
+		return singleValue(scalarRows, text("NCHAR", 32, strings.Repeat("λ雪🌿", 8), strings.Repeat("β水🚲", 8))), nil
+	case "RowVersion":
+		return singleValue(scalarRows, rawBytes("BINARY", 8, []byte{1, 2, 3, 4, 5, 6, 7, 8}, []byte{255, 254, 253, 252, 251, 250, 249, 248})), nil
 	case "Binary":
 		return singleValue(scalarRows, binaryValue("BINARY", 32, 8, 8)), nil
 	case "VarBinary":
@@ -123,9 +148,9 @@ func variableWorkload(name string) (workload, error) {
 		return singleValue(legacyRows, binaryValue("IMAGE", legacyBytes, 64, 128)), nil
 	case "Xml":
 		return singleValue(legacyRows, text("XML", maxBytes/2, "<r id=\"1\">café</r>", "<r id=\"2\">東京</r>")), nil
-	case "BinaryMax":
+	case "BinaryMax", "BinaryPlp":
 		return singleValue(maxRows, binaryValue("VARBINARY", maxBytes, 2500, 3500)), nil
-	case "UnicodeMax":
+	case "UnicodeMax", "UnicodePlp":
 		return singleValue(maxRows, text("NVARCHAR", maxBytes/2, strings.Repeat("λz", 2500), strings.Repeat("東京🌍", 1750))), nil
 	case "Utf8":
 		return workload{}, errors.New("go-mssqldb v1.12.0 decodes the UTF-8 collation as Windows-1252")
