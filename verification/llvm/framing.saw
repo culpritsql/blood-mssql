@@ -253,3 +253,60 @@ let verify_wipe_barrier observe = verify_reader (do {
     wipe_trace bytes size probe phase {{ if reclaim then first else sample }} {{ if reclaim then sample else last }};
     llvm_points_to_array_prefix bytes memory size;
 });
+
+// The refill protocol changes only the queue and its cursor. Keep the
+// three payload words and all packet flags (including padding) opaque.
+let refill_reader queue room used cursor = do {
+    let word = llvm_int 64;
+    payload <- llvm_fresh_var "payload" (llvm_array 3 word);
+    flags <- llvm_fresh_var "packet flags" word;
+    reader <- llvm_alloc (llvm_struct_type [bytes_buffer_type, llvm_array 3 word, word, word]);
+    let state count position = llvm_points_to reader (llvm_struct_value [
+        bytes_buffer queue room count, llvm_term payload, llvm_term position, llvm_term flags
+    ]);
+    state used cursor;
+    return (reader,\count -> state count {{ 0 : [64] }});
+};
+
+// A fresh reader owns a null descriptor. For private storage, distinguish
+// no consumption, a drained queue, a disjoint move and an overlapping move.
+let refill_prefix fresh which = do {
+    used <- llvm_fresh_var "used" (llvm_int 64);
+    cursor <- llvm_fresh_var "head" (llvm_int 64);
+    room <- llvm_fresh_var "queue capacity" (llvm_int 64);
+    llvm_precond {{ (cursor <= used) && (used <= 17043528) && (used <= room) && (room < 2^^63) }};
+    let unread = {{ used - cursor }};
+    let part = {{ (if room == 0 then 0 else if cursor == 0 then 1 else if unread == 0 then 2
+                   else if cursor >= unread then 3 else 4) : [8] }};
+    llvm_precond {{ part == which }};
+    backing <- llvm_symbolic_alloc false 1 room;
+    let queue = if fresh then llvm_null else backing;
+    old <- llvm_fresh_cryptol_var "old queue" {| Array [64] [8] |};
+    llvm_points_to_array_prefix backing old room;
+    (reader,finish) <- refill_reader queue room used cursor;
+    let compacted = {{ if which >= 3 then arrayCopy old 0 old cursor unread else old }};
+    let after count contents = do {
+        finish count;
+        llvm_points_to_array_prefix backing contents room;
+    };
+    return (reader,unread,room,compacted,after);
+};
+
+let refill_error out failed code size width text = do {
+    let payload = llvm_elem out 1;
+    let error = llvm_cast_pointer payload (llvm_int 8);
+    llvm_conditional_points_to failed error (llvm_term code);
+    message <- llvm_fresh_pointer (llvm_int 8);
+    llvm_conditional_points_to_at_type failed (llvm_elem payload 1) (llvm_pointer (llvm_int 8)) message;
+    llvm_conditional_points_to failed (llvm_elem payload 2) (llvm_term size);
+    llvm_conditional_points_to failed (llvm_elem payload 3) (llvm_term {{ 0 : [64] }});
+    llvm_conditional_points_to_at_type failed message (llvm_array width (llvm_int 8)) (llvm_term text);
+};
+
+let refill_result out empty excessive = do {
+    let failed = {{ empty || excessive }};
+    result_tag out {{ (if failed then 1 else 0) : [8] }};
+    let code = {{ (if excessive then 2 else 3) : [8] }};
+    let text = {{ if excessive then "queued packet bytes" else "empty packet refill" }};
+    refill_error out failed code {{ 19 : [64] }} 19 text;
+};
