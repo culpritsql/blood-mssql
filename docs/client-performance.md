@@ -13,6 +13,13 @@ pull workloads. Peak RSS includes runtime startup. The
 [large binary results](../benchmarks/clients/results/0.0.30/paired/4ee5564.md#large-binary-reads)
 show why elapsed time and CPU use can favor different clients.
 
+A separate [Linux ARM64 comparison with mssql-rs](../benchmarks/clients/results/0.0.30/focused/a4ba9b93)
+used two runs of four passes each. Callback streaming won on all four pooled
+measures for all 53 workloads in both runs. The stricter per-pass count was
+52 of 53. Single-chunk `VARBINARY(MAX)` changed leaders by less than 1%.
+Across all eight passes, 29 callback workloads and two pull workloads
+cleared 2× on every measure.
+
 The [previous pair of replays](../benchmarks/clients/results/0.0.30/paired/repeated-53.md)
 show how much the host can matter. With identical driver sources, callback
 streaming reached 2× on 35 workloads across all four passes. These tests
