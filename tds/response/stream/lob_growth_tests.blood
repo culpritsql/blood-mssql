@@ -1,0 +1,121 @@
+/// Single-column VARBINARY(MAX) rows with increasing, validated lengths.
+namespace tds
+
+priv fn binary_growth_stream() -> ReplyStream needs { std.test.Asserts } fails { ReplyFailure } {
+    let stream = ReplyStream.new(.Query)?
+    stream.push(STREAM_TRACE[..13])?
+    assert stream.next()? is .Some(.Metadata(_))
+    move stream
+}
+
+priv fn binary_growth_row(size: u64, byte: u8, split: bool) -> Vec<u8>
+    requires size >= 2 && size <= MAX_MESSAGE_BYTES
+{
+    let row: Vec<u8> = [0xd1]
+    row.push_u64_le(size)
+    let remaining = size
+    if split {
+        row.push_u32_le(1)
+        row.push(byte)
+        remaining -= 1
+    }
+    row.push_u32_le(remaining.to_u32())
+    row.push_bytes(Vec.filled<u8>(remaining, byte))
+    row.push_u32_le(0)
+    move row
+}
+
+priv fn check_binary_row(slot: Option<ReplyEvent>, size: u64, byte: u8) -> u64 needs { std.test.Asserts } {
+    let assert .Some(.Row(fields)) = slot
+    assert fields.len() == 1
+    let assert .Binary(bytes) = fields[0]
+    assert bytes == Vec.filled<u8>(size, byte)
+    bytes.cap()
+}
+
+// Count only delivery. Feeding the two halves and checking the complete
+// result each have their own allocations outside the measured interval.
+@tag("host")
+test "growing single and split binary fields need only one replacement after the first row" {
+    for split in [false, true] {
+        let stream = binary_growth_stream()?
+        let slot: Option<ReplyEvent> = .None
+        let allocations = 0u64
+        for i in 0u64..16 {
+            let size = 10_000 + 3 * i
+            let row = binary_growth_row(size, i.to_u8(), split)
+            let cut = row.len() / 2
+            stream.push(row[..cut])?
+            assert !stream.poll_into(mut slot)?
+            stream.push(row[cut..])?
+            let before = std.perf.heap_allocs()
+            let ready = stream.poll_into(mut slot)?
+            let after = std.perf.heap_allocs()
+            assert ready
+            if i > 0 { allocations += after - before }
+            assert check_binary_row(slot, size, i.to_u8()) <= MAX_PACKET_SIZE
+        }
+        assert allocations == 1
+        stream.push(binary_growth_row(3, 0x11, split))?
+        assert stream.next_into(mut slot)?
+        // An allocator can round the tiny request up to its smallest block.
+        assert check_binary_row(slot, 3, 0x11) == Vec.with_capacity<u8>(3).cap()
+        stream.push(reply_bytes([FIXTURE_FINAL])?)?
+        assert stream.next_into(mut slot)? && slot == .Some(.EndSet(.None))
+        assert !stream.finish()?.failed
+    }
+}
+
+test "growing binary storage stops at one packet and a small successor releases it" {
+    for split in [false, true] {
+        let stream = binary_growth_stream()?
+        stream.push(binary_growth_row(32_000, 0x81, split))?
+        let slot = stream.next()?
+        let first = slot.clone()
+        stream.push(binary_growth_row(32_001, 0xfe, split))?
+        assert stream.next_into(mut slot)?
+        assert check_binary_row(slot, 32_001, 0xfe) == MAX_PACKET_SIZE
+        let grown = slot.clone()
+        stream.push(binary_growth_row(32, 0x11, split))?
+        assert stream.next_into(mut slot)?
+        assert check_binary_row(slot, 32, 0x11) <= 32 * MAX_LOB_EXPANSION
+        stream.push(reply_bytes([FIXTURE_FINAL])?)?
+        assert stream.next_into(mut slot)? && slot == .Some(.EndSet(.None))
+        assert !stream.finish()?.failed
+        let _ = check_binary_row(first, 32_000, 0x81)
+        let _ = check_binary_row(grown, 32_001, 0xfe)
+    }
+}
+
+test "interruption while replacing a grown binary field still validates its terminator" {
+    for short in [false, true] {
+        let stream = binary_growth_stream()?
+        stream.push(binary_growth_row(128, 0x11, true))?
+        let slot = stream.next()?
+        stream.push(binary_growth_row(129, 0x22, true))?
+        assert stream.next_into(mut slot)?
+        assert check_binary_row(slot, 129, 0x22) == Vec.with_capacity<u8>(160).cap()
+        let grown = slot.clone()
+        let row = binary_growth_row(256, 0x33, true)
+        if short { row[1] = 1 } // Declare 257 bytes while supplying 256.
+        let cut = row.len() - 1
+        stream.push(row[..cut])?
+        assert !stream.poll_into(mut slot)? && slot == grown
+        stream.interrupt()?
+        stream.push(row[cut..])?
+        stream.push(reply_bytes([FIXTURE_ATTENTION])?)?
+        let result = try stream.next_into(mut slot)
+        assert slot.is_none()
+        if short {
+            let assert .Err(problem) = result
+            assert problem.cause == .Protocol("short PLP data")
+            assert (try stream.next()) == .Err(problem.clone())
+            let assert .Err(last) = try stream.finish()
+            assert last == problem
+        } else {
+            assert result == .Ok(false)
+            assert stream.finish()?.attention_ack
+        }
+        let _ = check_binary_row(grown, 129, 0x22)
+    }
+}

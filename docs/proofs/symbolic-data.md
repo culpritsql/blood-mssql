@@ -96,8 +96,23 @@ capacity exceeds three times the observed length, the reader copies the
 body to fresh storage. A declared MAX width never determines the allocation
 size.
 
+For a single-piece or measured binary or UDT value, the reader requests
+the exact payload length on first allocation and above 32,767 bytes.
+If a larger value still fits within one packet, the replacement request
+is the greater of the validated length and the previous capacity plus
+one quarter, capped at 32,767 bytes. The [UDT tests](../../tds/codec/plp_growth_tests.blood)
+check that the fixed width applies to the actual payload.
+
+The [native stream test](../../tds/response/stream/lob_growth_tests.blood)
+counts one replacement after the first of sixteen gradually growing
+fields. A mutation that disables spare capacity must fail this test.
+The same suite checks retained aliases, release of excess storage after
+a small successor and interruption immediately before the terminator
+confirms or contradicts the declared length.
+
 | Contract | Checks | Scope |
 | --- | ---: | --- |
+| [plp_allocation_size](../../verification/llvm/tds.plp_allocation_size.saw) | 1 | Check the requested capacity for every pair of 64-bit lengths. Raising the packet cap by one must fail. |
 | [take_lob_storage](../../verification/llvm/tds.take_lob_storage.saw) | 2 | For binary, IMAGE and UDT values, transfer the same address, length and capacity through 32,767 bytes. Leave a typed NULL in the vacated slot. An absent index cannot read any row contents. |
 | [lob_text_buffer](../../verification/llvm/tds.lob_text_buffer.saw) | 2 | Reject all inline lengths and external static text of at most 23 or over 32,767 bytes through 16 MiB without reading the payload. |
 | [first_plp_chunk](../../verification/llvm/tds.first_plp_chunk.saw) | 5 | Check first-piece failures, empty values, a complete span followed by a zero count and a mismatched known total. An incomplete or nonzero next count leaves the first payload borrowed and the cursor at the next count. |
