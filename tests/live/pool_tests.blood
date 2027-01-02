@@ -2,11 +2,11 @@
 /// pool release. A fresh TCP connection cannot satisfy the SPID checks.
 namespace mssql.sql
 
-priv fn open_live_pool(max_size: u64 = 1) -> mssql.Pool needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
+priv fn open_live_pool(max_size: u64 = 1, idle_ttl_ns: u64 = 0) -> mssql.Pool needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
     fails { MissingFixtureSetting, FixtureFailure, mssql.PoolError }
 {
     let config = fixture_config()?
-    mssql.Pool.open_with_roots(move config, .{ max_size }, fixture_roots()?)?
+    mssql.Pool.open_with_roots(move config, .{ max_size, idle_ttl_ns }, fixture_roots()?)?
 }
 
 priv fn establish_residue(s: mssql.PooledSession) -> tds.QueryResult
@@ -219,5 +219,64 @@ test "L95 cancellation at capacity retires one borrower and preserves its acknow
         let effects = observer.simple_query("SELECT id FROM dbo.effects WHERE id BETWEEN 125 AND 128")?
         assert only_row(move effects)? == [tds.Value.Int(126)]
         assert p.close().is_empty()
+    }
+}
+
+priv fn borrow_pair(p: view mssql.Pool, expected_evictions: u64) -> Vec<std.Uuid> from {}
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.test.Asserts }
+    fails { mssql.PoolError }
+{
+    let outer = p.with_session<Vec<std.Uuid>>(|first: mssql.PooledSession| {
+        let admitted = p.stats()
+        assert admitted.in_use == 1 && admitted.idle == 0
+        assert admitted.evicted_idle == expected_evictions
+        let first_id = pool_connection_id(first)
+        let assert .Ok(inner) = try p.with_session<std.Uuid>(pool_connection_id)
+        assert inner.release == .Idle && first_id != inner.value
+        [first_id, inner.value]
+    })?
+    assert outer.release == .Idle
+    let returned = p.stats()
+    assert returned.in_use == 0 && returned.idle == 2 && returned.evicted_idle == expected_evictions
+    assert returned.evicted_lifetime == 0 && returned.invalidated == 0 && returned.rejected_full == 0
+    assert returned.misses == expected_evictions + 2 && returned.hits == 0
+    move outer.value
+}
+
+priv const POOL_IDLE_LIMIT_MS: i64 = 1
+
+priv fn expire_both_slots(move p: mssql.Pool, log: std.sync.Mutex<PoolSockets>)
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.test.Asserts }
+    fails { mssql.PoolError }
+{
+    provide { ObservePoolSockets(log) } {
+        errdefer { let _ = p.close() }
+        let original = borrow_pair(p, 0)?
+        // Both owners are already idle when the wait begins.
+        std.sys.Clock.sleep(std.time.millis(2 * POOL_IDLE_LIMIT_MS))
+        let replacements = borrow_pair(p, 2)?
+        for id in replacements { assert !original.contains(id) }
+        assert p.close().is_empty()
+    }
+}
+
+@tag("live")
+@timeout(ms: 60000)
+test "L97 one checkout expires both idle connections and returns capacity for two new borrowers" {
+    provide { LiveHost } {
+        let idle_ttl_ns = POOL_IDLE_LIMIT_MS.to_u64() * 1_000_000
+        let p = open_live_pool(2, idle_ttl_ns)?
+        let log = std.sync.Mutex.new<PoolSockets>(.{})
+        let result = try expire_both_slots(move p, log)
+        let sockets = std.sync.Mutex.into_inner(move log)
+        result?
+        assert sockets.closed_before_open == [0u64, 0, 2, 2]
+        assert sockets.opened.len() == 4 && sockets.closed.len() == 4
+        // Descriptor numbers may recur after a pair has closed.
+        for start in [0u64, 2] {
+            let opened: Vec<i32> = [sockets.opened[start], sockets.opened[start + 1]]
+            let closed: Vec<i32> = [sockets.closed[start], sockets.closed[start + 1]]
+            assert same_owners(opened, closed)
+        }
     }
 }
