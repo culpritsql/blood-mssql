@@ -89,7 +89,8 @@ orders and all rounds. The throughput ratio is the competitor’s total
 divided by Blood’s total for the same row count. The median gives each
 workload equal weight and averages the middle two ratios for even counts.
 A win requires strictly less pooled time. Ties count separately and the last
-column names the pooled losses.
+column names the pooled losses. `wins all runs` counts strict wins in both
+orders of every round. A tie in one order rules out an all-orders win.
 
 `pooled≥2×` counts workloads where Blood takes at most half the pooled
 competitor time. `every pass≥2×` requires that margin in both orders of
