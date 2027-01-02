@@ -180,6 +180,13 @@ The first command measures `next_into`. The second measures `for_each`
 and marks the client layer as `client-visit`. Both use the same decoder
 and consumer checks. Keep the two sets of client timings separate.
 
+On pushes to `main` and manual CI runs, the replay job runs the callback
+profile after saving the ranked comparison on the same host. It checks
+the profile against the commit tree and audits all 53 workloads before
+uploading `client-profile-<attempt>`. The profile starts separate processes
+with counters enabled. Compare its four layers within that run. Use the
+ranked replay for cross-client scores.
+
 Use `--shape VarChar` to profile one workload. Omitting both selectors runs
 the original four. The detailed trace uses a private, temporary copy of the
 TLS peer’s exact reply. The peer removes that copy before reporting success.
