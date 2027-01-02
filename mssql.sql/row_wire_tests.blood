@@ -2,28 +2,43 @@
 /// The projection order differs from the field order in Selected.
 namespace mssql.sql
 
-priv fn projection_body(compressed: bool, nulls: u8, empty: bool, id: i64) -> Vec<u8> {
-    let body: Vec<u8> = [
+priv fn projection_columns(label_bytes: u8) -> Vec<u8> {
+    [
         0x81, 2, 0,
-        0, 0, 0, 0, 1, 0, 0xe7, 8, 0, 0x09, 0x04, 0, 0, 0, // nullable NVARCHAR(4)
+        0, 0, 0, 0, 1, 0, 0xe7, label_bytes, 0, 0x09, 0x04, 0, 0, 0, // nullable NVARCHAR
         5, 'l', 0, 'a', 0, 'b', 0, 'e', 0, 'l', 0,
         0, 0, 0, 0, 1, 0, 0x26, 8, 2, 'I', 0, 'd', 0,        // nullable BIGINT
     ]
+}
+
+priv fn projection_row(mut body: Vec<u8>, compressed: bool, nulls: u8, label: [u8], id: i64) {
     if compressed { body.push_bytes([0xd2, nulls]) }
     else { body.push(0xd1) }
     if (nulls & 1) != 0 {
         if !compressed { body.push_u16_le(0xffff) }
-    } else if empty { body.push_u16_le(0) }
-    else { body.push_bytes([8, 0, 'A', 0, 0, 0, 0x3d, 0xd8, 0, 0xde]) }
+    } else {
+        body.push_u16_le(label.len().to_u16())
+        body.push_bytes(label)
+    }
     if (nulls & 2) != 0 {
         if !compressed { body.push(0) }
     } else {
         body.push(8)
         body.push_u64_le(id.to_u64())
     }
+}
+
+priv fn finish_projection(mut body: Vec<u8>) {
     body.push(0xfd)
     body.push_u32_le(0)
     body.push_u64_le(0)
+}
+
+priv fn projection_body(compressed: bool, nulls: u8, empty: bool, id: i64) -> Vec<u8> {
+    let body = projection_columns(8)
+    let label: Vec<u8> = if empty { [] } else { ['A', 0, 0, 0, 0x3d, 0xd8, 0, 0xde] }
+    projection_row(mut body, compressed, nulls, label, id)
+    finish_projection(mut body)
     move body
 }
 
@@ -59,6 +74,58 @@ test "ROW and NBCROW preserve every null combination before checked typed intege
     }
 }
 
+// Each bit selects ROW or NBCROW independently. The first label crosses
+// the inline boundary, so a later decode failure must discard owned data.
+priv fn late_id_body(forms: u64, failed: u64, replacement: Option<i64>) -> Vec<u8> {
+    let body = projection_columns(48)
+    let label: Vec<u8> = []
+    for _ in 0u64..24 { label.push_u16_le('A') }
+    for i in 0u64..4 {
+        let compressed = (forms & (1u64 << i)) != 0
+        let nulls = if i == 1 { 1u8 } else { 0u8 }
+        let id = i.to_i64()
+        if i == failed {
+            if replacement is .Some(value) { id = value }
+            else { nulls |= 2 }
+        }
+        let bytes = if i == 0 || i == 3 { label.view_of() } else { label[0..0] }
+        projection_row(mut body, compressed, nulls, bytes, id)
+    }
+    finish_projection(mut body)
+    move body
+}
+
+priv fn check_late_id(forms: u64, failed: u64, id: Option<i64>, expected: [Selected])
+    needs { std.test.Asserts } fails { sql.Error }
+{
+    let body = late_id_body(forms, failed, id)
+    let assert .Ok(reply) = try tds.decode_reply(body, .Query)
+    let rows = single_set(move reply.result)?
+    for i in 0..body.len() { body[i] = 0xff }
+    assert rows.columns == ["label", "Id"] && rows.items.len() == 4
+    let value: sql.Val = if id is .Some(n) { .Int(n) } else { .Null }
+    assert rows.items[failed].vals[1] == value
+    assert (try typed_rows<Selected>(rows)) == .Err(.Decode)
+    assert rows.items[failed].vals[1] == value
+    rows.items[failed].vals[1] = .Int(failed.to_i64())
+    let repaired = typed_rows<Selected>(rows)?
+    rows.items.clear()
+    assert repaired == expected
+}
+
+test "a late NULL or out-of-range id rejects the entire typed batch and leaves the rows reusable" {
+    let expected: Vec<Selected> = [
+        .{ id: 0, label: .Some(std.text.repeat("A", 24)) }, .{ id: 1, label: .None },
+        .{ id: 2, label: .Some("") }, .{ id: 3, label: .Some(std.text.repeat("A", 24)) },
+    ]
+    let invalid: [Option<i64>; 3] = [.None, .Some(-2_147_483_649), .Some(2_147_483_648)]
+    for forms in 0u64..16 {
+        for failed in 1u64..4 {
+            for id in invalid { check_late_id(forms, failed, id, expected)? }
+        }
+    }
+}
+
 @derive(Eq, sql.Row)
 priv struct SerializedValue {
     priv payload: Option<Vec<u8>>,
@@ -79,9 +146,7 @@ priv fn serialized_rows() -> Vec<u8> {
         0xd1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
         0xd2, 1,
     ]
-    body.push(0xfd)
-    body.push_u32_le(0)
-    body.push_u64_le(0)
+    finish_projection(mut body)
     move body
 }
 
