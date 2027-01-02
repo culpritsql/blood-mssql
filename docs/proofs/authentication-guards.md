@@ -68,7 +68,11 @@ The routing domain includes absence, all 10,000 IPv4 dotted quads with one digit
 
 Two additional checks retain the same flag, routing and diagnostic domains on a [live channel](transport-schedule.md#compiled-channel-boundaries). The reader is idle with either a partial next header or a complete application-data header followed by a strict payload prefix. Both cases reach the same login decisions as an empty boundary. They retain the channel, watch and buffer addresses and clear the scratch length without reading plaintext or calling a socket or provider.
 
-These checks assume decoded input. They leave out DNS and IPv6 destinations, complete buffered records, owned change lists and allocating string clones. The [opening owner](opening-ownership.md) still checks the final deadline and cleanup before releasing a connection to the caller.
+A fourth check gives the read-only boundary a reply with one packet-size change in a four-slot allocation. Only the live 32-byte slot and the trailing zero guard are readable. The [release checks](../../tools/llvm/opening_reply_storage.blood) follow the original descriptor through boundary rejection, authentication failure and acceptance. The loop visits the live length and frees the original allocation by capacity. The uncached worker and zeroed runtime root are preserved. All four checks require cleared diagnostic, change and route slots on return.
+
+All 16-bit sizes and the inactive change bytes vary. An accepted session publishes the requested size from 512 through 32,767. After a clean acknowledgment, any other size must give a protocol error before redirect handling. The [wire decoder](../../tds/response/environment.blood) already rejects these values, so the out-of-range cases exercise the session guard on constructed replies. An additional negative control forces the returned size to 4,096 regardless of negotiation.
+
+These checks assume decoded input. They leave out DNS and IPv6 destinations, complete buffered records, multi-item change lists, cached allocations and allocating string clones. The [opening owner](opening-ownership.md) still checks the final deadline and cleanup before releasing a connection to the caller.
 
 ## Constructor replay
 

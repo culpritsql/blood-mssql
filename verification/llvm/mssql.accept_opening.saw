@@ -32,7 +32,25 @@ let opening_diagnostic success = do {
 set_path_sat_solver "z3";
 enable_what4_eval;
 
-let opening boundary = verify_reader (do {
+let default_packet reply = do {
+    llvm_points_to_at_type (llvm_elem reply 22) (llvm_array 3 (llvm_int 64)) (llvm_term {{ zero : [3][64] }});
+    return ({{ True }}, {{ 4096 : [64] }}, return ());
+};
+
+// Only the low 16 bits of the PacketSize payload are active. Vary all
+// padding as well as every allowed and rejected packet size.
+let negotiated_packet reply = do {
+    check_worker <- reply_worker;
+    item <- llvm_fresh_var "packet change" (llvm_array 4 (llvm_int 64));
+    llvm_precond {{ drop `{56} (item@0) == 0 }};
+    let size = {{ drop `{48} (item@1) }};
+    let valid = {{ (size >= 512) && (size <= 32767) }};
+    (_,changes,n,capacity) <- owned_change item {{ 4 : [64] }};
+    retain_vector reply 22 23 24 changes n capacity;
+    return (valid, {{ (zero # size) : [64] }}, check_worker);
+};
+
+let opening boundary environment = verify_reader (do {
     llvm_alloc_global "__blood_buf_empty";
     llvm_points_to (llvm_global "__blood_buf_empty") (llvm_global_initializer "__blood_buf_empty");
     database <- llvm_fresh_var "database" (llvm_array 3 (llvm_int 64));
@@ -42,6 +60,8 @@ let opening boundary = verify_reader (do {
     let db = llvm_cast_pointer (llvm_elem config 10) (llvm_array 3 (llvm_int 64));
     llvm_points_to db (llvm_term database);
     (ch,idle,check) <- boundary;
+    reply <- llvm_alloc (llvm_array 32 (llvm_int 64));
+    (allowed,packet_size,check_storage) <- environment reply;
     (routed, valid, destination) <- opening_destination;
     flags <- llvm_fresh_var "flags" (llvm_int 4);
     utf <- llvm_fresh_var "utf" (llvm_int 8);
@@ -54,17 +74,16 @@ let opening boundary = verify_reader (do {
     let encoded = {{ [ if flag then (1 : [8]) else 0 | flag <- flags ] }};
     let denied = {{ flags@2 || flags@3 }};
     let acknowledged = {{ flags@0 && ~(flags@1) }};
-    let authenticated = {{ idle && acknowledged && ~denied }};
+    let authenticated = {{ idle && acknowledged && ~denied && allowed }};
     let success = {{ authenticated && (routed == 0) }};
     let redirect = {{ authenticated && (routed == 1) && valid }};
     let cause = {{ (if idle && denied then 12 else if redirect then 9 else 11) : [8] }};
     server <- opening_diagnostic success;
 
-    // Empty result and change vectors. All four reply flags are independent.
-    reply <- llvm_alloc (llvm_array 32 (llvm_int 64));
+    // Empty result vectors. All four reply flags are independent.
     let response i n = llvm_cast_pointer (llvm_elem reply i) (llvm_array n (llvm_int 64));
     llvm_points_to (response 0 12) (llvm_term server);
-    llvm_points_to (response 12 13) (llvm_term {{ zero : [13][64] }});
+    llvm_points_to (response 12 10) (llvm_term {{ zero : [10][64] }});
     llvm_points_to (llvm_cast_pointer (llvm_elem reply 25) (llvm_array 4 (llvm_int 8))) (llvm_term encoded);
     llvm_points_to (llvm_cast_pointer (llvm_elem reply 26) (llvm_int 8)) (llvm_term routed);
     llvm_conditional_points_to {{ routed == 1 }} (response 27 4) (llvm_term destination);
@@ -79,7 +98,7 @@ let opening boundary = verify_reader (do {
     let at i = llvm_elem value i;
     let payload i n = llvm_cast_pointer (at i) (llvm_array n (llvm_int 64));
     llvm_conditional_points_to success (payload 0 3) (llvm_term database);
-    llvm_conditional_points_to success (payload 4 5) (llvm_term {{ [0,0,0,0,4096] : [5][64] }});
+    llvm_conditional_points_to success (payload 4 5) (llvm_term {{ [0,0,0,0,packet_size] : [5][64] }});
     let stored = llvm_cast_pointer (at 9) (llvm_array 5 (llvm_int 8));
     llvm_conditional_points_to success stored (llvm_term {{ [json,vector,1,utf,send] }});
     llvm_conditional_points_to {{ ~success }} (payload 0 12) (llvm_term server);
@@ -91,8 +110,14 @@ let opening boundary = verify_reader (do {
     llvm_conditional_points_to {{ ~success && (cause == 11) }} (llvm_cast_pointer (at 20) (llvm_int 8))
         (llvm_term {{ 0 : [8] }});
     refused 25 16 {{ 6 : [16] }};
+    // Both exits consume the diagnostic, changes and optional route.
+    llvm_points_to (response 0 25) (llvm_term {{ zero : [25][64] }});
+    llvm_points_to (response 26 5) (llvm_term {{ zero : [5][64] }});
+    check_storage;
     check;
 });
-accepted <- opening terminal_probe;
-header <- opening (buffered_terminal missing_header);
-payload <- opening (buffered_terminal missing_payload);
+negotiated <- opening terminal_probe negotiated_packet;
+accepted <- opening terminal_probe default_packet;
+header <- opening (buffered_terminal missing_header) default_packet;
+payload <- opening (buffered_terminal missing_payload) default_packet;
+growth_arithmetic;
