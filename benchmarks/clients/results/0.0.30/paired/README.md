@@ -6,6 +6,7 @@ TDS replay peer over TLS 1.3. SQL Server does no work in these tests.
 
 | Blood 0.0.30 revision | Workloads | Median pull / Rust | Median callback / Rust | Callback led, pooled | Callback ≥2× every peer, both orders |
 | --- | ---: | ---: | ---: | ---: | ---: |
+| [dcebdca](dcebdca.md) | 53 | 1.41× | 2.79× | 53 | 38 |
 | [426f0a8](repeated-53.md) | 53 | 1.32× | 2.68× | 51 | 37 |
 | [6b5d487](repeated-53.md) | 53 | 1.28× | 2.32× | 53 | 35 |
 | [addd2e0](addd2e0.md) | 53 | 1.32× | 2.71× | 52 | 37 |

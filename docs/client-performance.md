@@ -1,12 +1,18 @@
 # Streaming reads across six SQL Server clients
 
-In [two Linux x86-64 replays](../benchmarks/clients/results/0.0.30/paired/repeated-53.md),
-Blood 0.0.30 callback streaming beat every measured competitor on
-**51 of 53 workloads** across all four passes. It reached **2× on 35 of 53**.
-Median speedups over the faster Rust driver were **2.32×** and **2.68×**
-for callback, **1.28×** and **1.32×** for pull. Both jobs used the same
-driver and benchmark sources. They include TLS, client validation and
-the loopback peer, with no SQL Server in the timed path.
+In the [dcebdca Linux x86-64 replay](../benchmarks/clients/results/0.0.30/paired/dcebdca.md),
+Blood 0.0.30 callback streaming led all measured peers in both orders on
+**52 of 53 workloads** and reached **2× on 38**. The median throughput
+relative to the fastest Rust client per workload was **2.79×** with
+callbacks and **1.41×** with pull streaming. Pull reached 2× on one
+workload. Both APIs won all 53 by combined throughput. The
+single-chunk `VARBINARY(MAX)` result changed leaders between passes.
+
+The [previous pair of replays](../benchmarks/clients/results/0.0.30/paired/repeated-53.md)
+show how much the host can matter. With identical driver sources, callback
+streaming reached 2× on 35 workloads across all four passes. These tests
+include TLS, client validation and a loopback peer. SQL Server does no work
+in the timed interval.
 
 The [paired results](../benchmarks/clients/results/0.0.30/paired/README.md) include
 each workload, the raw timings and instructions for both APIs.
