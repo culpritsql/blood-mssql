@@ -56,6 +56,8 @@ A package can work in the source workspace and fail after a user installs it. Th
 
 This command only reads public sources. It never writes to the remote, creates a tag or publishes a package.
 
+Blood rejects a package cache inside the checkout. When the configured temporary directory is inside the checkout, the verifier creates a private directory under `/tmp` for consumer checks. Local Git fixtures use the same fallback for paths that cannot appear in a file URL. The `--reports` directory can stay in the checkout.
+
 ## Missing fixture checks
 
 The offline `preflight` command runs the staged live cases without supplying the database settings. Each named case must fail with its own namespace's `MissingFixtureSetting` type. Only the setting reader raises that type. Invalid ports, malformed trust stores and unexpected result shapes have distinct errors. Both the stock and dialect inventories must pass.
