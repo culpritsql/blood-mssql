@@ -39,7 +39,7 @@ The [reader setup](../../verification/llvm/readers.saw) allocates precisely the 
 
 | Function | Goals | Additional domain and result | Wrong expectation |
 | --- | ---: | --- | --- |
-| [read_guid](../../verification/llvm/tds.read_guid.saw) | 1 | All 128 input bits and truncations. The four component reads consume 4, 2, 2 and 8 bytes. Compare two UUID limbs against explicit field order. | Swap the two bytes of the second GUID field. |
+| [read_guid](../../verification/llvm/tds.read_guid.saw) | 1 | All 128 bits and every truncation. Compare both UUID limbs with explicit byte positions. On truncation the cursor advances by 0, 4, 6 or 8 bytes. | Swap the two bytes of the second GUID field. |
 | [read_date](../../verification/llvm/tds.read_date.saw) | 1 | An atomic three-byte read produces the unsigned little-endian day ordinal. | Read it in big-endian order. |
 | [read_decimal](../../verification/llvm/tds.read_decimal.saw) | 1 | Every legal precision and scale, all width and sign octets and both coefficient limbs. Width must fit the precision. The sign and each successful four- or eight-byte integer read advance the cursor. | Lose the negative sign. |
 | [read_time](../../verification/llvm/tds.read_time.saw) | 9 | One partition per scale 0–7 and one for the remaining scale octets. Invalid scales and short fields leave the cursor unchanged. A complete field advances even if it encodes midnight of the next day or later. Compare 100 ns ticks. | Multiply by ten times the correct conversion factor. |

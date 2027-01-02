@@ -86,6 +86,14 @@
           (low (get64 ((_ extract 63 0) x))))
         (concat (bvor (bvshl a64 #x0000000000000020) (bvshl b64 #x0000000000000010) c64)
                 (put64 low))))
+; The reader loads a complete prefix as one little-endian word. The
+; upper half holds the second and third fields in reverse field order.
+(define-fun guid-get-packed ((x U128)) U128
+    (let ((prefix (get64 ((_ extract 127 64) x)))
+          (low (get64 ((_ extract 63 0) x))))
+        (concat (bvor (bvshl prefix #x0000000000000020)
+                      ((_ zero_extend 32) ((_ rotate_left 16) ((_ extract 63 32) prefix))))
+                (put64 low))))
 (define-fun guid-layout ((x U128)) U128
     (concat ((_ extract 103 96) x) ((_ extract 111 104) x)
             ((_ extract 119 112) x) ((_ extract 127 120) x)
@@ -96,6 +104,7 @@
 (check-sat)
 (push 1)
 (assert (not (and (= (guid-put g) (guid-layout g))
+                  (= (guid-get-packed g) (guid-get g))
                   (= g (guid-get (guid-put g))) (= g (guid-put (guid-get g))))))
 (check-sat)
 (pop 1)
