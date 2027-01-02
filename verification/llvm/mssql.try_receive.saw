@@ -1,8 +1,8 @@
 // Both input sources reach the same closed and inactive branches.
 // Only the buffered source can wait for more without a socket call.
-let receive typed prepare buffered observe = verify_contract (do {
+let receive prepare buffered observe = verify_contract (do {
     t <- llvm_alloc (llvm_array 56 (llvm_int 64));
-    check <- prepare typed t;
+    check <- prepare t;
     source <- llvm_fresh_var "source" (llvm_int 8);
     if buffered then llvm_precond {{ source == 1 }} else llvm_precond {{ source <= 1 }};
     n <- llvm_fresh_var "used" (llvm_int 64);
@@ -20,13 +20,54 @@ let progress code out = do {
     llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8) (llvm_term code);
 };
 
-let stopped typed = receive typed inactive_stream false (inactive_error {{ [3,6] : [2][8] }});
-let ended typed = receive typed (ended_stream {{ 0 : [64] }}) false (progress {{ 2 : [8] }});
-let waiting typed = receive typed empty_stream true (progress {{ 1 : [8] }});
+// A partial header grants no byte reads. With a complete application
+// header only the kind and the two octets of the declared length exist.
+let record_header_width = {{ 5 : [64] }};
+
+let missing_header used room = do {
+    llvm_precond {{ (0 < used) && (used < record_header_width) }};
+    llvm_symbolic_alloc true 1 room;
+};
+
+let missing_payload used room = do {
+    declared <- llvm_fresh_var "declared bytes" (llvm_int 16);
+    let max_payload = {{ 16384 + 256 : [16] }};
+    let application_data = {{ 23 : [8] }};
+    let complete = {{ record_header_width + (zero # declared : [64]) }};
+    llvm_precond {{ (record_header_width <= used) && (used < complete) && (declared <= max_payload) }};
+    data <- llvm_symbolic_alloc true 1 room;
+    let at = llvm_elem (llvm_cast_pointer data (llvm_array 5 (llvm_int 8)));
+    llvm_points_to (at 0) (llvm_term application_data);
+    llvm_points_to (at 3) (llvm_term {{ take `{8} declared }});
+    llvm_points_to (at 4) (llvm_term {{ drop `{8} declared }});
+    return data;
+};
+
+let partial_stream input t = do {
+    prior <- llvm_fresh_var "buffered stream" (llvm_array 16 (llvm_int 64));
+    let used = {{ prior@1 }};
+    let room = {{ prior@2 }};
+    llvm_precond {{ (used <= room) && (room < 2^^48) }};
+    llvm_precond {{ (drop `{48} (prior@15) == 1) && (drop `{56} (prior@12) == 1) }};
+    llvm_precond {{ (prior@4 == 1) && (prior@5 == 1) }};
+    watch <- retained_watch;
+    rx <- input used room;
+    stream <- received_stream rx;
+    let bind = transport_image t watch stream;
+    bind prior;
+    drained <- drained_tx {{ zero : [64] }} prior;
+    return (bind drained);
+};
+
+let stopped typed = receive (inactive_stream typed) false (inactive_error {{ [3,6] : [2][8] }});
+let ended typed = receive (ended_stream {{ 0 : [64] }} typed) false (progress {{ 2 : [8] }});
+let waiting state = receive state true (progress {{ 1 : [8] }});
 
 closed_peer <- ended false;
 failed <- stopped false;
-empty_queue <- waiting false;
+empty_queue <- waiting (empty_stream false);
 failed_owned <- stopped true;
 closed_owned <- ended true;
-empty_owned <- waiting true;
+empty_owned <- waiting (empty_stream true);
+header_prefix <- waiting (partial_stream missing_header);
+payload_prefix <- waiting (partial_stream missing_payload);

@@ -100,7 +100,14 @@ operation or wait would reach an unresolved function and fail the proof.
 * [try_receive](../../verification/llvm/mssql.try_receive.saw) reports
   the inactive stream failure for either source. On a live stream with
   no TX suffix, a closed peer clears the RX length and returns Closed.
-  With an open peer and empty RX, the buffered source returns Waiting.
+  With an open peer the buffered source returns Waiting for empty RX
+  and for two kinds of incomplete input on a stream with a provider
+  handle. A one- to four-byte prefix requires no byte reads. With a full
+  application-data header, the check exposes only its kind and big-endian
+  length, from 1 to 16,640 bytes, and offers any strict payload prefix.
+  Both cases retain RX, ALPN, the watch and the opaque handle, and clear
+  the exhausted one-byte TX queue. RX capacity ranges from the used
+  length to below 2⁴⁸. No socket read or provider call is available.
   These checks permit any prior plaintext count and grant no write to
   the plaintext descriptor. The inactive failure in both directions
   carries the library's sequence-overflow rule and connected phase.
