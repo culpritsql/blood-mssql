@@ -11,7 +11,7 @@ The native [TDS value API](../../tds/types.blood) retains each SQL type and its 
 * [ColumnDescriptor.column_type()](../../tds/codec/column_type.blood) names each of 37 supported physical tags. It distinguishes CHAR, VARCHAR, NCHAR and NVARCHAR, DECIMAL and NUMERIC, and fixed tags from variable-width families. For example, an eight-byte INTN returns `Some(.IntN)` while `column.sql_type` is `.BigInt`. An unspecified or unrecognized tag yields `None`. This accessor examines only the tag.
 * [ColumnDescriptor.code_page()](../../tds/codec/collation.blood) returns `Some(1200)` for national text, the selected page for CHAR, VARCHAR or TEXT, and `None` for other tags. A missing character collation fails with Value. A raw, unknown or contradictory VARCHAR collation fails with Unsupported. An XML value uses UTF-16LE independently of any collation.
 * `Column.extra` owns variable-sized metadata once per column. `XmlSchema` holds database, schema and collection names. `Udt` holds database, schema, type and assembly names. `Legacy` holds the ordered table name parts. Ordinary columns need no auxiliary allocation.
-* The [portable adapter](../../mssql.sql/rows.blood) maps XML, JSON, TEXT and NTEXT to text, IMAGE to bytes and all typed NULLs to an untyped NULL. Use the native API to retain this identity or access non-NULL CLR and variant values.
+* The [portable adapter](../../mssql.sql/rows.blood) maps XML, JSON, TEXT and NTEXT to text, IMAGE and serialized CLR UDTs to bytes and all typed NULLs to an untyped NULL. Use the native API for column type identity, CLR metadata and non-NULL variant values.
 
 ## Wire decisions
 
