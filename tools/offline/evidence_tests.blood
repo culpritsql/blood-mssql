@@ -1,0 +1,113 @@
+namespace checks
+
+priv fn example_offline_record() -> OfflineRecord {
+    .{ label: "native", listing: sample_listing(), result: sample_report(true) }
+}
+
+priv fn example_offline_jobs() -> Vec<OfflineJob> {
+    [native_job(), .Mutations(.{ label: "mutation-worker-1", edits: [example_edit()] })]
+}
+
+test "offline evidence admits only the canonical test projection for the planned part and tree" {
+    let jobs = part_jobs(example_offline_jobs(), .Native)?
+    let good = OfflineEvidence { tree: SAMPLE_HEAD, part: 1, suites: [example_offline_record()], mutations: [] }
+    let text = std.json.encode(good)
+    require_offline_evidence(decode_offline_evidence(text)?, SAMPLE_HEAD, .Native, jobs)?
+    for invalid in [
+        "", "{}", "$text ", "$text$text", text.replace("\"part\":1", "\"part\":1,\"part\":1"),
+        text.replace("\"part\":1", "\"part\":1,\"stdout\":\"private\""),
+        text.replace("\"cases\":1", "\"cases\":true"),
+    ] {
+        assert invalid != text
+        assert (try decode_offline_evidence(invalid)) is .Err(.Evidence(_))
+    }
+    for fault in 0u64..11 {
+        let changed = good.clone()
+        match fault {
+            0 => changed.tree = SAMPLE_CONE,
+            1 => changed.part = 2,
+            2 => changed.suites = [],
+            3 => changed.suites.push(example_offline_record()),
+            4 => changed.suites[0].label = "../native",
+            5 => changed.suites[0].result.sanitizer = "asan",
+            6 => changed.suites[0].result.choices[0].cached = true,
+            7 => changed.suites[0].listing.choices[0].id = "stale",
+            8 => changed.suites[0].result.passed = 0,
+            9 => changed.suites[0].result.evaluated = SAMPLE_CONE,
+            _ => changed.mutations.push(mutation_record_example()),
+        }
+        assert (try require_offline_evidence(changed, SAMPLE_HEAD, .Native, jobs)) is .Err(.Evidence(_))
+    }
+    let campaign = part_jobs(example_offline_jobs(), .Campaigns)?
+    let missing = OfflineEvidence { tree: SAMPLE_HEAD, part: 2, suites: [], mutations: [] }
+    assert (try require_offline_evidence(missing, SAMPLE_HEAD, .Campaigns, campaign)) is .Err(.Evidence(_))
+}
+
+priv fn example_offline_input(directory: str, record: OfflineRecord) needs { std.sys.Fs } fails { Failure } {
+    let path = "$directory/${record.label}"
+    write_text("$path.list.json", std.json.encode(record.listing))?
+    write_text("$path.json", std.json.encode(record.result))?
+}
+
+priv fn example_offline_part(part: OfflinePart) needs { std.sys.Fs } fails { Failure } {
+    let raw = "private-${part_number(part)}"
+    let output = "parts/offline-part-${part_number(part)}"
+    create_dir(raw)?
+    create_dir(output)?
+    let jobs = part_jobs(example_offline_jobs(), part)?
+    if part == .Native {
+        example_offline_input(raw, example_offline_record())?
+    } else {
+        let mutations = mutation_record_example()
+        example_offline_input(raw, mutations.baseline)?
+        example_offline_input(raw, mutations.changed[0])?
+        write_text("$raw/mutation-worker-1-restored.list.json", std.json.encode(mutations.restored))?
+    }
+    for name in ["tree", "compiler", "package.lock"] { write_text("$output/$name", read_text("merged/$name")?)? }
+    write_text("$raw/tree", read_text("merged/tree")?)?
+    write_offline_evidence(raw, part, jobs)?
+    write_text("$output/offline.json", read_text("$raw/offline.json")?)?
+    write_text("$output/focus.tsv", focus_table(.Verify, [part_selector(part)]))?
+    write_text("$output/focused-complete", read_text("merged/tree")?)?
+    write_text("$output/duration_ns", "100\n")?
+    write_text("$output/jobs.tsv", "$JOB_TIMING_HEADER${job_label(jobs[0])}\t1\t2\n")?
+}
+
+@tag("host")
+test "offline receipts require a clean pair and exact identity before installing the cross-run inputs" {
+    provide { std.sys.MemFs } {
+        let ctx = Context { root: "", scratch: "", reports: "merged", cache: "" }
+        create_dir("merged")?
+        for name in ["tree", "compiler", "package.lock"] { write_text("merged/$name", "$name\n")? }
+        create_dir("parts")?
+        example_offline_part(.Native)?
+        assert (try require_offline_parts("parts")) is .Err(.Evidence(_))
+        example_offline_part(.Campaigns)?
+        require_offline_parts("parts")?
+        let jobs = example_offline_jobs()
+        assert collect_offline_part(ctx, "parts", .Native, jobs)? == "1\tnative\t1\t2\n"
+        assert collect_offline_part(ctx, "parts", .Campaigns, jobs)? == "2\tmutation-worker-1\t1\t2\n"
+        assert read_text("merged/native.json")? == std.json.encode(sample_report(true))
+        assert read_text("merged/mutation-worker-1-baseline.json")? == std.json.encode(mutation_example(true))
+        assert (try read_text("merged/complete")).is_err()
+        let dir = "parts/offline-part-1"
+        for name in ["tree", "compiler", "package.lock", "focus.tsv", "focused-complete", "duration_ns", "jobs.tsv", "offline.json"] {
+            let original = read_text("$dir/$name")?
+            write_text("$dir/$name", "$original\n")?
+            assert (try collect_offline_part(ctx, "parts", .Native, jobs)) is .Err(.Evidence(_))
+            std.sys.Fs.remove("$dir/$name")?
+            assert (try require_part_files(dir)) is .Err(.Evidence(_))
+            write_text("$dir/$name", original)?
+        }
+        for extra in ["complete", "proof-jobs.tsv", "diagnostics"] {
+            write_text("$dir/$extra", "extra")?
+            assert (try require_part_files(dir)) is .Err(.Evidence(_))
+            std.sys.Fs.remove("$dir/$extra")?
+        }
+        std.sys.Fs.remove("$dir/tree")?
+        create_dir("$dir/tree")?
+        assert (try require_part_files(dir)) is .Err(.Evidence(_))
+        create_dir("parts/proof-shard-1")?
+        assert (try require_offline_parts("parts")) is .Err(.Evidence(_))
+    }
+}

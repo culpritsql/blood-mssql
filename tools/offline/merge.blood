@@ -1,0 +1,60 @@
+/// Only the complete pair from this exact checkout can certify verify.
+/// Never read paths supplied by the workers or import their diagnostics.
+namespace checks
+
+priv fn require_offline_parts(parent: str) needs { std.sys.Fs } fails { Failure } {
+    let listing = receipt_entries(parent)?
+    if listing.entries.len() != 2 { fail .Evidence("expected exactly two offline parts") }
+    for item in listing.entries {
+        if item.kind != .Dir || (item.name != "offline-part-1" && item.name != "offline-part-2") {
+            fail .Evidence("unexpected offline part")
+        }
+    }
+}
+
+priv fn require_part_files(directory: str) needs { std.sys.Fs } fails { Failure } {
+    let expected: Vec<str> = [
+        "tree", "compiler", "package.lock", "focus.tsv", "focused-complete", "duration_ns", "jobs.tsv", "offline.json",
+    ]
+    let listing = receipt_entries(directory)?
+    if listing.entries.len() != expected.len() { fail .Evidence("incomplete offline part") }
+    for item in listing.entries {
+        if item.kind != .File || !expected.contains(item.name) { fail .Evidence("unexpected offline receipt") }
+    }
+}
+
+priv fn collect_offline_part(ctx: Context, parent: str, part: OfflinePart, all: [OfflineJob])
+    -> str from {} needs { std.sys.Fs } fails { Failure }
+{
+    let directory = "$parent/offline-part-${part_number(part)}"
+    require_part_files(directory)?
+    let tree = read_text("${ctx.reports}/tree")?
+    match_receipt_file(directory, "tree", tree)?
+    match_receipt_file(directory, "focused-complete", tree)?
+    for name in ["compiler", "package.lock"] {
+        match_receipt_file(directory, name, read_text("${ctx.reports}/$name")?)?
+    }
+    match_receipt_file(directory, "focus.tsv", focus_table(.Verify, [part_selector(part)]))?
+    let jobs = part_jobs(all, part)?
+    let timings = worker_timings(part, jobs, receipt_file(directory, "jobs.tsv")?, receipt_file(directory, "duration_ns")?)?
+    let receipt = decode_offline_evidence(receipt_file(directory, "offline.json", OFFLINE_EVIDENCE_LIMIT)?)?
+    require_offline_evidence(receipt, tree.trim(), part, jobs)?
+    install_offline_evidence(ctx, receipt)?
+    move timings
+}
+
+priv fn merge_offline(ctx: Context, options: Options)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Failure }
+{
+    let .Some(parent) = options.source_directory else { fail .Usage("expected --from DIRECTORY") }
+    require_offline_parts(parent)?
+    let _ = check_checkout(ctx, test_environment()?)?
+    let jobs = offline_jobs(ctx, Options { task: .Verify }, OFFLINE_GROUPS)?
+    let timings = "part\t$JOB_TIMING_HEADER"
+    for part in [OfflinePart.Native, .Campaigns] {
+        timings.push(collect_offline_part(ctx, parent, part, jobs)?)
+    }
+    check_extended_runs(ctx, jobs)?
+    write_text("${ctx.reports}/offline-jobs.tsv", timings)?
+    say("Verified both offline parts and all ${jobs.len()} jobs")?
+}
