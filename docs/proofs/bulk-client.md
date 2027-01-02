@@ -1102,8 +1102,9 @@ executes a volatile wipe followed by an inline assembly barrier with
 a memory clobber. SAW 1.6 reports `ValAsm` at that barrier, including
 after a failed send. The [wipe](../../verification/composition/tds.BulkPacket.release.wipe.saw)
 and [disposal](../../verification/composition/tds.BulkPacket.release.dispose.saw)
-checks run separately. The barrier stays in the compiled caller.
-The evidence for `finish_bulk` is a continuation proof across these steps.
+checks run separately. These continuation checks retain the barrier in
+the compiled caller. An additional [direct timeout check](#expiry-before-the-final-packet-send)
+uses an explicit model at that instruction.
 
 Send failure saves the six-word cause at byte seven of a 55-byte
 temporary. The wrapper binds the whole transfer across release. The
@@ -1132,6 +1133,44 @@ assumes a valid packet and valid returned statuses, disjoint owned
 allocations and the stated send, release and response boundaries.
 The producer, remote execution and deallocation of a populated
 procedure output vector remain outside these checks.
+
+#### Expiry before the final packet send
+
+The [direct contract](../../verification/llvm/mssql.finish_bulk.saw)
+covers both a full allocation and a packet with spare capacity. The
+visible length ranges from 8 through 32,767. The capacity `C` is at
+least the visible length and at least 512, with `C < 2^48`. The packet
+owns `C` arbitrary bytes and the allocator's eight zero guard bytes.
+The uncached runtime has an empty root slab and masked interrupts.
+The caller's runtime state must remain unchanged.
+
+On Darwin ARM64 the [clock assumption](deadlines.md#direct-caller-checks-with-the-darwin-clock-assumption)
+supplies one arbitrary sample. At or beyond the request deadline,
+the first checkpoint fails. The check grants no readable channel,
+session or service data and only the request deadline. It requires a
+timeout at `Send` with outcome `Unknown` and absent optional server
+and cleanup details.
+
+The [site checker](../../tools/llvm/wipe_sites.blood) requires a
+volatile zero fill of `C` bytes, the original empty assembly with a
+memory clobber on that pointer, then the sized release of the same
+pointer and capacity with unit stride. Only after optimization does the
+[proof adapter](../../tools/llvm/wipe_barrier.blood) replace the barrier
+in the verification copy. It assumes the barrier observes that address
+in program order and preserves application memory. The adapter also
+observes each possible call to `free` in the real sized deallocator.
+Reversing the instrumentation must recover the entire original LLVM
+text byte for byte.
+
+At any index below `C`, the observed byte must be zero both at the
+barrier and immediately before `free`. The trace requires these two
+events in order, exactly once, on the original allocation. An invalid
+transition cannot recover. A [separate check](../../verification/llvm/framing.saw)
+verifies the observer on arbitrary contents and prior phases in the same
+module. Controls change the announced capacity, the failure outcome and
+the expected byte in the spare region. Only the joint clock and barrier
+label qualifies this direct result. The host allocator, physical erasure
+and machine instruction ordering remain outside the proof.
 
 ### Clearing a reusable encoder
 
@@ -1215,9 +1254,9 @@ byte and clearing one byte of the guard.
 
 The barrier remains the original empty inline assembly with the
 memory clobber and the same pointer passed to the volatile fill.
-SAW does not execute or replace it. The checked wrapper must
-subsequently free the same address with capacity `C` and a byte
-stride of one.
+These independent release checks keep the barrier between the
+two verified regions. The checked wrapper must subsequently free
+the same address with capacity `C` and a byte stride of one.
 
 Joining the two observations depends on the empty compiler barrier
 preserving the descriptor and on normal runtime returns. The proofs

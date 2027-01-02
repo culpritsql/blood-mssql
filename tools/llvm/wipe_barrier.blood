@@ -1,0 +1,83 @@
+// Attach observations only after optimization. The observer writes to
+// its trace and leaves the allocator calls intact. Phase three absorbs a
+// duplicate, wrong address, wrong capacity or out-of-order operation.
+namespace checks
+
+priv const WIPE_TRACE: str = "__proof_wipe_trace"
+priv const WIPE_FIELDS: str = "{ ptr, i64, i64, i64, i64, i64 }"
+
+priv fn wipe_word(index: u64) -> str {
+    "ptr getelementptr inbounds ($WIPE_FIELDS, ptr @$WIPE_TRACE, i32 0, i32 $index)"
+}
+
+priv fn wipe_event_body() -> str {
+    let source = "define void @$WIPE_EVENT(ptr %base, i64 %capacity, i1 %release) #1 {\nentry:\n"
+    source.push("  %owner = load ptr, ptr @$WIPE_TRACE, align 8\n")
+    source.push("  %extent = load i64, ${wipe_word(1)}, align 8\n")
+    source.push("  %probe = load i64, ${wipe_word(2)}, align 8\n")
+    source.push("  %prior = load volatile i64, ${wipe_word(3)}, align 8\n")
+    source.push("  %event = zext i1 %release to i64\n")
+    source.push("  %expected = select i1 %release, i64 0, i64 %extent\n")
+    source.push("  %size = icmp eq i64 %capacity, %expected\n")
+    source.push("  %same = icmp eq ptr %owner, %base\n")
+    source.push("  %identity = and i1 %size, %same\n")
+    source.push("  %ordered = icmp eq i64 %prior, %event\n")
+    source.push("  %valid = and i1 %identity, %ordered\n")
+    source.push("  %next = add i64 %event, 1\n")
+    source.push("  %phase = select i1 %valid, i64 %next, i64 3\n")
+    source.push("  %address = getelementptr inbounds i8, ptr %base, i64 %probe\n")
+    source.push("  %byte = load volatile i8, ptr %address, align 1\n")
+    source.push("  %value = zext i8 %byte to i64\n")
+    source.push("  %record = select i1 %release, ${wipe_word(5)}, ${wipe_word(4)}\n")
+    source.push("  store volatile i64 %value, ptr %record, align 8\n")
+    source.push("  store volatile i64 %phase, ${wipe_word(3)}, align 8\n")
+    source.push("  ret void\n")
+    source.push("}")
+    move source
+}
+
+priv fn wipe_observations() -> Vec<(str, str)> {
+    let trace = "@$WIPE_TRACE = hidden global $WIPE_FIELDS zeroinitializer, align 8"
+    let declaration = "declare void @free(ptr) #1"
+    let body = "; Function Attrs: nounwind\n${wipe_event_body()}"
+    let barrier = memory_barrier(TAIL_DATA, 1, true)
+    let watch = "call void @$WIPE_EVENT(ptr $TAIL_DATA, i64 $TAIL_CAPACITY, i1 false)"
+    // The added capacity operand sits between the original fill and release.
+    let uses = "  uselistorder i64 $TAIL_CAPACITY, "
+    let edits: Vec<(str, str)> = [
+        ("\n@__blood_rt_tls =", "\n$trace\n@__blood_rt_tls ="),
+        ("\n$declaration\n", "\n$declaration\n\n$body\n"),
+        ("\n  $barrier\n", "\n  $watch\n"),
+        ("\n$uses{ 0, 2, 1 }\n", "\n$uses{ 0, 1, 3, 2 }\n"),
+    ]
+    for (data, input) in [("%rtfp_0.i.i", "%arg_0"), ("%rtfp_0.i221.i", "%arg_0"), ("%rtfp_0.i", "%arg_1")] {
+        let address = "\n  $data = inttoptr i64 $input to ptr\n"
+        let free = "  call void @free(ptr nonnull $data)\n  br label %common.ret\n"
+        let record = "  call void @$WIPE_EVENT(ptr $data, i64 0, i1 true)\n"
+        edits.push(("$address$free", "$address$record$free"))
+    }
+    move edits
+}
+
+priv fn bind_wipe_barrier(ir: str, symbol: str) -> str from {} fails { Failure } {
+    require_wipe_sites(ir, symbol)?
+    let edits = wipe_observations()
+    let observed = ir.clone()
+    for (original, watched) in edits { observed = replace_once(observed, original, watched)? }
+    edits.reverse()
+    let restored = observed.clone()
+    for (original, watched) in edits { restored = replace_once(restored, watched, original)? }
+    if restored != ir { fail .Evidence("unrecovered wipe barrier or release") }
+    move observed
+}
+
+priv fn prepare_wipe_barrier(dir: str, modules: Modules, spec: Contract, symbol: str)
+    needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    require_reader_allocation(spec)?
+    if spec.name != FINISH_BULK || modules.triple != DARWIN_ARM64 || !contract_body(spec, symbol) {
+        fail .Evidence("wrong final packet proof target")
+    }
+    let ir = verified_ir(dir, spec.name, .Host)?
+    write_verified_ir(dir, spec.name, .Host, bind_wipe_barrier(ir, symbol)?)?
+}

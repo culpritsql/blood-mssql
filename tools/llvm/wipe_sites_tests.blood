@@ -1,0 +1,81 @@
+namespace checks
+
+priv fn tail_clock_fixture() -> str {
+    let source = "  %gep_f_3 = getelementptr inbounds nuw i8, ptr %arg_2, i64 72\n"
+    source.push("  %areg_45.sroa.0.0.copyload = load i64, ptr %gep_f_3, align 8\n")
+    source.push("  %bsl_inv_8.i.i = or i1 %bsl_z_8.i.i, %bsl_nz_8.i.i\n")
+    source.push("  call void @llvm.assume(i1 %bsl_inv_8.i.i)\n")
+    source.push("  call void @llvm.assume(i1 %slen_1.i)\n")
+    source.push("  %tick = call i64 @clock_gettime_nsec_np(i32 8), !noalias !3")
+    clock_fixture(source)
+}
+
+test "final packet samples its deadline at the unique pre-send checkpoint" {
+    let ir = tail_clock_fixture()
+    let modules = Modules { directory: "", triple: DARWIN_ARM64 }
+    check_clock_origin(ir, modules, FINISH_BULK, "clock_owner")?
+    for (expected, wrong) in [
+        ("i64 72", "i64 64"), ("i32 8", "i32 7"), ("!noalias !3", "!noalias !4"),
+        ("%slen_1.i", "true"), ("  %tick =", "  call void @side_effect()\n  %tick ="),
+        ("entry_alloca:", "entry_alloca:\n  br i1 %ready, label %bypass, label %sample\nsample:"),
+    ] {
+        let changed = replace_once(ir, expected, wrong)?
+        assert (try check_clock_origin(changed, modules, FINISH_BULK, "clock_owner")).is_err()
+    }
+}
+
+priv fn tail_wipe_fixture() -> str {
+    let source = "target datalayout = \"$DARWIN_VERIFIED_LAYOUT\"\ntarget triple = \"$DARWIN_ARM64\"\n"
+    source.push("@__blood_rt_tls = hidden thread_local global [512 x i8] zeroinitializer\n")
+    source.push("define hidden void @\"packet\"() {\nentry_alloca:\n")
+    source.push("  $TAIL_DATA = load ptr, ptr %arg_4, align 8\n")
+    let field = "%slot_6.sroa.5.0.arg_4.sroa_idx"
+    source.push("  $field = getelementptr inbounds nuw i8, ptr %arg_4, i64 16\n")
+    source.push("  $TAIL_CAPACITY = load i64, ptr $field, align 8\n\n")
+    source.push("bb_5:\n  %r_4645 = phi i1 [ true, %bb_3 ], [ false, %bb_2 ]\n")
+    source.push("  %r_27.i.i.i.i.not = icmp eq i64 $TAIL_CAPACITY, 0\n")
+    source.push("  br i1 %r_27.i.i.i.i.not, label $TAIL_RELEASE_EXIT, label %bdfr_1.i\n\n")
+    source.push("bdfr_1.i:\n  call void @llvm.assume(i1 %bsl_nz_8.i.i)\n")
+    source.push("  call void @llvm.memset.p0.i64(ptr writeonly align 1 $TAIL_DATA, i8 0, i64 $TAIL_CAPACITY, i1 true)\n")
+    source.push("  call void asm sideeffect \"\", \"r,~{memory}\"(ptr nonnull captures(none) $TAIL_DATA) #1\n")
+    source.push("  %bdpi_1.i = ptrtoint ptr $TAIL_DATA to i64\n")
+    source.push("  %0 = call fastcc i8 @\"$FREE_PAYLOAD_SYMBOL\"(i64 %bdpi_1.i, i64 $TAIL_CAPACITY, i64 1) #15\n")
+    source.push("  br label $TAIL_RELEASE_EXIT\n\n  uselistorder i64 $TAIL_CAPACITY, { 0, 2, 1 }\n}\n")
+    source.push("declare void @free(ptr) #1\ndefine internal fastcc i8 @\"$FREE_PAYLOAD_SYMBOL\"() {\n")
+    for (ptr, arg) in [("%rtfp_0.i.i", "%arg_0"), ("%rtfp_0.i221.i", "%arg_0"), ("%rtfp_0.i", "%arg_1")] {
+        source.push("  $ptr = inttoptr i64 $arg to ptr\n  call void @free(ptr nonnull $ptr)\n  br label %common.ret\n")
+    }
+    source.push("}\nattributes #1 = { nounwind }\nattributes #15 = { noinline }\nuselistorder ptr @free, { 2, 1, 0 }\n")
+    move source
+}
+
+test "only the reviewed volatile wipe, barrier and original release accept observations" {
+    let ir = tail_wipe_fixture()
+    let bound = bind_wipe_barrier(ir, "packet")?
+    assert bound.split("call void @$WIPE_EVENT(").len() == 5
+    assert bound.split("call void @free(").len() == 4
+    assert bound.contains("i64 $TAIL_CAPACITY, i1 true)\n  call void @$WIPE_EVENT(ptr $TAIL_DATA, i64 $TAIL_CAPACITY, i1 false)")
+    assert (try bind_wipe_barrier(bound, "packet")).is_err()
+    assert (try bind_wipe_barrier(ir, "other")).is_err()
+    let barrier = memory_barrier(TAIL_DATA, 1, true)
+    let edits: Vec<(str, str)> = [
+        ("aarch64-apple-darwin", "aarch64-unknown-linux-gnu"), ("i64 16\n", "i64 8\n"),
+        ("load ptr, ptr %arg_4", "load ptr, ptr %arg_3"), ("$TAIL_CAPACITY, 0", "$TAIL_CAPACITY, 1"),
+        ("label %bdfr_1.i", "label %exit"), ("i8 0, i64", "i8 1, i64"),
+        ("$TAIL_CAPACITY, i1 true", "%length, i1 true"), ("i1 true)", "i1 false)"),
+        ("~{memory}", "~{flags}"), ("sideeffect \"\"", "sideeffect \"nop\""),
+        ("captures(none) $TAIL_DATA", "captures(none) %other"), ("nounwind", "nounwind nofree"),
+        (barrier.clone(), "call void @missing()"), (barrier.clone(), "$barrier\n  $barrier"),
+        (barrier.clone(), "call void @before()\n  $barrier"), (barrier.clone(), "$barrier\n  call void @after()"),
+        ("ptrtoint ptr $TAIL_DATA", "ptrtoint ptr %other"), ("$TAIL_CAPACITY, i64 1", "%length, i64 1"),
+        ("i64 1) #15", "i64 2) #15"), ("br label $TAIL_RELEASE_EXIT", "br label %other"),
+        ("@free(ptr nonnull %rtfp_0.i)", "@free(ptr nonnull %rtfp_0.i.i)"),
+        ("inttoptr i64 %arg_1", "inttoptr i64 %arg_2"), ("@free(ptr) #1", "@free(ptr) #15"),
+        ("@__blood_rt_tls", "@__proof_wipe_trace"), ("{ 2, 1, 0 }", "{ 1, 2, 0 }"),
+    ]
+    for (expected, wrong) in edits {
+        let changed = replace_once(ir, expected, wrong)?
+        assert (try bind_wipe_barrier(changed, "packet")).is_err()
+    }
+    assert (try bind_wipe_barrier("$ir\n  call void @free(ptr %extra)", "packet")).is_err()
+}
