@@ -95,6 +95,16 @@ socket still has an owner when lookup fails. Both require the compiled
 Separate ownership cases preserve both trust vectors and the original I/O
 detail pointer. The TLS package call and host lookup stay opaque.
 
+The [standard](../../verification/llvm/mssql.connect_with_stream_roots.saw)
+and [integrated](../../verification/llvm/mssql.connect_integrated_with_stream_roots.saw)
+explicit-root constructors repeat the four direct refusal cases with an
+empty store, a single anchor, and a pair of anchors plus a populated denial
+vector. Each DER buffer has its own pointer, symbolic length and guarded
+capacity. The runner checks the diagnostic copy before destruction, the
+anchor loop over the live count and each release against its own capacity.
+The direct cases retain the same joint assumption, preserve an inactive
+runtime root and perform no trust lookup or authentication.
+
 For explicit roots, five regions per caller check the descriptor and name,
 [the accepted trust store](../../verification/continuation/mssql.connect_with_stream_roots.anchors.saw),
 early refusal and the opening result. The success case moves all 120 bytes

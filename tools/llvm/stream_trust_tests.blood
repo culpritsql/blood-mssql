@@ -1,0 +1,90 @@
+namespace checks
+
+test "joint stream anchor release visits length and frees the original allocation by capacity" {
+    let body = std.text.join([
+        "entry:", "  %hv.unpack = load ptr, ptr %p, align 8",
+        "  %cap = getelementptr inbounds nuw i8, ptr %p, i64 16",
+        "  %room = load i64, ptr %cap, align 8", "  %idle = icmp eq i64 %room, 0",
+        "  br i1 %idle, label %done, label %held", "", "held:",
+        "  %len = getelementptr inbounds nuw i8, ptr %p, i64 8",
+        "  %hv.unpack3 = load i64, ptr %len, align 8",
+        "  call void @$DROP_ANCHOR_BUFFER.dloop(i64 %hv.unpack3, ptr %hv.unpack)",
+        "  %bits = ptrtoint ptr %hv.unpack to i64",
+        "  %result = call fastcc i8 @\"$FREE_PAYLOAD_SYMBOL\"(i64 %bits, i64 %room, i64 144) #0",
+        "  br label %done", "", "done:", "  ret void",
+    ], "\n")
+    require_stream_anchor_storage(body)?
+    for (before, after) in [
+        ("ptr %p, i64 16", "ptr %p, i64 8"), ("eq i64 %room", "ne i64 %room"),
+        ("i64 %hv.unpack3, ptr", "i64 %room, ptr"), ("ptr %hv.unpack)", "ptr %p)"),
+        ("ptrtoint ptr %hv.unpack", "ptrtoint ptr %p"), ("i64 144", "i64 136"),
+        ("i64 %room, i64 144", "i64 %hv.unpack3, i64 144"),
+    ] {
+        let changed = replace_once(body, before, after)?
+        assert (try require_stream_anchor_storage(changed)).is_err()
+    }
+}
+
+test "joint stream anchor loop follows each live DER descriptor and skips empty storage" {
+    let body = std.text.join([
+        "newFuncRoot:", "  br label %dloop", "", "dloop:",
+        "  %di = phi i64 [ 0, %newFuncRoot ], [ %dn, %advance ]",
+        "  %dc = icmp ult i64 %di, %hv.unpack3", "  br i1 %dc, label %dbody, label %dfree.exitStub",
+        "", "dbody:", "  %der = getelementptr inbounds %Anchor, ptr %hv.unpack, i64 %di, i32 1",
+        "  %cap = getelementptr inbounds nuw i8, ptr %der, i64 16",
+        "  %room = load i64, ptr %cap, align 8", "  %idle = icmp eq i64 %room, 0",
+        "  br i1 %idle, label %advance, label %held", "", "held:",
+        "  %base = load ptr, ptr %der, align 8", "  %bits = ptrtoint ptr %base to i64",
+        "  %result = call fastcc i8 @\"$FREE_PAYLOAD_SYMBOL\"(i64 %bits, i64 %room, i64 1) #0",
+        "  br label %advance", "", "advance:", "  %dn = add nuw i64 %di, 1", "  br label %dloop",
+        "", "dfree.exitStub:", "  ret void",
+    ], "\n")
+    require_stream_der_loop(body, "%Anchor")?
+    for (before, after) in [
+        ("[ 0, %newFuncRoot ]", "[ 1, %newFuncRoot ]"), ("ult i64", "ule i64"),
+        ("i64 %di, i32 1", "i64 0, i32 1"), ("i32 1", "i32 0"), ("ptr %der, i64 16", "ptr %der, i64 8"),
+        ("label %advance, label %held", "label %held, label %advance"),
+        ("load ptr, ptr %der", "load ptr, ptr %hv.unpack"), ("i64 1) #0", "i64 2) #0"),
+        ("add nuw i64 %di, 1", "add nuw i64 %di, 2"),
+    ] {
+        let changed = replace_once(body, before, after)?
+        assert (try require_stream_der_loop(changed, "%Anchor")).is_err()
+    }
+}
+
+test "joint stream refusal copies the diagnostic before releasing the original trust store once" {
+    let target = "@\"ctor.cold.6\"(ptr %__sret, ptr %areg_23, ptr %arg_2)"
+    let owner = std.text.join([
+        "define void @\"ctor\"(ptr %arg_2) {", "entry_alloca:",
+        "  call void @admitted(ptr %arg_2)",
+        "  %tag = phi i8 [ 1, %\"$FAILED_SOCKET_SYMBOL.exit.i\" ], [ 0, %bb_6.i ]",
+        "  %flag = trunc nuw i8 %tag to i1", "  %ok = icmp eq i1 %flag, false",
+        "  br i1 %ok, label %accepted, label %failed, !prof !1", "", "failed:",
+        "  call void $target #2", "  br label %common.ret", "", "common.ret:", "  ret void",
+    ], "\n")
+    let copy = pool_copy("memcpy", "%dst", "%from", 208)
+    let drop = "  call void @$DROP_TRUST_STORE(ptr nonnull %arg_2)"
+    let cleanup = std.text.join([
+        "", "define internal void $target #1 {", "newFuncRoot:",
+        "  %dst = getelementptr inbounds nuw i8, ptr %__sret, i64 8",
+        "  %from = getelementptr inbounds nuw i8, ptr %areg_23, i64 8",
+        copy.clone(), drop.clone(), "  store i8 1, ptr %__sret, align 1", "  ret void", "}",
+    ], "\n")
+    require_stream_trust(cleanup, owner, "ctor")?
+    for (before, after) in [
+        ("label %accepted, label %failed", "label %failed, label %accepted"),
+        ("i1 %flag, false", "i1 %flag, true"), ("ctor.cold.6", "ctor.cold.5"),
+        ("ptr %areg_23", "ptr %__sret"), ("ptr %arg_2) #2", "ptr %arg_3) #2"),
+    ] {
+        let changed = replace_once(owner, before, after)?
+        assert (try require_stream_trust(cleanup, changed, "ctor")).is_err()
+    }
+    for (before, after) in [
+        ("$copy\n$drop", "$drop\n$copy"), (drop.clone(), "$drop\n$drop"),
+        ("ptr nonnull %arg_2", "ptr nonnull %arg_3"), ("i64 208", "i64 200"),
+        ("store i8 1", "store i8 0"),
+    ] {
+        let changed = replace_once(cleanup, before, after)?
+        assert (try require_stream_trust(changed, owner, "ctor")).is_err()
+    }
+}
