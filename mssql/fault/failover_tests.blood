@@ -1,0 +1,251 @@
+// Both listeners are reachable on one port. Each call is an independent
+// application decision under the same logical name and connection string.
+namespace mssql
+
+@derive(Copy, Eq)
+priv enum FailoverStep { Original, StaleTrust, WrongName, Cancelled, Replacement }
+
+priv const RACE_DNS_MS: u64 = 2
+priv const RACE_TCP_MS: u64 = 3
+
+priv linear struct FailoverCluster {
+    priv original: std.os.Fd,
+    priv replacement: std.os.Fd,
+    priv config: Config,
+}
+
+priv fn open_cluster() -> FailoverCluster needs { std.sys.Net } fails { std.sys.IoError, ErrorKind } {
+    let original = open_listener()?
+    errdefer std.sys.Net.close_quiet(move original)
+    let port = std.sys.Net.local_port(original)?
+    let replacement = std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(port), .{ backlog: 1 })?
+    errdefer std.sys.Net.close_quiet(move replacement)
+    let source = "Server=tcp:db.example.test,$port;Database=s;User ID=test_driver;Password=fixture;"
+    source.push("Application Name=probe 🧪;MultiSubnetFailover=Yes;Encrypt=Strict")
+    let config = Config.from_ado(std.Redacted.new(move source))?
+    set_opening_budgets(mut config)
+    FailoverCluster { original, replacement, config }
+}
+
+priv fn close_cluster(move cluster: FailoverCluster) needs { std.sys.Net } {
+    let FailoverCluster { original, replacement, .. } = move cluster
+    std.sys.Net.close_quiet(move replacement)
+    std.sys.Net.close_quiet(move original)
+}
+
+priv fn active_listener(cluster: FailoverCluster, step: FailoverStep) -> view std.os.Fd from { cluster } {
+    if step == .Original { cluster.original } else { cluster.replacement }
+}
+
+priv fn cluster_answers(step: FailoverStep) -> Vec<str> {
+    if step == .Original || step == .Replacement { ["127.0.0.1", "::1"] }
+    else { ["::1", "127.0.0.1"] }
+}
+
+// On the last call the replacement wins even with the original first in DNS.
+// Only reorder simultaneous real completions. Never fabricate readiness.
+priv fn first_completion(step: FailoverStep) -> u64 { if step == .Replacement { 1 } else { 0 } }
+
+priv fn order_completions(mut events: Vec<std.sys.PollEvent>, first: u64) fails { std.sys.IoError } {
+    if events.len() != 2 || events[0].token.raw == events[1].token.raw ||
+        events[0].token.raw > 1 || events[1].token.raw > 1 {
+        fail std.sys.io(.Invalid, "expected two distinct TCP completions")
+    }
+    if events[0].token.raw != first {
+        let delay = events[0]
+        events[0] = events[1]
+        events[1] = delay
+    }
+}
+
+priv layer FailoverPoll(
+    trace: std.sync.Mutex<CandidateTrace>, first: u64, listener: std.os.Fd,
+    state: std.sync.Mutex<OpeningPeer>, gate: std.sync.Mutex<NextRead>,
+): std.sys.Poll needs {
+    std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sim.NetCtrl, std.sim.ClockCtrl, tls.Tls,
+} {
+    fn wait(
+        mut p: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, timeout: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        let racing = trace.with(|mut t: CandidateTrace| t.pollers_closed == 0)
+        if !racing { let _ = serve_opening_wait(listener, state, .Ready, gate)? }
+        let count = std.sys.Poll.wait(mut p, mut events, timeout)?
+        if racing && count > 0 { order_completions(mut events, first)? }
+        count
+    }
+    ..
+}
+
+priv fn check_failover_attempt(
+    trace: CandidateTrace, config: Config, step: FailoverStep,
+) needs { std.test.Asserts } fails { std.Malformed } {
+    let order: CandidateRelease = match step {
+        .Original | .Replacement => CandidateRelease.WatchFirst,
+        .StaleTrust | .WrongName => .SocketFirst,
+        .Cancelled => .BeforeWatch,
+    }
+    let winner = first_completion(step)
+    check_candidate_releases(trace, config.host, winner, order)
+    let ips = cluster_answers(step)
+    assert trace.starts.len() == 2
+    for i in 0u64..2 { assert trace.starts[i] == std.sys.SocketAddr.parse_ip(ips[i], config.port)? }
+    assert trace.finished.len() == 1 && trace.finished[0] == trace.registered[winner]
+    assert trace.deregistered.is_empty()
+}
+
+priv fn check_unused_listener(listener: std.os.Fd) needs { std.sys.Net, std.test.Asserts } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept_nonblocking(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    assert std.sys.Net.readable(peer)? == 0
+    std.sys.Net.set_nonblocking(peer, true)?
+    let bytes = std.bytes.Bytes.new()
+    assert std.sys.Net.recv_upto(peer, mut bytes, 1)? == 0 && bytes.is_empty()
+}
+
+priv fn check_rejected_identity(move peer: OpeningPeer)
+    needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError }
+{
+    let (hs, identity) = match move peer {
+        .Hello(pending, server) => (move pending, move server),
+        .Fault(e) => fail e,
+        other => {
+            close_opening_peer(move other)
+            fail PeerError.Assertion("identity failure did not stop at the handshake")
+        },
+    }
+    defer tls.Tls.close_server(move identity)
+    let final = try finish_opening_handshake(move hs)
+    match move final {
+        .Err(.Tls(_)) => (),
+        .Err(issue) => fail issue,
+        .Ok(open) => { close_peer(move open); fail PeerError.Assertion("unverified peer reached TDS") },
+    }
+}
+
+priv fn check_failover_peer(
+    move script: OpeningScript, listener: std.os.Fd, step: FailoverStep,
+) needs { std.sys.Net, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls, std.test.Asserts }
+    fails { PeerError, std.sys.IoError }
+{
+    if step == .Original || step == .Replacement { return inspect_opening_script(move script)? }
+    let OpeningScript { state, gate, .. } = move script
+    assert std.sync.Mutex.into_inner(move gate) is .All
+    let peer = std.sync.Mutex.into_inner(move state)
+    if step == .Cancelled {
+        defer close_opening_peer(move peer)
+        assert peer is .Listening(_)
+        return check_unused_listener(listener)?
+    }
+    check_rejected_identity(move peer)?
+}
+
+priv fn check_failover_result(
+    move result: Result<Conn, Error>, step: FailoverStep, start: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl, tls.Tls, std.test.Asserts }
+    fails { Error }
+{
+    let elapsed = std.sim.ClockCtrl.peek_ns() - start
+    match move result {
+        .Ok(conn) => {
+            assert step == .Original || step == .Replacement
+            assert elapsed == OPENING_LOGIN_NS && single_registration().is_some()
+            check_first_open_query(move conn, start)?
+        },
+        .Err(error) => {
+            assert error.cleanup.is_none() && error.server.is_none() && error.outcome == .NotSent
+            if step == .Cancelled {
+                assert elapsed == (RACE_DNS_MS + RACE_TCP_MS) * NS_PER_MS
+                assert error.stage == .Dial && error.kind == .Cancelled
+            } else {
+                assert step == .StaleTrust || step == .WrongName
+                assert elapsed == 30 * NS_PER_MS
+                check_open_error(error, if step == .WrongName { .WrongName } else { .Untrusted })
+                // The two fixture authorities deliberately have the same issuer name.
+                if step == .StaleTrust { assert error.kind is .Tls(.Cert { fault: .BadSignature, .. }) }
+            }
+        },
+    }
+}
+
+priv fn open_failover_candidate(
+    config: Config, step: FailoverStep, move roots: tls.TrustStore, listener: std.os.Fd,
+    script: OpeningScript, trace: view std.sync.Mutex<CandidateTrace>,
+) -> Result<(), Error> from {} needs {
+    std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Poll, tls.Tls,
+    std.sim.ClockCtrl, std.sim.NetCtrl, std.test.Asserts,
+} {
+    let start = std.sim.ClockCtrl.peek_ns()
+    provide {
+        CandidateDns(trace, config.host, cluster_answers(step)), DelayedDns(RACE_DNS_MS * NS_PER_MS),
+        DialDelays(RACE_TCP_MS, RACE_TCP_MS), CandidateNet(trace, config.port), CandidatePoll(trace),
+        FailoverPoll(trace, first_completion(step), listener, script.state, script.gate),
+    } {
+        let opened = try connect_with_roots(config, move roots)
+        try check_failover_result(move opened, step, start)
+    }
+}
+
+priv fn failover_round(
+    cluster: FailoverCluster, step: FailoverStep, identity: TestAuthority, move roots: tls.TrustStore,
+) needs {
+    std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Poll, tls.Tls,
+    std.sim.ClockCtrl, std.sim.NetCtrl, std.test.Asserts,
+} fails { PeerError, std.sys.IoError, std.Malformed, Error } {
+    let script = opening_script(.Ready, test_listener_identity(identity, [TDS_ALPN])?)
+    let trace = std.sync.Mutex.new<CandidateTrace>(.{})
+    let listener = active_listener(cluster, step)
+    let result = open_failover_candidate(cluster.config, step, move roots, listener, script, trace)
+    let report = std.sync.Mutex.into_inner(move trace)
+    check_failover_peer(move script, listener, step)?
+    if step == .Original { check_unused_listener(cluster.replacement)? }
+    else { check_unused_listener(cluster.original)? }
+    check_failover_attempt(report, cluster.config, step)?
+    assert network_resources() == NetworkResources { sockets: 2, pollers: 0 }
+    result?
+}
+
+priv fn cancelled_replacement(
+    cluster: FailoverCluster, cert: TestAuthority, reached: view std.sync.WaitFlag,
+) needs {
+    std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Poll, tls.Tls,
+    std.sim.ClockCtrl, std.sim.NetCtrl, std.test.Asserts,
+} fails { PeerError, tls.CertRejected, std.sys.IoError, std.Malformed, Error } {
+    provide { StopDialNet(.Completion, reached) } {
+        failover_round(cluster, .Cancelled, cert, simulated_roots(cert)?)?
+    }
+}
+
+@tag("fault")
+@timeout(ms: 15000)
+test "fresh parallel opens select a replacement listener, recheck its certificate and retire every socket" {
+    provide { SimulatedNetwork, tls.Unaudited, std.tasks.PoolTasks } {
+        defer assert_no_handles()
+        let cluster = open_cluster()?
+        defer close_cluster(move cluster)
+        let previous = simulated_certificate()?
+        defer std.mem.volatile_zero(mut previous.signing_key)
+        let next = issue_test_certificate(cluster.config.host)?
+        defer std.mem.volatile_zero(mut next.signing_key)
+        let wrong = issue_test_certificate("other.example.test")?
+        defer std.mem.volatile_zero(mut wrong.signing_key)
+        assert previous.root != next.root
+        failover_round(cluster, .Original, previous, simulated_roots(previous)?)?
+        failover_round(cluster, .StaleTrust, next, simulated_roots(previous)?)?
+        failover_round(cluster, .WrongName, wrong, simulated_roots(wrong)?)?
+        let reached = std.sync.WaitFlag.new()
+        defer reached.close()
+        scope {
+            let token = std.tasks.scope_token()
+            let cancel = fork {
+                let ready = reached.wait_timeout(RENDEZVOUS_NS)
+                if ready { token.cancel() }
+                ready
+            }
+            try { cancelled_replacement(cluster, next, reached)? } catch {
+                e => { let _ = cancel.join_ok(); fail e },
+            }
+            assert cancel.join_ok()
+        }
+        failover_round(cluster, .Replacement, next, simulated_roots(next)?)?
+    }
+}

@@ -1,0 +1,103 @@
+// One dial call may acquire several sockets. The racing poller must
+// retire before any losing socket and before the TLS registration.
+namespace mssql
+
+priv struct CandidateTrace {
+    priv names: Vec<str> = [],
+    priv serial: u64 = 0,
+    priv starts: Vec<std.sys.SocketAddr> = [],
+    priv registered: Vec<i32> = [],
+    priv tokens: Vec<u64> = [],
+    priv finished: Vec<i32> = [],
+    priv deregistered: Vec<i32> = [],
+    priv closed: Vec<i32> = [],
+    priv pollers_closed_at_release: Vec<u64> = [],
+    priv watches: Vec<i32> = [],
+    priv sockets_closed_at_watch: u64 = 0,
+    priv pollers_closed: u64 = 0,
+}
+
+priv layer CandidateDns(trace: std.sync.Mutex<CandidateTrace>, name: str, answers: Vec<str>): std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        trace.with(|mut t: CandidateTrace| { t.names.push(host.clone()) })
+        if host == name { answers.clone() } else { [] }
+    }
+}
+
+priv layer CandidateNet(trace: std.sync.Mutex<CandidateTrace>, port: u16): std.sys.Net needs { std.sys.Net } {
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        trace.with(|mut t: CandidateTrace| { t.serial += 1 })
+        fail std.sys.io(.Denied, "unexpected serial dial")
+    }
+    fn connect_start(addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        trace.with(|mut t: CandidateTrace| { t.starts.push(addr) })
+        if addr != std.sys.SocketAddr.localhost_v6(port) && addr != std.sys.SocketAddr.localhost(port) {
+            fail std.sys.io_of(std.os.ENETUNREACH, "no route")
+        }
+        std.sys.Net.connect_start(addr)?
+    }
+    fn connect_finish(fd: std.os.Fd) fails { std.sys.IoError } {
+        let id = fd.borrow().raw_fd()
+        trace.with(|mut t: CandidateTrace| { t.finished.push(id) })
+        std.sys.Net.connect_finish(fd)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let id = fd.borrow().raw_fd()
+        trace.with(|mut t: CandidateTrace| {
+            t.closed.push(id)
+            t.pollers_closed_at_release.push(t.pollers_closed)
+        })
+        std.sys.Net.close(move fd)?
+    }
+    ..
+}
+
+priv layer CandidatePoll(trace: std.sync.Mutex<CandidateTrace>): std.sys.Poll needs { std.sys.Poll } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        trace.with(|mut t: CandidateTrace| {
+            if t.pollers_closed == 0 {
+                t.registered.push(fd)
+                t.tokens.push(token.raw)
+            } else {
+                t.watches.push(fd)
+                t.sockets_closed_at_watch = t.closed.len()
+            }
+        })
+        std.sys.Poll.register(mut p, fd, token, interest)?
+    }
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        trace.with(|mut t: CandidateTrace| {
+            if t.pollers_closed == 0 { t.deregistered.push(fd) }
+        })
+        std.sys.Poll.deregister(mut p, fd)?
+    }
+    fn close(mut p: std.sys.Poller) fails { std.sys.IoError } {
+        trace.with(|mut t: CandidateTrace| { t.pollers_closed += 1 })
+        std.sys.Poll.close(mut p)?
+    }
+    ..
+}
+
+@derive(Copy, Eq)
+priv enum CandidateRelease { BeforeWatch, SocketFirst, WatchFirst }
+
+// Compare the release calls against both acquired descriptors. Watching
+// either endpoint before retiring the losing socket is an invalid handoff.
+priv fn check_candidate_releases(
+    t: CandidateTrace, host: str, winner: u64, order: CandidateRelease,
+) needs { std.test.Asserts } {
+    assert t.names.len() == 1 && t.names[0] == host && t.serial == 0
+    assert t.registered.len() == 2 && t.registered[0] != t.registered[1]
+    assert t.tokens.len() == 2 && t.tokens[0] == 0 && t.tokens[1] == 1
+    assert winner < 2
+    let selected = t.registered[winner]
+    assert t.closed.len() == 2 && t.closed[0] == t.registered[1 - winner] && t.closed[1] == selected
+    assert t.pollers_closed_at_release.len() == 2 && t.pollers_closed_at_release[0] == 1
+    if order == .BeforeWatch {
+        assert t.pollers_closed == 1 && t.watches.is_empty()
+    } else {
+        assert t.pollers_closed == 2 && t.watches.len() == 1
+        assert t.watches[0] == selected && t.sockets_closed_at_watch == 1
+    }
+    assert t.pollers_closed_at_release[1] == (if order == .WatchFirst { 2u64 } else { 1u64 })
+}
