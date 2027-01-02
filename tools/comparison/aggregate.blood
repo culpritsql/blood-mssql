@@ -5,12 +5,38 @@ namespace checks
 priv struct QueryTimes {
     priv cpu_ns: u64 = 0,
     priv elapsed_ns: u64 = 0,
+    priv peak_rss_bytes: u64 = 0,
     priv durations: Vec<u64> = [],
+    priv process: Vec<u64> = [],
 }
 
 priv fn add_measurement(total: u64, ns: u64) -> u64 fails { Failure } {
     if ns == 0 || ns > std.u64.MAX - total { fail .Evidence("invalid comparison timing total") }
     total + ns
+}
+
+// The per-process rank uses this process's samples. The pooled rank
+// is computed later over all raw durations, never over these p95s.
+priv fn collect_process(
+    mut times: QueryTimes, report: PeerReport<ClientRun>, driver: str, position: u64,
+) -> DriverTotals from {} fails { Failure } {
+    let client = report.client
+    if client.samples.len() != BENCHMARK_SAMPLES { fail .Evidence("incomplete comparison process") }
+    if report.peak_rss_bytes == 0 { fail .Evidence("missing peak RSS") }
+    let start = times.elapsed_ns
+    times.cpu_ns = add_measurement(times.cpu_ns, client.cpu_ns)?
+    times.peak_rss_bytes = std.num.max(times.peak_rss_bytes, report.peak_rss_bytes)
+    times.process.clear()
+    for query in client.samples {
+        times.elapsed_ns = add_measurement(times.elapsed_ns, query.duration_ns)?
+        times.durations.push(query.duration_ns)
+        times.process.push(query.duration_ns)
+    }
+    times.process.sort()
+    .{
+        name: driver.clone(), elapsed_ns: times.elapsed_ns - start, cpu_ns: client.cpu_ns,
+        p95_ns: query_percentile(times.process, 95), peak_rss_bytes: report.peak_rss_bytes, position,
+    }
 }
 
 priv fn collect_pair(
@@ -24,19 +50,9 @@ priv fn collect_pair(
         if next == directions.len() || pass.direction != directions[next] {
             fail .Evidence("unexpected comparison order for $driver $shape")
         }
-        let client = pass.receipt.client
-        if client.samples.len() != BENCHMARK_SAMPLES { fail .Evidence("incomplete comparison process") }
-        let start = times.elapsed_ns
         let index = times.durations.len() / BENCHMARK_SAMPLES
         if index >= orders.len() { fail .Evidence("unexpected comparison process") }
-        times.cpu_ns = add_measurement(times.cpu_ns, client.cpu_ns)?
-        for query in client.samples {
-            times.elapsed_ns = add_measurement(times.elapsed_ns, query.duration_ns)?
-            times.durations.push(query.duration_ns)
-        }
-        record_driver(mut orders[index], .{
-            name: driver.clone(), elapsed_ns: times.elapsed_ns - start, cpu_ns: client.cpu_ns, position: position + 1,
-        })
+        record_driver(mut orders[index], collect_process(mut times, pass.receipt, driver, position + 1)?)
         next += 1
     }
     if next != directions.len() { fail .Evidence("incomplete comparison round for $driver $shape") }
@@ -68,7 +84,10 @@ priv fn summarize_queries(
         "${times.elapsed_ns}", "${times.cpu_ns}", "$cpu", "$rate", "${query_percentile(sorted, 50)}",
         "${query_percentile(sorted, 95)}", "${query_percentile(sorted, 99)}", "${sorted[samples - 1]}",
     ])?
-    .{ name: driver.clone(), elapsed_ns: times.elapsed_ns, cpu_ns: times.cpu_ns }
+    .{
+        name: driver.clone(), elapsed_ns: times.elapsed_ns, cpu_ns: times.cpu_ns,
+        p95_ns: query_percentile(sorted, 95), peak_rss_bytes: times.peak_rss_bytes,
+    }
 }
 
 // Keep the checked integer totals for audit. The rounded columns of the

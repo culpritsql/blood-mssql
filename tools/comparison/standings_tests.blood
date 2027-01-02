@@ -40,23 +40,23 @@ test "standings select the fastest shared driver per workload and per order in e
     assert standings_row(jobs, false, .Driver("tedious"))? == ["tedious", "0/2", "-", "0", "0", "0", "0", "0", "-"]
     assert standings_row(jobs, false, .Driver("go"))? == ["go", "1/2", "0.800", "0", "0", "0", "0", "0", "Numeric"]
     assert standings_row(jobs, false, .Driver("tiberius"))? == ["tiberius", "1/2", "2.400", "1", "0", "1", "1", "1", "-"]
-    assert standings_row(jobs, false, .FastestRust)? == ["fastest Rust", "2/2", "1.700", "1", "1", "0", "1", "0", "-"]
-    assert standings_row(jobs, false, .FastestOther)? == ["fastest other", "2/2", "0.900", "0", "1", "0", "0", "0", "Numeric"]
-    assert standings_row(jobs, true, .FastestRust)? == ["fastest Rust", "2/2", "3.400", "2", "0", "2", "2", "2", "-"]
-    assert standings_row(jobs, true, .FastestOther)? == ["fastest other", "2/2", "1.800", "2", "0", "2", "1", "1", "-"]
+    assert standings_row(jobs, false, .BestRust)? == ["fastest Rust", "2/2", "1.700", "1", "1", "0", "1", "0", "-"]
+    assert standings_row(jobs, false, .BestOther)? == ["fastest other", "2/2", "0.900", "0", "1", "0", "0", "0", "Numeric"]
+    assert standings_row(jobs, true, .BestRust)? == ["fastest Rust", "2/2", "3.400", "2", "0", "2", "2", "2", "-"]
+    assert standings_row(jobs, true, .BestOther)? == ["fastest other", "2/2", "1.800", "2", "0", "2", "1", "1", "-"]
 }
 
 test "pooled wins and the twofold threshold use exact integer comparisons near the u64 limit" {
     let limit = std.u64.MAX
-    assert meets_throughput_target(limit / 2, limit)
-    assert !meets_throughput_target(limit / 2 + 1, limit)
-    let faster = ThroughputRatio { blood_ns: limit - 1, other_ns: limit }
-    let slower = ThroughputRatio { blood_ns: limit, other_ns: limit - 1 }
-    assert compare_throughput(faster, slower) == .Greater
-    let close: Vec<ThroughputRatio> = [faster, slower]
-    assert median_throughput(mut close)? == "1.000"
-    let ratios: Vec<ThroughputRatio> = [faster, .{ blood_ns: 1, other_ns: limit }, .{ blood_ns: 3, other_ns: 4 }]
-    assert median_throughput(mut ratios)? == "1.333"
+    assert meets_comparison_target(limit / 2, limit)
+    assert !meets_comparison_target(limit / 2 + 1, limit)
+    let faster = CostRatio { blood_cost: limit - 1, other_cost: limit }
+    let slower = CostRatio { blood_cost: limit, other_cost: limit - 1 }
+    assert compare_cost_ratio(faster, slower) == .Greater
+    let close: Vec<CostRatio> = [faster, slower]
+    assert median_cost_ratio(mut close)? == "1.000"
+    let ratios: Vec<CostRatio> = [faster, .{ blood_cost: 1, other_cost: limit }, .{ blood_cost: 3, other_cost: 4 }]
+    assert median_cost_ratio(mut ratios)? == "1.333"
 
     let order = ComparisonTotals {}
     record_driver(mut order, .{ name: "blood", elapsed_ns: limit / 2 - 1, cpu_ns: 1 })
@@ -65,16 +65,84 @@ test "pooled wins and the twofold threshold use exact integer comparisons near t
     record_driver(mut pooled, .{ name: "blood", elapsed_ns: limit - 3, cpu_ns: 2 })
     record_driver(mut pooled, .{ name: "go", elapsed_ns: limit - 1, cpu_ns: 2 })
     let job = WorkloadTotals { shape: "Numeric", pooled: move pooled, orders: [order.clone(), move order] }
-    assert standings_row([move job], false, .FastestOther)? == ["fastest other", "1/1", "1.000", "1", "0", "1", "0", "0", "-"]
+    assert standings_row([move job], false, .BestOther)? == ["fastest other", "1/1", "1.000", "1", "0", "1", "0", "0", "-"]
 }
 
 test "every order needs comparable timings even after the first missed target" {
     let totals = ComparisonTotals {}
     record_driver(mut totals, .{ name: "blood", elapsed_ns: 10, cpu_ns: 1 })
-    assert (try throughput_ratio(totals, true, .FastestOther)) is .Err(.Evidence(_))
-    assert throughput_ratio(totals, false, .FastestOther)? is .None
+    assert (try cost_ratio(totals, true, .BestOther)) is .Err(.Evidence(_))
+    assert cost_ratio(totals, false, .BestOther)? is .None
     let missing = totals.clone()
     record_driver(mut totals, .{ name: "go", elapsed_ns: 19, cpu_ns: 1 })
-    assert (try smallest_order_ratio([], false, .FastestOther)) is .Err(.Evidence(_))
-    assert (try smallest_order_ratio([move totals, move missing], false, .FastestOther)) is .Err(.Evidence(_))
+    assert (try smallest_order_ratio([], false, .BestOther)) is .Err(.Evidence(_))
+    assert (try smallest_order_ratio([move totals, move missing], false, .BestOther)) is .Err(.Evidence(_))
+}
+
+test "p95 ranks all samples and peak memory takes the maximum across processes" {
+    let job = replay_workload("Numeric")?
+    let runs: Vec<ClientPass> = []
+    for direction in replay_directions() {
+        let forward = direction == "Forward"
+        let report = client_fixture(job)
+        report.peak_rss_bytes = if forward { 90 } else { 75 }
+        report.client.cpu_ns = if forward { 20 } else { 40 }
+        for i in 0..report.client.samples.len() {
+            report.client.samples[i].duration_ns = if !forward { 10 } else if i < 2 { 30 } else { 5 }
+        }
+        runs.push(.{
+            direction: direction.clone(), shape: job.shape.clone(), driver: "blood", receipt: move report,
+        })
+    }
+    let table = ""
+    let orders = [ComparisonTotals {}, ComparisonTotals {}]
+    let totals = summarize_queries(mut table, mut orders, job, "blood", [move runs])?
+    let assert .Some(first) = orders[0].pull
+    let assert .Some(last) = orders[1].pull
+    assert first.p95_ns == 30 && last.p95_ns == 10 && totals.p95_ns == 10
+    assert first.peak_rss_bytes == 90 && last.peak_rss_bytes == 75 && totals.peak_rss_bytes == 90
+    assert first.cpu_ns == 20 && last.cpu_ns == 40 && totals.cpu_ns == 60
+    assert first.elapsed_ns == 175 && last.elapsed_ns == 250 && totals.elapsed_ns == 425
+}
+
+test "each measure selects its own lowest shared cost without changing the fastest driver" {
+    let totals = ComparisonTotals {}
+    record_driver(mut totals, .{ name: "blood", elapsed_ns: 5, cpu_ns: 20, p95_ns: 3, peak_rss_bytes: 100 })
+    record_driver(mut totals, .{ name: "go", elapsed_ns: 10, cpu_ns: 80, p95_ns: 9, peak_rss_bytes: 500 })
+    record_driver(mut totals, .{ name: "mssql-rs", elapsed_ns: 20, cpu_ns: 10, p95_ns: 6, peak_rss_bytes: 250 })
+    record_driver(mut totals, .{ name: "tiberius", elapsed_ns: 30, cpu_ns: 70, p95_ns: 4, peak_rss_bytes: 390 })
+    record_driver(mut totals, .{ name: "sqlclient", elapsed_ns: 40, cpu_ns: 30, p95_ns: 7, peak_rss_bytes: 200 })
+    let work = WorkloadTotals { shape: "Numeric", pooled: totals.clone(), orders: [move totals] }
+    let jobs = [move work]
+    assert standings_row(jobs, false, .BestOther)?[2] == "2.000"
+    assert standings_row(jobs, false, .BestOther, .Cpu)?[2] == "0.500"
+    assert standings_row(jobs, false, .BestOther, .P95)?[2] == "1.333"
+    assert standings_row(jobs, false, .BestOther, .PeakRss)?[2] == "2.000"
+    assert standings_row(jobs, false, .BestRust, .PeakRss)?[2] == "2.500"
+}
+
+test "incomplete cost reports never appear as favorable comparisons" {
+    let totals = ComparisonTotals {}
+    record_driver(mut totals, .{ name: "blood", elapsed_ns: 5, cpu_ns: 20, peak_rss_bytes: 50 })
+    record_driver(mut totals, .{ name: "go", elapsed_ns: 10, cpu_ns: 20, p95_ns: 8 })
+    assert (try cost_ratio(totals, false, .BestOther, .P95)) is .Err(.Evidence(_))
+    assert (try cost_ratio(totals, false, .BestOther, .PeakRss)) is .Err(.Evidence(_))
+}
+
+priv fn cost_job(shape: str, cpu: u64, rss: u64) -> WorkloadTotals from {} {
+    let totals = ComparisonTotals {}
+    record_driver(mut totals, .{ name: "blood", elapsed_ns: 10, cpu_ns: 10, p95_ns: 10, peak_rss_bytes: 10 })
+    record_driver(mut totals, .{ name: "mssql-rs", elapsed_ns: 20, cpu_ns: cpu, p95_ns: 20, peak_rss_bytes: rss })
+    .{ shape: shape.clone(), pooled: totals.clone(), orders: [move totals] }
+}
+
+test "the all-measures target requires the same workload, orders and methods" {
+    let jobs = [
+        cost_job("Char", 19, 20), cost_job("Binary", 20, 10), cost_job("Date", 20, 20),
+        WorkloadTotals { shape: "Absent", pooled: ComparisonTotals {}, orders: [] },
+    ]
+    let table = ""
+    append_joint_result(mut table, "Pull", jobs, false)?
+    assert table == "Pull led on 2/3, reached 2× on 1/3. Below target on Char, Binary.\n"
+    assert (try append_joint_result(mut table, "Visit", jobs, true)) is .Err(.Evidence(_))
 }

@@ -78,25 +78,35 @@ for the complete 53-workload catalog or its 37-workload predecessor. It
 then rebuilds each applicable summary, Rust, paired and aggregate table
 byte for byte. Partial catalogs and mixed rounds fail the audit.
 
-After every check passes, the audit prints a throughput table for each
-Blood API in the report. Each row compares the API with one other driver,
-the fastest supported Rust driver or the fastest of all measured non-Blood
-drivers. `shared` counts the workloads both sides support out of the full
-catalog. Unsupported pairs contribute nothing to either wins or losses.
+After every check passes, the audit compares each Blood API with each
+other client, the best supported Rust client and the best supported peer
+overall. A different peer can lead each measure, workload and order.
+`shared` counts only workloads supported by both sides. Every ratio is the
+peer's cost divided by Blood's cost, so a value over one favors Blood.
 
-For each shared workload, the audit sums elapsed query times across both
-orders and all rounds. The throughput ratio is the competitor’s total
-divided by Blood’s total for the same row count. The median gives each
-workload equal weight and averages the middle two ratios for even counts.
-A win requires strictly less pooled time. Ties count separately and the last
-column names the pooled losses. `wins all runs` counts strict wins in both
-orders of every round. A tie in one order rules out an all-orders win.
+| Table | Cost for one workload across all rounds and orders |
+| --- | --- |
+| Throughput | Sum of query durations for the same number of rows |
+| CPU per row | Total client CPU time for the same number of rows |
+| Query p95 | Nearest-rank 95th percentile of the individual query durations |
+| Peak RSS | Highest process reading, including startup and warm-up |
 
-`pooled≥2×` counts workloads where Blood takes at most half the pooled
-competitor time. `every pass≥2×` requires that margin in both orders of
-every round. The fastest rows choose the leader separately for each pooled
-workload and again for each pass. All comparisons use exact elapsed times.
-Only the printed median is rounded.
+The median gives each shared workload equal weight and averages the
+middle two ratios for even counts. A pooled win requires strictly lower
+cost. Ties count separately and the last column names pooled losses.
+`wins all runs` requires a strict win in each order of every round.
+
+`pooled≥2×` counts workloads where Blood has at most half the pooled cost.
+`every pass≥2×` requires that margin in every order. The final two lines
+of a paired audit count workloads that meet the threshold **on all four
+measures at once**. For example, a throughput win on integers and a CPU
+win on strings do not count as one joint win. Comparisons use exact
+integer costs. Only the displayed median is rounded.
+
+The Rust TSV files keep the CPU time of the **fastest** Rust process beside
+its elapsed time. The CPU table in the audit independently chooses the
+lowest CPU time. [Memory and timing details](#reading-the-evidence) explain why
+a peak process reading cannot give per-row allocations.
 
 A pass establishes internal consistency. It cannot authenticate the recorded
 source, prove that the controls ran or reproduce the timings. Include all
