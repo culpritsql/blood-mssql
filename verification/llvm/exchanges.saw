@@ -2300,6 +2300,56 @@ let delivery_outputs typed = do {
 let procedure_pair words =
     llvm_struct_type [llvm_array words (llvm_int 64),llvm_array 3 (llvm_int 64)];
 
+// Model a server message whose three strings have independent backing
+// storage. Their bytes and the inactive fields of the error stay unreadable.
+let owned_server_message = do {
+    text <- stored_io_message true;
+    server <- stored_io_message true;
+    procedure <- stored_io_message true;
+    details <- llvm_fresh_var "server metadata" (llvm_array 2 (llvm_int 64));
+    let bind item = do {
+        closing_tag (llvm_elem item 0) {{ 1 : [8] }};
+        let field index = llvm_cast_pointer (llvm_elem item index) (llvm_array 3 (llvm_int 64));
+        text (field 1);
+        server (field 4);
+        procedure (field 7);
+        llvm_points_to_at_type (llvm_elem item 10) (llvm_array 2 (llvm_int 64)) (llvm_term details);
+    };
+    return bind;
+};
+
+// ATTENTION can attach both a server message and an I/O cleanup error
+// to the primary interruption. A completed server failure has no cleanup.
+let receive_diagnostic interrupted = do {
+    server <- owned_server_message;
+    cause <- llvm_fresh_var "receive cause" (llvm_int 8);
+    if interrupted then llvm_precond {{ (cause == 13) || (cause == 14) }}
+    else llvm_precond {{ cause == 12 }};
+    cleanup <- if interrupted then owned_io_cause (stored_io_message true)
+        else return (\slot -> return ());
+    let outcome = if interrupted then {{ 1 : [8] }} else {{ 2 : [8] }};
+    let bind item = do {
+        server item;
+        close_cleanup_tag item interrupted;
+        cleanup (llvm_elem item 13);
+        closing_tag (llvm_elem item 19) cause;
+        llvm_points_to_at_type (llvm_elem item 25) (llvm_int 16) (llvm_term {{ outcome # (9 : [8]) }});
+    };
+    return bind;
+};
+
+let verify_receive_error interrupted transfer = do {
+    image <- verify_contract (do {
+        values <- llvm_fresh_var "receive error" (llvm_array 26 (llvm_int 64));
+        transfer (\item -> llvm_points_to item (llvm_term values));
+    });
+    owned <- verify_reader (do {
+        bind <- receive_diagnostic interrupted;
+        transfer bind;
+    });
+    return ();
+};
+
 // Both completion callers move the same 80-byte query and 24-byte
 // output descriptor into a fresh buffer. The output source is retired.
 let publish_delivery typed check_status = verify_reader (do {
