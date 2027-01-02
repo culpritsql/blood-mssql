@@ -3,19 +3,22 @@
 namespace tds
 
 priv const WINDOWS1252_LANES: u64 = 16
+priv const WINDOWS1252_SCAN_BLOCKS: u64 = 4
+priv const WINDOWS1252_WIDTH_SHIFT: u32 = 30
 
-// The low bytes hold one complete UTF-8 scalar in wire order. The high
-// byte holds its width. Use the same mapping as the inline conversion.
+// The low bytes hold one complete UTF-8 scalar in wire order. The
+// top two bits bound the advance to three bytes at every table load.
+// Use the same mapping as the inline conversion.
 priv const WINDOWS1252_UTF8: [u32; 256] = {
     let words = [0u32; 256]
     for i in 0u64..256 {
         let c = std.text.windows_1252_char(i.to_u8())
         words[i] = if c < 0x80 {
-            0x0100_0000 | c
+            (1u32 << WINDOWS1252_WIDTH_SHIFT) | c
         } else if c < 0x800 {
-            0x0200_80c0 | (c >> 6) | ((c & 63) << 8)
+            (2u32 << WINDOWS1252_WIDTH_SHIFT) | 0x80c0 | (c >> 6) | ((c & 63) << 8)
         } else {
-            0x0380_80e0 | (c >> 12) | (((c >> 6) & 63) << 8) | ((c & 63) << 16)
+            (3u32 << WINDOWS1252_WIDTH_SHIFT) | 0x80_80e0 | (c >> 12) | (((c >> 6) & 63) << 8) | ((c & 63) << 16)
         }
     }
     words
@@ -25,33 +28,41 @@ priv const WINDOWS1252_UTF8: [u32; 256] = {
 // can require a third one. Out-of-range swizzle indices contribute zero.
 priv const WINDOWS1252_THIRD_BYTE: [u8; 32] = {
     let extra = [0u8; 32]
-    for i in 0u64..32 { extra[i] = ((WINDOWS1252_UTF8[i + 0x80] >> 24) - 2).to_u8() }
+    for i in 0u64..32 { extra[i] = ((WINDOWS1252_UTF8[i + 0x80] >> WINDOWS1252_WIDTH_SHIFT) - 2).to_u8() }
     extra
 }
 
 @inline(always)
 priv fn windows1252_extra(block: simd<u8, 16>) -> u64 {
     let high_bit = std.simd.u8x16.splat(0x80)
-    let mask = (block >= high_bit).bitmask()
-    if mask == 0 { return 0 }
     let lower = std.simd.u8x16.load(WINDOWS1252_THIRD_BYTE, 0)
     let upper = std.simd.u8x16.load(WINDOWS1252_THIRD_BYTE, 16)
     let left = std.simd.u8x16.swizzle(lower, block ^ high_bit)
     let right = std.simd.u8x16.swizzle(upper, block ^ std.simd.u8x16.splat(0x90))
-    mask.popcount().to_u64() + std.simd.u8x16.reduce_add(left | right).to_u64()
+    let high = block >> std.simd.u8x16.splat(7)
+    // Each lane adds at most 1 + 1 and all sixteen sum to at most 32.
+    let extra = std.simd.u8x16.wrapping_add(high, left | right)
+    std.simd.u8x16.reduce_add(extra).to_u64()
 }
 
 priv fn windows1252_size(bytes: [u8]) -> u64 {
     let size = bytes.len()
     let pos = 0u64
     while pos + WINDOWS1252_LANES <= bytes.len() {
-        let extra = windows1252_extra(std.simd.u8x16.load(bytes, pos))
+        // Count up to four full blocks before deciding whether to
+        // skip an ASCII run. Short ASCII gaps stay in the same scan.
+        let blocks = std.num.min((bytes.len() - pos) / WINDOWS1252_LANES, WINDOWS1252_SCAN_BLOCKS)
+        let extra = 0u64
+        for i in 0..blocks {
+            let at = pos + i * WINDOWS1252_LANES
+            extra += windows1252_extra(std.simd.u8x16.load(bytes, at))
+        }
         size += extra
-        pos += WINDOWS1252_LANES
+        pos += blocks * WINDOWS1252_LANES
         if extra == 0 { pos = std.bytes.find_non_ascii(bytes, pos, bytes.len()) }
     }
     for i in pos..bytes.len() {
-        size += (WINDOWS1252_UTF8[bytes[i].to_u64()] >> 24).to_u64() - 1
+        size += (WINDOWS1252_UTF8[bytes[i].to_u64()] >> WINDOWS1252_WIDTH_SHIFT).to_u64() - 1
     }
     size
 }
@@ -60,16 +71,27 @@ priv fn windows1252_size(bytes: [u8]) -> u64 {
 priv fn store_windows1252(mut dst: [u8], at: u64, byte: u8) -> u64 {
     let word = WINDOWS1252_UTF8[byte.to_u64()]
     std.bytes.store_u32_le_slice(mut dst, at, word)
-    at + (word >> 24).to_u64()
+    at + (word >> WINDOWS1252_WIDTH_SHIFT).to_u64()
 }
 
 priv const WINDOWS1252_BATCH: u64 = 8
 priv const WINDOWS1252_PADDING: u64 = 3
 priv const WINDOWS1252_HIGH_BITS: u64 = 0x8080_8080_8080_8080
 
-// Each four-byte store advances by one to three bytes. Reserve three
-// input bytes for the tail so every store fits the exact UTF-8 output
-// and later writes overwrite all padding, including the width byte.
+// Each store starts one to three bytes after its predecessor.
+// The last of n four-byte stores ends at or before 3*n + 1.
+priv const WINDOWS1252_WORD_SPACE: u64 = 3 * WINDOWS1252_BATCH + 1
+priv const WINDOWS1252_BLOCK_SPACE: u64 = 3 * WINDOWS1252_LANES + 1
+
+@inline(always)
+priv fn pack_windows1252(bytes: [u8], mut dst: [u8]) -> u64 {
+    let count = 0u64
+    for byte in bytes { count = store_windows1252(mut dst, count, byte) }
+    count
+}
+
+// Keep three input bytes after every packed group. Even if all three
+// are ASCII, later writes overwrite each padding byte and width tag.
 priv fn write_windows1252(bytes: [u8], mut dst: [u8]) {
     let used = 0u64
     let start = 0u64
@@ -90,16 +112,27 @@ priv fn write_windows1252(bytes: [u8], mut dst: [u8]) {
             }
             std.bytes.store_u64_le_slice(mut dst, used, word)
             used += WINDOWS1252_BATCH
+        } else if start + WINDOWS1252_LANES + WINDOWS1252_PADDING <= bytes.len()
+            && used + WINDOWS1252_BLOCK_SPACE <= dst.len() {
+            let end = start + WINDOWS1252_LANES
+            used += pack_windows1252(bytes[start..end], mut dst[used..used + WINDOWS1252_BLOCK_SPACE])
+            start = end
+            continue
+        } else if used + WINDOWS1252_WORD_SPACE <= dst.len() {
+            used += pack_windows1252(bytes[start..next], mut dst[used..used + WINDOWS1252_WORD_SPACE])
         } else {
-            for i in 0u64..WINDOWS1252_BATCH {
-                used = store_windows1252(mut dst, used, bytes[start + i])
-            }
+            used += pack_windows1252(bytes[start..next], mut dst[used..])
         }
         start = next
     }
+    if start + WINDOWS1252_PADDING < bytes.len() {
+        let last = bytes.len() - WINDOWS1252_PADDING
+        used += pack_windows1252(bytes[start..last], mut dst[used..])
+        start = last
+    }
     for i in start..bytes.len() {
         let word = WINDOWS1252_UTF8[bytes[i].to_u64()]
-        let width = word >> 24
+        let width = word >> WINDOWS1252_WIDTH_SHIFT
         dst[used] = word.to_u8()
         if width >= 2 { dst[used + 1] = (word >> 8).to_u8() }
         if width == 3 { dst[used + 2] = (word >> 16).to_u8() }
@@ -114,8 +147,11 @@ priv fn decode_windows1252(
     if bytes.len() > MAX_MESSAGE_BYTES || (bytes.len() <= INLINE_UTF8_BYTES && room <= INLINE_UTF8_BYTES) {
         return std.text.from_windows_1252(bytes)
     }
+    // A high bit in the leading word rules out both ASCII paths.
     // A one-shot ASCII field can be checked and copied in one operation.
-    let ascii = if room < bytes.len() && reusable <= bytes.len() {
+    let ascii = if bytes.len() >= WINDOWS1252_BATCH && (std.bytes.load_u64_le(bytes, 0) & WINDOWS1252_HIGH_BITS) != 0 {
+        false
+    } else if room < bytes.len() && reusable <= bytes.len() {
         if (try std.bytes.to_str_ascii(bytes)) is .Ok(text) { return move text }
         false
     } else {

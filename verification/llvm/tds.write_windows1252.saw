@@ -19,33 +19,21 @@ single_store <- verify_yices (do {
     llvm_points_to src (llvm_term byte);
 });
 
-// Only the C1 range needs a lookup. Check the smaller oracle against
-// every entry of the independent reference before any grouped proof.
-let c1 = {{ take `{32} windows1252 }};
-let western_code = {{ \(b : [8]) ->
-    if (b >= 128) && (b < 160) then c1 @ (drop `{3} b) else (0 : [8]) # b }};
-if eval_bool {{ [ western_code b | b <- ([0..255] : [256][8]) ]
-                == (([0..127] : [128][16]) # windows1252) }}
-then return () else fail "invalid Windows-1252 oracle";
+mapping <- western_index;
 
 // The output slice has the exact UTF-8 width. The rest of the backing
 // allocation is an independently checked guard. At each scalar offset,
 // check all its encoded bytes together, including the ASCII copies.
-let write_group_where count allowed = verify_yices (do {
+let check_writer count input = verify_yices (do {
     let n = {{ `count : [64] }};
     let input_type = llvm_array count (llvm_int 8);
-    bytes <- llvm_fresh_var "input" input_type;
-    llvm_precond (allowed bytes);
-    let codes = {{ [ western_code b | b <- bytes ] }};
-    let widths = {{ [ if c < 128 then 1 else if c < 2048 then 2 else 3 | c <- codes ]
-                    : [count][64] }};
-    let size = {{ sum widths }};
-    let starts = {{ scanl (+) (0 : [64]) widths }};
+    bytes <- input input_type;
+    (codes,widths,starts,size) <- western_layout count mapping bytes;
     src <- llvm_alloc_readonly input_type;
     llvm_points_to src (llvm_term bytes);
     capacity <- llvm_fresh_var "capacity" (llvm_int 64);
     watched <- llvm_fresh_var "watched" (llvm_int 64);
-    llvm_precond {{ (size <= capacity) && (capacity <= 16777216) }};
+    llvm_precond {{ (size <= capacity) && (capacity <= 50331648) }};
     dest <- llvm_symbolic_alloc false 1 capacity;
     prior <- llvm_fresh_cryptol_var "prior" {| Array [64] [8] |};
     llvm_points_to_array_prefix dest prior capacity;
@@ -58,29 +46,56 @@ let write_group_where count allowed = verify_yices (do {
     llvm_points_to view desc;
     actual <- llvm_fresh_cryptol_var "encoded" {| Array [64] [8] |};
     llvm_points_to_array_prefix dest actual capacity;
-    positions <- for (eval_list {{ [0..(count - 1)] : [count][64] }}) (\index -> do {
-        let start = {{ starts @ index }};
-        let width = {{ widths @ index }};
-        expected <- utf8_bmp {{ codes @ index }};
-        llvm_postcond {{ (arrayLookup actual start == expected @ 0) &&
-                  ((width < 2) || (arrayLookup actual (start + 1) == expected @ 1)) &&
-                  ((width < 3) || (arrayLookup actual (start + 2) == expected @ 2)) }};
-    });
+    western_positions count codes widths starts actual;
     llvm_postcond {{ (watched >= capacity) || (watched < size) ||
                      (arrayLookup actual watched == arrayLookup prior watched) }};
 });
-let write_group count minimum = write_group_where count (\bytes ->
-    {{ and [ b >= minimum | b <- bytes ] }});
+let write_group_where count allowed = check_writer count (\input_type -> do {
+    bytes <- llvm_fresh_var "input" input_type;
+    llvm_precond (allowed bytes);
+    return bytes;
+});
+let western_group minimum bytes = {{ and [ b >= minimum | b <- bytes ] }};
+let write_group count minimum = do {
+    checked <- write_group_where count (western_group minimum);
+    return ({{ `count : [64] }},minimum);
+};
 first_group <- write_group 7 {{ 0 : [8] }};
 heap_boundary <- write_group 8 {{ 0 : [8] }};
-// All mixed words, including eight high octets and the exact three-byte tail.
-dense_groups <- write_group 11 {{ 128 : [8] }};
-mixed_word <- write_group 11 {{ 0 : [8] }};
+(checked_length,checked_minimum) <- write_group 11 {{ 0 : [8] }};
 // Distinguish an isolated ASCII word from a longer run. The latter may
 // stop anywhere in its final three bytes, including at the end.
 ascii_word <- write_group_where 16 (\bytes ->
     {{ and [ b < 128 | b <- take `{8} bytes ] && (bytes @ 8 >= 128) }});
 ascii_run <- write_group_where 19 (\bytes ->
     {{ and [ b < 128 | b <- take `{16} bytes ] }});
-// Two packed batches, all independent high octets and a scalar tail.
-two_words <- write_group 19 {{ 128 : [8] }};
+// Nineteen independent high bytes may select two words or one wide group.
+// Keep their low bits symbolic and prove both directions of this projection.
+let high_octets = {{ \(lows : [19][7]) -> [ (1 : [1]) # b | b <- lows ] }};
+two_words <- check_writer 19 (\_ -> do {
+    lows <- llvm_fresh_cryptol_var "seven low bits" {| [19][7] |};
+    return {{ high_octets lows }};
+});
+
+// The unrestricted eleven-byte proof checks identical bytes, capacity,
+// source and guard for both high-only inputs and those containing ASCII.
+// Use its actual length and selector. Both classes have witnesses.
+let includes_ascii bytes = {{ or [ b < 128 | b <- bytes ] }};
+sample <- fresh_symbolic "eleven octets" {| [11][8] |};
+let selected = western_group checked_minimum sample;
+let high = western_group {{ 128 : [8] }} sample;
+let has_ascii = includes_ascii sample;
+let dense_example = western_group {{ 128 : [8] }} {{ repeat 128 : [11][8] }};
+let ascii_example = includes_ascii {{ zero : [11][8] }};
+let covered = {{ (checked_length == 11) && (checked_minimum == 0) && selected &&
+                 (selected == (high || has_ascii)) && ~(high && has_ascii) &&
+                 dense_example && ascii_example }};
+
+let low_bits = {{ \(input : [19][8]) -> [ drop `{1} b | b <- input ] }};
+values <- fresh_symbolic "arbitrary values" {| [19][8] |};
+bits <- fresh_symbolic "low bits" {| [19][7] |};
+let required = western_group {{ 128 : [8] }} values;
+let generated_high = western_group {{ 128 : [8] }} {{ high_octets bits }};
+let projected = {{ (required == (high_octets (low_bits values) == values)) &&
+                   generated_high && (low_bits (high_octets bits) == bits) }};
+prove_partition "tds.windows1252_groups.part-1" (abstract_symbolic {{ covered && projected }});
