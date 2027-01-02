@@ -1,0 +1,153 @@
+// The high bit selects the failing test poller and the low bit
+// selects the socket error. A grouped report owns an allocation.
+// The three other paths share one symbolic input and no allocation.
+let shutdown_events = {{ \(choice:[2]) -> (choice@0, choice@1) }};
+let ungrouped_shutdown = {{ \(choice:[2]) -> choice < 3 }};
+let paired_shutdown = {{ 3 : [2] }};
+
+let shutdown_partition = do {
+    growth <- growth_identities;
+    choice <- fresh_symbolic "shutdown outcome" {| [2] |};
+    let expected = {{ [(False,False),(False,True),(True,False),(True,True)] }};
+    let admitted = {{ (ungrouped_shutdown choice == (choice < 3)) &&
+                      (ungrouped_shutdown choice == (choice != paired_shutdown)) }};
+    let events = {{ shutdown_events choice == expected@choice }};
+    prove_partition "mssql.shutdown_partition.part-1"
+        (abstract_symbolic {{ growth && admitted && events }});
+};
+
+let shutdown_request grouped = do {
+    choice <- if grouped then return paired_shutdown else do {
+        outcome <- llvm_fresh_var "shutdown outcome" (llvm_int 2);
+        llvm_precond {{ ungrouped_shutdown outcome }};
+        return outcome;
+    };
+    let events = {{ shutdown_events choice }};
+    (fd,code,trace) <- traced_socket_close {{ events.1 }};
+    return (fd,code,trace,events);
+};
+
+let release_transport_input transport fd testing retained = do {
+    let buffers = if retained then retained_poll_storage else empty_poll_storage;
+    poller_state transport testing buffers;
+    if retained then buffered_events transport else no_watch_events transport;
+    llvm_points_to (llvm_elem transport 39) (llvm_term {{ 3 : [64] }});
+    request_empty_vector transport 40;
+    request_empty_vector transport 43;
+    llvm_points_to_at_type (llvm_elem transport 46) (llvm_array 2 (llvm_int 64)) (llvm_term {{ zero : [2][64] }});
+    llvm_points_to_at_type (llvm_elem transport 48) (llvm_int 32) (llvm_term fd);
+    request_empty_vector transport 49;
+    llvm_points_to_at_type (llvm_elem transport 52) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+    llvm_points_to_at_type (llvm_elem transport 55) (llvm_int 16) (llvm_term {{ 0 : [16] }});
+};
+
+// A socket failure has an empty diagnostic and preserves errno.
+// A poller failure has a fixed message. A clean shutdown has no
+// message slot, so only its option tag is observed.
+let ungrouped_report out events detail = do {
+    let present = {{ events.0 || events.1 }};
+    llvm_points_to_at_type (llvm_elem out 0) (llvm_int 8)
+        (llvm_term {{ if present then 1 else 0 : [8] }});
+    let cause = handshake_cause (llvm_elem out 1);
+    message <- llvm_fresh_pointer (llvm_int 8);
+    llvm_conditional_points_to_at_type present (llvm_elem cause 0) (llvm_int 8) (llvm_term {{ 4 : [8] }});
+    llvm_conditional_points_to_at_type present (llvm_elem cause 1) (llvm_pointer (llvm_int 8)) message;
+    llvm_conditional_points_to present (llvm_elem cause 2) (llvm_term {{ if events.1 then 0 else 11 : [64] }});
+    llvm_conditional_points_to present (llvm_elem cause 3) (llvm_term {{ 0 : [64] }});
+    llvm_conditional_points_to present (llvm_elem cause 4) (llvm_term {{ if events.1 then detail else 5 : [64] }});
+    llvm_conditional_points_to {{ events.1 }} message (llvm_term {{ 0 : [8] }});
+    llvm_conditional_points_to_at_type {{ events.0 }} message (llvm_array 11 (llvm_int 8))
+        (llvm_term {{ "test poller" }});
+};
+
+let release_reports counters out grouped events detail = if grouped then do {
+    llvm_points_to_at_type (llvm_elem out 0) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+    let poll slot = poll_test_failure (handshake_cause slot) {{ 5 : [64] }} {{ "test poller" }};
+    let close = empty_io_cause detail;
+    cleanup_pair_with counters (handshake_cause (llvm_elem out 1)) poll close;
+} else do {
+    counters {{ 0 : [64] }} {{ 0 : [64] }};
+    ungrouped_report out events detail;
+};
+
+let transport_reports = release_reports uncached_counters;
+
+let verify_shutdown_cases check = do {
+    separate <- check false;
+    both <- check true;
+    return ();
+};
+
+// Compare the inactive owner with the same path retaining release storage.
+let verify_shutdown_storage check = do {
+    verify_shutdown_cases (check false);
+    verify_shutdown_cases (check true);
+};
+
+// Guard the retained allocation independently of the visible byte count.
+let retained_bytes owner slot used = do {
+    room <- llvm_fresh_var "byte capacity" (llvm_int 64);
+    llvm_precond {{ (0 < room) && (room < 2^^48) && ((room && 7) == 0) && (used <= room) }};
+    storage <- guarded_release_buffer room;
+    llvm_points_to_at_type (llvm_elem owner slot) channel_buffer (bytes_buffer storage room used);
+};
+
+let abort_bytes owner slot minimum = do {
+    used <- llvm_fresh_var "byte count" (llvm_int 64);
+    llvm_precond {{ minimum <= used }};
+    retained_bytes owner slot used;
+};
+
+// Reader queue, payload and scratch are separate Bytes allocations.
+// Even a zero-length payload can have reserved storage.
+let abort_buffer channel slot retained =
+    if retained then abort_bytes channel slot {{ 0 : [64] }} else request_empty_vector channel slot;
+
+let place_abort_channel channel retained fd testing = do {
+    release_transport_input channel fd testing retained;
+    abort_buffer channel 56 retained;
+    abort_buffer channel 59 retained;
+    abort_buffer channel 64 retained;
+};
+
+let abort_channel_input retained fd testing = do {
+    channel <- llvm_alloc (llvm_array 67 (llvm_int 64));
+    place_abort_channel channel retained fd testing;
+    return channel;
+};
+
+let abort_release owner grouped = do {
+    uncached_thread;
+    stable <- inactive_query_root;
+    (fd,code,trace,events) <- shutdown_request grouped;
+    input <- owner fd {{ events.0 }};
+    services <- llvm_alloc_readonly (llvm_int 64);
+    out <- llvm_alloc (llvm_array 7 (llvm_int 64));
+    llvm_execute_func [out,input,llvm_term {{ 0 : [1] }},services];
+    stable;
+    return (trace,fd,code,transport_reports out grouped events);
+};
+
+// A caller may also be replacing a prior static Configuration
+// cause. Its message storage is read-only and uninitialized.
+let initialize_shutdown output present = do {
+    let owned = if present then {{ 1 : [8] }} else {{ 0 : [8] }};
+    llvm_points_to_at_type (llvm_elem output 0) (llvm_int 8) (llvm_term owned);
+    if present then do {
+        text <- stored_io_message false;
+        llvm_points_to_at_type (llvm_elem output 1) (llvm_int 8) (llvm_term {{ 0 : [8] }});
+        text (llvm_cast_pointer (llvm_elem output 2) (llvm_array 3 (llvm_int 64)));
+    } else return ();
+};
+
+let abort_scope retained grouped = do {
+    uncached_thread;
+    stable <- inactive_query_root;
+    (fd,code,trace,events) <- shutdown_request grouped;
+    channel <- abort_channel_input retained fd {{ events.0 }};
+    services <- llvm_alloc_readonly (llvm_int 64);
+    return (channel,services,fd,code,trace,stable,events);
+};
+
+let abort_report_slot owner offset =
+    llvm_cast_pointer (llvm_elem owner offset) (llvm_array 7 (llvm_int 64));
