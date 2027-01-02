@@ -136,6 +136,26 @@ The [prefix check](../../verification/llvm/tds.mixed_prefix_triples.saw) counts 
 
 Each of the [five wide loops](../../tools/llvm/iterations/wide_utf16.blood) and [two irregular loops](../../tools/llvm/iterations/irregular_utf16.blood) includes a control against its rank. The argument assumes the earlier prefix is correctly encoded, each length entering a join equals the checked sum for that prefix and the slot holds the requested exclusive capacity. The region checks preserve the cursor bounds. Linking the pinned branches, setting up callee preconditions and relating repeated stores across regions remain reviewed reasoning. [Tests](../../tds/wide_utf16_tests.blood) compare against separate scalar encoders, exercise high and low halves at every crossing, retain a cloned allocation across reuse and check guard bytes around unaligned views. A 9,216-unit mixed field checks the single-allocation bound under both text policies. A separate case exercises a 16 MiB field and rejects an additional unit.
 
+### Repeated windows in the mixed writer
+
+The [copy decision](../../verification/loops/tds.write_mixed_utf16.replay.saw)
+requires a completed first window and at least 32 input units. The writer
+uses the encoded width of that window as its stride. If the second window
+matches, it starts on a scalar boundary because a validated field cannot
+begin with a low surrogate. The same argument applies to each further
+match. The shared [copy loop](../../verification/loops/tds.repeat_pair_window.cfg)
+stops before the first differing window. A mismatch on the first comparison
+leaves the cursor at one complete window.
+
+The [advance check](../../verification/loops/tds.write_mixed_utf16.step.saw)
+assumes a run of one through the number of complete windows and a stride
+of 16 through 48 bytes. It checks progress and the source and output
+bounds. The [direct contract](../../verification/llvm/tds.write_mixed_utf16.saw)
+also compares both copies of a repeated window ending in a supplementary
+scalar with the scalar encoding. The [tests](../../tds/repeated_utf16_tests.blood)
+exercise every stride and suffix length, a differing unit in each lane,
+and valid and broken surrogate pairs after a repeated prefix.
+
 ## LLVM boundary
 
 The target-specific [packing gate](../../tools/llvm/packed_lanes.blood) checks the compiled read-only 4,096-byte selector table on little-endian AArch64. It filters byte positions independently for each of the 256 masks, always retaining even positions, and requires index 255 for padding. For each of the 256 masks the gate separately derives the encoded width as eight plus the number of selected high bytes. All five narrow entry signatures, table references and operation inventories must match. For two dynamic lookups, LLVM may print the declaration before both calls with an explicit use permutation of {1, 0}, or after both calls without a permutation. The compact block requires a declaration followed by two fixed ASCII selectors and then two dynamic lookups with explicit use order {1, 0, 2, 3}. The gate rejects an interleaved declaration and any other use order. In the narrow and mixed pair encoders LLVM extracts two eight-word halves from one initialized vector. The gate checks both index lists and rejects any selected lane from the unused poison operand. The verifier preserves these shuffles and every selector byte. The [triple gate](../../tools/llvm/triple_lookups.blood) derives the four distinct selectors for each eight-scalar group from the output positions. It checks each occurs exactly once per group in aggregate at the leaf and both inlined callers. The [gate tests](../../tools/llvm/triple_lookups_tests.blood) reject substitutions, repeated selectors, unexpected owners and changed operands.
