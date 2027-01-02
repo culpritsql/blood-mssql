@@ -2,17 +2,17 @@
 
 [Proof scope](index.md) · [Verification plan](roadmap.md) · [Run the checks](../verification.md)
 
-On 2 January 2027 the [compiled proof run](https://github.com/culpritsql/blood-mssql/actions/runs/53254924660/job/164929401318) at [`5480393`](https://github.com/culpritsql/blood-mssql/tree/54803938dd9e497838667be2c37dc1b7f9947d98) passed with Blood 0.0.30.
+On 2 January 2027 the [compiled proof run](https://github.com/culpritsql/blood-mssql/actions/runs/53269544524/job/164980062457) at [`a4ba9b93`](https://github.com/culpritsql/blood-mssql/tree/a4ba9b9311bd8d63ca8a8840c7137ef2876e4c3d) passed with Blood 0.0.30.
 Every tracked production function and trait implementation had a direct
-contract. The eight proof jobs covered 1,384 verification tasks in 1,456
+contract. The eight proof jobs covered 1,389 verification tasks in 1,457
 dispatches, including work repeated across jobs.
 
 | Package | Passing direct contract | Tracked | Missing |
 | --- | ---: | ---: | ---: |
-| `tds` | 508 | 508 | 0 |
+| `tds` | 510 | 510 | 0 |
 | `mssql` | 377 | 377 | 0 |
 | `mssql.sql` | 27 | 27 | 0 |
-| **Total** | **912** | **912** | **0** |
+| **Total** | **914** | **914** | **0** |
 
 This measures **function coverage**. A function counts once if one
 contract covers one property on a stated set of inputs. For example, a
@@ -29,7 +29,7 @@ solver found counterexamples.
 
 | Host contract | Source subjects | Compiled checks | Direct goals | Negative controls |
 | --- | ---: | ---: | ---: | ---: |
-| No external service model | 814 | 859 | 3,604 | 966 |
+| No external service model | 816 | 862 | 3,615 | 972 |
 | Monotonic clock | 73 | 78 | 311 | 156 |
 | Darwin close | 10 | 10 | 70 | 20 |
 | Monotonic clock and wipe barrier | 1 | 1 | 2 | 2 |
@@ -41,9 +41,9 @@ solver found counterexamples.
 | Random byte provider and wipe barrier | 1 | 1 | 7 | 2 |
 | Clock, Darwin close and provider handoff | 1 | 1 | 4 | 2 |
 | Wall clock and manual TLS client failure | 1 | 1 | 5 | 2 |
-| **Total** | **912** | **962** | **4,079** | **1,172** |
+| **Total** | **914** | **965** | **4,090** | **1,178** |
 
-The checker also proved 145 separate partition laws. The 814 subjects in
+The checker also proved 147 separate partition laws. The 816 subjects in
 the first row have at least one direct contract without a modeled host
 call. All proofs have other assumptions, including the compiler, the
 modeled memory operations and each function's preconditions. For the other
