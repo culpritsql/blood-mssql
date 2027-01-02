@@ -75,6 +75,20 @@ priv fn ordered_closures(index: ProofIndex, regions: [OutlinedProof], work: Fami
     move closures
 }
 
+// Root membership depends only on closure order. Count the roots before
+// placement so sharing cannot leave an otherwise feasible shard empty.
+priv fn independent_root_indices(closures: [FamilyClosure]) -> Vec<u64> from {} {
+    let roots: Vec<u64> = []
+    let covered = Map.new<str, bool>()
+    for i in 0..closures.len() {
+        let subjects = closures[i].subjects
+        if covered.contains(subjects[0]) { continue }
+        roots.push(i)
+        for subject in subjects { covered.insert(subject.clone(), true) }
+    }
+    move roots
+}
+
 @derive(Copy)
 priv struct ShardPlacement {
     priv index: u64,
@@ -85,11 +99,12 @@ priv struct ShardPlacement {
 
 // Within the load limit prefer sharing existing prerequisites. If no pool
 // fits, minimize the excess first. A tie keeps the lower shard number.
-priv fn place_closure(shards: [ProofShard], subjects: [str], work: FamilyWork, limit: u64)
+priv fn place_closure(shards: [ProofShard], subjects: [str], work: FamilyWork, limit: u64, only_empty: bool)
     -> ShardPlacement from {} fails { Failure }
 {
     let best: Option<ShardPlacement> = .None
     for i in 0..shards.len() {
+        if only_empty && !shards[i].roots.is_empty() { continue }
         let added = additional_work(shards[i], subjects, work)?
         let load = shards[i].load + added
         let excess = std.num.max(load, limit) - limit
@@ -110,25 +125,28 @@ priv fn proof_shards(catalog: [Contract], regions: [OutlinedProof], count: u64, 
     let work = family_work(catalog, regions)
     apply_proof_costs(mut work, costs)?
     if count == 0 || count > work.order.len() { fail .Usage("invalid proof shard count") }
-    // Budget some headroom for indivisible dependencies shared by several roots.
-    let limit = (work.total + work.total * SHARD_HEADROOM_PERCENT / 100) / count
+    let closures = ordered_closures(proof_index(catalog, regions), regions, work)?
+    let roots = independent_root_indices(closures)
+    if count > roots.len() { fail .Usage("too few independent proof subjects") }
+    let limit = shard_work_limit(work.total, count, closures[0].units)
     let shards: Vec<ProofShard> = []
     for _ in 0..count { shards.push(.{}) }
-    let assigned = Map.new<str, bool>()
-    for family in ordered_closures(proof_index(catalog, regions), regions, work)? {
+    let empty = count
+    for i in 0..roots.len() {
+        let family = closures[roots[i]]
         let root = work.order[family.position]
-        if assigned.contains(root) { continue }
-        let choice = place_closure(shards, family.subjects, work, limit)?
+        let only_empty = roots.len() - i == empty
+        let choice = place_closure(shards, family.subjects, work, limit, only_empty)?
+        if shards[choice.index].roots.is_empty() { empty -= 1 }
         shards[choice.index].roots.push(root.clone())
         shards[choice.index].load = choice.load
         for subject in family.subjects {
-            assigned.insert(subject.clone(), true)
             shards[choice.index].included.insert(subject.clone(), true)
         }
     }
     let result: Vec<Vec<str>> = []
     for shard in shards {
-        if shard.roots.is_empty() { fail .Usage("too few independent proof subjects") }
+        if shard.roots.is_empty() { fail .Evidence("empty proof shard") }
         result.push(shard.roots.clone())
     }
     move result
