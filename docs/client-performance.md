@@ -1,11 +1,16 @@
 # Streaming reads across six SQL Server clients
 
-With Blood 0.0.30, [callback streaming](../benchmarks/clients/results/0.0.30/streaming/README.md)
-led all **37 workloads** on a GitHub-hosted Linux x86-64 runner. The
-median throughput advantage over the faster Rust client was **2.90×**.
-On 24 workloads it reached 2× in both orders. The pull API led 36 of 37
-in a separate job. Compare clients within each job because runner
-performance varies.
+In a [paired Blood 0.0.30 replay](../benchmarks/clients/results/0.0.30/paired/README.md),
+both streaming APIs were fastest against other clients on **36 of 37
+workloads**. Callback streaming reached a median **2.04×** the faster
+Rust client and pull reached **1.43×**. In both test orders, callback
+streaming reached 2× every measured competitor on **19 of 37** workloads.
+Rust led on `VARBINARY(MAX)`.
+
+An [earlier callback run](../benchmarks/clients/results/0.0.30/streaming/README.md)
+led all 37 workloads with a median 2.90× over the faster Rust client.
+Those jobs ran on different GitHub-hosted Linux x86-64 runners. The
+variation matters when interpreting a single result.
 
 In the initial runs, Blood 0.0.30 led on **32 of 37 workloads in all three Linux x86-64 runs**
 of the [all-type baseline](../benchmarks/clients/results/0.0.30/README.md).
