@@ -5,18 +5,24 @@ namespace checks
 
 // Bind each layout to its own unique stack allocation before using it
 // as an input or destination of an outlined transfer.
-priv fn receive_slot(entry: str, layout: str) -> str from {} fails { Failure } {
+priv fn receive_allocations(entry: str, layout: str, count: u64) -> Vec<str> from {} fails { Failure } {
     let allocation = "alloca $layout, align 8"
     let slots: Vec<str> = []
     for line in entry.split("\n") {
         if line.ends_with(allocation) { slots.push(release_value(line, allocation)?) }
     }
-    if slots.len() != 1 { fail .Evidence("ambiguous receive allocation $layout") }
-    let slot = slots[0]
-    if slot.starts_with("%arg") || entry.split("  $slot = ").len() != 2 {
-        fail .Evidence("aliased receive allocation $layout")
+    if slots.len() != count { fail .Evidence("wrong receive allocation count for $layout") }
+    for slot in slots {
+        if slot.starts_with("%arg") || entry.split("  $slot = ").len() != 2 {
+            fail .Evidence("aliased receive allocation $layout")
+        }
     }
-    slot.clone()
+    move slots
+}
+
+priv fn receive_slot(entry: str, layout: str) -> str from {} fails { Failure } {
+    let slots = receive_allocations(entry, layout, 1)?
+    slots[0].clone()
 }
 
 priv struct ReplySlots {
@@ -45,21 +51,32 @@ priv fn require_reply_move(complete: str, read: str, slots: ReplySlots) -> (str,
     status_arms(tail, slots.status, 2)?
 }
 
+// No stream cursor is live here. The optional ATTENTION call receives
+// the request and session. Both arms return the same primary error slot.
 priv fn require_recovery_edges(block: str, failure: str, status: str) fails { Failure } {
-    let decision = continuation_arm(block, failure)?
-    let (attempt, propagate) = continuation_branch(decision, "recover", status)?
-    let .Ok(input) = try std.text.split_once(decision, "(ptr $status, ptr ") else { fail .Evidence("missing recovery status") }
-    let .Ok(args) = try std.text.split_once(input.after, ", ptr ") else { fail .Evidence("missing recovery scratch") }
-    let .Ok(primary) = try std.text.split_once(args.after, ", ptr %arg4, ptr %arg3)") else { fail .Evidence("missing recovery inputs") }
-    let error = primary.before
-    if !local_value(error) { fail .Evidence("invalid primary error slot") }
-    let recover = continuation_arm(block, attempt)?
-    let locator = ", ptr $error, ptr %arg6)"
-    if !recover.contains("call fastcc i8 @\"<mssql.recover_interruption.effect>\"(") ||
-        !recover.contains(locator) || !recover.ends_with("\n  br label %$propagate") {
-        fail .Evidence("recovery must preserve the primary error")
+    let entry = block.split("\n\n")[0]
+    let errors = receive_allocations(entry, "%1", 2)?
+    let cursor = receive_slot(entry, "%10")?
+    let decision = continuation_arm(block, failure)?.split("\n")
+    if decision.len() != 2 { fail .Evidence("wrong recovery decision") }
+    let primary = errors[1]
+    let inputs = "ptr $status, ptr ${errors[0]}, ptr $primary, ptr %arg4, ptr %arg3"
+    let eligible = release_value(decision[0], "call i1 @\"<recover.call>\"($inputs)")?
+    let (attempt, propagate) = status_edges(decision[1], eligible, false)?
+    let lines = continuation_arm(block, attempt)?.split("\n")
+    if lines.len() != 5 ||
+        lines[0] != "  call void @llvm.lifetime.start.p0(i64 488, ptr nonnull $cursor)" ||
+        lines[1] != "  store i8 0, ptr $cursor, align 1" ||
+        lines[3] != "  call void @llvm.lifetime.end.p0(i64 488, ptr nonnull $cursor)" ||
+        lines[4] != "  br label %$propagate" {
+        fail .Evidence("incorrect ATTENTION cursor or continuation")
     }
-    return_arm(block, propagate, "  call void @\"<failed.call>\"(ptr %arg, ptr $error)")?
+    let arguments = "ptr %arg2, ptr %arg3, ptr %arg4, i64 %arg5, ptr $cursor, ptr $primary, ptr %arg6"
+    let _ = release_value(lines[2], "call fastcc i8 @\"<mssql.recover_interruption.effect>\"($arguments)")?
+    require_stream_arm(block, propagate, [
+        "call void @\"<failed.call>\"(ptr %arg, ptr $primary)",
+        "br label %common.ret",
+    ])?
 }
 
 priv fn require_receive_edges(block: str) fails { Failure } {
