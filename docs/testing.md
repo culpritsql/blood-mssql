@@ -15,7 +15,7 @@
 | Function coverage | Ubuntu ARM64 | `blood run --frozen -- coverage` |
 | SQL Server | Ubuntu x86-64 | `ACCEPT_EULA=Y blood run --frozen -- live --with-dialect` |
 | [Client replay](../benchmarks/clients/README.md) | Ubuntu x86-64 | `blood run --frozen -- compare --types --paired` |
-| Compiled proof shards | Ubuntu x86-64 | `blood run --frozen -- symbolic --target aarch64-apple-darwin --jobs 4 --shard I/8` for each I from 1 to 8 |
+| Compiled proof shards | Ubuntu x86-64 | `blood run --frozen -- symbolic --target aarch64-apple-darwin --jobs 4 --shard I/13` for each I from 1 to 13 |
 | Compiled contracts | Ubuntu x86-64 | `blood run --frozen -- symbolic-merge --target aarch64-apple-darwin --from DIRECTORY` |
 
 The replay job builds both Blood clients on the same runner. Each competitor runs once per workload and order, giving both Blood APIs the same comparison. The job checks the exact files queued for upload with `audit-replay` before publishing them.

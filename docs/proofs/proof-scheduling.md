@@ -255,7 +255,7 @@ failures. Measure the complete run separately from focused checks.
 
 Run `blood run --frozen -- symbolic` for a full local check. The CI workflow
 also targets `aarch64-apple-darwin` explicitly. It splits the same catalog
-across eight independent runners. Each invocation of `symbolic --shard I/N`
+across thirteen independent runners. Each invocation of `symbolic --shard I/N`
 selects a deterministic set of root subjects and proves the full dependency
 closure for those roots. Every prerequisite that appears on two workers runs
 twice. The worker records its roots and jobs in `proof-shard.tsv` and writes
@@ -268,8 +268,16 @@ together with its observations, regions and partitioned checks. A small
 [table of prior timings](../../verification/performance/proof-costs.json)
 helps the planner distinguish expensive families with few assertions.
 It also starts long jobs early within a worker. Wrapper inspection still
-runs first. Unlisted subjects use the structural estimate. The shard
-planner allows 15% above the mean load to keep prerequisites together.
+runs first. Unlisted subjects use the structural estimate.
+
+The planner uses the larger of two budgets. One allows 15% above the
+mean load. The other fits the largest complete dependency closure plus
+25% for related callers. Both use whole cost units, rounding down.
+A smaller budget can send closely related callers to different workers,
+forcing each to repeat most of the same proofs. When the number of
+remaining roots equals the number of empty workers, the planner assigns
+one root to each.
+These placement rules leave the obligations and their prerequisites intact.
 
 The estimates use elapsed job durations from four Linux x86-64 runs
 ([one](https://github.com/culpritsql/blood-mssql/actions/runs/53220435550),
@@ -285,6 +293,45 @@ The [cost reader](../../tools/llvm/proof_costs.blood) rounds these estimates
 to six-second units. Keep the table in the same source revision as the
 worker and collector. A refreshed table can change which jobs belong to
 a shard. It cannot certify, omit or change any obligation.
+
+### Hosted timing estimate
+
+The [earlier run](https://github.com/culpritsql/blood-mssql/actions/runs/53269544524)
+and [later run](https://github.com/culpritsql/blood-mssql/actions/runs/53296009758)
+used eight runners with four local jobs each. The later workflow took
+14m24s from creation through collection. The first proof worker started
+after 4s. The slowest worker ran for 13m22s. Collection started 3s later
+and took 55s.
+
+The table **estimates** the cost of 1,395 distinct jobs on the revised
+catalog. Dispatch counts include every execution of a shared prerequisite.
+Elapsed time starts with the first worker and includes setup, evidence
+transfer and collection. Runner minutes sum the time on all proof runners
+and the collector, excluding queue time and unrelated checks.
+
+| Runners | Budget | Dispatches | Median elapsed | Runner minutes |
+| ---: | --- | ---: | ---: | ---: |
+| 8 | Mean plus 15% | 1,480 | 14m16s | 90 |
+| 13 | Mean plus 15% | 1,875 | 11m35s | 114 |
+| 13 | With the closure minimum | 1,604 | 10m52s | 102 |
+
+At 13 runners the minimum raises the budget from 237 to 277 units for
+a largest closure of 222 units. The middle 80% of modeled runs took
+10m15s to 11m24s. The median still exceeds the ten-minute goal by 52s.
+Under a 20-job concurrency budget, 13 proof workers, five other checks
+and two offline workers fit together. Each collector starts after its
+workers finish. Additional queue delays can increase elapsed time.
+
+For the estimate, subtract the last proof job's finish offset from each
+worker's `duration_ns`. Divide this overhead by the mean across the 16
+workers to estimate a duration factor for that runner. Divide each job
+duration by that factor and take the median by job name. Four
+new jobs use structural estimates at six seconds per unit. Replay the
+dependency queue with four slots per worker. In each of 5,000 trials,
+sample a worker overhead and its duration factor together, and sample
+checkout, installation and publication time from the later run. Allow
+the same 3s handoff and 55s collection in each trial. The actual collector
+cost may change with the number of receipts. No proof results are reused.
 
 ### Collecting evidence
 
