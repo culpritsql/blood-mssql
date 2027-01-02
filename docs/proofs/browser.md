@@ -123,6 +123,13 @@ checks the outgoing watch image and all 320 bytes of the cleared
 temporary. Success moves the watch to the caller. The provider
 operations and their platform implementations remain assumptions.
 
+The [direct setup proof](../../verification/llvm/mssql.browser_watch.saw)
+covers a borrowed negative descriptor for IPv4 and IPv6 with cancellation
+masked. The live provider rejects it before changing the socket mode.
+The caller retains the descriptor and task state, and receives a
+resolution-stage `Other(9)` error with the empty static message and
+no cleanup failure. This defensive path makes no OS call.
+
 [Browser setup](../../verification/continuation/mssql.browser_watch.cfg)
 derives a wildcard address from the selected family and binds port
 zero on the same nonblocking descriptor. The
