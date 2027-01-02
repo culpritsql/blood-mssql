@@ -97,9 +97,85 @@ priv fn three_byte_words(words: simd<u16, 16>) -> bool {
     !(words < std.simd.u16x16.splat(0x800)).any()
 }
 
+// Each row compacts four one-, two- or three-byte BMP words.
+// The low four bits mark two or more bytes. The upper four mark
+// triples. Indices 8 through 15 select the separate leading bytes.
+priv const BMP_QUADS: [u8; 4096] = {
+    let offsets = [255u8; 4096]
+    for mask in 0u64..256 {
+        let out = mask * 16
+        for lane in 0u64..4 {
+            if (mask & (16u64 << lane)) != 0 {
+                offsets[out] = (8 + 2 * lane).to_u8()
+                out += 1
+            }
+            offsets[out] = (2 * lane).to_u8()
+            out += 1
+            if (mask & (1u64 << lane)) != 0 {
+                offsets[out] = (2 * lane + 1).to_u8()
+                out += 1
+            }
+        }
+    }
+    offsets
+}
+
+// Four scalars occupy at most twelve bytes. Overwrite padding on
+// the next write, or truncate it at the end of the field.
+@inline(always)
+priv fn pack_bmp_quad(
+    orders: [u8], source: simd<u8, 16>, mask: u8, mut dst: [u8], at: u64,
+) -> u64 {
+    let order = std.simd.u8x16.load(orders, mask.to_u64() * 16)
+    let out = std.simd.u8x16.to_array(std.simd.u8x16.swizzle(source, order))
+    std.bytes.store_u64_le_slice(mut dst, at, std.bytes.load_u64_le(out, 0))
+    std.bytes.store_u32_le_slice(mut dst, at + 8, std.bytes.load_u32_le(out, 8))
+    4 + mask.popcount().to_u64()
+}
+
+@inline(always)
+priv fn pack_mixed_half(
+    orders: [u8], lead: simd<u8, 16>, pairs: simd<u8, 16>,
+    wide: u8, triple: u8, mut dst: [u8], at: u64,
+) -> u64 {
+    let low = (wide & 15) | ((triple & 15) << 4)
+    let high = (wide >> 4) | (triple & 240)
+    // Rotate the pairs to gather both quads at the joins with the leads.
+    // Present the pair bytes first in both inputs to the same selector.
+    let rotated = std.simd.u8x16.alignr(pairs, pairs, 8)
+    let left = std.simd.u8x16.alignr(rotated, lead, 8)
+    let upper = std.simd.u8x16.alignr(lead, rotated, 8)
+    let right = std.simd.u8x16.alignr(upper, upper, 8)
+    let first = pack_bmp_quad(orders, left, low, mut dst, at)
+    first + pack_bmp_quad(orders, right, high, mut dst, at + first)
+}
+
+@inline(never)
+priv fn pack_mixed_bmp(orders: [u8], words: simd<u16, 16>, mut dst: [u8], at: u64) -> u64 {
+    let wide = words >= std.simd.u16x16.splat(128)
+    let triple = words >= std.simd.u16x16.splat(0x800)
+    let pairs = std.simd.u16x16.select(triple, triple_tails(words), utf8_pairs(words, wide))
+    let variable = wide.bitmask()
+    let extra = triple.bitmask()
+    let tmp = [0u8; 32]
+    std.simd.u16x16.store(triple_leads(words), mut tmp, 0)
+    let left = std.simd.u8x16.load(tmp, 0)
+    let right = std.simd.u8x16.load(tmp, 16)
+    std.simd.u16x16.store(pairs, mut tmp, 0)
+    let first = pack_mixed_half(
+        orders, left, std.simd.u8x16.load(tmp, 0),
+        (variable & 255).to_u8(), (extra & 255).to_u8(), mut dst, at,
+    )
+    first + pack_mixed_half(
+        orders, right, std.simd.u8x16.load(tmp, 16),
+        (variable >> 8).to_u8(), (extra >> 8).to_u8(), mut dst, at + first,
+    )
+}
+
 @inline(never)
 priv fn write_bmp_utf16(bytes: [u8], mut dst: [u8]) -> u64 {
     let full = bytes.len() / UTF16_BLOCK_BYTES
+    let orders: [u8] = BMP_QUADS
     let used = 0u64
     for block in 0..full {
         let pos = UTF16_BLOCK_BYTES * block
@@ -111,7 +187,7 @@ priv fn write_bmp_utf16(bytes: [u8], mut dst: [u8]) -> u64 {
             let input = bytes[pos..pos + UTF16_BLOCK_BYTES]
             used += pack_utf16_block(input, 0, mut dst[used..used + UTF16_BLOCK_BYTES], 0)
         } else {
-            used += write_bmp_scalars(bytes[pos..pos + UTF16_BLOCK_BYTES], mut dst[used..])
+            used += pack_mixed_bmp(orders, words, mut dst, used)
         }
     }
     let tail = full * UTF16_BLOCK_BYTES

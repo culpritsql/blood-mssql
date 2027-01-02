@@ -10,7 +10,7 @@ priv const DENSE_LAST_TABLE: str = "qconst_val_9f4d49a1ee2c3c7536324e3d4213b9a0"
 priv const PACK_LAW: str = "tds.utf16_overlap"
 
 @derive(Copy, Eq)
-priv enum PackingSource { Half, Adjacent, EncodedPairs, PairWindow, Indices, DenseHalf, DenseWindow }
+priv enum PackingSource { Half, Adjacent, EncodedPairs, PairWindow, Indices, DenseHalf, DenseWindow, BmpQuad, MixedHalf, MixedBlock }
 
 priv fn pack_owner(input: PackingSource) -> str from {} {
     match input {
@@ -19,19 +19,23 @@ priv fn pack_owner(input: PackingSource) -> str from {} {
         .EncodedPairs => "tds.pack_utf16_block",
         .PairWindow => "tds.write_pair_window",
         .Indices => "tds.utf16_order",
+        .BmpQuad => "tds.pack_bmp_quad",
+        .MixedHalf => "tds.pack_mixed_half",
+        .MixedBlock => "tds.pack_mixed_bmp",
         .DenseHalf => "tds.pack_dense_half",
         .DenseWindow => "tds.write_dense_window",
     }
 }
 
 priv fn packing_source(name: str) -> Option<PackingSource> {
-    for input in [PackingSource.Half, .Adjacent, .EncodedPairs, .PairWindow, .Indices, .DenseHalf, .DenseWindow] {
+    for input in [PackingSource.Half, .Adjacent, .EncodedPairs, .PairWindow, .Indices, .DenseHalf, .DenseWindow, .BmpQuad, .MixedHalf, .MixedBlock] {
         if pack_owner(input) == name { return .Some(input) }
     }
     .None
 }
 
 priv fn packing_contract(input: PackingSource, before: str, after: str) -> Contract from {} {
+    if mixed_rows(input) > 0 { return mixed_packing_contract(input, before, after) }
     if input is .DenseHalf | .DenseWindow {
         let helpers: Vec<str> = [
             "--rglob=^(${DENSE_FIRST_TABLE}|${DENSE_LAST_TABLE})$$",
@@ -151,7 +155,7 @@ priv fn dense_literal(first: bool) -> str from {} {
 }
 
 priv fn pack_entry(input: PackingSource) -> str from {} {
-    let captures = if input is .Half | .Adjacent | .DenseHalf { " captures(none)" } else { "" }
+    let captures = if input is .Half | .Adjacent | .DenseHalf | .BmpQuad | .MixedHalf { " captures(none)" } else { "" }
     let bytes = "ptr noalias readonly align 1$captures %arg_0_ptr, i64 noundef %arg_0_len"
     let view = "ptr noalias nonnull align 8$captures dereferenceable(16)"
     let start = "define hidden fastcc noundef i64"
@@ -160,6 +164,22 @@ priv fn pack_entry(input: PackingSource) -> str from {} {
             let owner = "blood$$tds_tds.pack_utf16_half$$9786a323d32440ae8efffd5b81fbc7ea"
             let data = "ptr noalias nonnull readonly align 16$captures dereferenceable(16)"
             "$start @\"$owner\"($data %arg_0, i8 noundef %arg_1, $view %arg_2, i64 noundef %arg_3) #"
+        },
+        .BmpQuad => {
+            let owner = "blood$$tds_tds.pack_bmp_quad$$7078c9f56daa9de23546c8edc5e6db80"
+            let data = "ptr noalias nonnull readonly align 16$captures dereferenceable(16)"
+            "$start @\"$owner\"($bytes, $data %arg_1, i8 noundef %arg_2, $view %arg_3, i64 noundef %arg_4) #"
+        },
+        .MixedHalf => {
+            let owner = "blood$$tds_tds.pack_mixed_half$$dfa0dd88d04e4ad4bcf87ff22512f66c"
+            let data = "ptr noalias nonnull readonly align 16$captures dereferenceable(16)"
+            let masks = "i8 noundef %arg_3, i8 noundef %arg_4"
+            "$start @\"$owner\"($bytes, $data %arg_1, $data %arg_2, $masks, $view %arg_5, i64 noundef %arg_6) #"
+        },
+        .MixedBlock => {
+            let owner = "blood$$tds_tds.pack_mixed_bmp$$4c8ec9559a16f7873ebb5e28757ed05c"
+            let data = "ptr noalias nonnull readonly align 16 dereferenceable(32)"
+            "$start @\"$owner\"($bytes, $data %arg_1, $view %arg_2, i64 noundef %arg_3) #"
         },
         .DenseHalf => {
             let owner = "blood$$tds_tds.pack_dense_half$$b7dc7c704fbc56ccc571eb05780da00e"
@@ -199,11 +219,11 @@ priv fn require_ordinal_vector(ir: str, offset: u64) fails { Failure } {
 
 // In the encoded path LLVM extracts each complete eight-word half.
 // Neither shuffle selects a lane from its unused second operand.
-priv fn require_split_lanes(ir: str, pairs: u64) fails { Failure } {
+priv fn require_split_lanes(ir: str, pairs: u64, reviewed: u64 = 0) fails { Failure } {
     let first = "<16 x i16> poison, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>"
     let last = "<16 x i16> poison, <8 x i32> <i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15>"
     if ir.contains(" undef") { fail .Evidence("undefined UTF-16 source") }
-    if ir.split("poison").len() != 2 * pairs + 1 ||
+    if ir.split("poison").len() != 2 * pairs + reviewed + 1 ||
         ir.split(first).len() != pairs + 1 || ir.split(last).len() != pairs + 1 {
         fail .Evidence("wrong source split")
     }
@@ -253,6 +273,8 @@ priv fn require_selection_table(ir: str, input: PackingSource) fails { Failure }
         !ir.contains("\ntarget triple = \"aarch64-apple-darwin\"\n") {
         fail .Evidence("wrong UTF-16 packing entry")
     }
+    if mixed_rows(input) > 0 { return require_mixed_selectors(ir, input)? }
+    if ir.contains(BMP_TABLE) { fail .Evidence("unexpected mixed BMP selector") }
     let rows = if input is .Half | .DenseHalf { 1u64 } else { 2u64 }
     if input is .DenseHalf | .DenseWindow {
         if ir.contains(PACK_TABLE) || ir.contains(PACK_WIDTH_TABLE) { fail .Evidence("unexpected narrow selector") }

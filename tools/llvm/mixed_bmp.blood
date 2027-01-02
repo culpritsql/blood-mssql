@@ -1,0 +1,85 @@
+/// The BMP writer borrows one 256-row selector table for the entire
+/// field. Each packer uses the same read-only global in its direct check.
+namespace checks
+
+priv const BMP_TABLE: str = "qconst_val_6462f6767c0e7fe1565981c37f89d87f"
+priv const BMP_TABLE_SELECTOR: str = "--rglob=^${BMP_TABLE}$$"
+
+priv fn mixed_rows(input: PackingSource) -> u64 {
+    match input {
+        .BmpQuad => 1,
+        .MixedHalf => 2,
+        .MixedBlock => 4,
+        _ => 0,
+    }
+}
+
+priv fn borrows_bmp_table(owner: str) -> bool {
+    owner == "tds.write_bmp_utf16" || (packing_source(owner) is .Some(input) && mixed_rows(input) > 0)
+}
+
+priv fn mixed_packing_contract(input: PackingSource, before: str, after: str) -> Contract from {} {
+    let helpers: Vec<str> = [BMP_TABLE_SELECTOR]
+    let calls: Vec<VectorBinding> = []
+    if input != .BmpQuad { helpers.push("--rfunc=^blood[$$]tds_tds[.]pack_bmp_quad[$$]") }
+    if input == .MixedBlock {
+        helpers.push("--rfunc=^blood[$$]tds_tds[.](pack_mixed_half|triple_leads|triple_tails|utf8_pairs)[$$]")
+        calls.push(.{ operation: .PairwiseAdd, calls: 6 })
+    }
+    calls.push(.{ operation: .TableLookup, calls: mixed_rows(input) })
+    let law: Option<str> = if input == .MixedBlock { .Some("tds.mixed_overlap") } else { .None }
+    vector_reader(move calls, contract(
+        pack_owner(input), .AggregateReader, 1, before, after, move helpers, .Standard, [], move law,
+    ))
+}
+
+// Filter twelve possible positions in wire order. Each middle position
+// survives, with a leading byte for triples and a tail for non-ASCII.
+priv fn mixed_literal() -> str from {} {
+    let literal = "@$BMP_TABLE = hidden constant [4096 x i8] c\""
+    let hex = "0123456789ABCDEF"
+    for mask in 0u64..256 {
+        let used = 0u64
+        for position in 0u64..12 {
+            let lane = position / 3
+            let part = position % 3
+            let bit = if part == 0 { lane + 4 } else { lane }
+            if part != 1 && (mask & (1u64 << bit)) == 0 { continue }
+            let index = 2 * lane + (if part == 0 { 8 } else { part - 1 })
+            literal.push("\\0${hex[index..index+1]}")
+            used += 1
+        }
+        for _ in used..16 { literal.push("\\FF") }
+    }
+    literal.push("\", align 1")
+    move literal
+}
+
+// The wrapper pins the exact call and table address. Also check the
+// bytes behind that address, since the global lives outside the wrapper.
+priv fn require_mixed_literal(ir: str, uses: u64) fails { Failure } {
+    if !ir.contains("\n${mixed_literal()}\n") || ir.split("@$BMP_TABLE").len() != uses + 2 ||
+        ir.contains(PACK_TABLE) || ir.contains(PACK_WIDTH_TABLE) || ir.contains(DENSE_FIRST_TABLE) ||
+        ir.contains(DENSE_LAST_TABLE) {
+        fail .Evidence("wrong mixed BMP literal or use count")
+    }
+}
+
+// LLVM uses a second, unused poison operand for the rotations, the
+// eight-word splits and the low eight bytes of each twelve-byte write.
+// Require every observed result to select only defined source lanes.
+priv fn require_mixed_selectors(ir: str, input: PackingSource) fails { Failure } {
+    let rows = mixed_rows(input)
+    let reference = "getelementptr inbounds nuw i8, ptr %arg_0_ptr, i64 %"
+    require_mixed_literal(ir, 0)?
+    if rows == 0 || ir.split(reference).len() != rows + 1 {
+        fail .Evidence("wrong borrowed BMP selector")
+    }
+    let rotate = "<16 x i8> poison, <16 x i32> <i32 8, i32 9, i32 10, i32 11, i32 12, i32 13, i32 14, i32 15, i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>"
+    let prefix = "<4 x i32> poison, <2 x i32> <i32 0, i32 1>"
+    let rotations = if rows == 1 { 0u64 } else { rows }
+    if ir.split(rotate).len() != rotations + 1 || ir.split(prefix).len() != rows + 1 {
+        fail .Evidence("wrong packed BMP lane order")
+    }
+    require_split_lanes(ir, if input == .MixedBlock { 2 } else { 0 }, rows + rotations)?
+}
