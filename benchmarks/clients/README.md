@@ -78,6 +78,25 @@ for the complete 53-workload catalog or its 37-workload predecessor. It
 then rebuilds each applicable summary, Rust, paired and aggregate table
 byte for byte. Partial catalogs and mixed rounds fail the audit.
 
+After every check passes, the audit prints a throughput table for each
+Blood API in the report. Each row compares the API with one other driver,
+the fastest supported Rust driver or the fastest of all measured non-Blood
+drivers. `shared` counts the workloads both sides support out of the full
+catalog. Unsupported pairs contribute nothing to either wins or losses.
+
+For each shared workload, the audit sums elapsed query times across both
+orders and all rounds. The throughput ratio is the competitor’s total
+divided by Blood’s total for the same row count. The median gives each
+workload equal weight and averages the middle two ratios for even counts.
+A win requires strictly less pooled time. Ties count separately and the last
+column names the pooled losses.
+
+`pooled≥2×` counts workloads where Blood takes at most half the pooled
+competitor time. `every pass≥2×` requires that margin in both orders of
+every round. The fastest rows choose the leader separately for each pooled
+workload and again for each pass. All comparisons use exact elapsed times.
+Only the printed median is rounded.
+
 A pass establishes internal consistency. It cannot authenticate the recorded
 source, prove that the controls ran or reproduce the timings. Include all
 six clients. The three [earlier all-type runs](results/0.0.30/)
