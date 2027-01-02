@@ -116,6 +116,17 @@ nor the SQL adapter imports a task scheduler for this feature.
    unsynchronized channel without sending another request. A successful
    close says nothing about whether SQL Server ran the statement.
 
+After a successful send, [start_delivery](stream-client.md#cursor-and-channel-acquisition)
+lets the decoder reuse the packet reader’s empty payload allocation.
+[finish_delivery](stream-client.md#terminal-cursor-ownership) offers the
+consumed decoder queue back to the reader before terminal validation.
+The [exchange](../../tds/transfer/input_buffer.blood) requires an idle
+reader with no pending payload, a fully consumed queue, no sticky decoder
+error and both capacities at or below 32,767 bytes. It clears the entire
+decoder queue allocation, including spare capacity, before swapping
+descriptors. Cancellation and a remembered read failure take the stop
+path without this second exchange.
+
 ## Review and verification plan
 
 A borrowed result would tie the stream to the query builder's stack.
