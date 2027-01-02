@@ -18,40 +18,44 @@ priv fn check_completed_timeout(error: Error) needs { std.test.Asserts } {
 
 @tag("fault")
 test "expiry during materialization withholds rows without attention or replay" {
-    for active in [false, true] {
-        for step in [ExchangeCase.Batch, .Rpc, .Server, .Malformed] {
-            provide { SimulatedNetwork, tls.Unaudited } {
-                let (transport, peer) = connected_pair()?
-                let c = ready_connection(move transport)
-                errdefer c.close()
-                errdefer close_peer(move peer)
-                if active { expect_active_begin(mut c, mut peer)? }
-                let replies = scripted_response(step, false)
-                let sizes = queue_replies(c, mut peer, replies.view_of())?
-                let attempt = provide { ScriptedDelivery(move sizes), ExpireDuringDecode } {
-                    try submit_exchange(mut c, step, 42)
-                }
-                std.sim.ClockCtrl.set_step(0)
-                let assert .Err(error) = attempt
-                if step is .Batch | .Rpc {
-                    check_completed_timeout(error)
-                } else {
-                    check_exchange_failure(step, error)
-                }
-                check_transcript(mut peer, step, 42, if active { PEER_DESCRIPTOR } else { 0 })?
-                assert queued_ciphertext(peer)? == 0
-                if step == .Malformed {
-                    check_retired(mut c)
-                } else {
-                    if active {
-                        check_poisoned_transaction(mut c, peer)?
-                        finish_active(mut c, mut peer, false)?
+    provide { tls.Unaudited } {
+        let (config, initial) = prepare_pair_sweep()?
+        defer close_pair_config(move config)
+        for active in [false, true] {
+            for step in [ExchangeCase.Batch, .Rpc, .Server, .Malformed] {
+                provide { SimulatedNetwork } {
+                    let (transport, peer) = start_fresh_pair(config, initial)?
+                    let c = ready_connection(move transport)
+                    errdefer c.close()
+                    errdefer close_peer(move peer)
+                    if active { expect_active_begin(mut c, mut peer)? }
+                    let replies = scripted_response(step, false)
+                    let sizes = queue_replies(c, mut peer, replies.view_of())?
+                    let attempt = provide { ScriptedDelivery(move sizes), ExpireDuringDecode } {
+                        try submit_exchange(mut c, step, 42)
                     }
-                    drive_exchange(mut c, mut peer, .Batch, true, 0)?
+                    std.sim.ClockCtrl.set_step(0)
+                    let assert .Err(error) = attempt
+                    if step is .Batch | .Rpc {
+                        check_completed_timeout(error)
+                    } else {
+                        check_exchange_failure(step, error)
+                    }
+                    check_transcript(mut peer, step, 42, if active { PEER_DESCRIPTOR } else { 0 })?
+                    assert queued_ciphertext(peer)? == 0
+                    if step == .Malformed {
+                        check_retired(mut c)
+                    } else {
+                        if active {
+                            check_poisoned_transaction(mut c, peer)?
+                            finish_active(mut c, mut peer, false)?
+                        }
+                        drive_exchange(mut c, mut peer, .Batch, true, 0)?
+                    }
+                    c.close()
+                    close_peer(move peer)
+                    assert_no_handles()
                 }
-                c.close()
-                close_peer(move peer)
-                assert_no_handles()
             }
         }
     }
@@ -59,33 +63,37 @@ test "expiry during materialization withholds rows without attention or replay" 
 
 @tag("fault")
 test "late control completion retains known decisions and never leaks an unclaimed pin" {
-    for command in [Command.Begin, .Commit, .Rollback] {
-        provide { SimulatedNetwork, tls.Unaudited } {
-            let (transport, peer) = connected_pair()?
-            let c = ready_connection(move transport)
-            errdefer c.close()
-            errdefer close_peer(move peer)
-            if command != .Begin { expect_active_begin(mut c, mut peer)? }
-            let reply = if command == .Begin { BEGAN } else if command == .Commit { ENDED } else { UNDONE }
-            let sizes = queue_replies(c, mut peer, [reply])?
-            let attempt: Result<(), Error> = provide { ScriptedDelivery(move sizes), ExpireDuringDecode } {
-                try {
-                    if command == .Begin { c.begin()? } else if command == .Commit { c.commit()? } else { c.rollback()? }
+    provide { tls.Unaudited } {
+        let (config, initial) = prepare_pair_sweep()?
+        defer close_pair_config(move config)
+        for command in [Command.Begin, .Commit, .Rollback] {
+            provide { SimulatedNetwork } {
+                let (transport, peer) = start_fresh_pair(config, initial)?
+                let c = ready_connection(move transport)
+                errdefer c.close()
+                errdefer close_peer(move peer)
+                if command != .Begin { expect_active_begin(mut c, mut peer)? }
+                let reply = if command == .Begin { BEGAN } else if command == .Commit { ENDED } else { UNDONE }
+                let sizes = queue_replies(c, mut peer, [reply])?
+                let attempt: Result<(), Error> = provide { ScriptedDelivery(move sizes), ExpireDuringDecode } {
+                    try {
+                        if command == .Begin { c.begin()? } else if command == .Commit { c.commit()? } else { c.rollback()? }
+                    }
                 }
+                std.sim.ClockCtrl.set_step(0)
+                let assert .Err(error) = attempt
+                check_completed_timeout(error)
+                expect_transaction(mut peer, command, if command == .Begin { 0 } else { PEER_DESCRIPTOR })?
+                assert c.tx_status() == .Idle && queued_ciphertext(peer)? == 0
+                if command == .Begin {
+                    check_retired(mut c)
+                } else {
+                    drive_exchange(mut c, mut peer, .Batch, true, 0)?
+                }
+                c.close()
+                close_peer(move peer)
+                assert_no_handles()
             }
-            std.sim.ClockCtrl.set_step(0)
-            let assert .Err(error) = attempt
-            check_completed_timeout(error)
-            expect_transaction(mut peer, command, if command == .Begin { 0 } else { PEER_DESCRIPTOR })?
-            assert c.tx_status() == .Idle && queued_ciphertext(peer)? == 0
-            if command == .Begin {
-                check_retired(mut c)
-            } else {
-                drive_exchange(mut c, mut peer, .Batch, true, 0)?
-            }
-            c.close()
-            close_peer(move peer)
-            assert_no_handles()
         }
     }
 }
