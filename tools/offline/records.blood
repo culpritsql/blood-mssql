@@ -1,0 +1,87 @@
+/// Keep the compiler's typed inventory and verdicts. Raw JSON can also
+/// contain stdout, stderr, local paths and complete assertion messages.
+namespace checks
+
+@derive(std.Json)
+priv struct OfflineRecord {
+    priv label: str,
+    priv listing: TestReport,
+    priv result: TestReport,
+}
+
+@derive(std.Json)
+priv struct OfflineMutations {
+    priv baseline: OfflineRecord,
+    priv restored: TestReport,
+    priv changed: Vec<OfflineRecord>,
+}
+
+priv fn recorded_listing(reports: str, label: str) -> TestReport from {}
+    needs { std.sys.Fs } fails { Failure }
+{
+    let listing = parse_report(read_text("$reports/$label.list.json")?)?
+    require_listing(listing)?
+    move listing
+}
+
+priv fn recorded_test(reports: str, label: str, success: bool) -> OfflineRecord from {}
+    needs { std.sys.Fs } fails { Failure }
+{
+    let listing = recorded_listing(reports, label)?
+    let result = run_report(read_text("$reports/$label.json")?, success)?
+    compare_inventory(listing, result)?
+    OfflineRecord { label: label.clone(), listing, result }
+}
+
+priv fn require_record(record: OfflineRecord, label: str, success: bool) fails { Failure } {
+    if record.label != label { fail .Evidence("wrong offline test receipt") }
+    require_test_report(record.listing)?
+    require_listing(record.listing)?
+    require_test_report(record.result)?
+    require_test_execution(record.result, success)?
+    compare_inventory(record.listing, record.result)?
+}
+
+// Retain only the exact, registered assertion heading and line number.
+// Never include the rest of the diagnostic in a transferable receipt.
+priv fn recorded_change(reports: str, edit: Mutation) -> OfflineRecord from {}
+    needs { std.sys.Fs } fails { Failure }
+{
+    let change = recorded_test(reports, change_label(edit), false)?
+    let heading = assertion_heading(edit, change.result)?
+    let .Some(observed) = change.result.choices[0].observation.take() else { fail .Evidence("missing assertion") }
+    observed.detail = move heading
+    change.result.choices[0].observation = .Some(move observed)
+    move change
+}
+
+priv fn recorded_mutations(reports: str, group: MutationGroup) -> OfflineMutations from {}
+    needs { std.sys.Fs } fails { Failure }
+{
+    let baseline = recorded_test(reports, control_label(group), true)?
+    let restored = recorded_listing(reports, restored_label(group))?
+    let changed: Vec<OfflineRecord> = []
+    for edit in group.edits { changed.push(recorded_change(reports, edit)?) }
+    OfflineMutations { baseline, restored, changed }
+}
+
+priv fn require_mutation_records(group: MutationGroup, records: OfflineMutations) fails { Failure } {
+    let baseline = records.baseline.result
+    require_record(records.baseline, control_label(group), true)?
+    if baseline.picked != control_selection(group.edits).count || records.changed.len() != group.edits.len() {
+        fail .Evidence("incomplete mutation receipts")
+    }
+    let controls = index_controls(group.edits, baseline)?
+    require_test_report(records.restored)?
+    require_listing(records.restored)?
+    compare_inventory(records.restored, baseline)?
+    for i in 0..group.edits.len() {
+        let edit = group.edits[i]
+        let change = records.changed[i]
+        require_record(change, change_label(edit), false)?
+        let heading = assertion_heading(edit, change.result)?
+        let .Some(observed) = change.result.choices[0].observation else { fail .Evidence("missing assertion") }
+        if observed.detail != heading { fail .Evidence("unexpected text in mutation receipt") }
+        compare_mutation_runs(controls[i], change.result)?
+    }
+}
