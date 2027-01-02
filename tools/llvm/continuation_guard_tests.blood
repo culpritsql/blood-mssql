@@ -1,0 +1,79 @@
+namespace checks
+
+test "delivery requires one exact exchange receipt without granting unconditional evidence" {
+    let contract = exchange_buffer_contract()
+    require_guard([contract.clone()], .ExchangeBuffer)?
+    assert (try require_guard([], .ExchangeBuffer)).is_err()
+    assert (try require_guard([finished_query()], .ExchangeBuffer)).is_err()
+    assert (try require_guard([contract.clone(), contract.clone()], .ExchangeBuffer)).is_err()
+    let altered = contract.clone()
+    altered.assumption = .None
+    assert (try require_guard([move altered], .ExchangeBuffer)).is_err()
+    let incomplete = contract.clone()
+    incomplete.secondary_control = .None
+    assert (try require_guard([move incomplete], .ExchangeBuffer)).is_err()
+    assert exact_prerequisite(.StopDelivery).is_none()
+}
+
+test "each delivery handoff waits for the exchange on supported targets only" {
+    for name in [START_DELIVERY, FINISH_DELIVERY] {
+        let selection = select_proofs(llvm_contracts(), outlined_proofs(), [name.clone()])?
+        let plan = proof_plan(selection)?
+        let caller = single_owner_job(selection, plan, name)?
+        let exchange = direct_job_index(selection, plan, EXCHANGE_BUFFER)?
+        assert exchange < caller && plan[caller].requires_jobs.contains(exchange)
+        assert !completed_parents(selection, plan, caller)?.checked.contains(EXCHANGE_BUFFER)
+
+        let stale = plan.clone()
+        stale[exchange].job = plan[direct_job_index(selection, plan, name)?].job
+        assert (try completed_parents(selection, stale, caller)).is_err()
+        let .Verify(part) = plan[exchange].job else { fail Failure.Evidence("expected exchange receipt") }
+        let missing = selection.clone()
+        let _ = missing.contracts.try_remove(part.contract_index)
+        assert (try proof_plan(missing)).is_err()
+        let changed = selection.clone()
+        changed.contracts[part.contract_index].goals -= 1
+        assert (try proof_plan(changed)).is_err()
+        assert (try completed_parents(changed, plan, caller)).is_err()
+
+        let _ = restrict_hosts(mut selection, "x86_64-unknown-linux-gnu", [name.clone()])?
+        assert selection.omitted_conditional_sources.contains(EXCHANGE_BUFFER)
+        let portable = proof_plan(selection)?
+        assert (try direct_job_index(selection, portable, EXCHANGE_BUFFER)).is_err()
+        let active = single_owner_job(selection, portable, name)?
+        assert !completed_parents(selection, portable, active)?.checked.contains(EXCHANGE_BUFFER)
+    }
+}
+
+test "delivery borrows the decoder and reader with distinct mutable layouts" {
+    let slot = "ptr noalias nonnull align 8 dereferenceable"
+    let declaration = "declare hidden fastcc i8 @\"exchange\"($slot(472), $slot(64)) #5"
+    for boundary in [ReturnBoundary.StartDelivery, .FinishDelivery] {
+        require_effect_abi(declaration, EXCHANGE_BUFFER, "exchange", boundary)?
+        for (original, mutation) in [
+            ("i8", "void"), ("hidden fastcc", "fastcc"), ("(472)", "(480)"), ("(64)", "(56)"),
+            ("$slot(472)", "ptr nonnull align 8 dereferenceable(472)"),
+            ("$slot(64)", "ptr noalias nonnull readonly align 8 dereferenceable(64)"),
+        ] {
+            let altered = replace_once(declaration, original, mutation)?
+            assert (try require_effect_abi(altered, EXCHANGE_BUFFER, "exchange", boundary)).is_err()
+        }
+    }
+    assert (try require_effect_abi(declaration, EXCHANGE_BUFFER, "exchange", .StopDelivery)).is_err()
+}
+
+@tag("host")
+test "delivery calls exchange once on each ownership transfer" {
+    provide { std.sys.Host } {
+        let symbol = "<${EXCHANGE_BUFFER}.effect>"
+        for (spec, call) in [
+            (start_delivery(), start_exchange(symbol)),
+            (finish_delivery(), finish_exchange(symbol)),
+        ] {
+            reject_channel_edits(spec, [
+                (call.clone(), ""), (call.clone(), "$call\n$call"),
+                (call.clone(), call.replace(symbol, "different")),
+            ])?
+        }
+    }
+}

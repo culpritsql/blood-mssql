@@ -33,6 +33,8 @@ source and the exact symbol for each role. For example, selecting
 `mssql.Pool.query.body` includes the callback, the public shortcut and
 all three selected instances of `mssql.Pool.with_session`.
 
+A [caller guard](../../tools/llvm/continuation_guard.blood) can require one specific contract without granting credit for its entire source. Batch and raw adapters need their own decoder pull even on targets that omit the clock-dependent entry. On ARM64 Darwin both delivery handoffs require the buffer exchange with its modeled compiler barrier. The planner and the completed-job check validate the same contract, including its assumption and controls. Other targets omit that conditional proof.
+
 A repeated argument with the same spelling is an error. A caller and its
 observer may both be selected. They contribute the same obligations once,
 in registry order, regardless of command-line order.
