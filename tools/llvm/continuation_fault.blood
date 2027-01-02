@@ -5,13 +5,19 @@ namespace checks
 priv const SCOPE_CANCELLED: str = "blood$$std.tasks.scope_cancelled$$4c8b848fe3e881010e966990a80ae654"
 priv const DROP_IO_FAULT: str = "__blood_drop_t_2cfc6e36308d5ebf82db6228b4203ac0"
 
+priv const CANCELLED_IO_BLOCK: str = "bb4"
+
 priv fn io_fault() -> ContinuationProof {
     .{
-        subject: "mssql.io_failure", boundary: .IoFailure, helpers: [],
+        subject: "mssql.io_failure", boundary: .IoFailure, helpers: io_fault_disposal(),
         regions: [
             LoopRegion {
                 name: "classify", blocks: "bb5;bb3;bb6;bb9;bb12;bb13", goals: 2,
                 transition: .{ expected: "kind == 8", incorrect: "kind == 7" },
+            },
+            LoopRegion {
+                name: "cancelled", blocks: CANCELLED_IO_BLOCK.clone(), goals: 2,
+                transition: .{ expected: "(14 : [8])", incorrect: "(13 : [8])" },
             },
             LoopRegion {
                 name: "timeout", blocks: "bb10",
@@ -48,23 +54,40 @@ priv fn require_scope_cancellation(ir: str, owner: str, sites: u64 = 1) fails { 
     require_runtime_effect(ir, owner, cancellation_sample(), sites)?
 }
 
+// Cancellation and timeout must each consume the same fault once.
+// The timeout site is in the caller, the cancellation site in its
+// generated fragment. A third reference is the linked destructor.
+priv fn require_cancelled_disposal(ir: str, owner: str) fails { Failure } {
+    let caller = anonymous_body(ir, "@\"$owner\"")?
+    let cancelled = anonymous_body(ir, "@\"${owner}.$CANCELLED_IO_BLOCK\"")?
+    let destructor = anonymous_body(ir, "@$DROP_IO_FAULT")?
+    let release = "  call void @$DROP_IO_FAULT(ptr nonnull %arg1)"
+    let finish = "newFuncRoot:\n$release\n  store i8 14, ptr %arg, align 1\n  ret void\n}\n"
+    let definition = "define weak_odr hidden void @$DROP_IO_FAULT(ptr nonnull captures(none) %p) #"
+    let .Ok(fragment) = try std.text.split_once(cancelled, "\n") else { fail .Evidence("malformed cancellation region") }
+    if fragment.after != finish || caller.split(release).len() != 2 ||
+        ir.split("@$DROP_IO_FAULT(").len() != 4 || !destructor.starts_with(definition) {
+        fail .Evidence("incorrect cancellation or timeout disposal")
+    }
+}
+
 priv fn bind_cancellation_check(ir: str, reviewed: str, owner: str) -> str from {} fails { Failure } {
     require_scope_cancellation(ir, owner)?
-    require_declaration(ir, "declare hidden void @$DROP_IO_FAULT(ptr nonnull captures(none)) #", "")?
-    require_effect_count(ir, owner, DROP_IO_FAULT, 2, .Destructor)?
+    require_cancelled_disposal(ir, owner)?
     replace_once(reviewed, "<std.tasks.scope_cancelled.effect>", SCOPE_CANCELLED)?
 }
 
-// Neither destructor enters an outlined region. Each consumes the same
-// fault slot before the replacement tag is published.
 priv fn require_io_failure(block: str) fails { Failure } {
     let parts = block.split("\n\n")
     let probe = "  %i = call fastcc i1 @\"<std.tasks.scope_cancelled.effect>\"()"
-    if parts.len() != 5 || parts[0] != "$probe\n  br i1 %i, label %bb4, label %codeRepl" {
+    if parts.len() != 5 || parts[0] != "$probe\n  br i1 %i, label %codeRepl15, label %codeRepl" {
         fail .Evidence("I/O cancellation must precede classification")
     }
     let dispose = "call void @$DROP_IO_FAULT(ptr nonnull %arg1)"
-    require_stream_arm(block, "bb4", [dispose.clone(), "store i8 14, ptr %arg, align 1", "br label %common.ret"])?
+    require_stream_arm(block, "codeRepl15", [
+        "call void @\"<cancelled.call>\"(ptr %arg1, ptr %arg)",
+        "br label %common.ret",
+    ])?
     require_stream_arm(block, "codeRepl", [
         "%targetBlock = call i1 @\"<classify.call>\"(ptr %arg1, ptr %arg)",
         "br i1 %targetBlock, label %bb11, label %common.ret",

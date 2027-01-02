@@ -11,10 +11,10 @@ test "I/O classification cannot outrank cancellation or release the wrong fault"
         for (original, changed) in [
             ("<std.tasks.scope_cancelled.effect>", "<unchecked.effect>"),
             ("br i1 %i,", "br i1 false,"),
-            ("label %bb4, label %codeRepl", "label %codeRepl, label %bb4"),
-            ("$cleanup\n  store i8 14", "store i8 14"),
-            ("store i8 14", "store i8 13"),
-            ("ptr %arg1, ptr %arg", "ptr %arg, ptr %arg1"),
+            ("label %codeRepl15, label %codeRepl", "label %codeRepl, label %codeRepl15"),
+            ("<cancelled.call>", "<classify.call>"),
+            ("<cancelled.call>\"(ptr %arg1, ptr %arg)", "<cancelled.call>\"(ptr %arg, ptr %arg1)"),
+            ("<classify.call>\"(ptr %arg1, ptr %arg)", "<classify.call>\"(ptr %arg, ptr %arg1)"),
             ("label %bb11, label %common.ret", "label %common.ret, label %bb11"),
             ("$cleanup\n  $timeout", "$timeout\n  $cleanup"),
             ("ptr nonnull %arg1)\n  $timeout", "ptr nonnull %arg)\n  $timeout"),
@@ -49,24 +49,39 @@ test "TLS only hands the routed I/O slot to its prior error policy" {
     }
 }
 
-test "I/O cancellation and disposal are exact external boundaries" {
+test "I/O cancellation disposes before replacing the result and bypasses classification" {
     let probe = "  %i = call fastcc i1 @\"$SCOPE_CANCELLED\"()"
     let drop = "  call void @$DROP_IO_FAULT(ptr nonnull %arg1)"
-    let owner = "define void @\"owner\"() {\n$probe\n$drop\n$drop\n}"
-    let io = "declare hidden void @$DROP_IO_FAULT(ptr nonnull captures(none)) #1"
+    let cancel = "  store i8 14, ptr %arg, align 1"
+    let owner = "define void @\"owner\"() {\n$probe\n$drop\n}"
+    let head = "define internal void @\"owner.bb4\"(ptr %arg1, ptr %arg) #0 {"
+    let fragment = "$head\nnewFuncRoot:\n$drop\n$cancel\n  ret void\n}"
+    let io = "define weak_odr hidden void @$DROP_IO_FAULT(ptr nonnull captures(none) %p) #1 {\n  ret void\n}"
     let state = "declare hidden fastcc noundef i1 @\"$SCOPE_CANCELLED\"() #0"
-    let ir = "$owner\n$io\n$state"
+    let ir = "$owner\n$fragment\n$io\n$state"
     let marker = "<std.tasks.scope_cancelled.effect>"
     assert bind_cancellation_check(ir, marker, "owner")? == SCOPE_CANCELLED
-    for altered in [
-        replace_once(ir, "$drop\n$drop", drop)?,
-        replace_once(ir, "$drop\n$drop", "$drop\n$drop\n$drop")?,
-        replace_once(ir, "noundef i1", "i1")?,
-        replace_once(ir, probe, "$probe\n$probe")?,
-        "$ir\ndefine void @\"fragment\"() {\n$drop\n}",
+    for (valid, changed) in [
+        ("$probe\n$drop", probe.clone()),
+        ("$probe\n$drop", "$probe\n$drop\n$drop"),
+        ("$drop\n$cancel", cancel.clone()),
+        ("$drop\n$cancel", "  call void @$DROP_IO_FAULT(ptr nonnull %arg)\n$cancel"),
+        ("$drop\n$cancel", "$cancel\n$drop"),
+        ("$drop\n$cancel", "$drop\n$drop\n$cancel"),
+        ("store i8 14", "store i8 13"),
+        ("newFuncRoot:", "prior:\n  ret void\nnewFuncRoot:"),
+        ("define weak_odr", "declare"), ("captures(none)", "captures(address)"),
+        ("noundef i1", "i1"), (probe.clone(), "$probe\n$probe"),
+        ("owner.bb4", "owner.bb5"),
     ] {
+        let altered = replace_once(ir, valid, changed)?
         assert (try bind_cancellation_check(altered, marker, "owner")).is_err()
     }
+    let extra = "$ir\ndefine void @\"fragment\"() {\n$drop\n}"
+    assert (try bind_cancellation_check(extra, marker, "owner")).is_err()
+}
+
+test "I/O errors require the exact result and moved fault ABI" {
     let output = "ptr noalias nonnull sret(%0) align 8 dereferenceable(48)"
     let fault = "ptr noalias nonnull align 8 dereferenceable(32)"
     let declaration = "declare hidden fastcc void @\"route\"($output, $fault) #0"

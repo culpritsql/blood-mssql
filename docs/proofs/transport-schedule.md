@@ -165,8 +165,15 @@ distinct unreadable allocation. The route checks this pointer independently
 through the two 39-byte temporaries in the emitted code.
 
 The [I/O wrapper](../../verification/continuation/mssql.io_failure.cfg)
-asks the runtime for cancellation once. Its true branch drops the fault
-and publishes `Cancelled` without inspecting the kind. On the false branch
+asks the runtime for cancellation once. Its
+[true branch](../../verification/continuation/mssql.io_failure.cancelled.saw)
+runs the linked fault destructor before publishing `Cancelled`. One check
+makes only the capacity of an inline or static message readable. Another
+supplies a timeout with a separate borrowed detail pointer and no access
+to its bytes. In both cases the destination's other 47 bytes stay unchanged.
+The region starts after a true runtime observation. It makes no claim
+about obtaining that observation or freeing heap storage.
+On the false branch
 the [classifier](../../verification/continuation/mssql.io_failure.classify.saw)
 checks all 13 valid I/O kinds. Only `TimedOut` asks the wrapper to release
 the original fault before [publishing the timeout](../../verification/continuation/mssql.io_failure.timeout.saw).
