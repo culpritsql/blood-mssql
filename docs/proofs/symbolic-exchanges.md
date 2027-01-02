@@ -4,7 +4,7 @@ A returned host operation can change whether a result is safe to deliver. These 
 
 | Evidence | Targets | Positive SAW obligations | Altered postconditions with witnesses |
 | --- | ---: | ---: | ---: |
-| [Direct function contracts](../../tools/llvm/targets/exchanges.blood) | 29 | 117 | 47 |
+| [Direct function contracts](../../tools/llvm/targets/exchanges.blood) | 29 | 118 | 48 |
 | [Returned effects](../../tools/llvm/continuation.blood) | 69 regions in 18 callers | 139 | 69 |
 | [Direct alert refusal](../../verification/llvm/mssql.notify_peer.saw) | 1 | 1 | 1 |
 
@@ -22,7 +22,7 @@ The domains quantify over every assignment of the admitted input bits. Layouts a
 | [raw_fragment](../../verification/llvm/mssql.raw_fragment.saw) and [raw_cell](../../verification/llvm/mssql.raw_cell.saw) | Every raw phase, 64-bit total and padding, all metadata and end-of-set shapes described below, every non-singleton row size in the compiler's 48-bit length range and a uniquely owned one-cell row in both functions. Distinguish an empty payload from absence. Charge only a published payload and preserve the padding. |
 | [cursor_error](../../verification/llvm/mssql.cursor_error.saw) | Each reply kind, with or without a saved diagnostic with static or inline strings. Preserve the six cause words, the twelve diagnostic words, stage and outcome. |
 | [visit_buffered](../../verification/llvm/mssql.visit_buffered.saw) | A compiled observer borrows events from the caller’s slot. Check row allocation and reuse, suppression, sticky failures and EndSet before a possible protocol error. |
-| [finish_cursor](../../verification/llvm/mssql.finish_cursor.saw) | Both EOM values, independent caller and decoder kinds in the four stream grammars and every terminal image described below. Missing EOM wins. A complete valid stream returns its exact reply with no procedure outputs. A failed finish selects the expected wire error and preserves the diagnosis. |
+| [finish_cursor](../../verification/llvm/mssql.finish_cursor.saw) | Both EOM values, independent caller and decoder kinds in the four stream grammars and every terminal image described below. Missing EOM wins. A complete valid stream returns its exact reply with no procedure outputs. A separate [incomplete token](#incomplete-control-tokens) at EOM checks the protocol error, saved diagnostic and guarded queue release. |
 | [drain_cursor](../../verification/llvm/mssql.drain_cursor.saw) and [interrupted_reply](../../verification/llvm/mssql.interrupted_reply.saw) | A stopped decoder before EOM, either cancellation grammar, arbitrary packet size and deadline. Check the original wire error and diagnostic before a read. If the primary error already has a diagnostic, preserve it. Otherwise copy the cursor diagnosis. Preserve all remaining primary error words. |
 | [stop_delivery](../../verification/llvm/mssql.stop_delivery.saw) | A terminal cursor image, all session phases, all command tags and all causes outside the recovery branch. Exclude only a Reading statement with Timeout or Cancelled. Check all 26 returned error words against the first failure with a read-only connection and no initialized channel or host service data. |
 | [finish_delivery](../../verification/llvm/mssql.finish_delivery.saw) | Missing EOM or an invalid terminal image. Preserve the expected wire error and any diagnostic before the session or response contract is consulted. The request, connection and services have no readable data. One case has an empty reader, unreadable for sticky errors. A second preserves all three channel allocations and an outstanding partial payload. Its control incorrectly clears the payload length. |
@@ -81,6 +81,17 @@ INTs, the backing address, capacity and guard word. The borrowed visitor
 keeps its previous event and makes no callback. These are single-poll
 contracts. [Split-reply tests](owned-stream.md#fragmented-diagnostics-and-completion)
 exercise actual refills and settlement for one fixed batch reply.
+
+At EOM the [consuming cursor](../../verification/llvm/mssql.finish_cursor.saw)
+checks the same prefix domain with matching caller and decoder kinds. It
+reports `Wire(Protocol("truncated response token"))` with Unknown outcome
+at Receive or Attention, preserving any saved diagnostic. The controls
+allow a valid decoder without EOM and accept a truncated token as success.
+The mutable queue has a multiple-of-eight capacity up to 2⁴⁸ − 8 and
+an eight-byte zero guard. The [destructor check](../../tools/llvm/query_disposal.blood)
+binds the queue pointer, capacity guard and byte width to the sized release
+between the reply and failure drops. The uncached, empty-slab model
+excludes host memory reclamation.
 
 ### Synchronous borrowed visitor
 

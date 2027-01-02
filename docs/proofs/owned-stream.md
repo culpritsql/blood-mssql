@@ -199,7 +199,7 @@ pending error, and returns only the shutdown status.
 * The public `cancel` entry forwards its result slot, stream and host
   unchanged. The [interruption proof](../../verification/continuation/mssql.interrupt_query.cfg)
   verifies the [move](../../verification/continuation/mssql.interrupt_query.unpack.saw)
-  of all 2,392 owner bytes into five disjoint slots and the clearing of
+  of all 2,296 owner bytes into five disjoint slots and the clearing of
   local staging storage. Its [decision](../../verification/continuation/mssql.interrupt_query.choose.saw)
   reads no error payload in Reading or End. Failed preserves the original
   error. After cleanup the [return](../../verification/continuation/mssql.interrupt_query.publish.saw)
