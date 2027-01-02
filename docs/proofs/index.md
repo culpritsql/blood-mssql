@@ -1,12 +1,15 @@
 # What has been verified
 
-[Requirements](../conformance.md) · [Verification procedures](../verification.md) · [Full verification goal](roadmap.md) · [Direct contract backlog](contract-backlog.md) · [Features](../features.md) · [Session checks](session-sequences.md)
+[Requirements](../conformance.md) · [Verification procedures](../verification.md) · [Full verification goal](roadmap.md) · [Compiled contract coverage](contract-backlog.md) · [Features](../features.md) · [Session checks](session-sequences.md)
 
 **Full formal verification is open.** Three kinds of evidence answer different questions. Symbolic contracts apply to the emitted functions under specific input assumptions. Exhaustive model checks apply to reachable states of stated abstractions. Executions show the behavior of particular builds, inputs and hosts. A real SQL Server exchange can detect a mistake in both a model and a parser.
 
-At [`426f0a8`](https://github.com/culpritsql/blood-mssql/tree/426f0a8d815787dd1835964d3f6c755f0f9bc64f) the [compiled proof run](https://github.com/culpritsql/blood-mssql/actions/runs/53241994815/job/164893400310) covered all **500 tracked TDS functions and trait implementations**, 372 of 377 native client subjects and **all 27 adapter subjects**.
-Of the 899 subjects with a direct contract, 806 have at least one without a modeled host call. The rest depend on a specific assumption. Of these, 73 use only the [external clock](deadlines.md#direct-caller-checks-with-the-darwin-clock-assumption), 10 use only the [Darwin close model](transport.md#recording-a-handshake-close) and 6 require both. One uses the clock with a [modeled wipe barrier](transport.md#socket-preparation). One covers a [socket failure](transport.md#resolving-and-opening-sockets), one covers a [poller creation failure](browser.md#poller-creation-failure) and one covers an unavailable Darwin framework loader. The
-[typed batch contract](symbolic-adapter.md#checking-a-complete-typed-batch)
+At [`5480393`](https://github.com/culpritsql/blood-mssql/tree/54803938dd9e497838667be2c37dc1b7f9947d98) the [compiled proof run](https://github.com/culpritsql/blood-mssql/actions/runs/53254924660/job/164929401318) covered all **912 tracked functions and trait
+implementations** across the three packages. Of these, 814 have at least
+one direct contract without a modeled host call. The other 98 depend on
+[explicit service assumptions](contract-backlog.md#what-the-proof-assumes).
+
+The [typed batch contract](symbolic-adapter.md#checking-a-complete-typed-batch)
 covers one concrete row type and bounded batches. The [inventory](contract-backlog.md)
 counts a subject once it has one direct contract. A contract may establish
 only one field of a result or one path through a function. For example,

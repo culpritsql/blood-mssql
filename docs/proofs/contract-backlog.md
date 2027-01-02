@@ -1,46 +1,82 @@
-# Direct contract backlog
+# Compiled contracts and open proof work
 
 [Proof scope](index.md) · [Verification plan](roadmap.md) · [Run the checks](../verification.md)
 
-This inventory lists the functions and trait implementations without a direct compiled contract at [`426f0a8`](https://github.com/culpritsql/blood-mssql/tree/426f0a8d815787dd1835964d3f6c755f0f9bc64f). The [compiled proof run](https://github.com/culpritsql/blood-mssql/actions/runs/53241994815/job/164893400310) passed on 2 January 2027 with Blood 0.0.30. Rebuild `symbolic` and compare `proof-status.tsv` and `proof-counts.tsv` to check a different revision.
+On 2 January 2027 the [compiled proof run](https://github.com/culpritsql/blood-mssql/actions/runs/53254924660/job/164929401318) at [`5480393`](https://github.com/culpritsql/blood-mssql/tree/54803938dd9e497838667be2c37dc1b7f9947d98) passed with Blood 0.0.30.
+Every tracked production function and trait implementation had a direct
+contract. The eight proof jobs covered 1,384 verification tasks in 1,456
+dispatches, including work repeated across jobs.
 
-| Package | With a contract | Reviewed | Open |
+| Package | Passing direct contract | Tracked | Missing |
 | --- | ---: | ---: | ---: |
-| `tds` | 500 | 500 | 0 |
-| `mssql` | 372 | 377 | 5 |
+| `tds` | 508 | 508 | 0 |
+| `mssql` | 377 | 377 | 0 |
 | `mssql.sql` | 27 | 27 | 0 |
-| **Total** | **899** | **904** | **5** |
+| **Total** | **912** | **912** | **0** |
 
-Of the 899 subjects with a direct contract, 806 have at least one without a modeled host call. The rest depend on a specific assumption. Of these, 73 use only the [external clock](deadlines.md#direct-caller-checks-with-the-darwin-clock-assumption), 10 use only the [Darwin close model](transport.md#recording-a-handshake-close) and 6 require both. One uses the clock with a [modeled wipe barrier](transport.md#socket-preparation). One covers a [socket failure](transport.md#resolving-and-opening-sockets), one covers a [poller creation failure](browser.md#poller-creation-failure) and one covers an unavailable Darwin framework loader. The proof treats each host operation as a stated contract. The operating system implementation remains outside its scope.
+This measures **function coverage**. A function counts once if one
+contract covers one property on a stated set of inputs. For example, a
+proof of cleanup after a failed TLS call does not establish a successful
+handshake. No percentage of end-to-end correctness follows from this table.
 
-| Host assumptions | Compiled functions | Direct goals | Altered claims rejected |
-| --- | ---: | ---: | ---: |
-| No host assumption | 851 | 3,571 | 952 |
-| Clock only | 78 | 311 | 156 |
-| Close only | 10 | 99 | 20 |
-| Clock and wipe barrier | 1 | 2 | 2 |
-| Clock and close | 6 | 52 | 12 |
-| Socket failure | 1 | 4 | 2 |
-| Poller creation failure | 1 | 3 | 2 |
-| Darwin loader unavailable | 1 | 1 | 2 |
-| **Total** | **949** | **4,043** | **1,148** |
+## What the proof assumes
 
-The checker also verified 136 separate partition laws. Observers and multiple compiled specializations of one source function explain the difference between compiled and source totals. Each source counts once even if the contract only covers one input path or field.
+The first numeric column counts each source subject once. A source
+function can have several compiled specializations or observers. The
+remaining columns count the compiled checks in the linked run. The last
+column counts deliberate changes to expected behavior for which the
+solver found counterexamples.
 
-**How to read the list.** Each row links to the owning file. Names omit the package prefix. Review the [requirements by function](../../verification/obligations.json) and each caller before choosing an input domain. A new helper, specialization or moved symbol requires a fresh comparison.
+| Host contract | Source subjects | Compiled checks | Direct goals | Negative controls |
+| --- | ---: | ---: | ---: | ---: |
+| No external service model | 814 | 859 | 3,604 | 966 |
+| Monotonic clock | 73 | 78 | 311 | 156 |
+| Darwin close | 10 | 10 | 70 | 20 |
+| Monotonic clock and wipe barrier | 1 | 1 | 2 | 2 |
+| Monotonic clock and Darwin close | 6 | 6 | 44 | 12 |
+| Darwin socket failure | 1 | 1 | 4 | 2 |
+| Darwin poller creation failure | 1 | 1 | 3 | 2 |
+| Darwin loader unavailable | 1 | 1 | 1 | 2 |
+| Clock, Darwin close and wipe barrier | 2 | 2 | 24 | 4 |
+| Random byte provider and wipe barrier | 1 | 1 | 7 | 2 |
+| Clock, Darwin close and provider handoff | 1 | 1 | 4 | 2 |
+| Wall clock and manual TLS client failure | 1 | 1 | 5 | 2 |
+| **Total** | **912** | **962** | **4,079** | **1,172** |
 
-## Native connection and transactions (1)
+The checker also proved 145 separate partition laws. The 814 subjects in
+the first row have at least one direct contract without a modeled host
+call. All proofs have other assumptions, including the compiler, the
+modeled memory operations and each function's preconditions. For the other
+98 subjects, see the [clock contract](deadlines.md#direct-caller-checks-with-the-darwin-clock-assumption),
+[transport models](transport.md), [instance discovery](browser.md) and
+[provider handoffs](authentication.md). The contracts apply to the caller
+under each stated service behavior. They do not prove the host services.
 
-| Source | Functions and trait implementations |
+## What still needs proof
+
+For each item, check the exact inputs, ownership and postconditions in the
+linked evidence. Extend those checks until the caller can establish every
+callee precondition for both successful and failing executions.
+
+| Area | Work to close |
 | --- | --- |
-| [connect.blood](../../mssql/connection/connect.blood) | `secure_endpoint` |
+| [Framing](symbolic-framing.md) | Compose header and packet checks across arbitrary fragmentation, sequence wrap, malformed frames and end-of-message boundaries. |
+| [Values](symbolic-values.md) and [text](text-decoding.md) | Cover every admitted metadata and payload combination, including nulls, cursor changes on errors, encoding policy and buffer reuse. |
+| [Reply loops](response-loops.md) | Join each checked iteration to its entry, exit and caller. Prove progress and error precedence across arbitrarily split replies. |
+| [Stream delivery](owned-stream.md) | Establish ownership of every live row, partial field and buffered event through interruption, reuse, discard and early close. |
+| [Procedures](stream-procedures.md) and [bulk data](bulk-client.md) | Compose request, reply, output and acknowledgement checks through failures at each write and read boundary. |
+| [Session history](session-sequences.md) | Extend transaction, reset and recovery checks over arbitrary histories and successful as well as failed transitions. |
+| [Opening](opening-ownership.md) and [authentication](authentication-guards.md) | Cover successful host handoffs, later waits, rejection, cancellation and release of every initialized provider and transport resource. |
+| [Scheduling](transport-schedule.md) and [pooling](pool.md) | Discharge the assumptions for progress, deadlines, cancellation and exact ownership transfer under allowed interleavings. |
+| [Resource failures](release-failures.md) | Establish cleanup of partially populated allocations, descriptors and task registrations under each supported failure. Document the behavior of any unrecoverable runtime failures. |
+| [SQL adapter](symbolic-adapter.md) | Connect the supported SQL, parameter and row mappings to the native contracts beyond the current concrete instantiations and bounds. |
+| [Server exchanges](server-wire.md) | Compare additional server configurations and wire transcripts with the models. Keep live interoperability evidence separate from universal claims. |
 
-## Transport and deadlines (4)
+## Rechecking a revision
 
-| Source | Functions and trait implementations |
-| --- | --- |
-| [handshake.blood](../../mssql/transport/handshake.blood) | `advance_handshake`, `authenticate_peer`, `fill_seed`, `secure_socket` |
-
-## Beyond the direct contracts
-
-Closing this list still leaves the [end-to-end argument](roadmap.md). Prove every valid and invalid input branch, every loop under arbitrary fragmentation, each caller’s preconditions, recovery over whole session histories, memory and handle ownership, and progress under the stated scheduling assumptions. Track the external contracts of the allocator, runtime, operating system, TLS provider and server separately. Live tests verify interactions with a specific configuration and server. They cannot establish those universal claims.
+Run the [compiled proof procedure](../verification.md) at the revision
+under review. Compare `proof-status.tsv` and `proof-counts.tsv` with the
+[requirements by function](../../verification/obligations.json). Recheck
+new helpers, moved functions and specializations. A registered contract
+must pass on the emitted code before it counts. Follow the
+[closure rule](roadmap.md#closure-rule) for each end-to-end claim.

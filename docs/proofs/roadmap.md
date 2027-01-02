@@ -31,7 +31,7 @@ Keep each component open until all of its requirements have current proof artifa
 
 ## Tracking the scope
 
-The [direct contract backlog](contract-backlog.md) records which functions still need a first contract. It tracks registration separately from successful proof runs.
+The [contract inventory](contract-backlog.md) records passing function coverage at a specific revision. It lists the remaining proof work by behavior, including the host assumptions and composition required for an end-to-end claim.
 
 The compiler outline and [obligation inventory](../../verification/obligations.json) define the denominator for one useful measurement. Count production functions, handwritten formatters and individually reviewed trait implementations, including private helpers in every shipping package. For each, the symbolic runner should report its requirement links, component note, direct contract path, actual proved partitions and negative controls. Publish the table only after every requested contract and control has succeeded for the same tree. Refuse missing targets, duplicate evidence, empty specifications, unreviewed sources and rows with ambiguous identifiers. Test the reconciliation separately with self-contained positive and negative examples.
 
