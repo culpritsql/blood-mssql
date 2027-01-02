@@ -184,8 +184,8 @@ The [shared shutdown proof](../../verification/llvm/shutdown.saw) uses two bits 
 | `discard_channel` | Empty with no prior report, or retained with a saved report and typed session fields | — | 8 | 4 |
 | `establish` | Empty or retained channel with inline names, or retained channel with stored names | — | 12 | 6 |
 | `establish_integrated` | Expired deadline with either channel, or live deadline with a retained channel and inline or stored host or certificate name | — | 24 | 8 |
-| `QueryStream.close_checked` | Empty or retained channel, retained channel with a frame, or retained channel with a frame and queued bytes | All retained with four stored names and both failures | 17 | 9 |
-| **Total** | **21 inputs** | **1** | **85** | **39** |
+| `QueryStream.close_checked` | Empty or retained channel, retained channel with a frame, or retained channel with a frame and queued bytes | All retained with four stored names and both failures, with and without a parked text buffer | 18 | 10 |
+| **Total** | **21 inputs** | **2** | **86** | **40** |
 
 Each caller still rejects an altered socket descriptor and an altered socket error number. Those 14 counterexamples are separate from the direct checks and the model witnesses. A closed poller and a test poller remain the only poller states in scope.
 
@@ -215,7 +215,9 @@ The [direct public stream proof](../../verification/llvm/mssql.QueryStream.close
 
 Four additional cases combine a retained channel, request frame and a decoder queue containing unread bytes. The queue is separate from the channel's reader buffers. Its length stays within twice the [push limit](../../tds/response/stream/reply.blood), and the unread suffix fits within that limit. The compiled cursor destructor drops the decoder before releasing the guarded queue. The runner checks the stream error and procedure slots after that release.
 
-One final check keeps all three allocations and gives the current session and login environment separate database and language buffers. Both the socket and the test poller fail. The [owner checks](../../tools/llvm/connection_disposal.blood) follow the moved session and each saved field to their guarded string releases. All seventeen cases preserve the caller's cancellation word and report the modeled socket and test-poller results.
+Two further checks retain the channel, request and queue. In both, the current session and login environment each own separate database and language buffers. Both the socket and the test poller fail. The [owner checks](../../tools/llvm/connection_disposal.blood) follow the moved session and each saved field to their guarded string releases. All eighteen cases preserve the caller's cancellation word and report the modeled socket and test-poller results.
+
+One of these two checks also closes during a one-column `NVARCHAR(32)` result after two rows. The pending set owns one column, one wire descriptor and an empty text buffer with independent guarded capacity from 24 to 8,000 bytes in multiples of eight. The [pending release check](../../tools/llvm/pending_release.blood) binds the tagged storage to the buffered-row or spare branch. It follows the original capacity, pointer and element width into both sized releases, including stride 16 for the wire vector and stride one for text. The check covers the generated release calls and their arguments. Returning physical memory remains a runtime obligation.
 
 The compiled receiver retires the connection, restores its channel and takes the abort path through the same eight [transport cases](#releasing-the-established-channel). The [defer checks](../../tools/llvm/query_disposal.blood) follow the saturated mask increment and restore the saved low word after publishing the shutdown report. The initial control word is arbitrary. The full calling thread and runtime root must be unchanged on return. Both error causes survive through residual stream destruction when the test poller and modeled socket close both fail. The proof uses the same Darwin close premise and inactive-stream limits.
 

@@ -18,23 +18,57 @@ let query_request source framed = do {
     };
 };
 
+// A nullable NVARCHAR(32) with an empty name and no extended metadata.
+// Both vectors have one element. Their trailing eight bytes are guards.
+let parked_pending source cursor = do {
+    let words = llvm_int 64;
+    let layout = {{ [64,0,0,0] : [4][8] }};
+    let collation = {{ [1,9,4,0xd0,0,0x34] : [6][8] }};
+    let text = {{ [7,0,0] : [3][8] }};
+    let metadata = {{ (zero : [32][8]) # layout # [0,0,0,0,1,0] # collation # [0xe7,0,0,0] # text # [1] }};
+    let wire = {{ layout # collation # text # [2,0,0xe7] }};
+    columns <- llvm_alloc (llvm_array 8 words);
+    fields <- llvm_alloc (llvm_array 3 words);
+    llvm_points_to_at_type columns (llvm_array 64 (llvm_int 8)) (llvm_term {{ metadata # (zero : [8][8]) }});
+    llvm_points_to_at_type fields (llvm_array 24 (llvm_int 8)) (llvm_term {{ wire # (zero : [8][8]) }});
+    let singleton data = bytes_buffer (llvm_elem data 0) {{ 1 : [64] }} {{ 1 : [64] }};
+    let at = llvm_elem source;
+    llvm_points_to_at_type (at 189) (llvm_array 26 words) (llvm_term {{ take `{26} cursor }});
+    llvm_points_to_at_type (at 215) (llvm_int 8) (llvm_term {{ 1 : [8] }});
+    llvm_points_to (at 216) (llvm_term {{ 0 : [64] }});
+    room <- llvm_fresh_var "short capacity" words;
+    llvm_precond {{ (24 <= room) && (room <= 8000) && ((room && 7) == 0) }};
+    data <- guarded_release_buffer room;
+    llvm_points_to_at_type (at 217) channel_buffer (bytes_buffer data room {{ 0 : [64] }});
+    llvm_points_to_at_type (at 220) channel_buffer (singleton columns);
+    llvm_points_to_at_type (at 223) channel_buffer (singleton fields);
+    // Exact row bound 67, phase Rows, two rows and two cells received.
+    let rest = {{ [0x0000010300000043,2,2] # take `{12} (drop `{40} cursor) }};
+    llvm_points_to_at_type (at 226) (llvm_array 15 words) (llvm_term rest);
+};
+
+let empty_pending source cursor =
+    llvm_points_to_at_type (llvm_elem source 189) (llvm_array 52 (llvm_int 64)) (llvm_term {{ take `{52} cursor }});
+
+let idle_cursor source = do {
+    (cursor,_,_,_,_,_,_,_) <- driver_cursor;
+    llvm_points_to_at_type (llvm_elem source 189) (llvm_array 60 (llvm_int 64)) (llvm_term cursor);
+};
+
 // The queue can contain an unread suffix and a consumed prefix.
 // Its procedure box is absent. Prior received bytes bound the queue.
-let query_cursor source pending = do {
+let queued_cursor populate source = do {
     (cursor,_,_,_,_,_,_,_) <- driver_cursor;
-    let input = llvm_elem source 189;
-    if pending then do {
-        count <- llvm_fresh_var "queue size" (llvm_int 64);
-        headPos <- llvm_fresh_var "consumed" (llvm_int 64);
-        received <- llvm_fresh_var "total received" (llvm_int 64);
-        let bound = {{ 2^^24 + 32767 : [64] }};
-        llvm_precond {{ (headPos < count) && (count <= received) && (received <= 2^^30) &&
-                        (count - headPos <= bound) && (count <= 2 * bound) }};
-        llvm_points_to_at_type input (llvm_array 52 (llvm_int 64)) (llvm_term {{ take `{52} cursor }});
-        retained_bytes source 241 count;
-        let outer = {{ [0,headPos,received,0,cursor@59] }};
-        llvm_points_to_at_type (llvm_elem source 244) (llvm_array 5 (llvm_int 64)) (llvm_term outer);
-    } else llvm_points_to_at_type input (llvm_array 60 (llvm_int 64)) (llvm_term cursor);
+    count <- llvm_fresh_var "queue size" (llvm_int 64);
+    headPos <- llvm_fresh_var "consumed" (llvm_int 64);
+    received <- llvm_fresh_var "total received" (llvm_int 64);
+    let bound = {{ 2^^24 + 32767 : [64] }};
+    llvm_precond {{ (headPos < count) && (count <= received) && (received <= 2^^30) &&
+            (count - headPos <= bound) && (count <= 2 * bound) }};
+    populate source cursor;
+    retained_bytes source 241 count;
+    let outer = {{ [0,headPos,received,0,cursor@59] }};
+    llvm_points_to_at_type (llvm_elem source 244) (llvm_array 5 (llvm_int 64)) (llvm_term outer);
 };
 
 let local_environment source prior =
@@ -42,11 +76,11 @@ let local_environment source prior =
 
 let stored_environment source prior = connection_names source prior true true;
 
-let query_source environment pending framed source = do {
+let query_source populate environment framed source = do {
     (prior,_,_) <- pool_retired_fields pool_droppable;
     llvm_precond {{ drop `{56} (prior@112) == 0 }};
     environment source prior;
-    query_cursor source pending;
+    populate source;
     progress <- llvm_fresh_var "stream state" (llvm_array 27 (llvm_int 64));
     let state = {{ drop `{56} (progress@0) }};
     llvm_precond {{ state <= 2 }};
@@ -74,10 +108,11 @@ let drop_query setup retained grouped = verify_reader (do {
     release_reports (check_heap_counters {{ 1 : [64] }}) out grouped events {{ code # (6 : [32]) }};
 });
 // Empty capacity, retained channel, then a separately retained request.
-verify_shutdown_storage (drop_query (query_source local_environment false false));
-verify_shutdown_cases (drop_query (query_source local_environment false true) true);
+verify_shutdown_storage (drop_query (query_source idle_cursor local_environment false));
+verify_shutdown_cases (drop_query (query_source idle_cursor local_environment true) true);
 // Queue, request and channel all own independent allocations.
-verify_shutdown_cases (drop_query (query_source local_environment true true) true);
+verify_shutdown_cases (drop_query (query_source (queued_cursor empty_pending) local_environment true) true);
 // Add a database and language in both the current and saved environments.
-all_owned <- drop_query (query_source stored_environment true true) true true;
+all_owned <- drop_query (query_source (queued_cursor empty_pending) stored_environment true) true true;
+parked <- drop_query (query_source (queued_cursor parked_pending) stored_environment true) true true;
 shutdown_partition;
