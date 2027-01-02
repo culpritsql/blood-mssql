@@ -8,38 +8,12 @@ priv enum FailoverStep { Original, StaleTrust, WrongName, Cancelled, Replacement
 priv const RACE_DNS_MS: u64 = 2
 priv const RACE_TCP_MS: u64 = 3
 
-priv linear struct FailoverCluster {
-    priv original: std.os.Fd,
-    priv replacement: std.os.Fd,
-    priv config: Config,
-}
-
-priv fn open_cluster() -> FailoverCluster needs { std.sys.Net } fails { std.sys.IoError, ErrorKind } {
-    let original = open_listener()?
-    errdefer std.sys.Net.close_quiet(move original)
-    let port = std.sys.Net.local_port(original)?
-    let replacement = std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(port), .{ backlog: 1 })?
-    errdefer std.sys.Net.close_quiet(move replacement)
-    let source = "Server=tcp:db.example.test,$port;Database=s;User ID=test_driver;Password=fixture;"
-    source.push("Application Name=probe 🧪;MultiSubnetFailover=Yes;Encrypt=Strict")
-    let config = Config.from_ado(std.Redacted.new(move source))?
-    set_opening_budgets(mut config)
-    FailoverCluster { original, replacement, config }
-}
-
-priv fn close_cluster(move cluster: FailoverCluster) needs { std.sys.Net } {
-    let FailoverCluster { original, replacement, .. } = move cluster
-    std.sys.Net.close_quiet(move replacement)
-    std.sys.Net.close_quiet(move original)
-}
-
 priv fn active_listener(cluster: FailoverCluster, step: FailoverStep) -> view std.os.Fd from { cluster } {
-    if step == .Original { cluster.original } else { cluster.replacement }
+    if step == .Original { cluster.ipv4 } else { cluster.ipv6 }
 }
 
 priv fn cluster_answers(step: FailoverStep) -> Vec<str> {
-    if step == .Original || step == .Replacement { ["127.0.0.1", "::1"] }
-    else { ["::1", "127.0.0.1"] }
+    loopback_answers(if step == .Original || step == .Replacement { .V4 } else { .V6 })
 }
 
 // On the last call the replacement wins even with the original first in DNS.
@@ -84,13 +58,7 @@ priv fn check_failover_attempt(
         .StaleTrust | .WrongName => .SocketFirst,
         .Cancelled => .BeforeWatch,
     }
-    let winner = first_completion(step)
-    check_candidate_releases(trace, config.host, winner, order)
-    let ips = cluster_answers(step)
-    assert trace.starts.len() == 2
-    for i in 0u64..2 { assert trace.starts[i] == std.sys.SocketAddr.parse_ip(ips[i], config.port)? }
-    assert trace.finished.len() == 1 && trace.finished[0] == trace.registered[winner]
-    assert trace.deregistered.is_empty()
+    check_cluster_attempt(trace, config, cluster_answers(step), first_completion(step), order)?
 }
 
 priv fn check_unused_listener(listener: std.os.Fd) needs { std.sys.Net, std.test.Asserts } fails { std.sys.IoError } {
@@ -197,8 +165,8 @@ priv fn failover_round(
     let result = open_failover_candidate(cluster.config, step, move roots, listener, script, trace)
     let report = std.sync.Mutex.into_inner(move trace)
     check_failover_peer(move script, listener, step)?
-    if step == .Original { check_unused_listener(cluster.replacement)? }
-    else { check_unused_listener(cluster.original)? }
+    if step == .Original { check_unused_listener(cluster.ipv6)? }
+    else { check_unused_listener(cluster.ipv4)? }
     check_failover_attempt(report, cluster.config, step)?
     assert network_resources() == NetworkResources { sockets: 2, pollers: 0 }
     result?
@@ -222,6 +190,7 @@ test "fresh parallel opens select a replacement listener, recheck its certificat
         defer assert_no_handles()
         let cluster = open_cluster()?
         defer close_cluster(move cluster)
+        set_opening_budgets(mut cluster.config)
         let previous = simulated_certificate()?
         defer std.mem.volatile_zero(mut previous.signing_key)
         let next = issue_test_certificate(cluster.config.host)?

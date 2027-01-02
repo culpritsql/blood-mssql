@@ -1,0 +1,123 @@
+// Observe the host's TCP race from both ends. The resolver orders the
+// candidates, but neither the server nor the client orders their readiness.
+namespace mssql
+
+priv const RACE_PEER_NS: u64 = 8 * NS_PER_SECOND
+
+// Inspect the receive queues without consuming the TLS ClientHello.
+// Both listeners must accept, even if the losing connection is already shut.
+priv fn accept_race(
+    v4_listener: std.os.Fd, v6_listener: std.os.Fd, end_ns: u64,
+) -> (std.os.Fd, std.os.Fd, std.sys.IpFamily) needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
+    let ipv4 = accept_peer(v4_listener, end_ns)?
+    errdefer std.sys.Net.close_quiet(move ipv4)
+    let ipv6 = accept_peer(v6_listener, end_ns)?
+    errdefer std.sys.Net.close_quiet(move ipv6)
+    loop {
+        let (v4, v6) = try {
+            (std.sys.Net.readable(ipv4)?, std.sys.Net.readable(ipv6)?)
+        } catch { e => fail PeerError.Io(move e) }
+        if v4 > 0 { return (move ipv4, move ipv6, .V4) }
+        if v6 > 0 { return (move ipv6, move ipv4, .V6) }
+        wait_peer(end_ns)?
+    }
+}
+
+// An empty queue alone does not distinguish an idle socket from EOF.
+priv fn require_silent_eof(
+    fd: std.os.Fd, end_ns: u64,
+) needs { std.sys.Net, std.sys.Clock } fails { PeerError } {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let read = try std.sys.Net.recv_upto(fd, mut bytes, 1)
+        match move read {
+            .Ok(n) => {
+                if n != 0 || !bytes.is_empty() { fail .Assertion("losing TCP peer received data") }
+                return
+            },
+            .Err(e) => {
+                if e.kind != .WouldBlock && !e.is_interrupted() { fail .Io(move e) }
+                wait_peer(end_ns)?
+            },
+        }
+    }
+}
+
+priv fn serve_race(
+    v4_listener: std.os.Fd, v6_listener: std.os.Fd, cert: TestAuthority, end_ns: u64,
+) -> std.sys.IpFamily needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } fails { PeerError } {
+    let identity = test_listener_identity(cert, ["tds/8.0"])?
+    defer tls.Tls.close_server(move identity)
+    let seed: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut seed)
+    peer_key(mut seed)?
+    let (selected, other, family) = accept_race(v4_listener, v6_listener, end_ns)?
+    defer std.sys.Net.close_quiet(move other)
+    try { require_silent_eof(other, end_ns)? } catch { e => { std.sys.Net.close_quiet(move selected); fail e } }
+    let peer = accept_tls(identity, move selected, end_ns, seed)?
+    defer close_peer(move peer)
+    expect_open_prelogin(mut peer)?
+    respond(mut peer, SERVER_OPTIONS)?
+    expect_open_login(mut peer)?
+    respond(mut peer, LOGIN_OK)?
+    expect_batch(mut peer, "SELECT 42 AS i", 0)?
+    respond(mut peer, SINGLE_ROW)?
+    if (try peer_fill(mut peer, 1)) != .Err(.End) { fail .Assertion("expected graceful TLS shutdown") }
+    family
+}
+
+priv fn connect_race(config: Config, move roots: tls.TrustStore) needs {
+    std.sys.Net, std.sys.Clock, std.sys.Dns, std.sys.Poll, std.sys.Random, tls.Tls, std.test.Asserts,
+} fails { Error } {
+    let c = connect_with_roots(config, move roots)?
+    errdefer c.close()
+    assert c.database() == config.database && c.packet_size() == 512
+    check_sentinel(mut c)?
+    assert c.close_checked().is_none()
+}
+
+priv fn trace_race(
+    config: Config, move roots: tls.TrustStore, trace: view std.sync.Mutex<CandidateTrace>, answers: Vec<str>,
+) -> Result<(), Error> from {} needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, tls.Tls, std.test.Asserts,
+} {
+    provide { CandidateDns(trace, config.host, answers), CandidateNet(trace, config.port), CandidatePoll(trace) } {
+        try connect_race(config, move roots)
+    }
+}
+
+priv fn race_loopbacks(cluster: FailoverCluster, cert: TestAuthority, first: std.sys.IpFamily) needs {
+    std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, tls.Tls, std.test.Asserts,
+} fails { Error, PeerError, tls.CertRejected, std.Malformed } {
+    let roots = simulated_roots(cert)?
+    let trace = std.sync.Mutex.new<CandidateTrace>(.{})
+    let answers = loopback_answers(first)
+    let ipv4: view std.os.Fd = cluster.ipv4
+    let ipv6: view std.os.Fd = cluster.ipv6
+    let end_ns = std.sys.Clock.now() + RACE_PEER_NS
+    let (client, server) = scope {
+        let worker = fork { serve_race(ipv4, ipv6, cert, end_ns)? }
+        let outcome = trace_race(cluster.config, move roots, trace, answers)
+        (move outcome, worker.join())
+    }
+    let report = std.sync.Mutex.into_inner(move trace)
+    let observed = server?
+    client?
+    let selected = if observed == first { 0u64 } else { 1u64 }
+    check_cluster_attempt(report, cluster.config, answers, selected, .WatchFirst)?
+}
+
+@tag("peer")
+@timeout(ms: 30000)
+test "dual-stack TCP accepts both candidates but only one receives verified TLS, LOGIN7 and the query" {
+    provide { PeerHost } {
+        let cluster = open_cluster()?
+        defer close_cluster(move cluster)
+        cluster.config.connect_timeout_ms = 3000
+        cluster.config.request_timeout_ms = 2000
+        let cert = issue_test_certificate(cluster.config.host)?
+        defer std.mem.volatile_zero(mut cert.signing_key)
+        race_loopbacks(cluster, cert, .V4)?
+        race_loopbacks(cluster, cert, .V6)?
+    }
+}

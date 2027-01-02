@@ -1,0 +1,65 @@
+// Both the simulated failover and the host race use one logical service,
+// one port and two distinct loopback listeners. Keep both bound throughout.
+namespace mssql
+
+priv linear struct FailoverCluster {
+    priv ipv4: std.os.Fd,
+    priv ipv6: std.os.Fd,
+    priv config: Config,
+}
+
+priv fn bind_loopbacks() -> (std.os.Fd, std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let ipv4 = open_listener()?
+    errdefer std.sys.Net.close_quiet(move ipv4)
+    let port = std.sys.Net.local_port(ipv4)?
+    let ipv6 = std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(port), .{ backlog: 1, v6_only: .Some(true) })?
+    errdefer std.sys.Net.close_quiet(move ipv6)
+    std.sys.Net.set_nonblocking(ipv6, true)?
+    (move ipv4, move ipv6, port)
+}
+
+// An ephemeral IPv4 port can already be in use on IPv6. Only a bind
+// collision can trigger another pair, never a failure after dialing.
+priv const LOOPBACK_BIND_ATTEMPTS: u64 = 8
+
+priv fn shared_port() -> (std.os.Fd, std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let remaining = LOOPBACK_BIND_ATTEMPTS
+    loop {
+        remaining -= 1
+        let pair = try bind_loopbacks()
+        match move pair {
+            .Ok(sockets) => return move sockets,
+            .Err(e) => if remaining == 0 || e.kind != std.sys.io_of(std.os.EADDRINUSE, "").kind { fail e },
+        }
+    }
+}
+
+priv fn open_cluster() -> FailoverCluster needs { std.sys.Net } fails { std.sys.IoError, ErrorKind } {
+    let (ipv4, ipv6, port) = shared_port()?
+    errdefer std.sys.Net.close_quiet(move ipv4)
+    errdefer std.sys.Net.close_quiet(move ipv6)
+    let source = "Server=tcp:db.example.test,$port;Database=s;User ID=test_driver;Password=fixture;"
+    source.push("Application Name=probe 🧪;MultiSubnetFailover=Yes;Encrypt=Strict")
+    let config = Config.from_ado(std.Redacted.new(move source))?
+    FailoverCluster { ipv4, ipv6, config }
+}
+
+priv fn close_cluster(move cluster: FailoverCluster) needs { std.sys.Net } {
+    let FailoverCluster { ipv4, ipv6, .. } = move cluster
+    std.sys.Net.close_quiet(move ipv6)
+    std.sys.Net.close_quiet(move ipv4)
+}
+
+priv fn loopback_answers(first: std.sys.IpFamily) -> Vec<str> {
+    if first == .V4 { ["127.0.0.1", "::1"] } else { ["::1", "127.0.0.1"] }
+}
+
+priv fn check_cluster_attempt(
+    trace: CandidateTrace, config: Config, answers: [str], winner: u64, release: CandidateRelease,
+) needs { std.test.Asserts } fails { std.Malformed } {
+    check_candidate_releases(trace, config.host, winner, release)
+    assert trace.starts.len() == 2 && answers.len() == 2
+    for i in 0u64..2 { assert trace.starts[i] == std.sys.SocketAddr.parse_ip(answers[i], config.port)? }
+    assert trace.finished.len() == 1 && trace.finished[0] == trace.registered[winner]
+    assert trace.deregistered.is_empty()
+}
