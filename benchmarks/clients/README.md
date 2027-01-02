@@ -221,6 +221,32 @@ The `profile-*.json` files retain individual readings, three traces and
 the offline input identity. `profile-controls.tsv` records the responses
 rejected by the client.
 
+### Checking a saved profile
+
+From `tools`, point the auditor at one profile directory.
+
+```sh
+blood run --frozen -- audit-profile --from /path/to/profile
+```
+
+The directory can contain the 53-workload `--types` catalog, the four
+default workloads or one `--shape` with its `focus.tsv` and
+`focused-complete` marker. A full profile needs `complete`. Both markers
+must identify the tree in `tree`. Visitor delivery requires its
+`delivery.tsv`. Pull delivery has no such file.
+
+The auditor checks the Blood 0.0.30 identity, tool versions, capabilities,
+both rejection records per workload and the canonical raw JSON. It
+rechecks every timed query, replay digest and allocation trace, then
+rebuilds `profile-summary.tsv` and `profile-allocations.tsv`. Both tables
+must match byte for byte before it prints the recorded identity and
+summary. Lines beginning with `#` describe the run. The remaining lines
+are TSV. An instruction or cycle counter is `-` if any reading is absent.
+
+The command runs no workloads. It checks consistency within one archive.
+It cannot authenticate the recorded source or machine, establish that a
+control ran, or isolate a cost by subtracting overlapping measurements.
+
 ## What each client reads
 
 Each process establishes one TLS-first TDS 8.0 connection. The peer checks
