@@ -20,7 +20,11 @@ each workload, the raw timings and instructions for both APIs.
 The [allocation and CPU profiles](../benchmarks/clients/results/0.0.30/profile/README.md)
 compare `859b496` and `addd2e0` on one Apple M4 Pro. Per query, `NCHAR` fell from
 32,778 heap allocations to 11 and fragmented `NVARCHAR(MAX)` from 781 to 13.
-These are Blood runtime counters. The Linux client replay measures
+[Buffer reuse on mixed text](../benchmarks/clients/results/0.0.30/profile/dcebdca.md) then
+cut allocations per query from 1,034 to 11 and bytes from 366,760 to
+27,124. The profiling build also retired up to 6.2% more instructions
+on some scalar workloads. These are Blood runtime counters.
+The Linux client replay measures
 throughput against other drivers separately.
 
 In a [previous 37-workload replay](../benchmarks/clients/results/0.0.30/paired/37-workloads.md),

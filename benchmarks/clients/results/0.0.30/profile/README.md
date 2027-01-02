@@ -1,5 +1,11 @@
 # Streaming CPU and allocation profiles
 
+[Mixed text buffer reuse](dcebdca.md) compares `6b5d487` with `dcebdca`.
+It covers the drop from 1,034 to 11 allocations on mixed text and
+the extra instructions seen on some scalar types in the profiling build.
+
+## Earlier comparison
+
 Two Blood 0.0.30 revisions, 53 workloads and both public streaming methods
 on one 14-core Apple M4 Pro running macOS 26.7.5. We recorded two profiles
 per method and revision, reversing the revision order in the second run.
