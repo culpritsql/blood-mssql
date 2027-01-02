@@ -3,8 +3,8 @@ enable_what4_eval;
 
 // Match the issuing pool by its actual address and ID. Check both lock
 // words, every ledger field, and all bytes of the calling-thread state.
-let publish_owner typed keep occupied = with_clock (\now -> do {
-    (mask, marker) <- pool_lock_ready;
+let publication_scope caller now keep = do {
+    (mask, marker) <- caller;
     p <- llvm_alloc (llvm_array 71 (llvm_int 64));
     settings <- llvm_fresh_var "settings" (llvm_array 5 (llvm_int 64));
     ledger <- llvm_fresh_var "retired vector and counters" (llvm_array 12 (llvm_int 64));
@@ -14,64 +14,162 @@ let publish_owner typed keep occupied = with_clock (\now -> do {
     let expired = {{ (closed == 0) && overdue }};
     llvm_precond {{ (ledger@4 > 0) && (closed < 2) && (keep == ((closed == 0) && ~overdue)) }};
     llvm_precond {{ ~expired || (ledger@8 != ~zero) }};
-    let used = {{ if occupied then 1 else 0 : [64] }};
-    let room = {{ if keep || occupied then 2 else 0 : [64] }};
-    slots <- if keep then llvm_alloc (llvm_array 248 (llvm_int 64))
-        else if occupied then llvm_alloc_readonly (llvm_array 248 (llvm_int 64)) else return llvm_null;
-    let accounting count loans evicted = do {
+    let accounting loans evicted slots count room = do {
         llvm_points_to_at_type (llvm_elem p 30) (llvm_array 5 (llvm_int 64)) (llvm_term settings);
         retain_vector p 35 36 37 slots count room;
         let totals = {{ take `{4} ledger # [loans] # take `{3} (drop `{5} ledger) #
                         [evicted] # drop `{9} ledger # [0,0] }};
         llvm_points_to_at_type (llvm_elem p 38) (llvm_array 14 (llvm_int 64)) (llvm_term totals);
     };
-    accounting used {{ ledger@4 }} {{ ledger@8 }};
+    let initial = accounting {{ ledger@4 }} {{ ledger@8 }};
+    let settled = accounting {{ ledger@4 - 1 }} {{ if expired then ledger@8 + 1 else ledger@8 }};
     services <- llvm_alloc_readonly (llvm_int 64);
     out <- llvm_alloc (llvm_array 62 (llvm_int 64));
+    unchanged <- if keep then admission_semaphore p else return (return ());
     let ticket = llvm_struct_value [llvm_term {{ ledger@3 }},llvm_term born,p];
     let publish owner = do {
         llvm_execute_func [out, ticket, owner, services];
         pool_unlock mask marker;
-        accounting {{ if keep then used + 1 else used }} {{ ledger@4 - 1 }}
-            {{ if expired then ledger@8 + 1 else ledger@8 }};
+        unchanged;
         llvm_points_to_at_type (llvm_elem out 0) (llvm_int 8)
             (llvm_term {{ if keep then 0 else 1 : [8] }});
     };
-    let permits = pool_permits p;
+    return (p,out,born,initial,publish,settled);
+};
+
+let idle_layout = llvm_array 124 (llvm_int 64);
+let idle_entry typed born now = do {
+    owner <- llvm_fresh_var "connection" connection_layout;
+    image <- if typed then connected_image else connection_image false;
+    let place slot = image slot owner;
+    let entry destination = if typed then do {
+        place (llvm_cast_pointer destination connection_layout);
+        let position = llvm_cast_pointer destination idle_layout;
+        llvm_points_to_at_type (llvm_elem position 122) (llvm_array 2 (llvm_int 64))
+            (llvm_term {{ [born,now] }});
+    } else llvm_points_to_at_type destination idle_layout (llvm_term {{ owner # [born, now] }});
+    return (place,entry);
+};
+
+let returning_owner typed born now = do {
+    (place,entry) <- idle_entry typed born now;
+    c <- llvm_alloc_readonly connection_layout;
+    place c;
+    return (c,entry);
+};
+
+// A spare slot or a refused owner never needs a new idle allocation.
+let publish_owner typed keep occupied = with_clock (\now -> do {
+    (p,out,born,initial,publish,settled) <- publication_scope pool_lock_ready now keep;
+    let used = {{ if occupied then 1 else 0 : [64] }};
+    let room = {{ if keep || occupied then 2 else 0 : [64] }};
+    slots <- if keep then llvm_alloc (llvm_array 248 (llvm_int 64))
+        else if occupied then llvm_alloc_readonly (llvm_array 248 (llvm_int 64)) else return llvm_null;
+    initial slots used room;
     if keep then do {
-        available <- llvm_fresh_var "semaphore" (llvm_array 4 (llvm_int 64));
-        let unchanged = llvm_points_to permits (llvm_term available);
-        owner <- llvm_fresh_var "connection" connection_layout;
-        c <- llvm_alloc_readonly connection_layout;
-        image <- if typed then connected_image else connection_image false;
-        image c owner;
-        let entry = llvm_array 124 (llvm_int 64);
-        prior <- llvm_fresh_var "adjacent entry" entry;
+        (c,appended) <- returning_owner typed born now;
+        prior <- llvm_fresh_var "adjacent entry" idle_layout;
         let adjacent = if occupied then llvm_elem slots 0 else llvm_elem slots 124;
         let destination = if occupied then llvm_elem slots 124 else llvm_elem slots 0;
-        let saved = llvm_points_to_at_type adjacent entry (llvm_term prior);
-        unchanged;
+        let saved = llvm_points_to_at_type adjacent idle_layout (llvm_term prior);
         saved;
         publish c;
-        unchanged;
+        settled slots {{ used + 1 }} room;
         saved;
-        if typed then do {
-            image (llvm_cast_pointer destination connection_layout) owner;
-            let position = llvm_cast_pointer destination entry;
-            llvm_points_to_at_type (llvm_elem position 122) (llvm_array 2 (llvm_int 64))
-                (llvm_term {{ [born,now] }});
-        } else llvm_points_to_at_type destination entry (llvm_term {{ owner # [born, now] }});
+        appended destination;
     } else do {
+        let permits = pool_permits p;
         (count, wake) <- pool_held_permit permits;
         (c,_,rollback,report) <- retired_report copyable_session_string typed;
         publish c;
+        settled slots used room;
         llvm_points_to permits (pool_semaphore {{ count + 1 }} wake);
         llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8) (llvm_term {{ 0 : [8] }});
         pool_diagnostics out rollback report;
     };
 });
 
+// The first four 992-byte entries fit one 4096-byte class. The
+// guard follows the last whole slot, before any unused class tail.
+let idle_block room = do {
+    let payload = {{ room * 992 : [64] }};
+    let charge = {{ reserved_capacity payload + 8 }};
+    slots <- llvm_alloc (llvm_array (eval_int {{ charge / 8 }}) (llvm_int 64));
+    llvm_points_to (llvm_elem slots (eval_int {{ payload / 8 }})) (llvm_term {{ 0 : [64] }});
+    return (slots,charge);
+};
+
+// Keep independent connection images and timestamps in all four entries.
+let full_idle_block typed = do {
+    let count = {{ 4 : [64] }};
+    (slots,_) <- idle_block count;
+    entries <- for [0,124,248,372] (\index -> do {
+        times <- llvm_fresh_var "prior birth and return" (llvm_array 2 (llvm_int 64));
+        (_,entry) <- idle_entry typed {{ times@0 }} {{ times@1 }};
+        return (\base -> entry (llvm_elem base index));
+    });
+    let prefix base = do { for entries (\place -> place base); return (); };
+    prefix slots;
+    return (slots,count,prefix);
+};
+
+let inspected_growth typed full born now = do {
+    (previous,used,prefix) <- if full then full_idle_block typed
+        else return (llvm_null,{{ 0 : [64] }},\_ -> return ());
+    (c,appended) <- returning_owner typed born now;
+    let room = {{ if full then 8 else 4 : [64] }};
+    let inspect slots = do {
+        prefix slots;
+        appended (llvm_elem slots (eval_int {{ used * 124 }}));
+    };
+    return (previous,used,room,c,inspect);
+};
+
+// For each full size from two through 127 the descriptor, charge
+// and guard must hold even with uninitialized connection storage.
+let bounded_growth (classIndex : Int) born now = do {
+    let room = {{ growth_limits @ (`classIndex : [8]) }};
+    used <- llvm_fresh_var "prior idle owners" (llvm_int 64);
+    llvm_precond {{ (room / 2 <= used) && (used < room) }};
+    previous <- llvm_symbolic_alloc false 8 {{ used * 992 + 8 }};
+    c <- llvm_alloc_readonly connection_layout;
+    return (previous,used,room,c,\_ -> return ());
+};
+
+let grow_idle setup = with_clock (\now -> do {
+    let caller = lock_ready (mutex_runtime {{ take `{240} uncached_flags }});
+    (_,_,born,initial,publish,settled) <- publication_scope caller now true;
+    root <- inactive_query_root;
+    let one = {{ 1 : [64] }};
+    start_heap_counters one;
+    (previous,used,room,c,inspect) <- setup born now;
+    initial previous used used;
+    publish c;
+    (slots,charge) <- idle_block room;
+    settled slots {{ used + 1 }} room;
+    inspect slots;
+    root;
+    check_heap_counters one one charge;
+});
+
+// An allocated vector with room for one more owner stays in place.
+let arbitrary_spare = with_clock (\now -> do {
+    (_,_,_,initial,publish,settled) <- publication_scope pool_lock_ready now true;
+    used <- llvm_fresh_var "idle owners" (llvm_int 64);
+    room <- llvm_fresh_var "idle capacity" (llvm_int 64);
+    size <- llvm_fresh_var "idle extent" (llvm_int 64);
+    llvm_precond {{ (used < room) && (room < 2^^48) }};
+    llvm_precond {{ (size == room * 992) && (used * 992 + 992 <= size) && (size < 2^^63) }};
+    slots <- llvm_symbolic_alloc false 8 size;
+    initial slots used room;
+    c <- llvm_alloc_readonly connection_layout;
+    publish c;
+    settled slots {{ used + 1 }} room;
+});
+
 let check_publication typed = do {
+    grown <- grow_idle (inspected_growth typed true);
+    allocated <- grow_idle (inspected_growth typed false);
     first <- publish_owner typed true false;
     second <- publish_owner typed true true;
     vacant <- publish_owner typed false false;
@@ -80,3 +178,6 @@ let check_publication typed = do {
 };
 check_publication false;
 check_publication true;
+spare <- arbitrary_spare;
+bounded <- for [0,1,2,3,4,5] (\index -> grow_idle (bounded_growth index));
+growth_arithmetic;
