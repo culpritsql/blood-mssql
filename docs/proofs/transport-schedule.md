@@ -18,8 +18,17 @@ or unread bytes must stop [response inspection](../../verification/llvm/mssql.re
 The proof allows every valid TLS buffer length in these states. Each call returns
 the wire protocol error with the exact message `unrequested bytes after response`.
 With an idle reader and zero buffered input, response inspection returns
-`Clean` and the required boundary succeeds. The altered claims change the
-clean tag or substitute a different error kind.
+`Clean` and the required boundary succeeds.
+
+Both functions also run through the buffered read on a live stream.
+The TDS reader has consumed its entire queue and handed off the last
+message. A partial TLS header or a complete application-data header
+with a strict payload prefix still yields a clean boundary. The caller
+clears the scratch length, keeps its allocation and preserves the entire
+reader and watch. Queue and scratch have separate positive capacities
+below 2⁴⁸. No plaintext bytes, socket input or provider operations are
+available. Controls change the clean tag, keep the stale scratch length
+or substitute a different error kind.
 
 [Transfer](../../verification/llvm/mssql.transfer.saw) rejects a zero packet
 size with `NoProgress` for every data length through `2^63 − 1`, the maximum

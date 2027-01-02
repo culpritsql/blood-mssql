@@ -1371,10 +1371,10 @@ let retained_watch = retained_poll_vector;
 
 // The watch holds independent poller vectors and event storage. Check
 // their addresses and all remaining scalars and padding in one image.
-let preserved_watch transport = do {
+let watch_image = do {
     owners <- retained_watch;
     words <- llvm_fresh_var "watch fields" (llvm_array 40 (llvm_int 64));
-    let image = do {
+    let image transport = do {
         owners transport;
         for (eval_list {{ [0..39] : [40][64] }}) (\index -> do {
             if eval_bool {{ elem index watch_backings }} then return ()
@@ -1382,8 +1382,13 @@ let preserved_watch transport = do {
         });
         return ();
     };
-    image;
     return image;
+};
+
+let preserved_watch transport = do {
+    image <- watch_image;
+    image transport;
+    return (image transport);
 };
 
 // A failed TLS operation restores the stream before the driver can
@@ -1506,6 +1511,83 @@ let marked_io_result tag = do {
     let status = {{ take `{56} (prior@0) # tag }};
     let check = llvm_points_to result (llvm_term {{ [status] # drop `{1} prior }});
     return (result,check);
+};
+
+// A partial header grants no byte reads. With a complete application
+// header only the kind and the two octets of the declared length exist.
+let record_header_width = {{ 5 : [64] }};
+
+let missing_header used room = do {
+    llvm_precond {{ (0 < used) && (used < record_header_width) }};
+    llvm_symbolic_alloc true 1 room;
+};
+
+let missing_payload used room = do {
+    declared <- llvm_fresh_var "declared bytes" (llvm_int 16);
+    let max_payload = {{ 16384 + 256 : [16] }};
+    let application_data = {{ 23 : [8] }};
+    let complete = {{ record_header_width + (zero # declared : [64]) }};
+    llvm_precond {{ (record_header_width <= used) && (used < complete) && (declared <= max_payload) }};
+    data <- llvm_symbolic_alloc true 1 room;
+    let at = llvm_elem (llvm_cast_pointer data (llvm_array 5 (llvm_int 8)));
+    llvm_points_to (at 0) (llvm_term application_data);
+    llvm_points_to (at 3) (llvm_term {{ take `{8} declared }});
+    llvm_points_to (at 4) (llvm_term {{ drop `{8} declared }});
+    return data;
+};
+
+let partial_stream layout input t = do {
+    prior <- llvm_fresh_var "buffered stream" (llvm_array 16 (llvm_int 64));
+    let used = {{ prior@1 }};
+    let room = {{ prior@2 }};
+    llvm_precond {{ (used <= room) && (room < 2^^48) }};
+    llvm_precond {{ (drop `{48} (prior@15) == 1) && (drop `{56} (prior@12) == 1) }};
+    llvm_precond {{ (prior@4 == 1) && (prior@5 == 1) }};
+    watch <- layout;
+    rx <- input used room;
+    stream <- received_stream rx;
+    let bind = transport_image t watch stream;
+    bind prior;
+    drained <- drained_tx {{ zero : [64] }} prior;
+    return (bind drained);
+};
+
+// Positive retained capacity grants storage identity without granting
+// any reads of queued or temporary plaintext. Taking the prior message
+// left its assembly slot empty.
+let boundary_storage ch slot = do {
+    room <- llvm_fresh_var "retained capacity" (llvm_int 64);
+    used <- llvm_fresh_var "retained length" (llvm_int 64);
+    llvm_precond {{ (0 < room) && (room < 2^^48) && (used <= room) }};
+    data <- llvm_symbolic_alloc true 1 room;
+    let bind n = llvm_points_to_at_type (llvm_elem ch slot) bytes_buffer_type (bytes_buffer data room n);
+    return (used,bind);
+};
+
+let partial_boundary input check_payload clear = verify_contract (do {
+    ch <- llvm_alloc (llvm_array 67 (llvm_int 64));
+    restore <- partial_stream watch_image input ch;
+    (used,queue) <- boundary_storage ch 56;
+    empty <- cleared_channel_payload;
+    (stale,scratch) <- boundary_storage ch 64;
+    padding <- llvm_fresh_var "reader padding" (llvm_int 40);
+    let bind n = do {
+        queue used;
+        llvm_points_to_at_type (llvm_elem ch 59) bytes_buffer_type empty;
+        llvm_points_to (llvm_elem ch 62) (llvm_term used);
+        llvm_points_to (llvm_elem ch 63) (llvm_term {{ padding # (zero : [24]) }});
+        scratch n;
+    };
+    bind stale;
+    boundary_success ch check_payload;
+    restore;
+    bind (clear stale);
+});
+
+let partial_boundaries check_payload clear = do {
+    header <- partial_boundary missing_header check_payload clear;
+    payload <- partial_boundary missing_payload check_payload clear;
+    return ();
 };
 
 // Only the protocol tag, rule and phase are active in this failure.
