@@ -35,7 +35,7 @@ record, making a write and executing a wait require separate evidence.
 ## Stream ownership across TLS calls
 
 Six [outlined regions](../../tools/llvm/continuation_transport.blood) from
-[the driver](../../mssql/transport/transport.blood) have thirteen positive LLVM
+[the driver](../../mssql/transport/transport.blood) have fifteen positive LLVM
 checks and six altered postconditions with counterexamples. These claims
 apply when the named TLS operation returns. Its behavior and the contents
 it supplies remain external inputs.
@@ -70,7 +70,12 @@ it supplies remain external inputs.
 The three stream transfers each run once with all 128 bytes symbolic
 and once tracking the receive, send and ALPN storage as three distinct
 opaque pointers with arbitrary other words. Both checks preserve all 320
-watch bytes. The pointer checks preserve allocation identities without
+watch bytes. A separate failure case in each direction leaves the watch
+and pending result uninitialized. A second failure case carries ten
+distinct watch addresses and all 30 other watch words alongside the
+three stream addresses and the I/O detail pointer. The result slot is
+unreadable and read-only, so only the error translator may publish the
+failure. The pointer checks preserve allocation identities without
 reading their contents. The word checks assume initialized memory and
 cover arbitrary bit patterns. Host ownership discipline, valid slice
 storage and exclusivity during each call remain preconditions.
@@ -105,9 +110,10 @@ operation or wait would reach an unresolved function and fail the proof.
   handle. A one- to four-byte prefix requires no byte reads. With a full
   application-data header, the check exposes only its kind and big-endian
   length, from 1 to 16,640 bytes, and offers any strict payload prefix.
-  Both cases retain RX, ALPN, the watch and the opaque handle, and clear
-  the exhausted one-byte TX queue. RX capacity ranges from the used
-  length to below 2⁴⁸. No socket read or provider call is available.
+  Both cases retain RX, ALPN, the watch storage addresses and the
+  opaque handle, and clear the exhausted one-byte TX queue. RX capacity
+  ranges from the used length to below 2⁴⁸. No socket read or provider
+  call is available.
   These checks permit any prior plaintext count and grant no write to
   the plaintext descriptor. The inactive failure in both directions
   carries the library's sequence-overflow rule and connected phase.

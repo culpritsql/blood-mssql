@@ -1344,7 +1344,13 @@ let retained_addresses indices = do {
     return (\base -> do { for addresses (\bind -> bind base); return (); });
 };
 
-let retained_poller = retained_addresses [0,3,6,10,13,16,19,22,25];
+let poller_backings = {{ [0,3,6,10,13,16,19,22,25] : [9][64] }};
+let watch_backings = {{ poller_backings # [36] }};
+let retained_slots positions = do {
+    offsets <- for (eval_list positions) (\index -> return (eval_int index));
+    retained_addresses offsets;
+};
+let retained_poller = retained_slots poller_backings;
 
 // Keep the descriptor available for the defensive Poll.Live checks.
 // Preserve the other poller words or the live storage pointers.
@@ -1360,12 +1366,49 @@ let race_poller owner typed poller = if typed then do {
     return (llvm_points_to_at_type (llvm_elem owner 0) (llvm_array 36 (llvm_int 64)) (llvm_term state));
 };
 // Both Watch and DialAttempts start with a Poller and a vector.
-let retained_poll_vector = do {
-    poller <- retained_poller;
-    storage <- retained_addresses [36];
-    return (\base -> do { poller base; storage base; });
-};
+let retained_poll_vector = retained_slots watch_backings;
 let retained_watch = retained_poll_vector;
+
+// The watch holds independent poller vectors and event storage. Check
+// their addresses and all remaining scalars and padding in one image.
+let preserved_watch transport = do {
+    owners <- retained_watch;
+    words <- llvm_fresh_var "watch fields" (llvm_array 40 (llvm_int 64));
+    let image = do {
+        owners transport;
+        for (eval_list {{ [0..39] : [40][64] }}) (\index -> do {
+            if eval_bool {{ elem index watch_backings }} then return ()
+            else llvm_points_to (llvm_elem transport (eval_int index)) (llvm_term {{ words@index }});
+        });
+        return ();
+    };
+    image;
+    return image;
+};
+
+// A failed TLS operation restores the stream before the driver can
+// translate its error. The first run keeps the prior sparse fixture.
+// The second checks every watch and stream field with independent
+// storage addresses and forbids publication into the result slot.
+let restored_io_fault typed code invoke = verify_contract (do {
+    transport <- llvm_alloc (llvm_array 56 (llvm_int 64));
+    keep <- if typed then preserved_watch transport else return (return ());
+    let result = llvm_array 7 (llvm_int 64);
+    out <- if typed then llvm_alloc_readonly result else llvm_alloc result;
+    error <- llvm_alloc (llvm_array 5 (llvm_int 64));
+    state <- llvm_fresh_var "stream" (llvm_array 16 (llvm_int 64));
+    image <- tls_stream_image typed state;
+    let supply stream flow = do {
+        image stream 0;
+        tls_io_flow flow {{ 3 : [8] }};
+    };
+    (detail,fields) <- invoke transport out error supply;
+    keep;
+    image transport 40;
+    forwarded_fault error detail fields;
+    llvm_return (llvm_term code);
+});
+
 // A volatile wipe covers the entire 32-byte seed. The compiler barrier
 // stays in the reviewed caller and takes this same address.
 let wipe_seed expected = verify_reader (do {
