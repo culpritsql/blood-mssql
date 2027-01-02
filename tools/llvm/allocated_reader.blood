@@ -34,6 +34,15 @@ priv fn string_release_reader(name: str) -> bool {
     spent_close_owner(name) || name == READ_NOTICE || name == COMMIT_NOTICE || name == OPEN_ENDPOINT || name == TX_INSERT
 }
 
+priv fn retires_entries(name: str) -> bool {
+    name == CLOSE_ENTRIES || name == POOL_CLOSE
+}
+
+// Retirement can allocate the result vector as well as release strings.
+priv fn releases_reader_strings(name: str) -> bool {
+    retires_entries(name) || string_release_reader(name)
+}
+
 priv fn finishes_query(name: str) -> bool {
     name == QUERY_FINISH || name == FOR_EACH
 }
@@ -94,7 +103,7 @@ priv fn queued_release_thread() -> ThreadBindings {
 // ComparedLoopReader is normally a pure reader. Its allocating use
 // must pass the same slot, mutation and aggregate gates before execution.
 priv fn allocated_reader(spec: Contract) -> bool {
-    spec.name == POOL_CLOSE || spec.name == CLOSE_ENTRIES || release_only_reader(spec.name) || spec.name == "tds.encode_prepared" ||
+    retires_entries(spec.name) || release_only_reader(spec.name) || spec.name == "tds.encode_prepared" ||
         spec.extraction == .AllocatedReader ||
         (spec.extraction == .ComparedLoopReader && spec.thread.is_some())
 }
@@ -118,13 +127,10 @@ priv fn reader_storage_scope(spec: Contract) -> bool {
         return allocation_scope(spec, .AllocatedReader, insert_release_thread()) &&
             spec.helpers == insert_release_helpers()
     }
-    if spec.name == CLOSE_ENTRIES {
-        return allocation_scope(spec, .AllocatedReader, close_entries_thread(), .Some(.Triple)) &&
-            spec.helpers == close_entries_helpers()
-    }
-    if spec.name == POOL_CLOSE {
-        return allocation_scope(spec, .AllocatedReader, close_entries_thread(), .Some(.Triple)) &&
-            spec.helpers == pool_shutdown_helpers()
+    if retires_entries(spec.name) {
+        let helpers = if spec.name == CLOSE_ENTRIES { close_entries_helpers() } else { pool_shutdown_helpers() }
+        return spec.assumption == .None && spec.helpers == helpers &&
+            allocation_scope(spec, .AllocatedReader, close_entries_thread(), .Some(.Triple))
     }
     if supplied_roots(spec.name) {
         return spec.assumption == .Clock && allocation_scope(spec, .AllocatedReader, trust_release_thread()) &&
@@ -201,8 +207,10 @@ priv fn prepare_allocated_reader(dir: str, spec: Contract, symbol: str)
 {
     require_reader_allocation(spec)?
     let ir = verified_ir(dir, spec.name, .Aggregate)?
-    if spec.name == CLOSE_ENTRIES || spec.name == POOL_CLOSE {
+    let entries = retires_entries(spec.name)
+    if entries {
         require_entries_release(ir, spec.name == POOL_CLOSE)?
+        require_retired_environment(ir, spec.name == POOL_CLOSE)?
     }
     if spec.name == TX_INSERT { require_insert_release(ir)? }
     if spent_close_owner(spec.name) { require_spent_close(ir, symbol, spec.name == CONN_DISCARD)? }
@@ -216,14 +224,14 @@ priv fn prepare_allocated_reader(dir: str, spec: Contract, symbol: str)
         if ir.contains(FREE_PAYLOAD_SYMBOL) { fail .Evidence("unexpected connection buffer release") }
         checked_string_releases(ir, .Shared)?
     } else if spec.thread is .Some(slots) && reader_releases_storage(slots) {
-        let owners = if string_release_reader(spec.name) { checked_string_releases(ir, .Shared)? } else { checked_slab_range(ir)? }
+        let owners = if releases_reader_strings(spec.name) { checked_string_releases(ir, .Shared)? } else { checked_slab_range(ir)? }
         checked_sized_release(owners)?
     } else { move ir }
     let checked = if release_only_reader(spec.name) {
         // This path has no allocator result triple.
         move released
     } else if spec.return_shape is .Some(shape) {
-        let owner = if spec.name == CLOSE_ENTRIES || spec.name == POOL_CLOSE {
+        let owner = if entries {
             // Saving the first failure reaches the real four-slot allocator.
             normalize_return(released, ALIGNED_GROW_SLOW, .Pair, true)?
         } else { move released }
