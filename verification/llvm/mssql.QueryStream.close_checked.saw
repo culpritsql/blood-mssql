@@ -1,21 +1,47 @@
 // A QueryStream owns a channel outside an otherwise spent connection.
 // Retire before release. Session and login strings may have their own storage.
-set_path_sat_solver "z3";
+set_path_sat_solver "yices";
+enable_what4_hash_consing;
 enable_what4_eval;
 
-let query_request source framed = do {
+// A retained channel has independent request-frame and decoder-queue bits.
+let query_storage = {{ \(choice:[2]) -> (choice@0,choice@1) }};
+let query_storage_coverage = do {
+    choice <- fresh_symbolic "retained frame and queue" {| [2] |};
+    let expected = {{ [(False,False),(False,True),(True,False),(True,True)] }};
+    let selected = {{ query_storage choice }};
+    let previous = {{ [(False,False),(True,False),(True,True)] }};
+    return {{ (selected == expected@choice) && (elem selected previous == (choice != 1)) }};
+};
+
+// Leave the pointer unreadable at zero capacity. A present buffer has
+// its own guarded allocation, independent of all other storage.
+let query_bytes present source slot used empty_count = do {
+    (data,room) <- guarded_byte_storage used;
+    let field = llvm_cast_pointer (llvm_elem source slot) channel_buffer;
+    llvm_conditional_points_to present (llvm_elem field 0) data;
+    llvm_points_to (llvm_elem field 1) (llvm_term {{ if present then used else empty_count }});
+    llvm_points_to (llvm_elem field 2) (llvm_term {{ if present then room else 0 }});
+};
+
+let query_request source put_frame = do {
     (_,policy) <- attention_plan;
     counters <- llvm_fresh_var "request state" (llvm_array 5 (llvm_int 64));
-    if framed then do {
-        llvm_points_to_at_type (llvm_elem source 276) (llvm_array 6 (llvm_int 64)) (llvm_term policy);
-        abort_bytes source 282 {{ 1 : [64] }};
-        llvm_points_to_at_type (llvm_elem source 285) (llvm_array 2 (llvm_int 64))
-            (llvm_term {{ drop `{3} counters }});
-    } else do {
-        llvm_precond {{ counters@2 == 0 }};
-        let remaining = {{ policy # counters }};
-        llvm_points_to_at_type (llvm_elem source 276) (llvm_array 11 (llvm_int 64)) (llvm_term remaining);
-    };
+    llvm_points_to_at_type (llvm_elem source 276) (llvm_array 6 (llvm_int 64)) (llvm_term policy);
+    put_frame source counters;
+    llvm_points_to_at_type (llvm_elem source 285) (llvm_array 2 (llvm_int 64))
+        (llvm_term {{ drop `{3} counters }});
+};
+
+let empty_frame source counters = do {
+    llvm_precond {{ counters@2 == 0 }};
+    llvm_points_to_at_type (llvm_elem source 282) (llvm_array 3 (llvm_int 64)) (llvm_term {{ take `{3} counters }});
+};
+
+let request_frame put source counters = do {
+    used <- llvm_fresh_var "frame length" (llvm_int 64);
+    llvm_precond {{ used > 0 }};
+    put source 282 used {{ counters@1 }};
 };
 
 // A nullable NVARCHAR(32) with an empty name and no extended metadata.
@@ -50,14 +76,15 @@ let parked_pending source cursor = do {
 let empty_pending source cursor =
     llvm_points_to_at_type (llvm_elem source 189) (llvm_array 52 (llvm_int 64)) (llvm_term {{ take `{52} cursor }});
 
-let idle_cursor source = do {
+let idle_query source = do {
     (cursor,_,_,_,_,_,_,_) <- driver_cursor;
     llvm_points_to_at_type (llvm_elem source 189) (llvm_array 60 (llvm_int 64)) (llvm_term cursor);
+    query_request source empty_frame;
 };
 
 // The queue can contain an unread suffix and a consumed prefix.
 // Its procedure box is absent. Prior received bytes bound the queue.
-let queued_cursor populate source = do {
+let buffered_cursor populate source put_queue queued = do {
     (cursor,_,_,_,_,_,_,_) <- driver_cursor;
     count <- llvm_fresh_var "queue size" (llvm_int 64);
     headPos <- llvm_fresh_var "consumed" (llvm_int 64);
@@ -66,9 +93,23 @@ let queued_cursor populate source = do {
     llvm_precond {{ (headPos < count) && (count <= received) && (received <= 2^^30) &&
             (count - headPos <= bound) && (count <= 2 * bound) }};
     populate source cursor;
-    retained_bytes source 241 count;
-    let outer = {{ [0,headPos,received,0,cursor@59] }};
+    put_queue source 241 count {{ 0 : [64] }};
+    let outer = {{ if queued then [0,headPos,received,0,cursor@59] else drop `{55} cursor }};
     llvm_points_to_at_type (llvm_elem source 244) (llvm_array 5 (llvm_int 64)) (llvm_term outer);
+};
+
+let selected_query source = do {
+    choice <- llvm_fresh_var "retained frame and queue" (llvm_int 2);
+    let selected = {{ query_storage choice }};
+    let queued = {{ selected.1 }};
+    buffered_cursor empty_pending source (query_bytes queued) queued;
+    query_request source (request_frame (query_bytes {{ selected.0 }}));
+};
+
+let stored_query pending source = do {
+    let owned owner slot used _ = retained_bytes owner slot used;
+    buffered_cursor pending source owned {{ True }};
+    query_request source (request_frame owned);
 };
 
 let local_environment source prior =
@@ -76,18 +117,17 @@ let local_environment source prior =
 
 let stored_environment source prior = connection_names source prior true true;
 
-let query_source populate environment framed source = do {
+let query_source environment storage retained source = do {
     (prior,_,_) <- pool_retired_fields pool_droppable;
     llvm_precond {{ drop `{56} (prior@112) == 0 }};
     environment source prior;
-    populate source;
+    if retained then storage source else idle_query source;
     progress <- llvm_fresh_var "stream state" (llvm_array 27 (llvm_int 64));
     let state = {{ drop `{56} (progress@0) }};
     llvm_precond {{ state <= 2 }};
     let active = {{ if state == 2 then 1 else 0 : [64] }};
     local_diagnostic pool_droppable {{ [active] # drop `{1} progress }};
     llvm_points_to_at_type (llvm_elem source 249) (llvm_array 27 (llvm_int 64)) (llvm_term progress);
-    query_request source framed;
 };
 
 let drop_query setup retained grouped = verify_reader (do {
@@ -96,7 +136,7 @@ let drop_query setup retained grouped = verify_reader (do {
     stable <- inactive_query_root;
     (fd,code,trace,events) <- shutdown_request grouped;
     source <- llvm_alloc (llvm_array 287 (llvm_int 64));
-    setup source;
+    setup retained source;
     let channel = close_channel (llvm_elem source 122);
     place_abort_channel channel retained fd {{ events.0 }};
     services <- llvm_alloc_readonly (llvm_int 64);
@@ -107,12 +147,11 @@ let drop_query setup retained grouped = verify_reader (do {
     trace fd;
     release_reports (check_heap_counters {{ 1 : [64] }}) out grouped events {{ code # (6 : [32]) }};
 });
-// Empty capacity, retained channel, then a separately retained request.
-verify_shutdown_storage (drop_query (query_source idle_cursor local_environment false));
-verify_shutdown_cases (drop_query (query_source idle_cursor local_environment true) true);
-// Queue, request and channel all own independent allocations.
-verify_shutdown_cases (drop_query (query_source (queued_cursor empty_pending) local_environment true) true);
+// Empty channel, then all four storage choices on a retained channel.
+verify_shutdown_storage (drop_query (query_source local_environment selected_query));
 // Add a database and language in both the current and saved environments.
-all_owned <- drop_query (query_source (queued_cursor empty_pending) stored_environment true) true true;
-parked <- drop_query (query_source (queued_cursor parked_pending) stored_environment true) true true;
-shutdown_partition;
+all_owned <- drop_query (query_source stored_environment (stored_query empty_pending)) true true;
+parked <- drop_query (query_source stored_environment (stored_query parked_pending)) true true;
+shutdown <- shutdown_coverage;
+storage <- query_storage_coverage;
+prove_partition "mssql.query_shutdown_partition.part-1" (abstract_symbolic {{ shutdown && storage }});
