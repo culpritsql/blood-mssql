@@ -6,13 +6,36 @@ priv enum RowPhase { Empty, Metadata, Ordered, Rows }
 @derive(Copy)
 priv enum RowLayout { Dynamic, Exact, Bounded }
 
+// A buffered result owns its rows. A streaming result can instead
+// retain one short text allocation until it publishes its next value.
+@derive(Eq)
+priv enum RowStorage {
+    Buffered(Vec<Vec<Value>>),
+    Spare { column: u64, bytes: Vec<u8> },
+}
+
+// DONE supplies the count. The private spare ends with the pending
+// metadata and is never part of a published RowSet.
+@derive(Eq)
+priv struct PendingSet {
+    priv columns: Vec<Column> = [],
+    priv storage: RowStorage = .Buffered([]),
+}
+
+priv fn stored_rows(move storage: RowStorage) -> Vec<Vec<Value>> from {} {
+    match move storage {
+        .Buffered(rows) => move rows,
+        .Spare { .. } => [],
+    }
+}
+
 priv struct PendingRows {
     priv phase: RowPhase = .Empty,
     // ROW bytes, including the token tag but excluding any NBCROW bitmap.
     priv layout: RowLayout = .Dynamic,
     priv extent: u32 = 0,
     priv wire: Vec<WireType> = [],
-    priv set: RowSet = .{ columns: [] },
+    priv set: PendingSet = .{},
 }
 
 priv const MIN_COLUMN_BYTES: u64 = 8
@@ -158,7 +181,11 @@ priv fn accept_row(
     let retain = publish_events(decoder)
     let row: Vec<Value> = []
     consume_row(mut decoder, mut r, compressed, retain, mut row)?
-    if retain { decoder.pending.set.rows.push(move row) }
+    if retain {
+        let rows = stored_rows(std.mem.replace(mut decoder.pending.set.storage, .Buffered([])))
+        rows.push(move row)
+        decoder.pending.set.storage = .Buffered(move rows)
+    }
 }
 
 // A batch visitor can take ownership of the row directly, even when an
@@ -166,7 +193,7 @@ priv fn accept_row(
 priv fn consume_row(
     mut decoder: ReplyDecoder, mut r: std.bytes.Reader, compressed: bool, retain: bool, mut row: Vec<Value>,
 ) fails { Error } {
-    read_row(decoder.pending, mut r, compressed, retain, decoder.decoding, mut row)?
+    read_row(mut decoder.pending, mut r, compressed, retain, decoder.decoding, mut row)?
     decoder.rows += 1
     decoder.cells += decoder.pending.wire.len()
     decoder.pending.phase = .Rows
@@ -193,7 +220,7 @@ priv fn replace_fixed_row(pending: PendingRows, mut r: std.bytes.Reader, mut row
 // MS-TDS 2.2.7.15. A set bit omits the entire field, including its length.
 // A bookmark keeps the bitmap available while the main cursor consumes values.
 priv fn read_row(
-    pending: PendingRows, mut r: std.bytes.Reader, compressed: bool, retain: bool, decoding: TextDecoding, mut row: Vec<Value>,
+    mut pending: PendingRows, mut r: std.bytes.Reader, compressed: bool, retain: bool, decoding: TextDecoding, mut row: Vec<Value>,
 ) fails { Error } {
     try {
         if retain && !compressed && replace_fixed_row(pending, mut r, mut row)? { return }
@@ -202,6 +229,8 @@ priv fn read_row(
         if compressed {
             let _ = read_span(mut r, (width + 7) / 8)?
         }
+        let fields = pending.wire.view_of()
+        let columns = pending.set.columns.view_of()
         // A complete prior projection can lend its fields. A differently
         // sized row can still supply its allocation for ordinary appends.
         let replace = retain && row.len() == width
@@ -213,7 +242,7 @@ priv fn read_row(
             }
         }
         for i in 0..width {
-            let wire = pending.wire[i]
+            let wire = fields[i]
             let omitted = compressed && omitted_column(r.view_of(), bitmap, i)
             // SQL_VARIANT has its own four-byte length. Every other
             // nullable scalar uses a one-byte length, with zero for NULL.
@@ -242,9 +271,9 @@ priv fn read_row(
                 let field: Value = if absent {
                     .Null(wire.sql_type)
                 } else {
-                    read_field(mut r, wire, decoding, mut row, i)?
+                    read_field(mut r, wire, decoding, mut row, i, mut pending.set.storage)?
                 }
-                if field is .Null(_) && (!pending.set.columns[i].nullable || (compressed && !omitted)) {
+                if field is .Null(_) && (!columns[i].nullable || (compressed && !omitted)) {
                     fail .Protocol("unexpected SQL NULL")
                 }
                 move field

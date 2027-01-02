@@ -1,0 +1,313 @@
+namespace tds
+
+priv fn pending_row_count(set: PendingSet) -> u64 {
+    match set.storage {
+        .Buffered(rows) => rows.len(),
+        .Spare { .. } => 0,
+    }
+}
+
+priv fn parked_text_bytes(stream: ReplyStream, index: u64) -> u64 needs { std.test.Asserts } {
+    let .Spare { column, bytes } = stream.decoder.pending.set.storage else { return 0 }
+    assert column == index && bytes.is_empty()
+    assert bytes.cap() <= SHORT_DATA_BYTES
+    bytes.cap()
+}
+
+priv fn mixed_field_frames(bad: bool) -> Vec<u8> from {} fails { std.Malformed } {
+    let body = field_headers()?
+    append_fields(mut body, 192, 0x03bb, 32, 0xab)
+    append_fields(mut body, 0, 0, 32, 0xcd)
+    append_fields(mut body, 23, 65, 32, 0xef)
+    append_fields(mut body, 150, if bad { 0xd800u16 } else { 0x03a9u16 }, 32, 0x80)
+    move body
+}
+
+test "text spare survives inline values and preserves independently retained rows" {
+    let stream = field_stream(mixed_field_frames(false)?)?
+    let slot = stream.next()?
+    let first = slot.clone()
+    assert stream.next_into(mut slot)?
+    expect_fields(slot, "", 32, 0xcd)
+    let held = parked_text_bytes(stream, 0)
+    assert held >= 384
+    assert stream.next_into(mut slot)?
+    expect_fields(slot, std.text.repeat("A", 23), 32, 0xef)
+    assert parked_text_bytes(stream, 0) == held
+    assert stream.next_into(mut slot)?
+    expect_fields(slot, std.text.repeat("Ω", 150), 32, 0x80)
+    assert parked_text_bytes(stream, 0) == 0
+    assert stream.next_into(mut slot)? && slot == .Some(.EndSet(.None))
+    assert stream.decoder.pending.set.storage is .Buffered(_)
+    assert !stream.finish()?.failed
+    expect_fields(first, std.text.repeat("λ", 192), 32, 0xab)
+}
+
+@tag("host")
+test "text spare supplies the first heap string after a run of inline fields" {
+    let stream = field_stream(mixed_field_frames(false)?)?
+    let slot = stream.next()?
+    assert stream.next_into(mut slot)?
+    let before = std.perf.heap_allocs()
+    let middle = stream.next_into(mut slot)?
+    let last = stream.next_into(mut slot)?
+    let after = std.perf.heap_allocs()
+    assert middle && last && before == after
+    expect_fields(slot, std.text.repeat("Ω", 150), 32, 0x80)
+}
+
+test "text spare never crosses columns and retains at most one buffer" {
+    let body = reply_bytes(["810200", "000000000100e700040904d00034016e00", "000000000100e700040904d00034016f00"])?
+    for count in [[192u16,128], [0,0], [1,128], [160,128]] {
+        body.push(0xd1)
+        for i in 0u64..2 {
+            body.push_u16_le(count[i] * 2)
+            for _ in 0u16..count[i] { body.push_u16_le(if i == 0 { 0x03bbu16 } else { 0x03a9u16 }) }
+        }
+    }
+    let stream = field_stream(move body)?
+    let slot = stream.next()?
+    assert stream.next_into(mut slot)?
+    let held = parked_text_bytes(stream, 0)
+    assert held >= 384
+    assert stream.next_into(mut slot)?
+    assert slot == .Some(.Row([.Text("λ"), .Text(std.text.repeat("Ω", 128))]))
+    assert parked_text_bytes(stream, 0) == held
+    assert stream.next_into(mut slot)?
+    assert slot == .Some(.Row([.Text(std.text.repeat("λ", 160)), .Text(std.text.repeat("Ω", 128))]))
+    assert parked_text_bytes(stream, 0) == 0
+}
+
+// The native move preserves spare capacity. The VM may copy at conversion.
+@tag("host")
+test "text spare checks actual donor capacity before parking" {
+    for capacity in [8000u64, 8001u64] {
+        let bytes = Vec.filled<u8>(capacity, 65)
+        bytes.truncate(80)
+        let prior = bytes.into_str()?
+        let body = field_headers()?
+        append_fields(mut body, 0, 0, 0, 0)
+        let stream = field_stream(move body)?
+        let slot: Option<ReplyEvent> = .Some(.Row([.Text(move prior), .Null(.Binary)]))
+        assert stream.next_into(mut slot)?
+        expect_fields(slot, "", 0, 0)
+        assert parked_text_bytes(stream, 0) == (if capacity == 8000 { capacity } else { 0u64 })
+        assert stream.next_into(mut slot)?
+        assert stream.decoder.pending.set.storage is .Buffered(_)
+    }
+}
+
+test "text spare never parks binary storage for a text field" {
+    let body = field_headers()?
+    append_fields(mut body, 1, 0x61, 0, 0)
+    let stream = field_stream(move body)?
+    let slot: Option<ReplyEvent> = .Some(.Row([.Binary(Vec.filled<u8>(64, 65)), .Null(.Binary)]))
+    assert stream.next_into(mut slot)?
+    assert stream.decoder.pending.set.storage is .Buffered(_)
+}
+
+test "text spare follows its set through discard interruption and sticky failure" {
+    for mode in 0u64..3 {
+        let stream = field_stream(mixed_field_frames(true)?)?
+        let slot = stream.next()?
+        let first = slot.clone()
+        assert stream.next_into(mut slot)?
+        let held = parked_text_bytes(stream, 0)
+        assert held >= 384
+        if mode == 0 {
+            stream.discard_events()
+            stream.discard_events()
+        } else if mode == 1 {
+            stream.interrupt()?
+        } else {
+            assert stream.next_into(mut slot)?
+        }
+        let assert .Err(fault) = try stream.next_into(mut slot)
+        assert fault.cause is .Protocol(_) && slot.is_none()
+        assert (try stream.next_into(mut slot)) == .Err(fault.clone())
+        let assert .Err(last) = try stream.finish()
+        assert last == fault
+        expect_fields(first, std.text.repeat("λ", 192), 32, 0xab)
+    }
+}
+
+test "text spare cannot escape a result set" {
+    let first = field_headers()?
+    append_fields(mut first, 96, 65, 1, 0xab)
+    append_fields(mut first, 0, 0, 0, 0)
+    first.push_bytes(reply_bytes(["fd010000000000000000000000"])?)
+    first.push_bytes(field_headers()?)
+    append_fields(mut first, 80, 66, 1, 0xcd)
+    let stream = field_stream(move first)?
+    let slot = stream.next()?
+    assert stream.next_into(mut slot)?
+    assert parked_text_bytes(stream, 0) >= 96
+    assert stream.next_into(mut slot)? && slot == .Some(.EndSet(.None))
+    assert stream.decoder.pending.set.storage is .Buffered(_)
+    assert stream.next_into(mut slot)? && slot is .Some(.Metadata(_))
+    assert stream.decoder.pending.set.storage is .Buffered(_)
+    assert stream.next_into(mut slot)?
+    expect_fields(slot, std.text.repeat("B", 80), 1, 0xcd)
+    assert stream.next_into(mut slot)? && slot == .Some(.EndSet(.None))
+    assert !stream.finish()?.failed
+}
+
+test "text spare never drains through discarded rows" {
+    let body = field_headers()?
+    append_fields(mut body, 128, 65, 1, 7)
+    append_fields(mut body, 0, 0, 0, 0)
+    let stream = ReplyStream.new(.Query)?
+    stream.push(body)?
+    assert stream.next()? is .Some(.Metadata(_))
+    let slot = stream.next()?
+    assert stream.next_into(mut slot)?
+    let held = parked_text_bytes(stream, 0)
+    assert held >= 128
+    stream.discard_events()
+    let suppressed: Vec<u8> = []
+    append_fields(mut suppressed, 96, 66, 1, 7)
+    stream.push(suppressed)?
+    assert !stream.next_into(mut slot)? && slot.is_none()
+    assert parked_text_bytes(stream, 0) == held
+    stream.push(reply_bytes([FIXTURE_FINAL])?)?
+    assert !stream.next_into(mut slot)?
+    assert stream.decoder.pending.set.storage is .Buffered(_)
+    assert !stream.finish()?.failed
+}
+
+test "text spare keeps only the largest waiting donor and never transfers to another column" {
+    let spare: RowStorage = .Buffered([])
+    park_text(mut spare, 1, Vec.filled<u8>(96, 0x41))
+    park_text(mut spare, 3, Vec.filled<u8>(208, 0x42))
+    park_text(mut spare, 5, Vec.filled<u8>(128, 0x43))
+    park_text(mut spare, 6, Vec.filled<u8>(208, 0x44))
+    assert recover_text(mut spare, 1).cap() == 0
+    assert recover_text(mut spare, 5).cap() == 0
+    assert recover_text(mut spare, 6).cap() == 0
+    let used = recover_text(mut spare, 3)
+    assert used.is_empty() && used.cap() >= 208
+    assert recover_text(mut spare, 3).cap() == 0
+}
+
+priv fn short_text_rows(info: str, rows: str, decoding: TextDecoding = .{}) -> ReplyStream
+    needs { std.test.Asserts } fails { ReplyFailure, std.Malformed }
+{
+    let body = reply_bytes(["810100000000000100", info.clone(), "017600", rows.clone(), FIXTURE_FINAL])?
+    let stream = ReplyStream.new(.Query, decoding)?
+    stream.push(body)?
+    assert stream.next()? is .Some(.Metadata(_))
+    move stream
+}
+
+priv fn prior_text() -> Option<ReplyEvent> from {} {
+    .Some(.Row([.Text(std.text.repeat("q", 160))]))
+}
+
+test "text spare distinguishes explicit NULL from bitmap omission and empty text" {
+    for row in ["d1ffff", "d201", "d10000"] {
+        let stream = short_text_rows("e700040904d00034", row)?
+        let slot = prior_text()
+        assert stream.next_into(mut slot)?
+        let value: Value = if row == "d10000" { .Text("") } else { .Null(.Text) }
+        assert slot == .Some(.Row([move value]))
+        let held = parked_text_bytes(stream, 0)
+        if row == "d201" { assert held == 0 } else { assert held >= 160 }
+        assert stream.next_into(mut slot)? && slot == .Some(.EndSet(.None))
+        assert !stream.finish()?.failed
+    }
+}
+
+test "text spare honors both decoding policies on malformed narrow and national text" {
+    for wide in [false, true] {
+        let descriptor = if wide { "e700040904d00034" } else { "a700040904d00400" }
+        let rows = if wide { "d10600410000d84200" } else { "d1040041e28242" }
+        for policy in [InvalidText.Reject, InvalidText.Replace] {
+            let stream = short_text_rows(descriptor, rows, .{ utf16: policy, code_page: policy })?
+            let slot = prior_text()
+            if policy == .Reject {
+                let assert .Err(fault) = try stream.next_into(mut slot)
+                assert fault.cause is .Protocol(_) && slot.is_none()
+                assert (try stream.next_into(mut slot)) == .Err(fault.clone())
+                assert stream.decoder.pending.set.storage is .Buffered(_)
+            } else {
+                assert stream.next_into(mut slot)?
+                assert slot == .Some(.Row([.Text("A�B")]))
+                assert parked_text_bytes(stream, 0) >= 160
+                assert stream.next_into(mut slot)? && slot == .Some(.EndSet(.None))
+                assert !stream.finish()?.failed
+            }
+        }
+    }
+}
+
+test "text spare skips a short conversion that expands beyond inline storage" {
+    for wide in [false, true] {
+        let descriptor = if wide { "e700040904d00034" } else { "a700040904d00400" }
+        let body = if wide { "d11000ac20ac20ac20ac20ac20ac20ac20ac20" } else { "d10800ffffffffffffffff" }
+        let stream = short_text_rows(descriptor, "${body}d10000", .{ code_page: .Replace })?
+        let slot = prior_text()
+        assert stream.next_into(mut slot)?
+        let expected = std.text.repeat(if wide { "€" } else { "�" }, 8)
+        assert slot == .Some(.Row([.Text(move expected)]))
+        assert parked_text_bytes(stream, 0) == 0
+        assert stream.next_into(mut slot)? && slot == .Some(.Row([.Text("")]))
+        assert parked_text_bytes(stream, 0) >= 24
+        assert stream.next_into(mut slot)? && slot == .Some(.EndSet(.None))
+        assert !stream.finish()?.failed
+    }
+}
+
+test "text spare checks actual Windows 1252 expansion and ignores a different row width" {
+    for wide in [false, true] {
+        let stream = short_text_rows("a700040904d00034", "d108008080808080808080d1070080808080808080")?
+        let slot = prior_text()
+        if wide { slot = .Some(.Row([.Text(std.text.repeat("z", 500)), .Int(7)])) }
+        assert stream.next_into(mut slot)?
+        assert slot == .Some(.Row([.Text(std.text.repeat("€", 8))]))
+        assert stream.decoder.pending.set.storage is .Buffered(_)
+        assert stream.next_into(mut slot)?
+        assert slot == .Some(.Row([.Text(std.text.repeat("€", 7))]))
+        let held = parked_text_bytes(stream, 0)
+        assert held >= 24
+        if wide { assert held < 500 }
+        assert stream.next_into(mut slot)? && slot == .Some(.EndSet(.None))
+        assert !stream.finish()?.failed
+    }
+}
+
+test "text spare rejects malformed widths with no partial row" {
+    for field in ["d10300410000", "d10600410042004300", "d201", "d200ffff"] {
+        let stream = short_text_rows("e704000904d00034", field)?
+        let slot = prior_text()
+        if field == "d201" {
+            assert stream.next_into(mut slot)?
+            assert slot == .Some(.Row([.Null(.Text)]))
+        } else {
+            let assert .Err(fault) = try stream.next_into(mut slot)
+            assert fault.cause is .Protocol(_) && slot.is_none()
+            assert (try stream.next_into(mut slot)) == .Err(fault.clone())
+        }
+    }
+}
+
+test "text spare cannot displace buffered rows or their reservation" {
+    let decoder = ReplyDecoder { kind: .Query }
+    let body = reply_bytes([FIXTURE_INT, "d12a000000", "d107000000", FIXTURE_FINAL])?
+    let reader = std.bytes.Reader.new(body)
+    read_reply_token(mut decoder, mut reader)?
+    park_text(mut decoder.pending.set.storage, 0, Vec.filled<u8>(96, 65))
+    assert decoder.pending.set.storage is .Spare { .. }
+    read_reply_token(mut decoder, mut reader)?
+    assert pending_row_count(decoder.pending.set) == 1
+    park_text(mut decoder.pending.set.storage, 0, Vec.filled<u8>(240, 66))
+    assert recover_text(mut decoder.pending.set.storage, 0).is_empty()
+    assert pending_row_count(decoder.pending.set) == 1
+    read_reply_token(mut decoder, mut reader)?
+    read_reply_token(mut decoder, mut reader)?
+    assert decoder.reply.result.sets[0].rows == [[Value.Int(42)], [Value.Int(7)]]
+
+    let reserved: RowStorage = .Buffered(Vec.with_capacity<Vec<Value>>(3))
+    park_text(mut reserved, 0, Vec.filled<u8>(160, 65))
+    let assert .Buffered(rows) = reserved
+    assert rows.is_empty() && rows.cap() >= 3
+}

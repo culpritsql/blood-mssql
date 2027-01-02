@@ -1,0 +1,51 @@
+namespace tds
+
+// Preserve every buffered result, including a reserved empty vector.
+// Otherwise keep the largest waiting donor, retaining the first on ties.
+priv fn park_text(mut storage: RowStorage, column: u64, move prior: Vec<u8>) {
+    if prior.cap() == 0 { return }
+    if storage is .Buffered(rows) && rows.cap() != 0 { return }
+    if storage is .Spare { bytes, .. } && bytes.cap() >= prior.cap() { return }
+    prior.clear()
+    storage = .Spare { column, bytes: move prior }
+}
+
+priv fn recover_text(mut storage: RowStorage, column: u64) -> Vec<u8> from {} {
+    if storage is .Spare { column: owner, .. } && owner == column {
+        let .Spare { bytes, .. } = std.mem.replace(mut storage, .Buffered([])) else { return [] }
+        return move bytes
+    }
+    []
+}
+
+// This path only replaces short text in a retained row. Discarded and
+// freshly materialized rows cannot take storage from the pending set.
+priv fn read_replacing_text(
+    mut storage: RowStorage, mut reader: std.bytes.Reader, wire: WireType, encoding: DataEncoding,
+    decoding: TextDecoding, mut cell: Value, column: u64,
+) -> Value from {} fails { Error } {
+    let length = read_short_length(mut reader, wire, encoding)?
+    let prior = if cell is .Text(old) && old.len() > INLINE_UTF8_BYTES {
+        short_field_storage(std.mem.replace(mut cell, .Null(.Text)))
+    } else { [] }
+    let .Some(n) = length else {
+        park_text(mut storage, column, move prior)
+        return .Null(wire.sql_type)
+    }
+    let bytes = read_span(mut reader, n)?
+    // Short UTF-16 already uses the local conversion. UTF-8 replacement
+    // can expand a malformed input, so check the actual result as well.
+    let local = if encoding is .Utf16 {
+        n <= INLINE_UTF8_BYTES * 2
+    } else {
+        n <= INLINE_UTF8_BYTES && (n <= INLINE_UTF8_BYTES / 3 || encoding is .Utf8 ||
+            windows1252_size(bytes) <= INLINE_UTF8_BYTES)
+    }
+    if local {
+        let text = decode_text(bytes, encoding, decoding)?
+        if prior.cap() > 0 && text.len() <= INLINE_UTF8_BYTES { park_text(mut storage, column, move prior) }
+        return .Text(move text)
+    }
+    if prior.cap() == 0 { prior = recover_text(mut storage, column) }
+    decode_short(bytes, encoding, decoding, move prior, wire.width.to_u64())?
+}

@@ -1,0 +1,42 @@
+// Dispatch procedure outputs and row fields with the caller's ownership policy.
+namespace tds
+
+priv fn read_value(mut r: std.bytes.Reader, wire: WireType, decoding: TextDecoding = .{}) -> Value from {} fails { Error } {
+    let empty: Vec<Value> = []
+    let row_storage: RowStorage = .Buffered([])
+    read_field(mut r, wire, decoding, mut empty, 0, mut row_storage)?
+}
+
+// Procedure outputs and discarded rows pass an empty vector. A retained
+// row lends its previous cell only for the duration of this read.
+priv fn read_field(
+    mut r: std.bytes.Reader, wire: WireType, decoding: TextDecoding, mut cells: Vec<Value>, i: u64, mut row_storage: RowStorage,
+) -> Value from {} fails { Error } {
+    if wire.sql_type is .Variant { return read_variant(mut r, wire.width, mut cells, i, decoding.code_page)? }
+    let width = match wire.format {
+        .Data(encoding) => {
+            if encoding is .Binary && i < cells.len() && wire.sql_type is .Vector(dimensions) {
+                let .Some(length) = read_short_length(mut r, wire, encoding)? else { return .Null(wire.sql_type) }
+                let bytes = read_span(mut r, length)?
+                return decode_vector(bytes, dimensions, mut cells, i)?
+            }
+            if wire.sql_type is .Text && wire.width <= SHORT_DATA_BYTES && i < cells.len()
+                    && (encoding is .Utf16 | .Utf8 | .Windows1252) {
+                return read_replacing_text(mut row_storage, mut r, wire, encoding, decoding, mut cells[i], i)?
+            }
+            let storage = if uses_plp(wire) || (wire.sql_type is .Image | .NText | .LegacyText) {
+                take_lob_storage(mut cells, i, wire.sql_type)
+            } else {
+                take_field_storage(mut cells, i, wire, encoding)
+            }
+            return read_data(mut r, wire, encoding, decoding, move storage, i < cells.len())?
+        },
+        .Nullable => {
+            let actual = nullable_width(mut r, wire)?
+            if actual == 0 { return .Null(wire.sql_type) }
+            actual
+        },
+        .Fixed => wire.width.to_u8(),
+    }
+    checked_scalar(mut r, wire.sql_type, width)?
+}

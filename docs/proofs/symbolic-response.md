@@ -4,7 +4,7 @@ The [runner](../../tools/llvm/run.blood) checks emitted LLVM for the [response d
 
 The checks use SAW with path satisfiability and vacuity detection, no function overrides and no manual LLVM edits. See the [toolchain and trust boundary](../../verification/llvm/README.md) and [reader setup](symbolic-readers.md). Each function receives a legal memory layout for the fields under observation. Hidden fields are either uninitialized, opaque words or deliberately fixed. Opaque words are useful for checking preservation, but are never a claim that arbitrary pointer bits form valid Blood objects. The [shared specifications](../../verification/llvm/response.saw) state the expected type and value extents independently of the emitted instructions. A short physical fragment can have a known endpoint beyond its length. The field scanner may then wait for more bytes without rereading the prefix.
 
-These tables describe 70 functions, 195 positive partitions and 80 negative controls. The type and value window entries reuse existing coverage with shared expectation code. The totals exclude separate evidence for [reader and message arithmetic](symbolic-readers.md), [stream progress](symbolic-streams.md), [compiled response loops](response-loops.md) and [server state](reply-induction.md).
+These tables describe 71 functions, 197 positive partitions and 81 negative controls. The type and value window entries reuse existing coverage with shared expectation code. The totals exclude separate evidence for [reader and message arithmetic](symbolic-readers.md), [stream progress](symbolic-streams.md), [compiled response loops](response-loops.md) and [server state](reply-induction.md).
 
 ## Reader boundaries and dispatch
 
@@ -25,10 +25,21 @@ These tables describe 70 functions, 195 positive partitions and 80 negative cont
 | [read_column](../../verification/llvm/tds.read_column.saw), [begin_rows](../../verification/llvm/tds.begin_rows.saw) | 2 | First-column prefixes through the name count for fixed scalars, DATE, nullable scalar widths including both MONEYN widths, JSON, VECTOR and unknown tags. Vary flags, UserType, profile and name length. Compare both append slots with capacity one. Separately preserve the whole decoder on placement, quota, count and minimum-length rejection before reserve. |
 | [replace_fixed_row](../../verification/llvm/tds.replace_fixed_row.saw) | 6 | Check layout or width rejection, an exact empty row, and a rejected BIT retaining its occupied binary, IMAGE or UDT slot and every byte of its allocation. Two fixed INTs cover both complete, only the first complete, or neither complete. The postconditions check the result, exact cursor, installed values, unchanged suffix and spare slot. See [fixed-row replacement](response-loops.md#reusing-an-exact-row). |
 | [read_row](../../verification/llvm/tds.read_row.saw) | 3 | For nine nullable fixed INT columns, every 38-byte input, both row encodings and every bit of both bitmap octets. Partition by whether the NBC bitmap omits all nine values, with one predicate and its negation. Check the exact cursor and empty caller-owned row after discard. Reject truncated NBC bitmaps before allocation and leave the supplied empty vector intact for widths from 1 through 4,096 and both retention choices. |
+| [stored_rows](../../verification/llvm/tds.stored_rows.saw) | 2 | For a buffered result, preserve the base, length and capacity through every transfer with length at most capacity below 2⁴⁸. This includes reserved but empty storage. For the zero-capacity spare, return an empty row vector through the byte disposer. |
 | [accept_row](../../verification/llvm/tds.accept_row.saw) | 1 | One fixed INT or nullable-width INTN column, every prefix and offset, both declared nullabilities, all row and cell quotas, prior active row phases and four text policies. Failure, cancellation or explicit event discard suppresses storage. The discard path lends an initially empty vector to [consume_row](response-loops.md#committing-one-decoded-row). Advance both counters and enter Rows only after valid decoding. A NULL carried in an NBC field is illegal even if the column is nullable. |
 | [decode_token](../../verification/llvm/tds.decode_token.saw) | 1 | Every ROW and NBCROW rejection for absent metadata or an exhausted row or cell budget. Every sized subtype and metadata when fewer than two bytes remain. No decoder or reader movement. |
 | [read_reply_token](../../verification/llvm/tds.read_reply_token.saw) | 3 | All fixed and unknown tags before Final with empty pending rows and spare count capacity. All tags after Final. Every flag, status and count through thirteen bytes. Also check the variable-token refusals below. |
 | [decode_reply](../../verification/llvm/tds.decode_reply.saw), [decode_reply_detailed](../../verification/llvm/tds.decode_reply_detailed.saw) | 3 | Prefixes of RETURNSTATUS followed by any completion, and one trailing byte after a terminal marker. Check status suppression on cancellation and error. The detailed operation retains the first diagnostic across malformed or unsupported suffixes, and rejects oversized messages before parsing. |
+
+The [row append check](../../tools/llvm/row_append.blood) isolates the one
+buffering block containing LLVM's disjoint-storage bundle in `accept_row`.
+It matches the incoming branch, the transfer of the pending owner, the
+24-byte append, the store back to the same field and the outgoing branch.
+The isolated call has seven checked arguments and no implementation.
+A path reaching that call fails verification. This restriction also applies
+when a stream or token proof selects `accept_row`. The [row storage checks](symbolic-data.md#one-text-allocation-per-pending-set)
+cover the projection used by buffering and DONE separately. Successful
+growth of the buffered result remains outside these checks.
 
 Two rejection contracts also enter through the wire identifier at any
 reader position in a message of at most 16 MiB. They check the cursor,

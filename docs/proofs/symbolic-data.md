@@ -9,6 +9,10 @@ The [field reader](../../tds/codec/data.blood) uses three length formats. A SQL 
 | Contract | Checks | Scope | Rejected expectation |
 | --- | ---: | --- | --- |
 | [read_short_length](../../verification/llvm/tds.read_short_length.saw) | 3 | All cursors, widths, encodings and two-byte lengths. Check the nullable prefix, rowversion width, exact length, Protocol failures and cursor position before reading the body. | Increase the accepted length by one. |
+| [read_replacing_text](../../verification/llvm/tds.read_replacing_text.saw) | 2 | All short text width and truncation refusals and explicit NULL with a non-text prior. Check the cursor, declared NULL type, previous cell and pending owner. | Advance beyond the length prefix on refusal |
+| [decode_short](../../verification/llvm/tds.decode_short.saw) | 2 | Binary lengths 1 to 8,000 and eight-byte ROWVERSION. Vary previous length, sufficient capacity up to 8,000 and both text policies. Preserve the address, capacity and every unused byte across both sides of the 16-byte copy boundary. | Copy from the next source byte |
+| [park_text](../../verification/llvm/tds.park_text.saw) | 2 | A zero-capacity donor leaves any owner intact. On empty storage, a live donor of any length within capacity 1 to 8,000 transfers its allocation and exact column with logical length zero. | Alter the retained descriptor or leave a byte live |
+| [recover_text](../../verification/llvm/tds.recover_text.saw) | 2 | A buffered owner or different ordinal stays intact. A match returns the same cleared allocation with its full capacity and resets the owner to an empty buffered vector. | Return capacity on a miss or a nonzero length on a hit |
 | [read_data](../../verification/llvm/tds.read_data.saw) | 18 | Short UTF-8 and Windows-1252 fields below. All short header and body truncations, width violations and non-NULL rowversion lengths other than eight. Typed NULL in all three formats, empty short binary and odd UTF-16. Every complete VECTOR body whose length disagrees with its dimension count, after the short-field checks. | Advance only one byte on a complete rejected short prefix, or copy the length prefix as payload. |
 | [read_legacy](../../verification/llvm/tds.read_legacy.saw) | 17 | Short UTF-8 and Windows-1252 fields below. Every incomplete or illegal span, complete fields with the wrong logical kind, NULL, empty IMAGE, retained IMAGE storage, odd NTEXT and TEXT with odd UTF-16. | Report Protocol for a length exceeding the local limit but allowed by metadata, or copy the four-byte count as payload. |
 | [read_plp](../../verification/llvm/tds.read_plp.saw) | 9 | Failures before accepting the first piece, typed NULL, empty binary and empty UDT including the fixed CLR rule. Complete one- and two-piece binary and UDT payloads that fit a retained buffer. | Treat a quota failure as Protocol or copy the chunk count as payload. |
@@ -116,6 +120,35 @@ check replacement across pulls, retained aliases and allocation counts. The
 empty values and the terminal error after a contradictory NBCROW pointer.
 These checks leave allocation failure, arbitrary shared backing and
 all possible fragmentation schedules open.
+
+### One text allocation per pending set
+
+The [pending set](../../tds/response/rows.blood) can own buffered rows
+or one cleared byte vector with its column ordinal. The [replacement reader](../../tds/response/text_spare.blood)
+can offer storage only from a prior text cell in a retained row of the
+same width. The short field limit bounds the retained capacity at 8,000
+bytes across all columns. Explicit NULL and text that fits inline may
+release the previous allocation to this owner. An omitted NBCROW cell
+bypasses the field reader. Discarding an event neither lends nor takes a
+buffer. Clearing resets the length and makes no erasure guarantee.
+
+A buffered result with any reserved capacity takes precedence. Among
+waiting text buffers the largest capacity wins, with the first donor
+winning a tie. A field uses its own previous allocation first. Only the
+same ordinal can take the waiting buffer. A miss affects allocation
+frequency alone. Each field still validates its own bytes under the
+current decoding policy. Closing the set replaces the pending owner,
+even when the wire descriptor vector is reused for the next projection.
+
+The [SMT checks](../../verification/smt/text_spare.smt2) model capacity
+selection, matching and changes between streaming, buffering and DONE.
+The [compiled projection](../../verification/llvm/tds.stored_rows.saw)
+checks transfer of the row vector separately. The compiled contracts
+above cover the indicated owner operations and field boundaries. They
+exclude allocator behavior, freeing nonempty storage and a full symbolic
+sequence of conversions. The [runtime tests](../../tds/response/stream/text_spare_tests.blood)
+exercise replacement, mixed columns, both decoding policies, discard,
+terminal cleanup and changes of result set with live storage.
 
 ### Replacing short Unicode fields
 
