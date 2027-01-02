@@ -30,6 +30,18 @@ The [ownership state](../../mssql/pool/ownership_tests.blood) distinguishes actu
 
 Deliberately duplicating a loan, returning a permit too early, returning a dirty connection or losing a ticket must produce a counterexample for the corresponding invariant. The model assumes each action completes. It does not imply progress for a stalled network, an uncooperative callback or an unfair scheduler.
 
+### Expiry with a second borrower
+
+The [service observations](../../mssql/fault/pool_schedule_tests.blood) and [ownership replay](../../mssql/pool/expiry_tests.blood) join the public checkout path to the model for 32 schedules. Each starts with one or two distinct idle connections filling a pool of that size. The test advances the simulated clock by the idle limit. Both borrowers use `Pool.with_session`.
+
+* Pause inside the close of each expired socket, after the simulated descriptor has been consumed and before the driver can return its permit. Let the second borrower finish during that pause. Also run the second call after the first has returned, using the last close as the pause.
+* At each pause either cancel the first borrower's scope before continuing or let it proceed. Test every subset of failing socket IDs. The reports must retain their order and descriptor identity. A failed retirement takes precedence over cancellation. A fresh dial reaches a controlled DNS failure with outcome `NotSent`.
+* Compare every policy counter and the available semaphore count at close entry, DNS entry and borrower return. A full policy refuses the ticket. An exhausted semaphore after a grant also yields `Full`, with exactly one invalidation. An overlapping dial must use only a previously returned permit.
+
+Each replay starts in the model's fully idle state. It checks every action against the enabled set, checks the ownership invariant after each step and ends in shutdown. The fixture consumes the pool and all peer endpoints, then checks for leaked sockets and pollers. Altered observations return a permit early, lose a ticket, add an invalidation, let cancellation hide a close error or name the wrong socket. The replay must detect the changed field at the changed step.
+
+The barrier keeps the counters stable between observations. This check covers the listed schedules with simulated services. Arbitrary races between instructions, successful login and server-side session reset remain separate obligations.
+
 ## Emitted code
 
 | Contract | Input and observation |

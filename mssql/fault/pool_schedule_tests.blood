@@ -1,0 +1,198 @@
+/// Both callers borrow the same pool. Only the driver moves tickets and
+/// connections. The service observers share its policy mutex and semaphore.
+namespace mssql
+
+@derive(Copy, Show)
+priv struct ExpirySchedule {
+    priv capacity: u64,
+    priv preceding_returns: u64,
+    priv cancel: bool,
+    priv faults: u8,
+}
+
+@derive(Eq, Show)
+priv enum PermitPoint {
+    Closing(i32), Opening, Returned(u64, PoolError),
+}
+
+@derive(Eq, Show)
+priv struct PermitSample {
+    priv point: PermitPoint,
+    priv permits: u64,
+    priv policy: pool.Stats,
+}
+
+priv fn sample_permits(
+    slots: std.sync.Mutex<pool.Pool<Conn>>, permits: std.sync.Semaphore,
+    trace: std.sync.Mutex<Vec<PermitSample>>, move point: PermitPoint,
+) {
+    let policy = slots.with(|mut entries: pool.Pool<Conn>| { entries.stats() })
+    let sample = PermitSample { point: move point, permits: permits.available_permits(), policy: move policy }
+    trace.with(|mut samples: Vec<PermitSample>| { samples.push(move sample) })
+}
+
+priv layer RefuseNewOwner(
+    slots: std.sync.Mutex<pool.Pool<Conn>>, permits: std.sync.Semaphore, trace: std.sync.Mutex<Vec<PermitSample>>,
+): std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        sample_permits(slots, permits, trace, .Opening)
+        fail .TemporaryFailure { host: host.clone() }
+    }
+}
+
+priv layer ObserveRetirements(
+    slots: std.sync.Mutex<pool.Pool<Conn>>, permits: std.sync.Semaphore, trace: std.sync.Mutex<Vec<PermitSample>>,
+    first: i32, faults: u8,
+): std.sys.Net needs { std.sys.Net } {
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let id = fd.borrow().raw_fd()
+        sample_permits(slots, permits, trace, .Closing(id))
+        std.sys.Net.close(move fd)?
+        let bit = if id == first { FIRST_OWNER } else { SECOND_OWNER }
+        if (faults & bit) != 0 { fail socket_release_error(id) }
+    }
+    ..
+}
+
+// Pause after consuming the socket but before the driver can return its
+// permit. Deliver the original result, including an injected close error.
+priv layer PauseRelease(target: i32, reached: std.sync.WaitFlag, resumed: std.sync.WaitFlag): std.sys.Net
+    needs { std.sys.Net }
+{
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let stop = fd.borrow().raw_fd() == target
+        let result = try std.sys.Net.close(move fd)
+        if stop {
+            reached.notify_all()
+            if !resumed.wait_timeout(RENDEZVOUS_NS) { fail std.sys.io(.TimedOut, "resume retirement") }
+        }
+        move result?
+    }
+    ..
+}
+
+priv fn attempt_expiry(p: view Pool, trace: std.sync.Mutex<Vec<PermitSample>>, caller: u64) -> bool
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+{
+    let .Err(refusal) = try p.with_session<bool>(|_: PooledSession| { true }) else { return false }
+    sample_permits(p.slots, p.capacity, trace, .Returned(caller, move refusal))
+    true
+}
+
+priv fn paused_expiry(
+    p: view Pool, trace: std.sync.Mutex<Vec<PermitSample>>, target: i32,
+    reached: std.sync.WaitFlag, resumed: std.sync.WaitFlag,
+) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    provide { PauseRelease(target, reached, resumed) } { attempt_expiry(p, trace, 0) }
+}
+
+priv fn run_expiry(
+    p: Pool, slots: view std.sync.Mutex<pool.Pool<Conn>>, permits: view std.sync.Semaphore,
+    trace: std.sync.Mutex<Vec<PermitSample>>, schedule: ExpirySchedule, ids: [i32],
+) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls,
+    std.sim.ClockCtrl, std.tasks.Tasks, std.test.Asserts,
+} {
+    assert p.stats().idle == schedule.capacity && p.capacity.available_permits() == 0
+    std.sim.ClockCtrl.advance(NS_PER_SECOND)
+    // If the second borrower arrives after retirement, the companion task
+    // can still cancel at the last close. Its checkout uses a fresh scope.
+    let overlap = schedule.preceding_returns < schedule.capacity
+    let at = if overlap { schedule.preceding_returns } else { schedule.capacity - 1 }
+    let target = ids[at]
+    let reached = std.sync.WaitFlag.new()
+    let resumed = std.sync.WaitFlag.new()
+    defer reached.close()
+    defer resumed.close()
+    provide {
+        RefuseNewOwner(slots, permits, trace),
+        ObserveRetirements(slots, permits, trace, ids[0], schedule.faults),
+    } {
+        scope {
+            let token = std.tasks.scope_token()
+            let ran = std.tasks.for_n_bounded<bool>(BORROWERS, BORROWERS) { i =>
+                if i == 0 { paused_expiry(p, trace, target, reached, resumed) }
+                else {
+                    let ready = reached.wait_timeout(RENDEZVOUS_NS)
+                    let completed = ready && (!overlap || attempt_expiry(p, trace, 1))
+                    if schedule.cancel { token.cancel() }
+                    resumed.notify_all()
+                    completed
+                }
+            }
+            assert ran[0] && ran[1]
+        }
+        if !overlap { assert attempt_expiry(p, trace, 1) }
+    }
+}
+
+priv fn seed_measured(p: view Pool, config: PairConfig) -> (i32, Peer) from {}
+    needs { std.sim.ClockCtrl, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, tls.Tls, std.test.Asserts }
+    fails { PeerError, std.sys.IoError, ErrorKind, PoolError }
+{
+    let (transport, peer) = start_pair(config)?
+    errdefer close_peer(move peer)
+    let id = transport.stream.borrow_fd().raw_fd()
+    seed_idle(p, ready_connection(move transport))?
+    (id, move peer)
+}
+
+priv fn compare_expiry(p: view Pool, schedule: ExpirySchedule, ids: [i32])
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls,
+        std.sim.ClockCtrl, std.tasks.Tasks, std.test.Asserts,
+    }
+{
+    let trace = std.sync.Mutex.new<Vec<PermitSample>>([])
+    run_expiry(p, p.slots, p.capacity, trace, schedule, ids)
+    let actual = std.sync.Mutex.into_inner(move trace)
+    let expected = expected_expiry(schedule, ids, p.config.host)
+    check_expiry_trace(move actual, expected.view_of(), schedule, ids)
+}
+
+priv fn measure_expiry(config: PairConfig, schedule: ExpirySchedule)
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls,
+        std.sim.ClockCtrl, std.tasks.Tasks, std.test.Asserts,
+    } fails { PeerError, std.sys.IoError, tls.CertRejected, ErrorKind, PoolError }
+{
+    let p = simulated_pool(.{ max_size: schedule.capacity, idle_ttl_ns: NS_PER_SECOND })?
+    errdefer { let _ = p.close() }
+    let (one, first) = seed_measured(p, config)?
+    errdefer close_peer(move first)
+    if schedule.capacity == 1 { compare_expiry(p, schedule, [one]) }
+    else {
+        let (slot, c) = checkout(p)?
+        errdefer { let _ = retire_session(move slot, move c, .Unavailable) }
+        let (two, second) = seed_measured(p, config)?
+        // The policy pops the last published owner first.
+        assert publish_session(move slot, move c) == .Idle
+        assert one != two
+        compare_expiry(p, schedule, [one, two])
+        close_peer(move second)
+    }
+    close_peer(move first)
+    assert p.close().is_empty()
+}
+
+@tag("fault")
+@timeout(ms: 60000)
+test "expired pool owners refine ticket and permit transitions under overlapping checkout" {
+    provide { SimulatedNetwork, tls.Unaudited, std.tasks.PoolTasks } {
+        let config = simulated_pair_config()?
+        defer close_pair_config(move config)
+        let covered = 0u64
+        for capacity in [1u64, 2u64] {
+            for preceding_returns in 0..=capacity {
+                for cancel in [true, false] {
+                    for faults in 0u8..=physical_mask(capacity) {
+                        measure_expiry(config, .{ capacity, preceding_returns, cancel, faults })?
+                        assert_no_handles()
+                        covered += 1
+                    }
+                }
+            }
+        }
+        assert covered == 32
+    }
+}
