@@ -96,6 +96,14 @@ Expand **Compiled proof timings** to identify expensive individual checks
 and delays between dependent jobs. Compare elapsed times only on similar
 runners with the same worker count, source inventory and proof domains.
 
+Each `proof-shard-*` artifact includes `phases.tsv`. It separates setup,
+checks, the final source snapshot and cleanup inside the command. Compare
+the checks phase with the last job's finish in `proof-jobs.tsv` to see
+how much time the command spent outside the scheduled jobs. Job durations
+overlap. GitHub queue time, tool installation and artifact upload are
+outside these measurements. The collector uses the job timings for the
+proof report and leaves the phase breakdown for diagnosis.
+
 ## Timing target
 
 Aim for ten minutes on the 14-core Apple silicon development host for
