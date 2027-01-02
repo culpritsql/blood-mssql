@@ -23,6 +23,18 @@ The [target checks](../../tools/llvm/platform.blood) require one matching compil
 
 For a development edit, `blood run --frozen -- symbolic --subject tds.decode_double_byte --jobs 2` selects the named function, its registered observers, required callees and their earlier proofs. Each subject is checked once per invocation. Both focused and full checks accept one to ten workers, capped by the task pool width. A focused result has only the `focused-complete` marker and omits the whole-workspace proof status. See [selection and scheduling](../../docs/proofs/proof-scheduling.md).
 
+## Checking declarations
+
+After editing a shared helper or proof script, run this from `tools` with Blood 0.0.30, SAW 1.6 and Z3 on PATH. SAW requires Z3 at startup even for this scope check.
+
+```console
+blood run --frozen -- check-declarations
+```
+
+The command uses the same [shared declarations](../../tools/llvm/declarations.blood) and [script scopes](../../tools/llvm/script_scopes.blood) as `symbolic` with the `aarch64-apple-darwin` target. SAW checks names and types across the complete registered catalog, including direct contracts, loop regions, compositions and continuations. A local binding that shadows a shared name fails even when a focused script would omit that helper.
+
+The command takes no options. It removes its temporary files, emits no LLVM modules and runs no proof jobs. Run `symbolic` to check the contracts against compiled code and collect evidence.
+
 ## From source to a proof
 
 Before emitting any LLVM, the [prerequisite check](../../tools/llvm/prerequisites.blood) verifies that each outlined caller has a registered source, repeated callees occur earlier in the proof order and nested releases have the required predecessor. Scheduling grants no evidence. Execution checks each dependency again against completed results.
