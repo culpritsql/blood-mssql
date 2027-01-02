@@ -57,7 +57,9 @@ The [16 reset schedules](../../mssql/fault/pool_reset_schedule_tests.blood) cros
 
 Cancellation and a missing acknowledgement each yield a reset error at Receive with outcome `Unknown`. Both retain the ticket through socket disposal. Lifetime expiry consumes the ticket before closing and keeps the physical permit until close returns. The forced fresh dials fail at DNS with `NotSent`. A close error belongs to the first borrower's release if it retires the owner, or to the final `Pool.close` if the owner stays idle.
 
-Controls alter one observation at a time. They return a permit early, change a ticket or idle count, add an invalidation, substitute a socket or callback value, let cancellation hide a close error, mark an uncertain reset complete, publish a failed owner or drop a shutdown report. The replay must detect the changed field at the changed step.
+Four additional schedules start with two idle owners. While the first socket closes after a missing acknowledgement, the second borrower must probe, borrow, reset and republish the other socket. The trace must retain the first ticket and both physical permits throughout the second checkout. The tests inject all four combinations of socket-close faults. Final shutdown must release the remaining poller and then its socket, reporting only that descriptor's error. When no idle owner remains, shutdown must leave the poller and socket history empty.
+
+Controls alter one observation at a time. They drop the final sample, return a permit early, change a ticket or idle count, add an invalidation, substitute a socket or callback value, let cancellation hide a close error, mark an uncertain reset complete, publish a failed owner or drop a shutdown report. The replay must detect the missing step or the changed field at the changed step.
 
 These checks use real TLS over simulated services on seeded post-login connections. They cover the listed schedules. Arbitrary races between instructions, successful login and server-side session reset remain separate obligations.
 

@@ -29,22 +29,40 @@ priv fn reset_race(schedule: ResetSchedule, id: i32) -> BorrowRace {
     .{ pause, overlap: schedule.overlap, cancel: schedule.path == .Interrupted, expire: schedule.path == .Expired }
 }
 
-priv fn check_reset_shutdown(move p: Pool, schedule: ResetSchedule)
-    needs { std.sys.Net, std.sys.Poll, std.sim.NetCtrl, tls.Tls, std.test.Asserts }
+priv fn check_reset_owners(p: Pool, retained: Option<i32>) needs { std.sim.NetCtrl, std.test.Asserts }
 {
-    if schedule.path == .Published {
-        assert network_resources() == NetworkResources { sockets: 2, pollers: 1 }
+    let peers = p.stats().max_size
+    if retained.is_some() {
+        assert p.stats().idle == 1 && p.capacity.available_permits() == peers - 1
+        assert network_resources() == NetworkResources { sockets: peers + 1, pollers: 1 }
         assert single_registration().is_some()
     } else {
         assert_permit_returned(p)
-        assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+        assert network_resources() == NetworkResources { sockets: peers, pollers: 0 }
     }
-    let errors = if schedule.fail_close { provide { ReportClosedSocket } { p.close() } }
-        else { p.close() }
-    if schedule.fail_close && schedule.path == .Published {
-        assert errors == [.Io(reported_socket_error())]
-    } else { assert errors.is_empty() }
-    assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+}
+
+priv fn check_reset_shutdown(move p: Pool, retained: Option<i32>, fail_close: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sim.NetCtrl, tls.Tls, std.test.Asserts }
+{
+    check_reset_owners(p, retained)
+    let peers = p.stats().max_size
+    let history = std.sync.Shared.new_mutex<LeaseHistory>(.{})
+    defer std.sync.Shared.release_mutex<LeaseHistory>(move history)
+    let errors = if fail_close {
+        provide { FailSocketReleases(history), ObserveQueue(history) } { p.close() }
+    } else {
+        provide { ObserveSocket(history), ObserveQueue(history) } { p.close() }
+    }
+    if retained is .Some(id) {
+        check_releases(history, id, 0, true)
+        if fail_close { assert errors == [.Io(socket_release_error(id))] }
+        else { assert errors.is_empty() }
+    } else {
+        assert errors.is_empty()
+        assert std.sync.Shared.with_mutex<LeaseHistory, bool>(history, |mut h: LeaseHistory| { h.marks.is_empty() })
+    }
+    assert network_resources() == NetworkResources { sockets: peers, pollers: 0 }
 }
 
 priv fn check_reset_peer(mut peer: Peer, schedule: ResetSchedule)
@@ -60,25 +78,44 @@ priv fn check_reset_peer(mut peer: Peer, schedule: ResetSchedule)
     assert peer.inbox.is_empty() && queued_ciphertext(peer)? == 0
 }
 
+priv fn compare_reset(p: view Pool, schedule: ResetSchedule, ids: [i32], move sizes: Vec<u64>)
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls,
+        std.sim.ClockCtrl, std.tasks.Tasks, std.test.Asserts,
+    }
+{
+    assert p.stats().idle == ids.len() && p.capacity.available_permits() == 0
+    let faults = if schedule.fail_close { FIRST_OWNER } else { 0u8 }
+    let actual = provide { ScriptedDelivery(move sizes) } {
+        run_borrowers(p, ids[0], faults, reset_race(schedule, ids[0]))
+    }
+    let expected = expected_reset_trace(schedule, ids, p.config.host)
+    check_reset_trace(move actual, expected.view_of())
+}
+
+priv fn start_reset_pool(config: PairConfig, schedule: ResetSchedule, capacity: u64) -> (Pool, i32, Peer, Vec<u64>) from {}
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls,
+        std.sim.ClockCtrl, std.sim.NetCtrl, std.test.Asserts,
+    } fails { PeerError, std.sys.IoError, tls.CertRejected, ErrorKind, PoolError }
+{
+    let p = simulated_pool(.{ max_size: capacity, max_lifetime_ns: NS_PER_SECOND })?
+    errdefer { let _ = p.close() }
+    let (id, peer, sizes) = seed_measured(p, config, reset_script(schedule).view_of())?
+    (move p, id, move peer, move sizes)
+}
+
 priv fn measure_reset(config: PairConfig, schedule: ResetSchedule)
     needs {
         std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls,
         std.sim.ClockCtrl, std.sim.NetCtrl, std.tasks.Tasks, std.test.Asserts,
     } fails { PeerError, std.sys.IoError, tls.CertRejected, ErrorKind, PoolError }
 {
-    let p = simulated_pool(.{ max_size: 1, max_lifetime_ns: NS_PER_SECOND })?
-    let (id, peer, sizes) = try {
-        seed_measured(p, config, reset_script(schedule).view_of())?
-    } catch { failure => { let _ = p.close(); fail move failure } }
+    let (p, id, peer, sizes) = start_reset_pool(config, schedule, 1)?
     defer close_peer(move peer)
-    assert p.stats().idle == 1 && p.capacity.available_permits() == 0
-    let faults = if schedule.fail_close { FIRST_OWNER } else { 0u8 }
-    let actual = provide { ScriptedDelivery(move sizes) } {
-        run_borrowers(p, id, faults, reset_race(schedule, id))
-    }
-    let expected = expected_reset_trace(schedule, id, p.config.host)
-    check_reset_trace(move actual, expected.view_of())
-    check_reset_shutdown(move p, schedule)
+    compare_reset(p, schedule, [id], move sizes)
+    let retained: Option<i32> = if schedule.path == .Published { .Some(id) } else { .None }
+    check_reset_shutdown(move p, retained, schedule.fail_close)
     check_reset_peer(mut peer, schedule)?
 }
 
@@ -99,5 +136,41 @@ test "pool reset and competing checkout refine ticket and physical permit transf
             }
         }
         assert covered == 16
+    }
+}
+
+priv fn measure_neighbor(config: PairConfig, faults: u8)
+    needs {
+        std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls,
+        std.sim.ClockCtrl, std.sim.NetCtrl, std.tasks.Tasks, std.test.Asserts,
+    } fails { PeerError, std.sys.IoError, tls.CertRejected, ErrorKind, PoolError }
+{
+    let primary = ResetSchedule { path: .MissingAck, overlap: true, fail_close: (faults & FIRST_OWNER) != 0 }
+    let neighbor = ResetSchedule { path: .Published, overlap: true, fail_close: (faults & SECOND_OWNER) != 0 }
+    let (p, one, first, sizes) = start_reset_pool(config, primary, 2)?
+    defer close_peer(move first)
+    let (two, second, other) = try {
+        seed_neighbor(p, config, reset_script(neighbor).view_of())?
+    } catch { failure => { let _ = p.close(); fail move failure } }
+    defer close_peer(move second)
+    assert one != two && sizes.len() == 1 && other.len() == 1
+    // The failed exchange has consumed its entire response before the
+    // second borrower starts, so these reply windows cannot overlap.
+    compare_reset(p, primary, [one, two], [sizes[0], other[0]])
+    check_reset_shutdown(move p, .Some(two), neighbor.fail_close)
+    check_reset_peer(mut first, primary)?
+    check_reset_peer(mut second, neighbor)?
+}
+
+@tag("fault")
+@timeout(ms: 60000)
+test "a second pool owner resets and returns idle during a failed neighbor's disposal" {
+    provide { SimulatedNetwork, tls.Unaudited, std.tasks.PoolTasks } {
+        let config = simulated_pair_config()?
+        defer close_pair_config(move config)
+        for faults in 0u8..=physical_mask(2) {
+            measure_neighbor(config, faults)?
+            assert_no_handles()
+        }
     }
 }
