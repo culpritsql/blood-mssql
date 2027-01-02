@@ -1,0 +1,149 @@
+namespace tds
+
+// Count the first 16 units independently. A surrogate contributes
+// two bytes even if its partner lies in the next window.
+priv fn first_pair_bytes(words: [u16]) -> u64 {
+    let width = 0u64
+    for word in words[..16] {
+        if word < 128 { width += 1 }
+        else if word < 0x800 || (word >= 0xd800 && word <= 0xdfff) { width += 2 }
+        else { width += 3 }
+    }
+    width
+}
+
+// Keep the first field word unaligned and limit the writer to exactly
+// the initialized room available in the decoder. Padding is not text.
+priv fn check_replayed_text(words: [u16], required: Utf16Layout, repeated: u64)
+    needs { std.test.Asserts } fails { Error }
+{
+    let source = Vec.with_capacity<u8>(2 * words.len() + 1)
+    source.push(0xfa)
+    for word in words { source.push_u16_le(word) }
+    let wire = source[1..]
+    assert classify_utf16(wire) is .Wide
+    let layout = classify_wide_utf16(wire)
+    if required is .Dense { assert layout is .Dense }
+    else if required is .Paired { assert layout is .Paired }
+    else { assert required is .Supplementary && layout is .Supplementary }
+
+    let room = if required is .Dense { 3 * words.len() } else { wire.len() }
+    let assert .Ok(text) = try std.utf16.utf16_to_utf8_strict(words)
+    let expected: [u8] = text
+    for replay in [false, true] {
+        let guarded = Vec.filled<u8>(room + 2, 0xfd)
+        let written = if replay {
+            write_pair_runs(wire, mut guarded[1..room+1], layout)
+        } else {
+            write_utf16_pairs(wire, mut guarded[1..room+1], layout)
+        }
+        assert written == expected.len()
+        assert std.bytes.eq(guarded[1..written+1], expected)
+        assert guarded[0] == 0xfd && guarded[room+1] == 0xfd
+    }
+    check_wide_text(wire, expected)?
+
+    // Give replay only the first result and unrelated initialized
+    // padding. Check its stopping point before any tail can repair it.
+    let width = first_pair_bytes(words)
+    let seed = Vec.filled<u8>(room, 0xff)
+    seed.copy_from_slice(0, expected, 0, width)
+    let blocks = repeat_pair_window(wire, mut seed, width)
+    assert blocks == repeated
+    let size = width * blocks
+    assert std.bytes.eq(seed[..size], expected[..size])
+}
+
+priv fn five_windows(pattern: [u16]) -> Vec<u16> from {} {
+    let words = Vec.with_capacity<u16>(5 * pattern.len())
+    for _ in 0u64..5 {
+        for word in pattern { words.push(word) }
+    }
+    words
+}
+
+test "UTF-16 repeated pairs preserve every stride and overlapping tail" {
+    // One supplementary scalar plus fourteen one- or two-byte scalars
+    // produces 18..32 bytes. End every window on the low surrogate.
+    for tail in 0u64..16 {
+        let pattern = [0u16; 16]
+        for i in 0u64..14 {
+            pattern[i] = if i < tail { (0x7ff - i).to_u16() } else { i.to_u16() }
+        }
+        pattern[14] = 0xdbff
+        pattern[15] = 0xdfff
+        let words = five_windows(pattern)
+        // Do not truncate a pair in the tail.
+        words[4 * 16 + 14] = 0x80
+        check_replayed_text(words[..64 + tail], .Paired, 4)?
+    }
+
+    // Seven dense strides from 46 down to 34 bytes, then eight
+    // supplementary scalars without any BMP unit.
+    for pairs in 1u64..9 {
+        let pattern = [0xffffu16; 16]
+        for i in 0..pairs {
+            pattern[2 * i] = (0xd800 + i * 139).to_u16()
+            pattern[2 * i + 1] = (0xdc00 + i * 137).to_u16()
+        }
+        let words = five_windows(pattern)
+        let layout = if pairs == 8 { Utf16Layout.Supplementary } else { Utf16Layout.Dense }
+        check_replayed_text(words[..64 + 2 * (pairs - 1)], layout, 4)?
+    }
+}
+
+test "UTF-16 repeated pairs stop at a single changed byte in any lane" {
+    let pattern = [0u16; 16]
+    for i in 0u64..8 {
+        pattern[2 * i] = (0xd800 + i * 65).to_u16()
+        pattern[2 * i + 1] = (0xdc00 + i * 63).to_u16()
+    }
+    // A bit in either byte can change without altering the surrogate
+    // class. Later windows still match the original.
+    for byte in 0u64..32 {
+        let words = five_windows(pattern)
+        let block = 1 + byte % 4
+        let lane = 16 * block + byte / 2
+        words[lane] ^= if byte % 2 == 0 { 1u16 } else { 256 }
+        check_replayed_text(words, .Supplementary, block)?
+    }
+}
+
+test "UTF-16 paired runs respect split pairs before and after the first mismatch" {
+    for dense in [false,true] {
+        let pattern = [0u16; 16]
+        for i in 0u64..16 {
+            pattern[i] = if dense { (0x800 + i).to_u16() } else { i.to_u16() }
+        }
+        pattern[5] = 0xd800
+        pattern[6] = 0xdc00
+        let layout = if dense { Utf16Layout.Dense } else { Utf16Layout.Paired }
+        for split in [15u64, 63] {
+            let words = five_windows(pattern)
+            // Change the high half's two low bits, keeping the same
+            // low half. A low surrogate depends on those two bits.
+            for i in 0u64..4 {
+                let at = 16 * i + 15
+                if at >= split {
+                    let base = if dense { 0x4e00u64 } else { 0x80u64 }
+                    words[at - 1] = (base + i * 311).to_u16()
+                    words[at] = (0xd800 + i).to_u16()
+                    words[at + 1] = 0xdfff
+                }
+            }
+            let run = std.num.max(1u64, split / 16)
+            check_replayed_text(words, layout, run)?
+            check_replayed_text(words[..65], layout, run)?
+            words[split + 1] = pattern[0]
+            check_utf16_units(words)?
+        }
+        // Every interior link matches, but the first low and the last
+        // high have no partners outside the validated field.
+        pattern[0] = 0xdc00
+        pattern[15] = 0xdbff
+        let unpaired = five_windows(pattern)
+        check_utf16_units(unpaired)?
+        check_utf16_units(unpaired[..79])?
+        check_utf16_units(unpaired[1..])?
+    }
+}

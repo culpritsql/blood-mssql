@@ -10,7 +10,7 @@ The [direct wrapper contract](../../verification/llvm/tds.decode_utf16.saw) cove
 
 For every admitted byte length the [limit](../../verification/composition/tds.decode_utf16.budget.saw) and [length](../../verification/composition/tds.decode_utf16.length.saw) regions establish `n = length / 2` and `0 ≤ n ≤ 8,388,608`. The length region also selects the ASCII probe exactly when at least 64 units are available. For the standard converter, the [storage decision](../../verification/composition/tds.decode_utf16.capacity.saw) checks the complete compiler-generated 256-byte local copy and selects local storage exactly when `n ≤ 128`. This covers an entire SQL Server identifier. Two [initialization checks](../../verification/composition/tds.decode_utf16.clear.saw) prove that all 128 words become zero. One starts with uninitialized storage. The other shows that both neighboring words retain their arbitrary previous values.
 
-The [reviewed wrapper](../../verification/composition/tds.decode_utf16.cfg) contains two calls to the standard conversion helper and one each to the four classifiers, five specialized writers and capacity helper. The [call checker](../../tools/llvm/loop_calls.blood) binds each marker to the emitted symbol after its direct proof and any required loop checks. Each standard branch passes the original source address, byte length, result pointer and policy with an exact `n`-unit destination. The local branch borrows the array prefix. For larger inputs the wrapper requests `n` zeroed elements of width two. It passes the same address, count and width to one release after the helper returns on either outcome. Local storage reaches neither allocator call. The [dispatch checker](../../tools/llvm/composition_utf16_control.blood) follows the count, storage and release operands independently of the complete control comparison. Successful, exclusive, sufficiently aligned allocation and the allocator and release implementations remain trusted.
+The [reviewed wrapper](../../verification/composition/tds.decode_utf16.cfg) contains two calls to the standard conversion helper, four classifiers, five specialized writers and the capacity helper. The inlined paired dispatch has four distinct sites for the ordinary writer and one for the repeated prefix. The [call checker](../../tools/llvm/loop_calls.blood) binds each marker to the emitted symbol after its direct proof and any required loop checks. Each standard branch passes the original source address, byte length, result pointer and policy with an exact `n`-unit destination. The local branch borrows the array prefix. For larger inputs the wrapper requests `n` zeroed elements of width two. It passes the same address, count and width to one release after the helper returns on either outcome. Local storage reaches neither allocator call. The [dispatch checker](../../tools/llvm/composition_utf16_control.blood) follows the count, storage and release operands independently of the complete control comparison. Successful, exclusive, sufficiently aligned allocation and the allocator and release implementations remain trusted.
 
 ### Space for the following row
 
@@ -92,6 +92,38 @@ The [dense selector](../../verification/llvm/tds.dense_order.saw) takes three ar
 
 For the second mixed layout, [each eight-unit group](../../verification/llvm/tds.pack_dense_half.saw) generates two bytes per lane and a leading byte for each BMP scalar. Its two sixteen-byte stores overlap by the number of surrogate halves in the group. The [full window](../../verification/llvm/tds.write_dense_window.saw) checks all sixteen positions with an arbitrary predecessor and any legal source and destination offset. It relates the local octet offset in either group to the 64-bit scalar offset, checks its value, the total byte count and preservation of every byte outside the live result. A [partition check](../../verification/llvm/readers.saw) proves that each retained byte belongs to exactly one lane. The [suffix count](../../verification/llvm/tds.dense_prefix_width.saw) attributes two bytes to each surrogate half, so a pair crossing a window boundary preserves both halves. The maximum output budget is 24 MiB for 16 MiB of UTF-16LE.
 
+### Repeated prefix windows
+
+The [paired writer](../../tds/wide_utf16.blood) can reuse encoded bytes
+inside one validated field. The [size gate](../../verification/composition/tds.decode_utf16.extent.saw)
+requires four complete 16-unit windows before the
+[equality check](../../verification/composition/tds.decode_utf16.pattern.saw)
+loads the first two. Any differing bit sends the entire field to the
+ordinary writer. The first unit of a valid field cannot be a low
+surrogate. Two identical windows therefore force the first window to
+end at a scalar boundary.
+
+After writing one window, the [copy loop](../../verification/loops/tds.repeat_pair_window.cfg)
+stops at the first difference. The [store proof](../../verification/loops/tds.repeat_pair_window.store.saw)
+uses initialized destination bytes and arbitrary strides from 16 to 48
+bytes. Stores can overlap unused padding. They preserve all earlier
+live bytes. The [prefix check](../../verification/composition/tds.decode_utf16.prefix.saw)
+retains at most one fewer window than the input contains so the ordinary
+writer has enough source for its overlapping tail. The
+[handoff checker](../../tools/llvm/composition_pairs.blood) follows input
+positions in 32-byte windows and output positions in encoded bytes.
+The [final sum](../../verification/composition/tds.decode_utf16.total.saw)
+must fit the available room.
+
+The [compiled contract and bounds law](../../verification/llvm/tds.write_pair_runs.saw)
+check five symbolic layouts and separately prove boundary, offset and
+capacity relations over the full admitted lengths. The compiled examples
+include a changed window, a surrogate split within the suffix and dense
+strides above 32 bytes. The [tests](../../tds/repeated_utf16_tests.blood)
+compare both writers against strict conversion with unaligned input and
+guard bytes on both sides of the output. These checks leave composition
+of arbitrary sequences of windows over a whole field open.
+
 ## Irregular widths and supplementary characters
 
 The [dispatch gate](../../verification/composition/tds.decode_utf16.irregular.saw) considers an unresolved layout after a wide probe at 24 or more units, or after any unsuccessful layout scan at 64 or more. The [end probe](../../verification/loops/tds.classify_irregular_utf16.probe.saw) compares the first and last sixteen units by lane. At least four positions must have a non-ASCII unit at either end. A sparse probe keeps the configured converter.
@@ -114,7 +146,7 @@ The [mixed BMP check](../../tools/llvm/mixed_bmp.blood) reconstructs all 256 row
 
 For triples interleaved with surrogate pairs the same gate checks two 4,096-byte tables generated from one constant initializer. It filters eight scalar triples for each of the 256 masks. One table holds the first sixteen selectors and the other holds the last sixteen. The [loop entry](../../verification/loops/tds.write_utf16_pairs.begin.saw) proves that a dense field borrows both tables at their full lengths and that every other layout gets two empty views of the input. The direct packer checks receive these same read-only constants. The gate checks both compiled entries, all index references, the exact lane splits and the four- and eight-lookup permutations. [Tests](../../tools/llvm/packed_lanes_tests.blood) reject changed selectors, mismatched signatures, extra references and reordered calls.
 
-The [scratch splitter](../../tools/llvm/utf16_scratch.blood) checks the lifetime, array sizes, alignment and exact byte counts of the clear and copy. It inserts one unconditional edge to isolate the decoder’s clear from its transfer and the narrow writer’s initialization from its stack allocations. Removing that edge must recover the original text. LLVM verification and control-flow simplification must also yield identical modules before block extraction.
+The [scratch splitter](../../tools/llvm/utf16_scratch.blood) checks the lifetime, array sizes, alignment and exact byte counts of the clear and copy. It isolates the decoder’s clear from its transfer and the narrow writer’s initialization from its stack allocations. The [dispatch cuts](../../tools/llvm/utf16_handoffs.blood) isolate classifier and writer decisions. Each new edge is unconditional and removing it must recover the original text. LLVM verification and control-flow simplification must also yield identical modules before block extraction.
 
 The [short conversion profile](../../tools/llvm/utf16_regions.blood) is restricted to `tds.decode_utf16_units`. LLVM's `hotcoldsplit` outlines cold edges before loop rotation. This avoids operand bundles unreadable by SAW 1.6. `name-anon-globals` preserves private function linkage across extraction and linking.
 

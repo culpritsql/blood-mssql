@@ -69,15 +69,10 @@ priv fn adjacent_utf16(bytes: [u8], at: u64, dense: bool) -> bool {
     let high = std.simd.u16x16.splat(0xd800)
     let low = std.simd.u16x16.splat(0xdc00)
     let mask = std.simd.u16x16.splat(0xfc00)
-    let invalid = if dense {
-        std.simd.u16x16.select(group == zero, high, zero)
-    } else {
-        std.simd.u16x16.select(group == high, zero, group)
-    }
-    let expected = std.simd.u16x16.select((previous & mask) == high, low, zero)
-    let actual = std.simd.u16x16.select((words & mask) == low, low, zero)
-    // Sparse runs of narrow text use the standard converter.
-    (dense || ((words & mask) == low).any()) && !((invalid | (expected ^ actual)) != zero).any()
+    let needed = (previous & mask) == high
+    let actual = (words & mask) == low
+    let invalid = if dense { group == zero } else { (group != high) & (group != zero) }
+    (dense || actual.any()) && !(invalid | (needed ^ actual)).any()
 }
 
 priv fn paired_utf16(bytes: [u8], dense: bool) -> bool {
@@ -435,6 +430,47 @@ priv fn dense_prefix_width(bytes: [u8], start: u64, prefix: u64) -> u64 {
     2 * prefix + included.popcount()
 }
 
+// The first unit of a validated field cannot be a low surrogate.
+// Repeating its complete first window therefore preserves every
+// predecessor on which the emitted bytes depend. Stop at the first
+// difference. The ordinary writer still handles any partial suffix.
+priv fn repeat_pair_window(bytes: [u8], mut dst: [u8], width: u64) -> u64 {
+    let count = bytes.len() / UTF16_BLOCK_BYTES
+    let pattern = std.simd.u16x16.load(bytes, 0)
+    let front = std.simd.u8x32.load(dst, 0)
+    let back = std.simd.u8x16.load(dst, UTF16_BLOCK_BYTES)
+    let block = 1u64
+    while block < count {
+        let next = std.simd.u16x16.load(bytes, block * UTF16_BLOCK_BYTES)
+        if !(next == pattern).all() { break }
+        let at = block * width
+        std.simd.u8x32.store(front, mut dst, at)
+        if width > UTF16_BLOCK_BYTES {
+            std.simd.u8x16.store(back, mut dst, at + UTF16_BLOCK_BYTES)
+        }
+        block += 1
+    }
+    block
+}
+
+// The remaining suffix needs one full window for its overlapping
+// tail. Two equal leading windows also ensure the first ends at a
+// scalar boundary. A high surrogate would require the next window
+// to start with a low surrogate, which cannot begin this field.
+priv fn write_pair_runs(bytes: [u8], mut dst: [u8], layout: Utf16Layout) -> u64 {
+    let full = bytes.len() / UTF16_BLOCK_BYTES
+    if full < MIN_PAIRED_BLOCKS { return write_utf16_pairs(bytes, mut dst, layout) }
+    let first = std.simd.u16x16.load(bytes, 0)
+    let second = std.simd.u16x16.load(bytes, UTF16_BLOCK_BYTES)
+    if !(first == second).all() { return write_utf16_pairs(bytes, mut dst, layout) }
+    let width = write_utf16_pairs(bytes[..UTF16_BLOCK_BYTES], mut dst, layout)
+    let run = repeat_pair_window(bytes, mut dst, width)
+    let copied = std.num.min(run, full - 1)
+    let start = copied * UTF16_BLOCK_BYTES
+    let used = copied * width
+    used + write_utf16_pairs(bytes[start..], mut dst[used..], layout)
+}
+
 // Both paired layouts write one complete window per step and reuse
 // the last full window for any partial suffix. The prefix width counts
 // both halves of a supplementary value separately, including splits.
@@ -449,14 +485,15 @@ priv fn write_utf16_pairs(bytes: [u8], mut dst: [u8], layout: Utf16Layout) -> u6
     // supplementary-only layouts never need to materialize either.
     let first_rows: [u8] = if dense { DENSE_FIRST[..] } else { bytes[..0] }
     let last_rows: [u8] = if dense { DENSE_LAST[..] } else { bytes[..0] }
-    for block in 0..full {
+    let blocks = bytes[..full * UTF16_BLOCK_BYTES]
+    for block in 0..blocks.len() / UTF16_BLOCK_BYTES {
         let start = UTF16_BLOCK_BYTES * block
         used += if dense {
             write_dense_window(
-                bytes, start, mut dst[used..used + UTF16_TRIPLE_BYTES], 0, first_rows, last_rows,
+                blocks, start, mut dst[used..used + UTF16_TRIPLE_BYTES], 0, first_rows, last_rows,
             )
         } else {
-            write_pair_window(bytes, start, mut dst, used, complete)
+            write_pair_window(blocks, start, mut dst, used, complete)
         }
     }
     let remaining = count % UTF16_LANES

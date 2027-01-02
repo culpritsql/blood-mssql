@@ -1,0 +1,154 @@
+set_path_sat_solver "yices";
+enable_what4_eval;
+
+// Read exactly the supplied UTF-16LE units. The caller may have
+// additional initialized space after the required capacity. Check the
+// returned byte count, all encoded bytes and every untouched byte.
+let write_runs extent layout words expected = do {
+    let bytes = {{ join [ reverse (split u : [2][8]) | u <- words ] }};
+    let size = {{ length bytes : [64] }};
+    let room = {{ if layout == 7 then 3 * length words else size }};
+    (view,at,state) <- triple_window room;
+    llvm_precond {{ at == 0 }};
+    source <- llvm_alloc_readonly (llvm_array extent (llvm_int 8));
+    llvm_points_to source (llvm_term bytes);
+    llvm_execute_func [llvm_elem source 0,llvm_term size,view,llvm_term layout];
+    llvm_return (llvm_term {{ length expected : [64] }});
+    fixed_utf16_store state view at expected;
+    llvm_points_to source (llvm_term bytes);
+};
+
+let scalar_pairs count = do {
+    tops <- llvm_fresh_var "high" (llvm_array count (llvm_int 10));
+    ends <- llvm_fresh_var "low" (llvm_array count (llvm_int 10));
+    let high = {{ [ 0xd800 + ((zero:[6]) # h) | h <- tops ] }};
+    let low = {{ [ 0xdc00 + ((zero:[6]) # l) | l <- ends ] }};
+    let words = {{ join [ [h,l] | h <- high | l <- low ] }};
+    let bytes = {{ join [ utf16_quad (utf16_scalar h l) | h <- high | l <- low ] }};
+    return (words,bytes);
+};
+
+// Four equal windows with a live back store in each repetition.
+// The clamp leaves one full window and one final BMP word. The
+// overlapping tail rewrites 15 words in that last window.
+dense_tail <- verify_yices (do {
+    front <- llvm_fresh_var "BMP" (llvm_array 14 (llvm_int 16));
+    final <- llvm_fresh_var "trailing BMP" (llvm_int 16);
+    llvm_precond {{ and [ (u >= 0x0800) && utf16_bmp u | u <- front # [final] ] }};
+    let leading = {{ join [ utf16_triple u | u <- front ] }};
+    (pairs,quads) <- scalar_pairs 1;
+    let pattern = {{ front # pairs }};
+    let packed = {{ leading # quads }};
+    let units = {{ pattern # pattern # pattern # pattern # [final] }};
+    let octets = {{ packed # packed # packed # packed # utf16_triple final }};
+    write_runs 130 {{ 7 : [8] }} units octets;
+});
+
+// A 26-byte pattern requires overlapping 32-byte repeat stores.
+// Both successor blocks change. A surrogate pair crossing the interior
+// suffix boundary consumes a predecessor from the preceding window.
+let double_words count = do {
+    words <- llvm_fresh_var "two-byte BMP" (llvm_array count (llvm_int 16));
+    llvm_precond {{ and [ (u >= 128) && (u < 2048) | u <- words ] }};
+    let bytes = {{ join [ utf16_piece 0 u | u <- words ] }};
+    return (words,bytes);
+};
+
+changed <- verify_yices (do {
+    ascii <- llvm_fresh_var "ASCII" (llvm_array 6 (llvm_int 7));
+    let heads = {{ [ (zero:[9]) # a | a <- ascii ] }};
+    let single = {{ [ [False] # a | a <- ascii ] }};
+    (wide,twos) <- double_words 2;
+    (pairs,quads) <- scalar_pairs 4;
+    let pattern = {{ heads # wide # pairs }};
+    let packed = {{ single # twos # quads }};
+    (left,before) <- double_words 15;
+    (crossing,middle) <- scalar_pairs 1;
+    (right,after) <- double_words 15;
+    write_runs 128 {{ 5 : [8] }} {{ pattern # pattern # left # crossing # right }}
+                                 {{ packed # packed # before # middle # after }};
+});
+
+// The last supplementary-only length below four full blocks falls
+// through even when both leading windows match.
+short <- verify_yices (do {
+    (first,encoded) <- scalar_pairs 8;
+    (suffix,ending) <- scalar_pairs 15;
+    write_runs 124 {{ 6 : [8] }} {{ first # first # suffix }} {{ encoded # encoded # ending }};
+});
+
+// At four full windows, any differing pair in the first two blocks
+// still sends all input to the ordinary writer.
+different <- verify_yices (do {
+    (first,encoded) <- scalar_pairs 8;
+    (second,other) <- scalar_pairs 8;
+    (suffix,ending) <- scalar_pairs 16;
+    llvm_precond {{ first != second }};
+    write_runs 128 {{ 6 : [8] }} {{ first # second # suffix }} {{ encoded # other # ending }};
+});
+
+// Two equal leading windows, then two independent windows and a
+// final scalar. The run can end after two, three or four full windows.
+prefix <- verify_yices (do {
+    (first,encoded) <- scalar_pairs 8;
+    (suffix,ending) <- scalar_pairs 17;
+    write_runs 132 {{ 6 : [8] }} {{ first # first # suffix }} {{ encoded # encoded # ending }};
+});
+
+// An accepted first block starts on a scalar boundary. The second
+// starts with the same word. Adjacency forces the first to end on a
+// boundary too, so both a repeated and a changed successor start fresh.
+first <- fresh_symbolic "first unit" {| [16] |};
+last <- fresh_symbolic "last unit" {| [16] |};
+next <- fresh_symbolic "suffix unit" {| [16] |};
+dense <- fresh_symbolic "three-byte BMP" {| Bit |};
+let linked = {{ utf16_mixed_links dense 0 first &&
+                utf16_mixed_links dense last first &&
+                utf16_mixed_links dense last next }};
+let boundary = {{ ~linked || (~utf16_high last && ~utf16_low next &&
+                  utf16_mixed_links dense 0 next &&
+                  (utf16_piece last next == utf16_piece 0 next)) }};
+
+// Work over the nonnegative integers. Bound all intermediate offsets
+// by the actual message or destination extent, strictly below 2^64.
+// The repeat loop may store one more block than the retained prefix.
+wire <- fresh_symbolic "wire bytes" {| Integer |};
+matched <- fresh_symbolic "equal blocks" {| Integer |};
+width <- fresh_symbolic "pattern bytes" {| Integer |};
+remaining <- fresh_symbolic "suffix bytes" {| Integer |};
+let stride = {{ if dense then 3 else 2 : Integer }};
+let capacity = {{ stride * (wire / 2) }};
+let full = {{ wire / 32 }};
+let admitted = {{ (wire % 2 == 0) && (wire >= 128) && (wire <= 16777216) &&
+                   (2 <= matched) && (matched <= full) && (0 <= remaining) &&
+                   (16 * (stride - 1) <= width) && (width <= 16 * stride) }};
+let copied = {{ if matched < full then matched else full - 1 }};
+let start = {{ 32 * copied }};
+let used = {{ width * copied }};
+let room = {{ if width > 32 then 48 else 32 : Integer }};
+let needed = {{ stride * ((wire - start) / 2) }};
+let limits = {{ (2 <= copied) && (copied < full) && (copied <= matched) &&
+                (matched <= 524288) && (0 <= start) &&
+                (matched - copied == (if matched == full then 1 else 0)) &&
+                (start + 32 <= wire) && ((wire - start) % 2 == 0) &&
+                ((matched != full) || (wire - start < 64)) &&
+                (capacity <= 25165824) && (48 <= capacity) &&
+                (width <= room) && (matched * width <= capacity) &&
+                ((matched - 1) * width + room <= capacity) &&
+                (0 <= used) && (used <= capacity) &&
+                (32 <= needed) && (needed <= capacity - used) &&
+                ((remaining > needed) || ((used <= used + remaining) && (used + remaining <= capacity))) }};
+// Stores may overlap at padding beyond a block's live prefix. No store can
+// change live bytes of a preceding block. All retained bytes precede
+// the ordinary writer's suffix, even if the last block is rewritten.
+index <- fresh_symbolic "window" {| Integer |};
+later <- fresh_symbolic "later window" {| Integer |};
+octet <- fresh_symbolic "within window" {| Integer |};
+let position = {{ index * width + octet }};
+let covered = {{ (0 <= index) && (index < matched) && (0 <= octet) && (octet < width) }};
+let live = {{ ~covered || ((index * width + room <= capacity) &&
+              (0 <= position) && (position < index * width + room) &&
+              ((index >= copied) || (position < used)) &&
+              ((later <= index) || (later >= matched) || (position < later * width))) }};
+prove_partition "tds.pair_run_bounds.part-1"
+    (abstract_symbolic {{ boundary && (~admitted || (limits && live)) }});
