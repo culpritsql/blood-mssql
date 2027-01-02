@@ -410,6 +410,19 @@ nanoseconds. Each percentile uses nearest rank over all queries, including
 outliers. In two rounds p99 is the 99th of 100 sorted times. A failed
 round stops the run. Earlier files may remain without a completion marker.
 
+**Process lifetime** appears in new `client-summary.tsv` and
+`client-samples.json` files. The parent records `process_user_ns` and
+`process_system_ns` from the operating system after the child exits. Its
+monotonic `process_elapsed_ns` spans launch through the final output drain.
+These numbers include setup, warm-up, validation and shutdown. Several
+threads can spend more CPU time in total than elapsed time. The two
+counters may round to zero individually on short runs.
+
+Use these columns to investigate process costs. Query rankings continue
+to use the inner timer. Neither timer attributes a delay to an individual
+TLS or socket call. The audit accepts older rounds without process
+accounting and rejects a mixture of formats within a round.
+
 **CPU ns per row** is the process CPU delta across the timed loop divided by
 the number of validated rows. It includes client threads, runtime work,
 TLS, system calls, parsing and application checks. It excludes CPU consumed

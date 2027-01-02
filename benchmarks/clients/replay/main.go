@@ -121,7 +121,27 @@ func run(parent context.Context, id string, control rowControl) (any, error) {
 	return measure("")
 }
 
+// Only normal measurements may request a process-wide diagnostic. The
+// switch is local to the peer and never enters a measured client's env.
+func processRequested(control rowControl, fixture string) (bool, error) {
+	if control != "" || fixture != "" {
+		return false, nil
+	}
+	switch os.Getenv("BLOOD_TEST_ROW_PROCESS") {
+	case "":
+		return false, nil
+	case "1":
+		return true, nil
+	default:
+		return false, errors.New("invalid process accounting flag")
+	}
+}
+
 func (script exchange) measure(ctx context.Context, cmd *exec.Cmd, id string, control rowControl, fixture string) (any, error) {
+	account, err := processRequested(control, fixture)
+	if err != nil {
+		return nil, err
+	}
 	certDir, config, err := tlsFixture()
 	if err != nil {
 		return nil, err
@@ -144,6 +164,10 @@ func (script exchange) measure(ctx context.Context, cmd *exec.Cmd, id string, co
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	cmd.WaitDelay = time.Second
+	var started time.Time
+	if account {
+		started = time.Now()
+	}
 	if err := cmd.Start(); err != nil {
 		listener.Close()
 		return nil, errors.New("client start")
@@ -153,6 +177,10 @@ func (script exchange) measure(ctx context.Context, cmd *exec.Cmd, id string, co
 	exit := make(chan peerResult, 1)
 	go func() { exit <- serve(listener, config, script, deadline) }()
 	clientErr := cmd.Wait()
+	var elapsed time.Duration
+	if account {
+		elapsed = time.Since(started)
+	}
 	listener.Close()
 	result := <-exit
 
@@ -166,7 +194,17 @@ func (script exchange) measure(ctx context.Context, cmd *exec.Cmd, id string, co
 	if control != "" {
 		return finished.rejection(id, os.Getenv("BLOOD_TEST_ROW_CASE"), control)
 	}
-	return finished.measurement(memory, cmd.ProcessState, len(script.rows), hex.EncodeToString(digest[:]))
+	report, err := finished.measurement(memory, cmd.ProcessState, len(script.rows), hex.EncodeToString(digest[:]))
+	if err != nil {
+		return nil, err
+	}
+	if account {
+		report.Process, err = processAccounting(cmd.ProcessState, elapsed)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return report, nil
 }
 
 func execute(args []string) error {

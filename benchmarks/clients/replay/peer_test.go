@@ -163,6 +163,9 @@ func TestControlRequiresValidation(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestControlRequiresValidation$")
 	cmd.Env = []string{"BLOOD_TEST_EXIT_CHILD=yes"}
 	valid := outcome{childErr: cmd.Run(), stderr: "Stage.Measurement\n"}
+	if _, err := processAccounting(cmd.ProcessState, 1); !errors.Is(err, missingProcess) {
+		t.Fatal("failed control counted as a measured child")
+	}
 	if _, err := valid.rejection("blood", "Numeric", wrongValue); err != nil {
 		t.Fatal(err)
 	}

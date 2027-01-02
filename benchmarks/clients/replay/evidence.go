@@ -10,12 +10,13 @@ import (
 )
 
 type evidence struct {
-	Peak   uint64          `json:"peak_rss_bytes"`
-	Bytes  int             `json:"stream_bytes"`
-	Digest string          `json:"stream_sha256"`
-	TLS    uint16          `json:"tls_version"`
-	Cipher uint16          `json:"cipher_suite"`
-	Client json.RawMessage `json:"client"`
+	Peak    uint64          `json:"peak_rss_bytes"`
+	Bytes   int             `json:"stream_bytes"`
+	Digest  string          `json:"stream_sha256"`
+	TLS     uint16          `json:"tls_version"`
+	Cipher  uint16          `json:"cipher_suite"`
+	Client  json.RawMessage `json:"client"`
+	Process *processTimes   `json:"process,omitempty"`
 }
 
 func clientFailure(stderr string) error {
@@ -94,5 +95,8 @@ func (o outcome) measurement(memory clientMemory, state *os.ProcessState, length
 	if !json.Valid(o.stdout) {
 		return evidence{}, errors.New("malformed receipt")
 	}
-	return evidence{peak, length, digest, o.peer.version, o.peer.cipher, o.stdout}, nil
+	return evidence{
+		Peak: peak, Bytes: length, Digest: digest,
+		TLS: o.peer.version, Cipher: o.peer.cipher, Client: o.stdout,
+	}, nil
 }

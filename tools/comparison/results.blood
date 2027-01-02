@@ -18,6 +18,16 @@ priv struct ClientRun {
     priv samples: Vec<ClientTrial>,
 }
 
+// The parent samples the entire child lifetime after it exits. These
+// numbers include startup, connection and shutdown. Only ClientRun.cpu_ns
+// covers the timed requests used to compare clients.
+@derive(Copy, Eq, std.Json)
+priv struct ProcessLifetime {
+    priv user_ns: u64,
+    priv system_ns: u64,
+    priv elapsed_ns: u64,
+}
+
 @derive(std.Json)
 priv struct PeerReport<T: std.Json> {
     priv peak_rss_bytes: u64,
@@ -26,6 +36,8 @@ priv struct PeerReport<T: std.Json> {
     priv tls_version: u64,
     priv cipher_suite: u64,
     priv client: T,
+    @std.Json(omit_empty: true)
+    priv process: Option<ProcessLifetime> = .None,
 }
 
 @derive(std.Json)
@@ -55,6 +67,13 @@ priv fn require_peer<T: std.Json>(report: PeerReport<T>, job: ReplayWorkload) fa
     if report.peak_rss_bytes == 0 || report.stream_bytes != job.bytes || report.stream_sha256 != job.digest {
         fail .Evidence("missing memory measurement or different replay bytes")
     }
+    if report.process is .Some(clock) {
+        // Several threads can run simultaneously. Total CPU can exceed elapsed time.
+        if clock.elapsed_ns == 0 || (clock.user_ns == 0 && clock.system_ns == 0)
+                || clock.user_ns > std.u64.MAX - clock.system_ns {
+            fail .Evidence("invalid client process accounting")
+        }
+    }
     if !supported_cipher(report.tls_version, report.cipher_suite) { fail .Evidence("unexpected replay TLS parameters") }
 }
 
@@ -81,7 +100,7 @@ priv fn visit_report<T: std.Json>(raw: str, job: ReplayWorkload, limit: u64) -> 
     .{
         peak_rss_bytes: report.peak_rss_bytes, stream_bytes: report.stream_bytes,
         stream_sha256: move report.stream_sha256, tls_version: report.tls_version,
-        cipher_suite: report.cipher_suite, client: move report.client.run,
+        cipher_suite: report.cipher_suite, client: move report.client.run, process: report.process,
     }
 }
 
@@ -102,9 +121,11 @@ priv fn require_client(client: ClientRun, job: ReplayWorkload) fails { Failure }
     }
 }
 
-priv fn client_table() -> str {
+priv fn client_table(with_process: bool = false) -> str {
     let table = "direction\tshape\tdriver\tsamples\trows\tcpu_ns\tcpu_ns_per_row\tmedian_ns\tp95_ns\trows_per_s"
-    table.push("\tpeak_rss_bytes\tdigest\tpacket\tstream_bytes\tstream_sha256\ttls_version\tcipher_suite\n")
+    table.push("\tpeak_rss_bytes\tdigest\tpacket\tstream_bytes\tstream_sha256\ttls_version\tcipher_suite")
+    if with_process { table.push("\tprocess_user_ns\tprocess_system_ns\tprocess_elapsed_ns") }
+    table.push("\n")
     move table
 }
 
@@ -119,11 +140,17 @@ priv fn add_client_pass(mut table: str, pass: ClientPass, job: ReplayWorkload) -
     let cpu = client.cpu_ns.to_f64() / (stats.samples * rows).to_f64()
     require_counter(cpu)?
     require_counter(rate)?
-    append_cells(mut table, [
+    let fields: Vec<str> = [
         pass.direction.clone(), job.shape.clone(), pass.driver.clone(), "${stats.samples}", "$rows", "${client.cpu_ns}", "$cpu",
         "${stats.median_ns_per_iter}", "${stats.p95_ns_per_iter}", "$rate", "${report.peak_rss_bytes}", "${job.result.digest}",
         "${client.packet}", "${report.stream_bytes}", report.stream_sha256.clone(), "${report.tls_version}", "${report.cipher_suite}",
-    ])?
+    ]
+    if report.process is .Some(clock) {
+        fields.push("${clock.user_ns}")
+        fields.push("${clock.system_ns}")
+        fields.push("${clock.elapsed_ns}")
+    }
+    append_cells(mut table, fields)?
     let tls = if report.tls_version == 0x0304 { "1.3" } else { "1.2" }
     "${pass.driver}  ${cpu.to_u64()} CPU ns/row  ${rate.to_u64()} rows/s  p95 ${stats.p95_ns_per_iter.to_u64()} ns  TLS $tls"
 }

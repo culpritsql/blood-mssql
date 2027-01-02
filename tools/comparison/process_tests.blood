@@ -1,0 +1,62 @@
+namespace checks
+
+test "process clocks preserve historical receipts and add independent clocks to both delivery methods" {
+    let job = replay_workload("Numeric")?
+    let receipt = client_fixture(job)
+    let original = std.json.encode(receipt)
+    assert !original.contains("process")
+    let clock = ProcessLifetime { user_ns: 42_001_000, system_ns: 19_003_000, elapsed_ns: 70_000_456 }
+    receipt.process = .Some(clock)
+    let raw = "${std.json.encode(receipt)}\n"
+    assert raw.trim().ends_with(r#","process":{"user_ns":42001000,"system_ns":19003000,"elapsed_ns":70000456}}"#)
+    let recorded = check_client_report(raw, job)?
+    assert recorded.process == .Some(clock)
+    let visitor = visit_fixture(move receipt, "Numeric.Visit")
+    let borrowed = "${std.json.encode(visitor)}\n"
+    assert check_client_report(borrowed, job, VISIT_CLIENT)?.process == .Some(clock)
+    assert check_client_report("$original\n", job)?.process is .None
+}
+
+test "process accounting permits rounded zeros and parallel CPU but rejects missing clocks and overflow" {
+    let job = replay_workload("Numeric")?
+    let receipt = client_fixture(job)
+    for clock in [
+        ProcessLifetime { user_ns: 0, system_ns: 1, elapsed_ns: 1 },
+        ProcessLifetime { user_ns: 2, system_ns: 0, elapsed_ns: 1 },
+        ProcessLifetime { user_ns: 15, system_ns: 9, elapsed_ns: 12 },
+    ] {
+        receipt.process = .Some(clock)
+        require_peer(receipt, job)?
+    }
+    for clock in [
+        ProcessLifetime { user_ns: 0, system_ns: 0, elapsed_ns: 10 },
+        ProcessLifetime { user_ns: 1, system_ns: 1, elapsed_ns: 0 },
+        ProcessLifetime { user_ns: std.u64.MAX, system_ns: 1, elapsed_ns: 1 },
+    ] {
+        receipt.process = .Some(clock)
+        assert (try require_peer(receipt, job)) is .Err(.Evidence(_))
+    }
+    assert replay_diagnostic("unavailable client process accounting") == "process accounting"
+    assert replay_diagnostic("unavailable client process accounting\nsecret") == "exchange"
+}
+
+test "saved process accounting survives the audit without entering timed query metrics" {
+    let plan = comparison_plan(["blood"], .Only("Numeric"))?
+    let job = plan.groups[0].job
+    let passes: Vec<ClientPass> = []
+    for direction in replay_directions() {
+        passes.push(.{ direction: direction.clone(), shape: "Numeric", driver: "blood", receipt: client_fixture(job) })
+    }
+    let old = rebuild_client_table(plan.groups, passes)?
+    let clock = ProcessLifetime { user_ns: 42_001_000, system_ns: 19_003_000, elapsed_ns: 70_000_456 }
+    passes[1].receipt.process = .Some(clock)
+    assert (try rebuild_client_table(plan.groups, passes)) is .Err(.Evidence(_))
+    passes[0].receipt.process = .Some(clock)
+    let restored = saved_passes(std.json.encode(passes))?
+    let table = rebuild_client_table(plan.groups, restored)?
+    let lines = table.trim().split("\n")
+    let previous = old.trim().split("\n")
+    assert lines.len() == 3 && previous.len() == 3
+    assert lines[0] == "${previous[0]}\tprocess_user_ns\tprocess_system_ns\tprocess_elapsed_ns"
+    for i in 1u64..=2 { assert lines[i] == "${previous[i]}\t42001000\t19003000\t70000456" }
+}
