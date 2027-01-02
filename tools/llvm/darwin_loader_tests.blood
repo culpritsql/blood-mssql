@@ -1,0 +1,82 @@
+namespace checks
+
+test "framework separation requires exactly two Darwin opens and the unchanged symbol lookup declaration" {
+    let source = "target datalayout = \"$DARWIN_VERIFIED_LAYOUT\"\ntarget triple = \"$DARWIN_ARM64\"\n"
+    source.push("declare i64 @dlopen(ptr readonly captures(none), i32) #3\n")
+    source.push("declare i64 @dlsym(i64, ptr readonly captures(none)) #3\nattributes #3 = { nounwind }\n")
+    source.push("  %a = call i64 @dlopen(ptr %first, i32 5)\n  %b = call i64 @dlopen(ptr %second, i32 5)\n")
+    source.push("  %address = call i64 @dlsym(i64 %a, ptr %name)\nuselistorder ptr @dlopen, { 1, 0 }\n")
+    assert loader_declarations(source)? == "3"
+    for (old, altered) in [
+        (DARWIN_ARM64, "x86_64-unknown-linux-gnu"), ("i64 @dlopen", "ptr @dlopen"),
+        ("captures(none), i32", "captures(none), i64"), ("readonly captures(none)", "readonly"),
+        ("nounwind", "nounwind readonly"), ("i64 @dlsym", "ptr @dlsym"),
+        ("  %b = ", "  %c = call i64 @dlopen(ptr %second, i32 5)\n  %b = "),
+        ("  %b = call i64 @dlopen(ptr %second, i32 5)\n", ""), ("1, 0", "0, 1"),
+        ("  %a = ", "  %rc = call i32 @dlclose(i64 %handle)\n  %a = "),
+        ("declare i64 @dlopen", "@__mssql_loader_paths = global i64 0\ndeclare i64 @dlopen"),
+    ] {
+        let changed = source.replace(old, altered)
+        assert changed != source
+        assert (try loader_declarations(changed)).is_err()
+    }
+}
+
+priv fn framework_calls(image: TrustImage) -> str from {} {
+    let path = if image == .Linked { "ptr" } else { "ptr nonnull" }
+    let body = "chokg_3:\n  %r_12 = call i64 @dlopen($path %hoptr_3, i32 5)\n"
+    body.push("  store i64 %r_12, ptr %slot_2, align 8\n\nchokg_7:\n")
+    if image == .Inlined {
+        body.push("  %hhaddr_7.reload = load i64, ptr %hhaddr_7.reg2mem, align 8\n")
+        body.push("  %hoptr_7 = inttoptr i64 %hhaddr_7.reload to ptr\n")
+    }
+    body.push("  %r_16 = call i64 @dlopen($path %hoptr_7, i32 5)\n  store i64 %r_16, ptr %slot_3, align 8\n")
+    body.push("  %r_18 = load i64, ptr %slot_2, align 8\n  %r_19 = icmp eq i64 %r_18, 0\n")
+    body.push("  br i1 %r_19, label %bb_12, label %bb_13\n\nbb_12:\n  br label %bb_11\n\n")
+    body.push("bb_13:\n  %r_21 = load i64, ptr %slot_3, align 8\n  %r_22 = icmp eq i64 %r_21, 0\n")
+    body.push("  br i1 %r_22, label %bb_14, label %bb_15\n\nbb_14:\n  br label %bb_11\n\nbb_16:\n")
+    if image == .Linked {
+        body.push("  %r_25.b8 = load i8, ptr %slot_17, align 1, !range !4, !noundef !3\n")
+        body.push("  %r_25 = trunc i8 %r_25.b8 to i1\n  br i1 %r_25, label %bb_17, label %bb_18\n\n")
+    } else {
+        body.push("  %storemerge = phi i1 [ false, %bb_15 ], [ true, %bb_11 ]\n")
+        body.push("  br i1 %storemerge, label %bb_17, label %bb_18\n\n")
+    }
+    body.push("bb_17:\n  store i8 0, ptr %__sret, align 1\n  ret void\n\n")
+    move body
+}
+
+test "linked and inlined loader paths retain the mode, each handle check and unavailable exit" {
+    for image in [TrustImage.Linked, TrustImage.Inlined] {
+        let source = framework_calls(image)
+        require_framework_calls(source, image)?
+        for (old, altered) in [
+            ("i32 5", "i32 1"), ("%hoptr_3", "%hoptr_7"), ("%hoptr_7", "%hoptr_3"),
+            ("store i64 %r_12", "store i64 0"), ("store i64 %r_16", "store i64 0"),
+            ("load i64, ptr %slot_2", "load i64, ptr %slot_3"), ("icmp eq i64 %r_21", "icmp ne i64 %r_21"),
+            ("label %bb_12", "label %bb_13"), ("label %bb_14", "label %bb_15"),
+            ("label %bb_17", "label %bb_18"), ("store i8 0", "store i8 1"),
+        ] {
+            let changed = source.replace(old, altered)
+            assert changed != source
+            assert (try require_framework_calls(changed, image)).is_err()
+        }
+    }
+}
+
+test "the trust mutex preserves the two owner stores and the acquire and release memory ordering" {
+    let atomics = "%cxv_2 = cmpxchg ptr %atp_1, i32 0, i32 1 acquire monotonic, align 4\n"
+    atomics.push("store atomic i64 %r_26, ptr %atp_6 release, align 8\n")
+    atomics.push("%r_2 = load atomic i32, ptr %atp_0 monotonic, align 4\n")
+    atomics.push("store atomic i64 0, ptr %atp_1 monotonic, align 8\n")
+    atomics.push("%cxv_3 = cmpxchg ptr %atp_2, i32 1, i32 0 release monotonic, align 4\n")
+    require_trust_atomics(atomics, .Linked)?
+    for (old, altered) in [
+        ("acquire", "monotonic"), ("release", "monotonic"), ("%atp_6", "%atp_0"),
+        ("atomic i64 0", "atomic i64 1"), ("i32 0 release", "i32 1 release"),
+    ] {
+        let changed = atomics.replace(old, altered)
+        assert changed != atomics
+        assert (try require_trust_atomics(changed, .Linked)).is_err()
+    }
+}

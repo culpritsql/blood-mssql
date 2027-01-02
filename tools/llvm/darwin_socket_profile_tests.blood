@@ -1,21 +1,27 @@
 namespace checks
 
 test "each opening model has one reviewed owner and distinct host assumptions" {
-    let query = query_browser_contract()
-    let watch = poll_open_contract()
-    check_open_failure_catalog([browser_close_contract(), query.clone(), watch.clone()])?
+    let opens: Vec<Contract> = [query_browser_contract(), poll_open_contract(), trust_loader_contract()]
+    check_open_failure_catalog(opens)?
     assert (try check_open_failure_catalog([browser_close_contract()])).is_err()
-    for (claim, peer) in [(query.clone(), watch.clone()), (watch.clone(), query.clone())] {
-        assert (try check_open_failure_catalog([peer.clone()])).is_err()
-        assert (try check_open_failure_catalog([peer.clone(), claim.clone(), claim.clone()])).is_err()
-        let other = claim.clone()
-        other.name = CLOSE_BROWSER.clone()
-        assert (try check_open_failure_catalog([peer.clone(), other])).is_err()
+    for i in 0..opens.len() {
+        let claim = opens[i]
+        let siblings = opens.clone()
+        let _ = siblings.try_remove(i)
+        assert (try check_open_failure_catalog(siblings)).is_err()
+        let duplicate = opens.clone()
+        duplicate.push(claim.clone())
+        assert (try check_open_failure_catalog(duplicate)).is_err()
+        let other = opens.clone()
+        other[i].name = CLOSE_BROWSER.clone()
+        assert (try check_open_failure_catalog(other)).is_err()
         for model in [HostAssumption.None, HostAssumption.Clock, HostAssumption.DarwinClose,
-            HostAssumption.ClockAndDarwinClose, peer.assumption] {
-            let changed = claim.clone()
-            changed.assumption = model
-            assert (try check_open_failure_catalog([peer.clone(), changed])).is_err()
+            HostAssumption.ClockAndDarwinClose, HostAssumption.ClockAndWipeBarrier,
+            HostAssumption.DarwinSocketFailure, HostAssumption.DarwinPollFailure, HostAssumption.DarwinLoaderUnavailable] {
+            if model == claim.assumption { continue }
+            let changed = opens.clone()
+            changed[i].assumption = model
+            assert (try check_open_failure_catalog(changed)).is_err()
             if model == .None { continue }
             assert (try merged_assumption(model, claim.assumption)).is_err()
             assert (try merged_assumption(claim.assumption, model)).is_err()
@@ -36,7 +42,7 @@ priv fn reject_altered_open_profile(registered: Contract) {
     let thread = registered.clone()
     thread.thread = .Some(.{ runtime: 2 })
     let law = registered.clone()
-    law.partition_law = .None
+    law.partition_law = if registered.partition_law.is_some() { .None } else { .Some(SCOPE_ADDRESS_LAW.clone()) }
     let partial = registered.clone()
     partial.goals -= 1
     let grouped = registered.clone()
@@ -50,9 +56,10 @@ priv fn reject_altered_open_profile(registered: Contract) {
     }
 }
 
-test "socket and poll refusal reject missing selectors, weaker domains and missing controls" {
+test "opening refusals reject missing selectors, weaker domains and missing controls" {
     reject_altered_open_profile(query_browser_contract())
     reject_altered_open_profile(poll_open_contract())
+    reject_altered_open_profile(trust_loader_contract())
 }
 
 priv fn opening_status(
@@ -62,21 +69,24 @@ priv fn opening_status(
     modules.primary.insert(subject.symbol.to_owned(), Definition { symbol: "owner", shard: "unit" })
     let selected = [spec.clone()]
     let evidence = direct_evidence(selected, modules)?
-    let opening_socket = expected == .DarwinSocketFailure
-    let modeled = if opening_socket { evidence.socket_failure } else { evidence.poll_failure }
-    let other = if opening_socket { evidence.poll_failure } else { evidence.socket_failure }
-    let label = if opening_socket { SOCKET_FAILURE_ASSUMPTION.clone() } else { POLL_FAILURE_ASSUMPTION.clone() }
-    let call = if opening_socket { "socket" } else { "kqueue" }
+    let (modeled, label, call) = match expected {
+        .DarwinSocketFailure => (evidence.socket_failure, SOCKET_FAILURE_ASSUMPTION, "socket"),
+        .DarwinPollFailure => (evidence.poll_failure, POLL_FAILURE_ASSUMPTION, "kqueue"),
+        .DarwinLoaderUnavailable => (evidence.loader_failure, LOADER_ASSUMPTION, "dlopen"),
+        _ => fail .Evidence("wrong opening host assumption"),
+    }
+    let models = model_evidence(selected)?
+    let has_errno = expected != .DarwinLoaderUnavailable
     assert modeled.functions == 1 && modeled.goals == goals && modeled.controls == 2
-    assert evidence.total == goals && evidence.controls == 2 && evidence.partitions == 1
-    assert other.functions == 0 && evidence.clock.functions == 0 && evidence.modeled_close.functions == 0
+    assert evidence.total == goals && evidence.controls == 2
+    assert evidence.partitions == (if has_errno { 1 } else { 0 })
+    assert evidence.socket_failure.functions + evidence.poll_failure.functions + evidence.loader_failure.functions == 1
+    assert evidence.clock.functions == 0 && evidence.modeled_close.functions == 0 && evidence.clock_and_wipe.functions == 0
     assert evidence.ordinary.functions == 0 && evidence.clock_and_close.functions == 0
     assert evidence.table.ends_with("\t$label\n")
-    let models = model_evidence(selected)?
-    assert models.split(label).len() == 3
-    for primitive in [call, "__error"] {
-        assert models.contains("\t$primitive\t1\t1\tllvm/${subject.symbol}.model.${primitive}.log\n")
-    }
+    assert models.split(label).len() == (if has_errno { 3 } else { 2 })
+    assert models.contains("\t$call\t1\t1\tllvm/${subject.symbol}.model.${call}.log\n")
+    assert models.contains("\t__error\t1\t1\tllvm/${subject.symbol}.model.__error.log\n") == has_errno
     let status = ProofStatus {}
     record_status(mut status, subject, evidence.proved)?
     assert status.table.ends_with("\t$goals\t2\t$label\n")
@@ -89,8 +99,8 @@ test "one browser source owns four conditional goals and two independent host wi
     }, 4, .DarwinSocketFailure)?
     assert status.client == ContractCounts { targeted: 1, with_socket_failure: 1 }
     let summary = contract_summary(status)?
-    assert summary.contains("with_clock_and_modeled_close\twith_clock_and_wipe_barrier\twith_modeled_socket_failure\twith_modeled_poll_failure\tpercent_with_contract\n")
-    assert summary.ends_with("all\t1\t1\t0\t0\t0\t0\t0\t0\t1\t0\t100.0\n")
+    assert summary.contains("with_clock_and_modeled_close\twith_clock_and_wipe_barrier\twith_modeled_socket_failure\twith_modeled_poll_failure\twith_modeled_loader_failure\tpercent_with_contract\n")
+    assert summary.ends_with("all\t1\t1\t0\t0\t0\t0\t0\t0\t1\t0\t0\t100.0\n")
     status.client.with_socket_failure += 1
     assert (try contract_summary(status)).is_err()
 }
@@ -100,19 +110,30 @@ test "one watch source records the retry domains in the distinct poll model coho
         source: "mssql/transport/watch.blood", symbol: WATCH_SOCKET, requirements: "O01 W03 S03", note: "client",
     }, 3, .DarwinPollFailure)?
     assert status.client == ContractCounts { targeted: 1, with_poll_failure: 1 }
-    assert contract_summary(status)?.ends_with("all\t1\t1\t0\t0\t0\t0\t0\t0\t0\t1\t100.0\n")
+    assert contract_summary(status)?.ends_with("all\t1\t1\t0\t0\t0\t0\t0\t0\t0\t1\t0\t100.0\n")
     status.client.with_socket_failure += 1
     assert (try contract_summary(status)).is_err()
 }
 
 @tag("host")
+test "only the loader model accounts for the system lookup and its single native witness" {
+    let status = opening_status(trust_loader_contract(), .{
+        source: "mssql/connection/connect.blood", symbol: SYSTEM_ROOTS, requirements: "O01", note: "trust lookup",
+    }, 1, .DarwinLoaderUnavailable)?
+    assert status.client == ContractCounts { targeted: 1, with_loader_failure: 1 }
+    assert contract_summary(status)?.ends_with("all\t1\t1\t0\t0\t0\t0\t0\t0\t0\t0\t1\t100.0\n")
+    status.client.with_loader_failure += 1
+    assert (try contract_summary(status)).is_err()
+}
+
 test "opening shards reject a changed primitive, mismatched model or missing witness" {
     provide { std.sys.MemFs } {
         create_dir("worker")?
         let modules = Modules { directory: "" }
         modules.primary.insert(QUERY_BROWSER.clone(), Definition { symbol: "query", shard: "unit" })
         modules.primary.insert(WATCH_SOCKET.clone(), Definition { symbol: "watch", shard: "unit" })
-        let selected = ProofSelection { contracts: [query_browser_contract(), poll_open_contract()] }
+        modules.primary.insert(SYSTEM_ROOTS.clone(), Definition { symbol: "roots", shard: "unit" })
+        let selected = ProofSelection { contracts: [query_browser_contract(), poll_open_contract(), trust_loader_contract()] }
         let contracts = selected.contracts
         write_direct_tables("worker", contracts, direct_evidence(contracts, modules)?)?
         check_direct_receipts("worker", selected, modules)?
@@ -123,13 +144,15 @@ test "opening shards reject a changed primitive, mismatched model or missing wit
             models.replace(SOCKET_FAILURE_ASSUMPTION, CLOCK_ASSUMPTION), models.replace("\t1\t1\t", "\t1\t0\t"),
             models.replace("model.kqueue", "model.__error"), models.replace("\tkqueue\t", "\tsocket\t"),
             models.replace(POLL_FAILURE_ASSUMPTION, SOCKET_FAILURE_ASSUMPTION),
+            models.replace("model.dlopen", "model.kqueue"), models.replace("\tdlopen\t", "\tclose\t"),
+            models.replace(LOADER_ASSUMPTION, POLL_FAILURE_ASSUMPTION),
         ] {
             write_text(path, changed)?
             assert (try check_direct_receipts("worker", selected, modules)).is_err()
         }
         write_text(path, models)?
         let summary = read_text("worker/symbolic.tsv")?
-        for assumption in [SOCKET_FAILURE_ASSUMPTION, POLL_FAILURE_ASSUMPTION] {
+        for assumption in [SOCKET_FAILURE_ASSUMPTION, POLL_FAILURE_ASSUMPTION, LOADER_ASSUMPTION] {
             write_text("worker/symbolic.tsv", summary.replace(assumption, CLOSE_ASSUMPTION))?
             assert (try check_direct_receipts("worker", selected, modules)).is_err()
         }

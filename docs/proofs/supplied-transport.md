@@ -93,7 +93,9 @@ socket still has an owner when lookup fails. Both require the compiled
 `system_roots` handoff. Its two regions and four checks move a complete
 120-byte store or wrap a 40-byte TLS error as a Trust-stage failure.
 Separate ownership cases preserve both trust vectors and the original I/O
-detail pointer. The TLS package call and host lookup stay opaque.
+detail pointer. These handoffs begin at the returned TLS result. The
+[direct lookup check](#unavailable-darwin-trust-frameworks) separately
+executes the TLS package on one Darwin failure path.
 
 The [standard](../../verification/llvm/mssql.connect_with_stream_roots.saw)
 and [integrated](../../verification/llvm/mssql.connect_integrated_with_stream_roots.saw)
@@ -120,6 +122,70 @@ flag. The login helper receives that endpoint and the original deadline.
 Across the four callers, 48 checks cover 24 regions, each paired with a
 changed descriptor, payload or result tag. The host clock, destructor and
 TLS effects retain their existing boundaries.
+
+## Unavailable Darwin trust frameworks
+
+The [direct contract](../../verification/llvm/mssql.system_roots.saw)
+starts at the compiled `mssql.system_roots` entry. It executes
+`tls.TrustStore.system`, the live Darwin root provider, the runtime mutex
+and both calls to `dlopen`. The [loader model](../../tools/llvm/darwin_loader_model.blood)
+assumes both calls return null without changing application memory.
+Loader-private state such as `dlerror` is outside the model. The probe
+copies the bytes of each path into a private trace. It never keeps a
+pointer to caller storage. The separate [model check](../../verification/llvm/handshake.saw)
+uses symbolic paths, modes, mutex words and previous events. A third
+call invalidates the trace. An altered nonzero return must fail.
+
+On one stationary Darwin ARM64 thread, the runtime lock starts free with
+no owner. The unwind depth is zero and lock tracking is disabled. The
+lock word occupies four bytes at offset 432 and the owner word starts at
+440. All other runtime and thread bytes, including the space between the
+two words and the defer mask, can vary. The contract checks these effects.
+
+* The Security and CoreFoundation framework paths arrive in that order,
+  including both terminating zero bytes. Both calls pass flags 5.
+* Each call observes lock state 1 and this thread's identity in the
+  owner slot. Returning from the lookup restores the entire shared and
+  thread-local runtime images, including both mutex words.
+* The returned error reports the Trust stage and preserves the TLS I/O
+  cause, code 78 and static `macos keychain` message. The diagnostic and
+  cleanup slots are empty. Expecting an unlocked event or code 79 fails.
+
+The direct source contributes once under `with_modeled_loader_failure`.
+Neither call obtains a handle. The case needs no `dlclose` and cannot
+reach the unmodeled `dlsym`. It makes no statement about preexisting
+handles, successful loading, partial acquisition, certificate enumeration,
+contention, thread migration or the operating system itself.
+
+### Ownership of the native provider
+
+Blood's [Darwin provider](https://github.com/anomalyco/blood/blob/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/std/sys/darwin_tls_roots.blood#L119-L144)
+opens both frameworks on every lookup. It deliberately keeps successful
+loads for process-wide CoreFoundation state. [Apple documents](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/dlopen.3.html)
+that reopening an image can return the same handle with another reference.
+Repeated calls can therefore retain references. That does not establish
+how much memory stays resident.
+
+If just one open succeeds, the other failure still leaves one reference.
+If a required symbol is missing, both opens have already succeeded.
+These cases can produce the same [unavailable result](https://github.com/anomalyco/blood/blob/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/std/sys/darwin_tls_roots.blood#L266-L276)
+as two null returns. **Code 78 alone cannot establish that no handle was
+acquired.** The proof observes each call directly.
+
+Blood 0.0.30 exposes no public cleanup hook for these private handles.
+[Pool.open](../../mssql/pool/pool.blood) resolves system trust once per
+pool and [reuses that snapshot](../../mssql/pool/admission.blood). The
+initial lookup still uses the provider. To avoid opening either framework,
+supply independently managed anchors to `connect_with_roots` or
+`Pool.open_with_roots`, or supply a `std.sys.TlsRoots` implementation
+that does not delegate to `Live`. A PEM bundle alone does not include
+the operating system's explicit distrust decisions. Applications supplying
+a [DER root source](https://github.com/anomalyco/blood/blob/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/pkg/tls/trust.blood#L317-L329)
+can also supply the denied certificates and CA-only policy.
+
+On Linux the [live roots service](https://github.com/anomalyco/blood/blob/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/std/sys/tls_roots.blood#L203-L228)
+reads POSIX CA files and directories. A missing bundle exercises filesystem
+error handling. It cannot witness either Darwin loader call.
 
 ## Checked cases
 

@@ -1,0 +1,64 @@
+// The only host substitution is dlopen. Keep readonly and captures(none)
+// by copying path bytes without retaining their pointers. A third call
+// permanently invalidates the observation. No handle is ever acquired.
+namespace checks
+
+priv const LOADER_TRACE: str = "@__mssql_loader_trace"
+priv const LOADER_PATHS: str = "@__mssql_loader_paths"
+priv const LOADER_HEAD: str = "declare i64 @dlopen(ptr readonly captures(none), i32) #"
+
+@derive(Copy)
+priv enum Framework { Security, CoreFoundation }
+
+priv fn framework_probe(framework: Framework) -> str from {} {
+    let (header, width, address, slot, next) = match framework {
+        .Security => ("first:                                            ; preds = %entry", 55u64, LOADER_PATHS.clone(), 1u64, 1u64),
+        .CoreFoundation => (
+            "second:                                           ; preds = %entry", 67u64,
+            "getelementptr inbounds (i8, ptr $LOADER_PATHS, i64 55)", 4u64, 2u64,
+        ),
+    }
+    let source = "$header\n"
+    source.push("  %path$next = load [$width x i8], ptr %path, align 1\n")
+    source.push("  store [$width x i8] %path$next, ptr $address, align 1\n")
+    for (offset, field) in [(0u64, "flags"), (1u64, "lock"), (2u64, "owner")] {
+        let output = "ptr getelementptr inbounds (i64, ptr $LOADER_TRACE, i64 ${slot + offset})"
+        source.push("  store i64 %$field, $output, align 8\n")
+    }
+    source.push("  store i64 $next, ptr $LOADER_TRACE, align 8\n  ret i64 0\n\n")
+    move source
+}
+
+priv fn loader_failure_body(group: str) -> str from {} {
+    let source = "define i64 @$LOADER_PRIMITIVE(ptr readonly captures(none) %path, i32 %mode) #$group {\nentry:\n"
+    source.push("  %prior = load i64, ptr $LOADER_TRACE, align 8\n")
+    source.push("  %state = load atomic i32, ptr getelementptr inbounds (i8, ptr @__blood_rt_root, i64 432) monotonic, align 4\n")
+    source.push("  %owner = load atomic i64, ptr getelementptr inbounds (i8, ptr @__blood_rt_root, i64 440) monotonic, align 8\n")
+    source.push("  %flags = zext i32 %mode to i64\n  %lock = zext i32 %state to i64\n")
+    source.push("  switch i64 %prior, label %overflow [\n    i64 0, label %first\n    i64 1, label %second\n  ]\n\n")
+    source.push(framework_probe(.Security))
+    source.push(framework_probe(.CoreFoundation))
+    source.push("overflow:                                         ; preds = %entry\n")
+    source.push("  store i64 3, ptr $LOADER_TRACE, align 8\n  ret i64 0\n}")
+    move source
+}
+
+priv fn bind_unavailable_loader(ir: str, symbol: str) -> str from {} fails { Failure } {
+    let group = require_loader_sites(ir, symbol, .Inlined)?
+    let anchor = "@__blood_rt_tls = hidden thread_local(initialexec) global [512 x i8] zeroinitializer, align 16"
+    let trace = "$LOADER_TRACE = internal global [7 x i64] zeroinitializer, align 8"
+    let paths = "$LOADER_PATHS = internal global [122 x i8] zeroinitializer, align 1"
+    let observed = replace_once(ir, "\n$anchor\n", "\n$anchor\n$trace\n$paths\n")?
+    replace_once(observed, "\n$LOADER_HEAD$group\n", "\n${loader_failure_body(group)}\n")?
+}
+
+priv fn prepare_loader_failure(dir: str, modules: Modules, spec: Contract, symbol: str)
+    needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    require_open_failure_profile(spec, trust_loader_contract())?
+    if modules.triple != DARWIN_ARM64 || !contract_body(spec, symbol) { fail .Evidence("wrong trust lookup target") }
+    let raw = verified_ir(dir, "${spec.name}.linked", .Host)?
+    let _ = require_loader_sites(raw, symbol, .Linked)?
+    let ir = verified_ir(dir, spec.name, .Host)?
+    write_verified_ir(dir, spec.name, .Host, bind_unavailable_loader(ir, symbol)?)?
+}
