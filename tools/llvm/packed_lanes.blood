@@ -7,6 +7,7 @@ priv const PACK_TABLE: str = "qconst_val_457e0b8d7a24cc523401ba484e14aa9c"
 priv const PACK_WIDTH_TABLE: str = "qconst_val_818f5f357c51b6e433fd41d8e5c1e28c"
 priv const DENSE_FIRST_TABLE: str = "qconst_val_c1cc48d2f42f647bf910bf87c3f9b16f"
 priv const DENSE_LAST_TABLE: str = "qconst_val_9f4d49a1ee2c3c7536324e3d4213b9a0"
+priv const DENSE_TABLES_SELECTOR: str = "--rglob=^(${DENSE_FIRST_TABLE}|${DENSE_LAST_TABLE})$$"
 priv const PACK_LAW: str = "tds.utf16_overlap"
 
 @derive(Copy, Eq)
@@ -38,7 +39,7 @@ priv fn packing_contract(input: PackingSource, before: str, after: str) -> Contr
     if mixed_rows(input) > 0 { return mixed_packing_contract(input, before, after) }
     if input is .DenseHalf | .DenseWindow {
         let helpers: Vec<str> = [
-            "--rglob=^(${DENSE_FIRST_TABLE}|${DENSE_LAST_TABLE})$$",
+            DENSE_TABLES_SELECTOR.clone(),
             "--rfunc=^blood[$$]tds_tds[.]dense_order[$$]",
         ]
         let calls: Vec<VectorBinding> = []
@@ -134,7 +135,7 @@ priv fn width_literal() -> str from {} {
 // present. Check the first and last sixteen indices independently.
 priv fn dense_literal(first: bool) -> str from {} {
     let table = if first { DENSE_FIRST_TABLE } else { DENSE_LAST_TABLE }
-    let literal = "@$table = internal constant [4096 x i8] c\""
+    let literal = "@$table = hidden constant [4096 x i8] c\""
     let hex = "0123456789ABCDEF"
     for mask in 0u64..256 {
         let row = ""
@@ -152,6 +153,13 @@ priv fn dense_literal(first: bool) -> str from {} {
     }
     literal.push("\", align 1")
     move literal
+}
+
+priv fn dense_arguments(first: u64, captures: str) -> str from {} {
+    let source = "ptr noalias readonly align 1$captures"
+    let last = first + 1
+    let low = "$source %arg_${first}_ptr, i64 noundef %arg_${first}_len"
+    "$low, $source %arg_${last}_ptr, i64 noundef %arg_${last}_len"
 }
 
 priv fn pack_entry(input: PackingSource) -> str from {} {
@@ -184,11 +192,11 @@ priv fn pack_entry(input: PackingSource) -> str from {} {
         .DenseHalf => {
             let owner = "blood$$tds_tds.pack_dense_half$$b7dc7c704fbc56ccc571eb05780da00e"
             let data = "ptr noalias nonnull readonly align 16$captures dereferenceable(16)"
-            "$start @\"$owner\"($data %arg_0, $data %arg_1, i8 noundef %arg_2, $view %arg_3, i64 noundef %arg_4) #"
+            "$start @\"$owner\"($data %arg_0, $data %arg_1, i8 noundef %arg_2, $view %arg_3, i64 noundef %arg_4, ${dense_arguments(5, captures)}) #"
         },
         .DenseWindow => {
             let owner = "blood$$tds_tds.write_dense_window$$dae675421fe35e78865aa43f5cbf60f7"
-            "$start @\"$owner\"($bytes, i64 noundef %arg_1, $view %arg_2, i64 noundef %arg_3) #"
+            "$start @\"$owner\"($bytes, i64 noundef %arg_1, $view %arg_2, i64 noundef %arg_3, ${dense_arguments(4, captures)}) #"
         },
         .Adjacent => {
             let owner = "blood$$tds_tds.pack_utf16_octets$$b8b3dc0ab5e7ffdfdfa42b12d1851b71"
@@ -238,32 +246,50 @@ priv fn require_source_lanes(ir: str, input: PackingSource) fails { Failure } {
     }
 }
 
+// Each caller selects the two exact globals once. The direct packer
+// proofs borrow these globals as arguments, leaving no implicit uses.
+priv fn require_dense_literals(ir: str, uses: u64) fails { Failure } {
+    if ir.contains(PACK_TABLE) || ir.contains(PACK_WIDTH_TABLE) || ir.contains(BMP_TABLE) {
+        fail .Evidence("unexpected dense selector source")
+    }
+    for first in [true, false] {
+        let table = if first { DENSE_FIRST_TABLE } else { DENSE_LAST_TABLE }
+        if !ir.contains("\n${dense_literal(first)}\n") || ir.split("@$table").len() != uses + 2 {
+            fail .Evidence("wrong dense selector or use count")
+        }
+    }
+}
+
 @derive(Copy, Eq)
 priv enum SelectorTable { Narrow, Width, DenseFirst, DenseLast }
 
 priv fn require_selectors(ir: str, kind: SelectorTable, rows: u64) fails { Failure } {
-    let table = match kind {
-        .Narrow => PACK_TABLE,
-        .Width => PACK_WIDTH_TABLE,
-        .DenseFirst => DENSE_FIRST_TABLE,
-        .DenseLast => DENSE_LAST_TABLE,
-    }
-    let literal = match kind {
-        .Narrow => selection_literal(),
-        .Width => width_literal(),
-        .DenseFirst | .DenseLast => dense_literal(kind == .DenseFirst),
+    let source = match kind {
+        .Narrow => "@$PACK_TABLE",
+        .Width => "@$PACK_WIDTH_TABLE",
+        .DenseFirst => if rows == 1 { "%arg_5_ptr" } else { "%arg_4_ptr" },
+        .DenseLast => if rows == 1 { "%arg_6_ptr" } else { "%arg_5_ptr" },
     }
     let uses = if rows == 1 { 2u64 } else { 4u64 }
     let reference = if kind == .Width {
-        "getelementptr inbounds nuw [256 x i8], ptr @$table, i64 0, i64 %"
+        "getelementptr inbounds nuw [256 x i8], ptr $source, i64 0, i64 %"
     } else {
-        "getelementptr inbounds nuw i8, ptr @$table, i64 %"
+        "getelementptr inbounds nuw i8, ptr $source, i64 %"
     }
-    if !ir.contains("\n$literal\n") || ir.split("@$table").len() != uses + 1 ||
-        ir.split(reference).len() != rows + 1 {
+    // Alias metadata names an inlined callee's original arguments.
+    // Count actual arguments, row addresses and use-list directives.
+    let actual = if kind is .DenseFirst | .DenseLast {
+        ir.split("\n!")[0].split(source).len()
+    } else {
+        let literal = if kind == .Narrow { selection_literal() } else { width_literal() }
+        if !ir.contains("\n$literal\n") { fail .Evidence("wrong narrow selector") }
+        ir.split(source).len()
+    }
+    if actual != uses + 1 || ir.split(reference).len() != rows + 1 {
         fail .Evidence("wrong UTF-16 selection table")
     }
-    if rows == 2 && !ir.contains("\nuselistorder ptr @$table, { 1, 0 }\n") {
+    let indent = if kind is .DenseFirst | .DenseLast { "  " } else { "" }
+    if rows == 2 && !ir.contains("\n${indent}uselistorder ptr $source, { 1, 0 }\n") {
         fail .Evidence("unexpected UTF-16 table uses")
     }
 }
@@ -277,7 +303,7 @@ priv fn require_selection_table(ir: str, input: PackingSource) fails { Failure }
     if ir.contains(BMP_TABLE) { fail .Evidence("unexpected mixed BMP selector") }
     let rows = if input is .Half | .DenseHalf { 1u64 } else { 2u64 }
     if input is .DenseHalf | .DenseWindow {
-        if ir.contains(PACK_TABLE) || ir.contains(PACK_WIDTH_TABLE) { fail .Evidence("unexpected narrow selector") }
+        require_dense_literals(ir, 0)?
         require_selectors(ir, .DenseFirst, rows)?
         require_selectors(ir, .DenseLast, rows)?
     } else {
