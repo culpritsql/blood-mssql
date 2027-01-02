@@ -1097,6 +1097,14 @@ and the verified send and response continuations. Test cases remove,
 duplicate, reorder and substitute unrelated evidence in the
 [proof schedule](../../tools/llvm/continuation_bulk_tail_tests.blood).
 
+A valid final packet owns at least the eight-byte header. Its release
+executes a volatile wipe followed by an inline assembly barrier with
+a memory clobber. SAW 1.6 reports `ValAsm` at that barrier, including
+after a failed send. The [wipe](../../verification/composition/tds.BulkPacket.release.wipe.saw)
+and [disposal](../../verification/composition/tds.BulkPacket.release.dispose.saw)
+checks run separately. The barrier stays in the compiled caller.
+The evidence for `finish_bulk` is a continuation proof across these steps.
+
 Send failure saves the six-word cause at byte seven of a 55-byte
 temporary. The wrapper binds the whole transfer across release. The
 [hold](../../verification/continuation/mssql.finish_bulk.hold.saw)

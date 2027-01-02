@@ -150,6 +150,14 @@ The [client construction](../../verification/continuation/mssql.secure_socket.cl
 
 The [authentication call](../../tools/llvm/continuation_secure_socket_control.blood) uses the prepared descriptor as the close-report key and passes the shared handle returned by the mutex constructor. Success [joins the updated watch and accepted stream](../../verification/continuation/mssql.secure_socket.authenticated.saw) into the 448-byte transport. Failure retrieves the report and hands the watch, original cause and release result to the checked handshake failure path. The [cleanup checks](../../tools/llvm/continuation_secure_socket_cleanup.blood) require one shielded release of the original report handle on each authentication exit. All three exits clear the original seed before the compiler barrier and restore the saved cancellation depth before publishing a result.
 
+Even an early socket preparation error reaches the mandatory [seed
+wipe](../../verification/continuation/mssql.secure_socket.discard.saw).
+SAW 1.6 cannot simulate the following inline assembly barrier. The
+runner retains it and checks the same address, the cancellation shield
+and the following handoff in the [compiled control flow](../../verification/continuation/mssql.secure_socket.cfg).
+The `secure_socket` and `secure_endpoint` results therefore remain
+continuation evidence. Physical erasure remains outside these checks.
+
 These checks require the separate close reporter, report retrieval, socket preparation, peer authentication and watch cleanup evidence. They leave allocator behavior, mutex internals, compiler drop effects and TLS provider behavior external. The compiled `secure_endpoint` proof requires this socket handoff before checking PRELOGIN.
 
 ## TLS to PRELOGIN
