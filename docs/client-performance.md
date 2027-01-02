@@ -1,12 +1,16 @@
 # Streaming reads across six SQL Server clients
 
-In the [dcebdca Linux x86-64 replay](../benchmarks/clients/results/0.0.30/paired/dcebdca.md),
+In the [5480393 Linux x86-64 replay](../benchmarks/clients/results/0.0.30/paired/5480393.md),
 Blood 0.0.30 callback streaming led all measured peers in both orders on
-**52 of 53 workloads** and reached **2× on 38**. The median throughput
-relative to the fastest Rust client per workload was **2.79×** with
-callbacks and **1.41×** with pull streaming. Pull reached 2× on one
-workload. Both APIs won all 53 by combined throughput. The
-single-chunk `VARBINARY(MAX)` result changed leaders between passes.
+**51 of 53 workloads** and reached **2× on 37**. The median throughput
+relative to the fastest Rust client per workload was **2.63×** with
+callbacks and **1.32×** with pull streaming. Pull reached 2× on one
+workload. Both large binary cases were faster with Rust mssql-rs.
+
+The same 37 callback workloads reached 2× on throughput, CPU per row,
+query p95 and peak process memory together, in both orders. Blood used
+at most half as much peak process memory on all 53 workloads. Peak RSS
+includes runtime startup.
 
 The [previous pair of replays](../benchmarks/clients/results/0.0.30/paired/repeated-53.md)
 show how much the host can matter. With identical driver sources, callback
