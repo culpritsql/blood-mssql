@@ -1,21 +1,18 @@
 # Streaming reads across six SQL Server clients
 
-In the [addd2e0 replay](../benchmarks/clients/results/0.0.30/paired/addd2e0.md)
-with Blood 0.0.30, both streaming APIs led the other clients on **52 of 53**
-workloads by pooled throughput. Callback streaming reached at least 2×
-every measured competitor in both orders on **37 of 53**. Median
-throughput was **2.71×** the faster Rust client for callback and **1.32×**
-for pull. Rust led on fragmented `VARBINARY(MAX)`. The replay includes TLS
-and client validation and runs without SQL Server.
+In [two Linux x86-64 replays](../benchmarks/clients/results/0.0.30/paired/repeated-53.md),
+Blood 0.0.30 callback streaming beat every measured competitor on
+**51 of 53 workloads** across all four passes. It reached **2× on 35 of 53**.
+Median speedups over the faster Rust driver were **2.32×** and **2.68×**
+for callback, **1.28×** and **1.32×** for pull. Both jobs used the same
+driver and benchmark sources. They include TLS, client validation and
+the loopback peer, with no SQL Server in the timed path.
 
-The [previous run](../benchmarks/clients/results/0.0.30/paired/859b496.md)
-used the same 53 workloads on a different runner. The callback reached
-2× in both orders on 35 workloads with a median of 2.30× over Rust.
-The [paired results](../benchmarks/clients/results/0.0.30/paired/README.md)
-include both sets of raw samples.
+The [paired results](../benchmarks/clients/results/0.0.30/paired/README.md) include
+each workload, the raw timings and instructions for both APIs.
 
 The [allocation and CPU profiles](../benchmarks/clients/results/0.0.30/profile/README.md)
-compare both revisions on one Apple M4 Pro. Per query, `NCHAR` fell from
+compare `859b496` and `addd2e0` on one Apple M4 Pro. Per query, `NCHAR` fell from
 32,778 heap allocations to 11 and fragmented `NVARCHAR(MAX)` from 781 to 13.
 These are Blood runtime counters. The Linux client replay measures
 throughput against other drivers separately.

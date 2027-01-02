@@ -6,16 +6,17 @@ TDS replay peer over TLS 1.3. SQL Server does no work in these tests.
 
 | Blood 0.0.30 revision | Workloads | Median pull / Rust | Median callback / Rust | Callback led, pooled | Callback ≥2× every peer, both orders |
 | --- | ---: | ---: | ---: | ---: | ---: |
+| [426f0a8](repeated-53.md) | 53 | 1.32× | 2.68× | 51 | 37 |
+| [6b5d487](repeated-53.md) | 53 | 1.28× | 2.32× | 53 | 35 |
 | [addd2e0](addd2e0.md) | 53 | 1.32× | 2.71× | 52 | 37 |
 | [859b496](859b496.md) | 53 | 1.27× | 2.30× | 52 | 35 |
 | [7e09089](37-workloads.md) | 37 | 1.43× | 2.04× | 36 | 19 |
 
 Select a revision for the per-client scores, per-workload rates, raw
-timings and reproduction commands. Each row describes a different
-GitHub-hosted Linux x86-64 machine. The two newer runs use the same
-[workloads](../../../type-coverage.md). In both, fragmented
-`VARBINARY(MAX)` was the one workload where another client led the
-callback API on pooled throughput.
+timings and reproduction commands. The four 53-workload replays use the same
+[workloads](../../../type-coverage.md). The latest two ran identical
+driver and benchmark sources in separate Linux x86-64 jobs. The callback
+reached 2× every peer on **35 of 53** workloads across all four passes.
 
 “Rust” is the faster supported Rust client per workload. The last column
 uses the fastest measured competitor, selected separately in each
