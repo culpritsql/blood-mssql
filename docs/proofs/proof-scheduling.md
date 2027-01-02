@@ -251,6 +251,33 @@ closure for those roots. Every prerequisite that appears on two workers runs
 twice. The worker records its roots and jobs in `proof-shard.tsv` and writes
 only a `focused-complete` marker.
 
+### Balancing shards with recorded timings
+
+The [planner](../../tools/llvm/proof_shards.blood) assigns a source function
+together with its observations, regions and partitioned checks. A small
+[table of prior timings](../../verification/performance/proof-costs.json)
+helps the planner distinguish expensive families with few assertions.
+It also starts long jobs early within a worker. Wrapper inspection still
+runs first. Unlisted subjects use the structural estimate. The shard
+planner allows 15% above the mean load to keep prerequisites together.
+
+The estimates use elapsed job durations from four Linux x86-64 runs
+([one](https://github.com/culpritsql/blood-mssql/actions/runs/53193743184),
+[two](https://github.com/culpritsql/blood-mssql/actions/runs/53197022134),
+[three](https://github.com/culpritsql/blood-mssql/actions/runs/53211263635),
+[four](https://github.com/culpritsql/blood-mssql/actions/runs/53214419710)).
+To refresh them, use `proof-shard-jobs.tsv` from successful collectors.
+Take the median duration of each job across duplicate dispatches within
+one run and sum those durations by source owner. Use owners observed in
+at least two runs. Keep those with a median of at least one minute across
+runs, recording seconds rounded to the nearest integer in owner order.
+The [cost reader](../../tools/llvm/proof_costs.blood) rounds these estimates
+to six-second units. Keep the table in the same source revision as the
+worker and collector. A refreshed table can change which jobs belong to
+a shard. It cannot certify, omit or change any obligation.
+
+### Collecting evidence
+
 CI waits for every worker to succeed. A fresh checkout downloads the tables
 from that workflow run into a directory containing only `proof-shard-1` through
 `proof-shard-N`. It runs `symbolic-merge --from DIRECTORY` with the same target.

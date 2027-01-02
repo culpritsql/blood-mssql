@@ -1,0 +1,66 @@
+/// Historical timings influence placement and priority only. A source
+/// family still owns every registered check and all its prerequisites.
+namespace checks
+
+// One ordinary unit of work is roughly six seconds on the CI hosts.
+// Keep timings only for families that cost at least ten such units.
+priv const PROOF_UNIT_SECONDS: u64 = 6
+priv const PROOF_HISTORY_SECONDS: u64 = 10 * PROOF_UNIT_SECONDS
+priv const SHARD_HEADROOM_PERCENT: u64 = 15
+
+@derive(std.Json)
+priv struct ProofCost {
+    priv owner: str,
+    priv seconds: u32,
+}
+
+priv struct ProofEstimates {
+    priv units: Map<str, u64> = Map.new<str, u64>(),
+}
+
+priv fn proof_estimates(text: str) -> ProofEstimates from {} fails { Failure } {
+    let .Ok(entries) = try std.json.decode<Vec<ProofCost>>(text) else {
+        fail .Evidence("invalid proof cost list")
+    }
+    let costs = ProofEstimates {}
+    for entry in entries {
+        let seconds = entry.seconds.to_u64()
+        if entry.owner.is_empty() || costs.units.contains(entry.owner) || seconds < PROOF_HISTORY_SECONDS {
+            fail .Evidence("invalid or repeated proof cost")
+        }
+        let units = (seconds + PROOF_UNIT_SECONDS / 2) / PROOF_UNIT_SECONDS
+        costs.units.insert(entry.owner.clone(), units)
+    }
+    move costs
+}
+
+priv fn prepare_proof_schedule(mut opts: Options, move costs: ProofEstimates) fails { Failure } {
+    if opts.proof_shard is .Some(shard) {
+        opts.focus = shard_roots(shard, costs)?
+    }
+    opts.proof_costs = move costs
+}
+
+// The budget applies once across all groups, observations and regions
+// of one owner. Unmeasured owners retain their structural estimate.
+priv fn apply_proof_costs(mut work: FamilyWork, costs: ProofEstimates) fails { Failure } {
+    for name in work.order {
+        let .Ok(units) = try costs.units.get(name) else { continue }
+        let .Some(prior) = work.units.remove(name) else { fail .Evidence("missing work estimate for $name") }
+        work.units.insert(name.clone(), units)
+        work.total = work.total - prior + units
+    }
+}
+
+// Long jobs with few individual assertions would otherwise start late.
+// Dependencies, preparation order and the weight of short jobs are unchanged.
+priv fn measured_priority(selected: ProofSelection, step: ProofNode, costs: ProofEstimates) -> u64 from {} {
+    if costs.units.is_empty() { return step.priority }
+    let owner = match step.job {
+        .Prepare(_) | .PrepareLoop(_) => return step.priority,
+        .Verify(part) => contract_subject(selected.contracts[part.contract_index]),
+        .Outline(index) => outlined_owner(selected.regions[index]),
+    }
+    let .Ok(estimate) = try costs.units.get(owner) else { return step.priority }
+    std.num.max(step.priority, estimate)
+}
