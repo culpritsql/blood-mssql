@@ -48,6 +48,37 @@ test "task scope loads lower only the two bound additions and preserve their gua
     ] { assert (try scope_offsets(changed)).is_err() }
 }
 
+priv fn outlined_task_fixture(slot: str, offset: u64) -> str from {} fails { Failure } {
+    let source = task_read_fixture(slot, offset)
+    let spill = "  %$slot.pair.reg2mem = alloca { i64, i1 }, align 8\n"
+    source = replace_once(source, spill, "")?
+    source = replace_once(source, "$slot.trap:\n  call void @overflow()\n  unreachable\n\n", "")?
+    replace_once(source, "label %$slot.trap", "label %common.ret")?
+}
+
+test "outlined task reads route carry to the caller without aliasing either spill" {
+    let child = outlined_task_fixture("child", 72)?
+    let parent = outlined_task_fixture("parent", 80)?
+    let uses = "  uselistorder ptr %parent.pair.reg2mem, { 1, 0 }"
+    let source = "$child\n$parent\n  uselistorder ptr %child.pair.reg2mem, { 1, 0 }\n$uses"
+    let expanded = scope_offsets(source, .Outlined)?
+    assert !expanded.contains(UNSIGNED_ADD)
+    assert expanded.contains("  br i1 %child.flag, label %common.ret, label %child.next")
+    assert expanded.contains("  %parent.result = load atomic i64, ptr %parent.word monotonic, align 8, !noalias !1")
+    assert (try scope_offsets(source)).is_err()
+    for (before, after) in [
+        ("label %common.ret, label %child.next", "label %child.next, label %common.ret"),
+        ("br i1 %parent.flag", "br i1 false"),
+        ("%child.pair, 1", "%child.pair, 0"),
+        ("load i64, ptr %parent.pair.reg2mem", "load i64, ptr %child.pair.reg2mem"),
+        ("ptr %parent.word monotonic", "ptr %parent.word acquire"),
+        (uses, "  call void @use(ptr %parent.pair.reg2mem)"),
+    ] {
+        let changed = replace_once(source, before, after)?
+        assert (try scope_offsets(changed, .Outlined)).is_err()
+    }
+}
+
 test "task scope overflow must enter this owner's exact runtime trap" {
     let invoke = "  call void @\"owner.cold.7\"() #9"
     let body = std.text.join([

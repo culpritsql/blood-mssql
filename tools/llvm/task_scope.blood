@@ -62,28 +62,36 @@ priv fn scope_reader(spec: Contract, symbol: str) -> Option<str> from {} fails {
 
 // Loop extraction spills the intrinsic result across the trap edge.
 // The packet profile keeps the pair in SSA and the trap in this body.
+// A separately outlined loop instead receives its spill from the caller.
 @derive(Copy, Eq)
-priv enum ScopeRead { Spilled, Direct }
+priv enum ScopeRead { Spilled, Direct, Outlined }
 
 @derive(Copy, Eq)
 priv enum ScopeSites { Single, OpenAndRegister }
 
 priv fn require_scope_load(body: str, lines: [str], at: u64, pair: str, storage: ScopeRead) fails { Failure } {
     let saved = "$pair.reg2mem"
-    if storage == .Spilled {
+    if storage != .Direct {
         if lines[at + 1] != "  store { i64, i1 } $pair, ptr $saved, align 8" {
             fail .Evidence("changed task scope overflow guard")
         }
+        // The outlined spill is a parameter. Its third occurrence must
+        // be the use-list annotation, never another instruction.
+        if storage == .Outlined && !body.split("\n").contains("  uselistorder ptr $saved, { 1, 0 }") {
+            fail .Evidence("changed outlined task slot uses")
+        }
         require_local_count(body, saved, 3)?
     }
-    let guard = if storage == .Spilled { at + 2 } else { at + 1 }
-    let flag = require_address_guard(lines[guard..], pair)?
+    let guard = if storage == .Direct { at + 1 } else { at + 2 }
+    let flag = if storage == .Outlined { require_outlined_scope_guard(lines[guard..], pair)? }
+        else { require_address_guard(lines[guard..], pair)? }
     if storage == .Direct { require_task_trap_site(lines[guard + 4])? }
-    let read = if storage == .Spilled { "load i64, ptr $saved, align 8" } else { "extractvalue { i64, i1 } $pair, 0" }
-    let sum = release_value(lines[guard + 8], read)?
-    let address = release_value(lines[guard + 9], "inttoptr i64 $sum to ptr")?
+    let read = if storage == .Direct { "extractvalue { i64, i1 } $pair, 0" } else { "load i64, ptr $saved, align 8" }
+    let next = if storage == .Outlined { guard + 4 } else { guard + 8 }
+    let sum = release_value(lines[next], read)?
+    let address = release_value(lines[next + 1], "inttoptr i64 $sum to ptr")?
     let load = " = load atomic i64, ptr $address monotonic, align 8, !noalias !"
-    let .Ok(atomic) = try std.text.split_once(lines[guard + 10], load) else { fail .Evidence("missing atomic task scope read") }
+    let .Ok(atomic) = try std.text.split_once(lines[next + 2], load) else { fail .Evidence("missing atomic task scope read") }
     if !thread_attribute(atomic.after) { fail .Evidence("unexpected task scope read attribute") }
     for value in [flag, sum, address] { require_private_value(body, value)? }
 }
@@ -91,7 +99,7 @@ priv fn require_scope_load(body: str, lines: [str], at: u64, pair: str, storage:
 priv fn expand_scope_offset(
     body: str, lines: [str], at: u64, offset: u64, storage: ScopeRead, prefix: str,
 ) -> str from {} fails { Failure } {
-    let last = if storage == .Spilled { at + 12 } else { at + 11 }
+    let last = at + match storage { .Spilled => 12, .Direct => 11, .Outlined => 8 }
     if at < 2 || last >= lines.len() { fail .Evidence("incomplete task scope read") }
     let slot = release_value(lines[at - 2], "getelementptr i8, ptr @__blood_rt_tls, i64 0")?
     let base = release_value(lines[at - 1], "ptrtoint ptr $slot to i64")?
