@@ -1,0 +1,110 @@
+/// D08. The collation is a property of the base. Both national tags
+/// carry UTF-16LE even when the narrow page for that collation is UTF-8.
+namespace tds
+
+priv const UTF8_VARIANT_COLLATION: [u8; 5] = [9, 4, 0xd0, 4, 0]
+
+priv fn check_national_splits(sample: ProcedureWitness)
+    needs { std.test.Asserts } fails { Error, std.Malformed, ReplyFailure }
+{
+    let request = typed_request(sample)?
+    request.payload.zeroize()
+    let bytes = typed_return_bytes(sample.wire)?
+    for cut in 0..=bytes.len() {
+        for interrupted in [false, true] {
+            let stream = ReplyStream.for_procedure(request.expected.clone())
+            stream.push(bytes[..cut])?
+            assert stream.next()?.is_none()
+            if interrupted { stream.interrupt()? }
+            stream.push(bytes[cut..])?
+            assert stream.next()?.is_none()
+            let result = stream.finish_with_outputs()?
+            assert !result.reply.failed && !result.reply.attention_ack
+            if interrupted {
+                assert result.outputs.is_empty() && result.reply.result == QueryResult {}
+            } else {
+                assert result.reply.result.return_status == .Some(1) && result.outputs.len() == 1
+                assert result.outputs[0].ordinal == 1 && result.outputs[0].value == sample.value
+            }
+        }
+    }
+}
+
+priv fn check_national_witness(move value: Value, field: str)
+    needs { std.test.Asserts } fails { Error, std.Malformed, ReplyFailure }
+{
+    let sample = variant_witness(move value, field)?
+    check_national_splits(sample)?
+    check_variant_rebinding(move sample)?
+}
+
+test "national variants rebind exact UTF-16LE through procedure TVP and bulk fields" {
+    // The UTF-8 spelling of this first witness has exactly the same size.
+    // Only the octets distinguish a narrow write from the required one.
+    let variable = text_variant("é😀", 0xe7, 16, UTF8_VARIANT_COLLATION)
+    let fixed = text_variant("A\0é中😀", 0xef, 12, WESTERN_VARIANT_COLLATION)
+    let empty = text_variant("", 0xe7, 8, UTF8_VARIANT_COLLATION)
+    check_national_witness(move variable, "0f000000e7070904d004001000e9003dd800de")?
+    check_national_witness(move fixed, "15000000ef070904d000340c0041000000e9002d4e3dd800de")?
+    check_national_witness(move empty, "09000000e7070904d004000800")?
+}
+
+test "national variant capacity counts UTF-16 bytes through the last surrogate pair" {
+    // Each group occupies nine UTF-8 bytes and four UTF-16 code units.
+    let text = std.text.repeat("中é😀", 1000)
+    let sample = variant_witness(text_variant(text, 0xe7, 8000, UTF8_VARIANT_COLLATION), "491f0000e7070904d00400401f")?
+    for _ in 0u64..1000 { sample.wire.push_bytes([0x2d, 0x4e, 0xe9, 0, 0x3d, 0xd8, 0, 0xde]) }
+    check_variant_rebinding(move sample)?
+    text.push("X")
+    for tag in [0xe7u8, 0xef] {
+        reject_variant_bindings(text_variant(text, tag, 8000, UTF8_VARIANT_COLLATION))?
+        reject_variant_bindings(text_variant("😀", tag, 2, WESTERN_VARIANT_COLLATION))?
+        reject_variant_bindings(text_variant("A", tag, 3, WESTERN_VARIANT_COLLATION))?
+    }
+}
+
+// Withhold the last byte of the field until after the interrupt.
+// Cancellation must preserve validation and the terminal error.
+priv fn reject_national_fragment(
+    expected: ProcedureOutputs, body: [u8], kind: ReplyKind, decoding: TextDecoding, failure: ReplyFailure,
+) needs { std.test.Asserts } fails { ReplyFailure }
+{
+    let cut = body.len() - FIXTURE_DONEPROC.len() / 2 - 1
+    let stream = ReplyStream.for_procedure(expected.clone(), decoding)
+    stream.push(body[..cut])?
+    assert stream.next()?.is_none()
+    if kind == .CancelRpc { stream.interrupt()? }
+    stream.push(body[cut..])?
+    assert (try stream.next()) == .Err(failure.clone())
+    require_stopped(move stream, failure)
+}
+
+priv fn reject_national_return(expected: ProcedureOutputs, field: str, reason: str)
+    needs { std.test.Asserts } fails { std.Malformed, ReplyFailure }
+{
+    let wire = reply_bytes(["62491f0000", field.clone()])?
+    let body = typed_return_bytes(wire)?
+    let failure = ReplyFailure { cause: .Protocol(reason.clone()), server: .None }
+    for kind in [ReplyKind.Rpc, .CancelRpc] {
+        for utf16 in [InvalidText.Reject, .Replace] {
+            for code_page in [InvalidText.Reject, .Replace] {
+                let decoding = TextDecoding { utf16, code_page }
+                let result = try decode_procedure(body, kind, expected, decoding)
+                assert result is .Err(error) && error == failure
+                reject_national_fragment(expected, body, kind, decoding, failure)?
+            }
+        }
+    }
+}
+
+test "national variant outputs stay strict under every text policy and interruption" {
+    let request = typed_request(variant_witness(.Null(.Variant), "00000000")?)?
+    request.payload.zeroize()
+    for field in [
+        "0b000000e7070904d0040002003dd8", "0b000000ef070904d00034020000de",
+        "0d000000ef070904d00034040000de3dd8", "0d000000e7070904d0040004003dd84100",
+    ] { reject_national_return(request.expected, field, "unpaired UTF-16 surrogate")? }
+    reject_national_return(request.expected, "0a000000ef070904d00034020041", "odd UTF-16 byte length")?
+    reject_national_return(request.expected, "0b000000e7070904d0040003004100", "odd Unicode type width")?
+    reject_national_return(request.expected, "0d000000ef070904d0003402003dd800de", "sql_variant exceeds base width")?
+}

@@ -2,10 +2,12 @@
 namespace mssql.sql
 
 priv const VARIANT_COPY: str = "#copy_variant"
+priv const NATIONAL_VARIANT_GROUP: str = "é中😀"
+priv const NATIONAL_VARIANT_HEX: str = "e9002d4e3dd800de"
 
-priv fn western_variant(text: str) -> tds.Value from {} {
+priv fn collated_variant(text: str, tag: u8 = 0xa7) -> tds.Value from {} {
     .Variant {
-        base: std.Box.new(tds.Value.Text(text.clone())), tag: 0xa7,
+        base: std.Box.new(tds.Value.Text(text.clone())), tag,
         max_bytes: 64, collation: .Some([9, 4, 0xd0, 0, 52]),
     }
 }
@@ -15,11 +17,14 @@ priv fn create_variant_copy(mut c: mssql.Conn)
 {
     let _ = c.simple_query("CREATE TABLE #copies (n int NOT NULL)")?
     let sql = "CREATE PROCEDURE $VARIANT_COPY @source sql_variant, @dest sql_variant OUTPUT AS "
-    sql.push("BEGIN SET NOCOUNT ON; INSERT #copies VALUES (1); SELECT @source, @dest, ")
-    sql.push("CONVERT(nvarchar(32), SQL_VARIANT_PROPERTY(@source,'BaseType')), ")
+    sql.push("BEGIN SET NOCOUNT ON; INSERT #copies VALUES (1); ")
+    sql.push("DECLARE @kind nvarchar(32) = CONVERT(nvarchar(32), SQL_VARIANT_PROPERTY(@source,'BaseType')); ")
+    sql.push("SELECT @source, @dest, @kind, ")
     sql.push("CONVERT(int, SQL_VARIANT_PROPERTY(@source,'MaxLength')), ")
     sql.push("CONVERT(nvarchar(128), SQL_VARIANT_PROPERTY(@source,'Collation')), ")
-    sql.push("CONVERT(varbinary(64), CONVERT(varchar(64), @source)); SET @dest = @source; RETURN 96; END")
+    sql.push("CASE WHEN @kind IN (N'nchar',N'nvarchar') THEN CONVERT(varbinary(64), CONVERT(nvarchar(32), @source)) ")
+    sql.push("ELSE CONVERT(varbinary(64), CONVERT(varchar(64), @source)) END; ")
+    sql.push("SET @dest = @source; RETURN 96; END")
     let _ = c.simple_query(sql)?
 }
 
@@ -30,7 +35,9 @@ priv fn variant_arguments(source: tds.Value, initial: tds.Value) -> Vec<tds.Proc
     ]
 }
 
-priv fn copy_variant(mut c: mssql.Conn, source: tds.Value, initial: tds.Value, octets: [u8]) -> tds.Value from {}
+priv fn copy_variant(
+    mut c: mssql.Conn, source: tds.Value, initial: tds.Value, octets: [u8], base_type: str = "varchar",
+) -> tds.Value from {}
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.test.Asserts }
     fails { mssql.Error, FixtureFailure }
 {
@@ -42,7 +49,7 @@ priv fn copy_variant(mut c: mssql.Conn, source: tds.Value, initial: tds.Value, o
         assert row[2..] == [tds.Value.Null(.Text), .Null(.Int), .Null(.Text), .Null(.Binary)]
     } else {
         assert row[2..] == [
-            tds.Value.Text("varchar"), .Int(64), .Text("SQL_Latin1_General_CP1_CI_AS"), .Binary(octets.to_vec()),
+            tds.Value.Text(base_type.clone()), .Int(64), .Text("SQL_Latin1_General_CP1_CI_AS"), .Binary(octets.to_vec()),
         ]
     }
     let assert .Some(output) = call.outputs.try_pop()
@@ -60,23 +67,44 @@ priv fn reject_variant_argument(mut c: mssql.Conn, source: tds.Value, initial: t
     assert error.server.is_none() && error.cleanup.is_none()
 }
 
+// Each group consumes four UTF-16 units. The same collation accompanies
+// a full NCHAR(32) and an NVARCHAR(32) with only one group.
+priv fn copy_national_variants(mut c: mssql.Conn, prior: tds.Value) -> (tds.Value, tds.Value) from {}
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.test.Asserts }
+    fails { mssql.Error, FixtureFailure, std.Malformed }
+{
+    let variable = collated_variant(NATIONAL_VARIANT_GROUP, 0xe7)
+    let fixed = collated_variant(std.text.repeat(NATIONAL_VARIANT_GROUP, 8), 0xef)
+    let short_bytes = std.enc.hex_decode_vec(NATIONAL_VARIANT_HEX)?
+    let full_bytes = std.enc.hex_decode_vec(std.text.repeat(NATIONAL_VARIANT_HEX, 8))?
+    let first = copy_variant(mut c, fixed, prior, full_bytes, "nchar")?
+    let second = copy_variant(mut c, variable, first, short_bytes, "nvarchar")?
+    reject_variant_argument(mut c, collated_variant(std.text.repeat("😀", 17), 0xef), second)
+    reject_variant_argument(mut c, second, collated_variant(std.text.repeat("中", 33), 0xe7))
+    let fixed_again = copy_variant(mut c, first, second, full_bytes, "nchar")?
+    let variable_again = copy_variant(mut c, second, fixed_again, short_bytes, "nvarchar")?
+    (move fixed_again, move variable_again)
+}
+
 @tag("live")
 @timeout(ms: 60000)
-test "L96 Windows-1252 variants survive repeated procedure calls, empty values and typed NULL" {
+test "L96 Windows-1252 and national variants survive repeated procedure calls, empty values and typed NULL" {
     provide { LiveHost } {
         let (c, id) = identified_session()?
         errdefer c.close()
         create_variant_copy(mut c)?
-        let original = western_variant(std.text.repeat("café €–Œ", 4))
+        let original = collated_variant(std.text.repeat("café €–Œ", 4))
         let octets = std.enc.hex_decode_vec(std.text.repeat("636166e92080968c", 4))?
         let first = copy_variant(mut c, original, .Null(.Variant), octets)?
-        reject_variant_argument(mut c, western_variant("😀"), first)
-        reject_variant_argument(mut c, first, western_variant(std.text.repeat("€", 65)))
+        reject_variant_argument(mut c, collated_variant("😀"), first)
+        reject_variant_argument(mut c, first, collated_variant(std.text.repeat("€", 65)))
         reject_variant_argument(mut c, first, .Null(.Text))
-        let second = copy_variant(mut c, first, western_variant(""), octets)?
-        let empty = copy_variant(mut c, western_variant(""), second, [])?
+        let second = copy_variant(mut c, first, collated_variant(""), octets)?
+        let empty = copy_variant(mut c, collated_variant(""), second, [])?
         let missing = copy_variant(mut c, .Null(.Variant), empty, [])?
         assert scalar_int(mut c, "SELECT COUNT(*) FROM #copies")? == 4
+        let (fixed, variable) = copy_national_variants(mut c, second)?
+        assert scalar_int(mut c, "SELECT COUNT(*) FROM #copies")? == 8
 
         // The portable contract has no carrier for the base type and collation.
         let absent = query(mut c, "SELECT CAST(NULL AS sql_variant)", [])?
@@ -85,6 +113,8 @@ test "L96 Windows-1252 variants survive repeated procedure calls, empty values a
         assert (try query(mut c, sql, [.Text("café €")])) is .Err(Error { code: .Decode, driver: .None })
         assert_clean(mut c, id)?
         c.close()
-        assert first == original && second == original && empty == western_variant("") && missing == .Null(.Variant)
+        assert first == original && second == original && empty == collated_variant("") && missing == .Null(.Variant)
+        assert fixed == collated_variant(std.text.repeat(NATIONAL_VARIANT_GROUP, 8), 0xef)
+        assert variable == collated_variant(NATIONAL_VARIANT_GROUP, 0xe7)
     }
 }
