@@ -68,7 +68,7 @@ The [local verifier](verification-tool.md) is a separate Blood project. `quick` 
 
 ## Verify a public revision
 
-Check out a published commit without local edits and run `blood run --frozen -- published --reports ../.blood/evidence` from `tools`. This installs each package separately and all three together from the exact commit on GitHub. Each application has an empty package cache. The [installation check](verification-tool.md#public-installation-checks) verifies its lock, dependencies and capabilities, then compiles and runs it offline. Use `consumers` for the same applications from a local Git fixture.
+Check out a published commit without local edits and run `blood run --frozen -- published --reports ../.blood/evidence` from `tools`. Four applications install the packages separately and together from that commit on GitHub. A fifth follows the [installation guide](getting-started.md#install) with `blood pkg add` and `--rev`, then adds the adapter and codec to the same application. Each starts with an empty package cache. The [installation check](verification-tool.md#public-installation-checks) verifies the locks, dependencies and capabilities, then compiles and runs each application offline. Use `consumers` for the same applications from a local Git fixture.
 
 ## Coverage and symbolic execution
 
