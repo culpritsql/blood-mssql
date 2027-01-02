@@ -1,0 +1,49 @@
+namespace mssql.sql
+
+test "pool load resubmits only clean admission refusals" {
+    let reply = LoadReply { session: 70, value: 3, active: 1 }
+    assert load_outcome(.Err(.{ reason: .Full }))?.is_none()
+    assert (try load_outcome(.Err(.{ reason: .Full, shutdown: [.Closed] }))) is .Err(.Open)
+    assert (try load_outcome(.Err(.{ reason: .Cancelled }))) is .Err(.Open)
+    assert (try load_outcome(.Err(.{ reason: .Driver(.{ kind: .Timeout, stage: .Login }) }))) is .Err(.Open)
+    assert (try load_outcome(.Ok(.{ value: .Err(.Query), release: .Idle }))) is .Err(.Query)
+    let retired = mssql.PoolRelease.Closed { reason: .Cancelled, rollback: .None, shutdown: .None }
+    assert (try load_outcome(.Ok(.{ value: .Ok(reply), release: retired }))) is .Err(.Cleanup)
+    let failed = mssql.PoolRelease.Closed {
+        reason: .Reset(.{ kind: .Timeout, stage: .Receive }), rollback: .None, shutdown: .Some(.Closed),
+    }
+    assert (try load_outcome(.Ok(.{ value: .Ok(reply), release: failed }))) is .Err(.Cleanup)
+    assert load_outcome(.Ok(.{ value: .Ok(reply), release: .Idle }))? is .Some(done) && done.value == 3
+}
+
+test "pool load rejects missing owners, dirty context and every incorrect field" {
+    assert same_owners([67, 68], [68, 67])
+    assert !same_owners([67, 68], [67])
+    assert !same_owners([67, 68], [68, 68])
+    assert !same_owners([67, 67], [67, 68])
+    for i in 0u64..5 {
+        let row = [tds.Value.Int(67), .Int(0), .Int(0), .Int(0), .Int(1)]
+        assert checked_load_row(row, 1, 2)?.session == 67
+        row[i] = if i == 0 { .Int(0) } else { .Int(2) }
+        assert (try checked_load_row(row, 1, 2)) is .Err(.Value)
+        row[i] = .Null(.Int)
+        assert (try checked_load_row(row, 1, 2)) is .Err(.Value)
+    }
+    assert (try checked_load_row([], 1, 1)) is .Err(.Value)
+}
+
+test "pool load bounds progress and never retries a failed or completed callback" {
+    let trial = LoadTrial {}
+    let first = LoadReply { session: 70, value: 1, active: 1 }
+    let second = LoadReply { session: 70, value: 2, active: 1 }
+    let skipped = finish_wave(mut trial, [70], [1, 2], [.Ok(.None), .Ok(.Some(second))])?
+    assert skipped == [1]
+    assert finish_wave(mut trial, [70], skipped, [.Ok(.Some(first))])?.is_empty()
+    assert trial.waves.len() == 2 && trial.waves[0] == [0, 2] && trial.waves[1] == [1]
+    assert (try finish_wave(mut trial, [70], [1], [])) is .Err(.Scope)
+    assert (try finish_wave(mut trial, [70], [1], [.Ok(.None)])) is .Err(.Scope)
+    assert (try finish_wave(mut trial, [70], [1], [.Err(.Query)])) is .Err(.Query)
+    assert (try finish_wave(mut trial, [70], [1], [.Ok(.Some(second))])) is .Err(.Scope)
+    assert (try finish_wave(mut trial, [71], [1], [.Ok(.Some(first))])) is .Err(.Scope)
+    assert (try finish_wave(mut trial, [70, 71], [1, 2], [.Ok(.Some(first)), .Ok(.None)])) is .Err(.Scope)
+}

@@ -1,0 +1,152 @@
+/// The stored value comes back from SQL Server. A subsequent borrower
+/// cannot replace the read-only marker unless the previous reset worked.
+namespace mssql.sql
+
+priv const LOAD_SQL: str =
+    "DECLARE @depth int=@@TRANCOUNT, @state int=XACT_STATE(), @dirty int=CASE WHEN SESSION_CONTEXT(N'blood.load') IS NULL THEN 0 ELSE 1 END; EXEC sys.sp_set_session_context @key=N'blood.load', @value=@P1, @read_only=1; SELECT CONVERT(int,@@SPID), @depth, @state, @dirty, CONVERT(int,SESSION_CONTEXT(N'blood.load'))"
+
+@derive(Copy)
+priv struct LoadReply {
+    priv session: i32,
+    priv value: u64,
+    priv active: u64,
+}
+
+@derive(std.Json)
+priv struct LoadTrial {
+    priv duration_ns: u64 = 0,
+    priv peak: u64 = 0,
+    // Each wave preserves submission order. Only a zero may be retried.
+    priv waves: Vec<Vec<u64>> = [],
+}
+
+priv fn checked_load_row(row: [tds.Value], expected: u64, active: u64) -> LoadReply fails { MeasurementFailure } {
+    if row.len() != 5 || row[1] != .Int(0) || row[2] != .Int(0) || row[3] != .Int(0) { fail .Value }
+    let .Int(session) = row[0] else { fail .Value }
+    let .Int(value) = row[4] else { fail .Value }
+    if session <= 0 || value != expected.to_i32() { fail .Value }
+    LoadReply { session, value: value.to_u64(), active }
+}
+
+priv fn load_query(p: mssql.Pool, s: mssql.PooledSession, expected: u64) -> LoadReply
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { MeasurementFailure }
+{
+    let active = p.stats().in_use
+    let .Ok(rows) = try s.query(LOAD_SQL, [.Int(expected.to_i32())]) else { fail .Query }
+    let .Ok(row) = try only_row(move rows) else { fail .Value }
+    checked_load_row(row, expected, active)?
+}
+
+// Only admission can return None. Even a failed command with an idle
+// disposition has already run the callback and must end this measurement.
+priv fn load_outcome(
+    result: Result<mssql.PoolReceipt<Result<LoadReply, MeasurementFailure>>, mssql.PoolError>,
+) -> Option<LoadReply> fails { MeasurementFailure } {
+    match result {
+        .Err(error) => {
+            if error.reason == .Full && error.shutdown.is_empty() { return .None }
+            fail .Open
+        },
+        .Ok(receipt) => {
+            if receipt.release != .Idle { fail .Cleanup }
+            .Some(receipt.value?)
+        },
+    }
+}
+
+priv fn try_load(p: view mssql.Pool, value: u64) -> Option<LoadReply>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { MeasurementFailure }
+{
+    let attempt = try p.with_session<Result<LoadReply, MeasurementFailure>>(|s: mssql.PooledSession| {
+        try load_query(p, s, value)
+    })
+    load_outcome(attempt)?
+}
+
+priv fn submit_wave(p: view mssql.Pool, pending: [u64]) -> Vec<Result<Option<LoadReply>, MeasurementFailure>> from {}
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks }
+    fails { MeasurementFailure }
+{
+    if std.tasks.scope_cancelled() { fail .Scope }
+    let attempts = std.tasks.for_n_bounded<Result<Option<LoadReply>, MeasurementFailure>>(pending.len(), pending.len()) { i =>
+        try try_load(p, pending[i])
+    }
+    if std.tasks.scope_cancelled() || attempts.len() != pending.len() { fail .Scope }
+    move attempts
+}
+
+priv fn finish_wave(
+    mut trial: LoadTrial, sessions: Vec<i32>, pending: [u64], attempts: [Result<Option<LoadReply>, MeasurementFailure>],
+) -> Vec<u64> from {} fails { MeasurementFailure } {
+    if sessions.is_empty() || pending.is_empty() || attempts.len() != pending.len() { fail .Scope }
+    let refused: Vec<u64> = []
+    let outcomes: Vec<u64> = []
+    let bound = std.num.min(sessions.len(), pending.len())
+    for i in 0..pending.len() {
+        let reply = attempts[i]?
+        if reply is .Some(done) {
+            if done.value != pending[i] || !sessions.contains(done.session) || done.active == 0 || done.active > bound {
+                fail .Scope
+            }
+            trial.peak = std.num.max(trial.peak, done.active)
+            outcomes.push(done.value)
+        } else {
+            refused.push(pending[i])
+            outcomes.push(0)
+        }
+    }
+    // With no outside owners, a refusal requires all slots to be in use.
+    // Joining the wave returns those slots before any resubmission.
+    if refused.len() > pending.len() - bound { fail .Scope }
+    trial.waves.push(move outcomes)
+    move refused
+}
+
+priv fn load_inputs(first: u64, callers: u64) -> Vec<u64> {
+    let values: Vec<u64> = []
+    for i in 0..callers { values.push(first + i) }
+    move values
+}
+
+priv fn load_duration(start: u64) -> u64 needs { std.sys.Clock } fails { MeasurementFailure } {
+    let now = std.sys.Clock.now()
+    if now <= start { fail .Elapsed }
+    now - start
+}
+
+priv fn concurrent_trial(p: view mssql.Pool, sessions: Vec<i32>, callers: u64, first: u64) -> LoadTrial from {}
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks }
+    fails { MeasurementFailure }
+{
+    let trial = LoadTrial {}
+    let pending = load_inputs(first, callers)
+    let start = std.sys.Clock.now()
+    for _ in 0..callers {
+        let attempts = submit_wave(p, pending)?
+        pending = finish_wave(mut trial, sessions, pending, attempts)?
+        if pending.is_empty() {
+            trial.duration_ns = load_duration(start)?
+            return move trial
+        }
+    }
+    fail .Scope
+}
+
+priv fn refused_timings(p: view mssql.Pool, callers: u64) -> Vec<u64> from {}
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, std.tasks.Tasks }
+    fails { MeasurementFailure }
+{
+    let durations: Vec<u64> = []
+    let inputs = load_inputs(1, callers)
+    for _ in 0u64..(SAMPLE_RUNS + SAMPLE_WARMUPS) {
+        let start = std.sys.Clock.now()
+        let attempts = submit_wave(p, inputs)?
+        let duration = load_duration(start)?
+        for result in move attempts {
+            if result?.is_some() { fail .Scope }
+        }
+        durations.push(duration)
+    }
+    move durations
+}
