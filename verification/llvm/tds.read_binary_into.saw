@@ -1,0 +1,62 @@
+set_path_sat_solver "z3";
+enable_what4_eval;
+
+// Model both wire formats before considering storage. A zero legacy
+// pointer and a short-field 0xffff count encode NULL. A non-NULL empty
+// payload is a real value. ROWVERSION must carry exactly eight bytes.
+let binary_span image = do {
+    (r,src,len,pos,memory) <- new_reader;
+    (wire,width,sql,_,enc,_,_,_,_) <- incoming_field;
+    llvm_precond {{ enc <= 1 }};
+    llvm_precond (if image then {{ sql@0 == 22 }} else {{ (sql@0 == 8) && (width <= 8000) }});
+    (start,size,end,absent,full,code) <- binary_layout image width enc memory len pos;
+    return ((r,src,len,memory), (wire,enc), (start,size,end), (absent,full,code));
+};
+
+// Failure or NULL must leave the entire caller cell untouched, regardless
+// of its previous type. The caller still enforces column nullability.
+let unchanged image = verify_reader (do {
+    ((r,src,len,_),(wire,enc),(_,_,end),(absent,full,code)) <- binary_span image;
+    llvm_precond {{ ~full }};
+    prior <- llvm_fresh_var "old cell" (llvm_array 4 (llvm_int 64));
+    cell <- llvm_alloc (llvm_array 4 (llvm_int 64));
+    llvm_points_to cell (llvm_term prior);
+    out <- result_buffer 4;
+    llvm_execute_func [out,r,wire,llvm_term enc,cell];
+    reader_progress r src len end;
+    chunk_result out absent code;
+    llvm_points_to cell (llvm_term prior);
+});
+
+// A matching owned buffer is replaced only after the entire span is
+// available. Check the discriminant, pointer, size, capacity and every
+// previous byte outside the new initialized prefix.
+let replace_payload image bulk = verify_reader (do {
+    ((r,src,len,memory),(wire,enc),(start,size,end),(_,full,_)) <- binary_span image;
+    room <- llvm_fresh_var "capacity" (llvm_int 64);
+    used <- llvm_fresh_var "used" (llvm_int 64);
+    probe <- llvm_fresh_var "probe" (llvm_int 64);
+    llvm_precond {{ full && (size > 0) && (size <= room) && (used <= room) }};
+    llvm_precond {{ (probe < room) && (bulk == (size > 16)) }};
+    llvm_precond (if image then {{ (room <= 32767) && (room <= size * 3) }} else {{ room <= 8000 }});
+    let tag = if image then {{23 : [8]}} else {{9 : [8]}};
+    data <- llvm_symbolic_alloc false 1 room;
+    before <- llvm_fresh_cryptol_var "old bytes" {| Array [64] [8] |};
+    llvm_points_to_array_prefix data before room;
+    cell <- llvm_alloc (llvm_struct_type [llvm_int 64,bytes_buffer_type]);
+    llvm_points_to cell (llvm_struct_value [llvm_term {{ (zero : [56]) # tag }},bytes_buffer data room used]);
+    out <- result_buffer 4;
+    llvm_execute_func [out,r,wire,llvm_term enc,cell];
+    reader_progress r src len end;
+    chunk_result out {{ True }} {{ 1 : [8] }};
+    llvm_points_to_at_type (llvm_elem cell 0) (llvm_int 8) (llvm_term tag);
+    llvm_points_to (llvm_elem cell 1) (bytes_buffer data room size);
+    let expected = {{ if probe < size then arrayLookup memory (start + probe) else arrayLookup before probe }};
+    check_buffer_byte data room probe expected;
+});
+binary_bulk <- replace_payload false {{True}};
+binary_small <- replace_payload false {{False}};
+image_bulk <- replace_payload true {{True}};
+image_small <- replace_payload true {{False}};
+no_binary <- unchanged false;
+no_image <- unchanged true;

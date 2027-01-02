@@ -11,6 +11,54 @@ let row_scratch_result label = do {
     llvm_points_to (llvm_elem (llvm_elem result 1) 0) (llvm_term initial);
     return result;
 };
+let row_header width cols wire options = do {
+    pending <- llvm_alloc_readonly (llvm_struct_type [
+        llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_array 5 (llvm_int 64),
+        llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 8
+    ]);
+    llvm_points_to (llvm_elem pending 0) cols;
+    llvm_points_to (llvm_elem pending 1) (llvm_term width);
+    llvm_points_to (llvm_elem pending 4) wire;
+    llvm_points_to (llvm_elem pending 5) (llvm_term width);
+    decoding <- llvm_alloc_readonly (llvm_int 16);
+    llvm_points_to decoding (llvm_term options);
+    return (pending,decoding);
+};
+let row_types width columns descriptors options = do {
+    cols <- llvm_symbolic_alloc true 8 {{ width * 56 }};
+    wire <- llvm_symbolic_alloc true 8 {{ width * 16 }};
+    llvm_points_to_array_prefix cols columns {{ width * 56 }};
+    llvm_points_to_array_prefix wire descriptors {{ width * 16 }};
+    row_header width cols wire options;
+};
+let step_column position input target_row decoding = do {
+    let (col,pending,nbc) = position;
+    let (reader,origin) = input;
+    let (repopulate,row) = target_row;
+    descriptorCopy <- llvm_alloc (llvm_array 4 (llvm_int 32));
+    descriptorView <- llvm_alloc (llvm_array 4 (llvm_int 32));
+    // A failed field forwards a full word around a one-byte error
+    // tag. Check the defined byte for every possible scratch pattern.
+    prefixResult <- row_scratch_result "initial prefix error word";
+    inPlaceResult <- row_scratch_result "initial in-place error word";
+    binaryResult <- row_scratch_result "initial binary error word";
+    fixedResult <- row_scratch_result "initial scalar error word";
+    scratch <- row_scratch_result "initial error word";
+    detached <- llvm_alloc (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64]);
+    prefix <- llvm_alloc (llvm_array 10 (llvm_int 8));
+    suffix <- llvm_alloc (llvm_array 21 (llvm_int 8));
+    field <- llvm_alloc (llvm_array 4 (llvm_int 64));
+    value <- llvm_alloc (llvm_array 4 (llvm_int 64));
+    saved <- llvm_alloc (llvm_int 64);
+    detail <- llvm_alloc (llvm_array 3 (llvm_int 64));
+    cause <- llvm_alloc (llvm_pointer (llvm_int 8));
+    llvm_execute_func [llvm_term col,pending,descriptorCopy,descriptorView,llvm_term nbc,reader,
+                       llvm_term origin,prefixResult,llvm_term repopulate,row,inPlaceResult,detached,
+                       binaryResult,fixedResult,value,prefix,scratch,decoding,suffix,field,saved,
+                       llvm_elem detail 0,llvm_elem detail 1,llvm_elem detail 2,cause];
+    return (value,saved,detail,cause);
+};
+let admits_null nullable nbc omitted = {{ (nullable == 1) && ((nbc == 0) || omitted) }};
 let first_slot direct words = if words then false else direct;
 let column_solver direct words = if first_slot direct words then verify_reader else verify_yices;
 let verify_column nulls empty direct words = column_solver direct words (do {
@@ -72,24 +120,11 @@ let verify_column nulls empty direct words = column_solver direct words (do {
                    else if kind == 17 then (word >> 16) < 1440
                    else if kind == 18 then ((word + 53690) <= 3012153) && (high < 25920000)
                    else True }};
-    let legalNull = {{ (nullable == 1) && ((nbc == 0) || omitted) }};
+    let legalNull = admits_null nullable nbc omitted;
     let valid = {{ if absent then legalNull else full && legal }};
     let next = {{ col + 1 }};
 
-    cols <- llvm_symbolic_alloc true 8 {{ width * 56 }};
-    wire <- llvm_symbolic_alloc true 8 {{ width * 16 }};
-    llvm_points_to_array_prefix cols columns {{ width * 56 }};
-    llvm_points_to_array_prefix wire descriptors {{ width * 16 }};
-    pending <- llvm_alloc_readonly (llvm_struct_type [
-        llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_array 5 (llvm_int 64),
-        llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64, llvm_int 8
-    ]);
-    llvm_points_to (llvm_elem pending 0) cols;
-    llvm_points_to (llvm_elem pending 1) (llvm_term width);
-    llvm_points_to (llvm_elem pending 4) wire;
-    llvm_points_to (llvm_elem pending 5) (llvm_term width);
-    decoding <- llvm_alloc_readonly (llvm_int 16);
-    llvm_points_to decoding (llvm_term options);
+    (pending,decoding) <- row_types width columns descriptors options;
     previous <- llvm_fresh_cryptol_var "previous" {| Array [64] [8] |};
     oldCell <- llvm_fresh_var "old cell" (llvm_array 4 (llvm_int 64));
     let wordKind = {{ (kind < 5) || (kind == 15) || (kind == 16) }};
@@ -124,26 +159,7 @@ let verify_column nulls empty direct words = column_solver direct words (do {
     let descriptor = llvm_struct_value
         [storage, llvm_term {{ (layout room).0 }}, llvm_term {{ (layout room).1 }}];
     llvm_points_to row descriptor;
-    descriptorCopy <- llvm_alloc (llvm_array 4 (llvm_int 32));
-    descriptorView <- llvm_alloc (llvm_array 4 (llvm_int 32));
-    // A failed field forwards a full word around a one-byte error
-    // tag. Check the defined byte for every possible scratch pattern.
-    prefixResult <- row_scratch_result "initial prefix error word";
-    inPlaceResult <- row_scratch_result "initial in-place error word";
-    fixedResult <- row_scratch_result "initial scalar error word";
-    scratch <- row_scratch_result "initial error word";
-    detached <- llvm_alloc (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64]);
-    prefix <- llvm_alloc (llvm_array 10 (llvm_int 8));
-    suffix <- llvm_alloc (llvm_array 21 (llvm_int 8));
-    field <- llvm_alloc (llvm_array 4 (llvm_int 64));
-    value <- llvm_alloc (llvm_array 4 (llvm_int 64));
-    saved <- llvm_alloc (llvm_int 64);
-    detail <- llvm_alloc (llvm_array 3 (llvm_int 64));
-    cause <- llvm_alloc (llvm_pointer (llvm_int 8));
-    llvm_execute_func [llvm_term col,pending,descriptorCopy,descriptorView,llvm_term nbc,reader,
-                       llvm_term origin,prefixResult,llvm_term repopulate,row,inPlaceResult,detached,
-                       fixedResult,value,prefix,scratch,decoding,suffix,field,saved,
-                       llvm_elem detail 0,llvm_elem detail 1,llvm_elem detail 2,cause];
+    (value,saved,detail,cause) <- step_column (col,pending,nbc) (reader,origin) (repopulate,row) decoding;
     let installed = {{ valid && ~absent && (repopulate == 1) }};
     llvm_return (llvm_term {{ (if ~valid then 0 else if installed then 1 else 2) : [16] }});
     llvm_points_to saved (llvm_term next);
@@ -201,3 +217,81 @@ all_nulls <- verify_column true false false false;
 all_scalars <- verify_column false false false false;
 word_cells <- verify_column false false true true;
 structured_cells <- verify_column false false true false;
+
+// For a retained binary column, the caller validates both ways to encode
+// NULL and selects the same failure and successor edges as a scalar.
+// Check the entire private allocation, including the old suffix.
+let binary_column image copy_body bulk = verify_reader (do {
+    (reader, source, len, pos, memory) <- new_reader;
+    nbc <- llvm_fresh_var "compressed" (llvm_int 1);
+    origin <- llvm_fresh_var "bookmark" (llvm_int 64);
+    nullable <- llvm_fresh_var "nullable" (llvm_int 8);
+    options <- llvm_fresh_var "decoding" (llvm_int 16);
+    declared <- llvm_fresh_var "declared" (llvm_int 32);
+    encoding <- llvm_fresh_var "encoding" (llvm_int 8);
+    llvm_precond {{ (nullable <= 1) && ((options && 0xfefe) == 0) && (origin <= pos) }};
+    llvm_precond {{ (nbc == 0) || (origin < pos) }};
+    llvm_precond (if image then {{ encoding == 0 }} else {{ (declared <= 8000) && (encoding <= 1) }});
+    let kind = if image then {{ 22 : [8] }} else {{ 8 : [8] }};
+    let tag = if image then {{ 0x22 : [8] }} else {{ (if encoding == 0 then 0xa5 else 0xad) : [8] }};
+    // A single retained column needs only its wire descriptor and the
+    // final nullable byte of its logical column. Leave other words opaque.
+    cols <- llvm_alloc_readonly (llvm_array 7 (llvm_int 64));
+    wire <- llvm_alloc_readonly (llvm_array 2 (llvm_int 64));
+    llvm_points_to (llvm_elem cols 6) (llvm_term {{ nullable # (zero : [56]) }});
+    let width_word = {{ (zero : [32]) # declared }};
+    let tags_word = {{ tag # (zero : [8]) # encoding # (zero : [16]) # kind # (zero : [16]) }};
+    llvm_points_to wire (llvm_term {{ [width_word,tags_word] }});
+    let one = {{ 1 : [64] }};
+    (pending,decoding) <- row_header one cols wire options;
+    let omitted = {{ (nbc == 1) && ((arrayLookup memory origin) @ 7) }};
+    (start,size,end,is_null,full,code) <- binary_layout image declared encoding memory len pos;
+    let absent = {{ omitted || is_null }};
+    let legal = admits_null nullable nbc omitted;
+    let installed = {{ ~omitted && full }};
+    let valid = {{ installed || (absent && legal) }};
+    llvm_precond (if copy_body then {{ installed && (size > 0) && (bulk == (size > 16)) }}
+        else {{ ~installed }});
+    room <- llvm_fresh_var "room" (llvm_int 64);
+    used <- llvm_fresh_var "used" (llvm_int 64);
+    probe <- llvm_fresh_var "probe" (llvm_int 64);
+    llvm_precond {{ (probe < room) && (used <= room) && (~installed || (size <= room)) }};
+    llvm_precond (if image then {{ (room <= 32767) && (~installed || (room <= 3 * size)) }}
+        else {{ room <= 8000 }});
+    data <- llvm_symbolic_alloc false 1 room;
+    before <- llvm_fresh_cryptol_var "old bytes" {| Array [64] [8] |};
+    llvm_points_to_array_prefix data before room;
+    cell <- llvm_alloc (llvm_struct_type [llvm_int 64,bytes_buffer_type]);
+    llvm_points_to cell (llvm_struct_value [
+        llvm_term {{ (zero : [56]) # (kind + 1) }},bytes_buffer data room used
+    ]);
+    row <- llvm_alloc (llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64]);
+    let descriptor = llvm_struct_value [cell,llvm_term one,llvm_term one];
+    llvm_points_to row descriptor;
+    (value,saved,detail,cause) <- step_column ({{0:[64]}},pending,nbc) (reader,origin)
+        ({{1:[1]}},row) decoding;
+    llvm_points_to saved (llvm_term one);
+    if copy_body then llvm_return (llvm_term {{ 1 : [16] }}) else do {
+        llvm_return (llvm_term {{ (if valid then 2 else 0) : [16] }});
+        llvm_conditional_points_to_at_type {{ ~valid }} cause (llvm_int 8)
+            (llvm_term {{ if absent then 0 else code }});
+        llvm_conditional_points_to {{ absent && ~legal }} (llvm_elem detail 1) (llvm_term {{ 19 : [64] }});
+        llvm_conditional_points_to_at_type valid value (llvm_int 8) (llvm_term {{ 0 : [8] }});
+        llvm_conditional_points_to_at_type valid (llvm_elem value 1) (llvm_array 3 (llvm_int 8))
+            (llvm_term {{ [kind,0,0] }});
+    };
+    reader_progress reader source len {{ if omitted then pos else end }};
+    llvm_points_to_array_prefix source memory len;
+    llvm_points_to row descriptor;
+    llvm_points_to_at_type (llvm_elem cell 0) (llvm_int 8) (llvm_term {{ kind + 1 }});
+    llvm_points_to (llvm_elem cell 1) (bytes_buffer data room {{ if installed then size else used }});
+    let expected = {{ if installed && (probe < size) then arrayLookup memory (start + probe)
+                      else arrayLookup before probe }};
+    check_buffer_byte data room probe expected;
+});
+binary_nulls <- binary_column false false {{False}};
+image_nulls <- binary_column true false {{False}};
+binary_small <- binary_column false true {{False}};
+binary_large <- binary_column false true {{True}};
+image_small <- binary_column true true {{False}};
+image_large <- binary_column true true {{True}};

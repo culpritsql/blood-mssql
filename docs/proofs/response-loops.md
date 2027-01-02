@@ -2,7 +2,7 @@
 
 [Evidence index](index.md) · [Compiled loop method](compiled-loops.md) · [Direct response contracts](symbolic-response.md)
 
-The [direct contracts](symbolic-response.md) check complete calls on stated input classes. The loop proofs cover arbitrary admissible positions inside the repeated work. Across the twelve loops below, 74 reviewed regions have 88 positive partitions and 86 witnessed controls. The number of iterations follows from the protocol bounds and the decreasing quantity in each case.
+The [direct contracts](symbolic-response.md) check complete calls on stated input classes. The loop proofs cover arbitrary admissible positions inside the repeated work. Across the twelve loops below, 74 reviewed regions have 94 positive partitions and 86 witnessed controls. The number of iterations follows from the protocol bounds and the decreasing quantity in each case.
 
 ## How to read the evidence
 
@@ -18,7 +18,7 @@ SAW verifies each extracted region with path satisfiability and vacuity checks. 
 | [Metadata extent](../../verification/loops/tds.metadata_window.cfg) | 7 | 7 | 8 | Columns left to size |
 | [Row extent](../../verification/loops/tds.row_window.cfg) | 6 | 6 | 7 | Columns left to size |
 | [Column records](../../verification/loops/tds.begin_rows.cfg) | 9 | 10 | 10 | Columns left to decode |
-| [Row values](../../verification/loops/tds.read_row.cfg) | 12 | 21 | 13 | Previous cells left to release, then columns left to read |
+| [Row values](../../verification/loops/tds.read_row.cfg) | 12 | 27 | 13 | Previous cells left to release, then columns left to read |
 | [Buffered reply](../../verification/loops/tds.decode_reply_detailed.cfg) | 9 | 10 | 10 | Unread body bytes |
 | [Stream advancement](../../verification/loops/tds.advance_reply.cfg) | 6 | 6 | 7 | Unread queue bytes |
 | [Receipt preparation](../../verification/loops/tds.empty_returns.cfg) | 3 | 4 | 4 | Uninitialized ordinals |
@@ -76,6 +76,17 @@ The step also checks omitted NBCROW cells for all 27 logical types. The first th
 The literal empty descriptor with a null base is checked separately for omitted cells and one-byte NULL prefixes. The staged scalar and typed NULL checks quantify over both empty and retained descriptors. A fresh 64-bit capacity produces the empty descriptor at zero and the retained descriptor at every capacity at least as large as the row width. The postcondition checks both membership rules. The storage pointer ranges freely, including the null base of an empty vector. The step preserves the descriptor on success and failure for these scalar types. The compiled error path copies a full word around a one-byte tag. The proof checks that tag for arbitrary initial bits in the word.
 
 Two additional checks cover the direct write to a complete prior row. Both require the old cell to be NULL or a scalar without nested ownership. For BIT, integer and money values the step checks the complete allocation at any column, including unaffected bytes in the selected cell and all its neighbors. For floating-point and legacy timestamp values it checks the first cell's tag and all active payload bits. The compiler can write undefined padding when moving these structured values. A failed read or staged NULL must preserve the initialized old cell. Both checks also require the same reader progress and column rank as staged decoding.
+
+Six more [column checks](../../verification/loops/tds.read_row.step.saw) start
+with one complete prior BINARY, ROWVERSION or IMAGE cell. They use the
+[direct reader's framing model](../../verification/llvm/incoming.saw).
+An omitted field or an explicit SQL NULL must pass the column nullability
+and bitmap rules. A required NULL, an explicit NULL in NBCROW and malformed
+payloads take the error edge with the old cell intact. Complete nonempty
+bodies in sufficient private storage take the direct successor. The checks
+cover short and bulk moves, compare an arbitrary byte of the allocation
+and require the original address and capacity. The [stream tests](../../tds/response/stream/image_reuse_tests.blood)
+exercise retained aliases and contradictory NULL representations.
 
 The [append check](../../verification/loops/tds.read_row.append.saw) proves the 32-byte slot copy and the unchanged storage before and after the slot at any valid index of a pre-reserved vector. This byte-level theorem assumes initialized source and destination arrays. A separate safety check requires no initialized slot bytes and proves the pointer and capacity stay fixed and the length advances once. For an external string or vector in the first slot, pointer identity, both storage words and the tag transfer even with unknown padding after the tag. Suppression leaves the empty descriptor unchanged for every variant without an owning field. For a full row, the [replacement check](../../verification/loops/tds.read_row.replace.saw) writes one slot and preserves the descriptor and neighboring cells. It covers an old NULL or a scalar with no nested allocation. The [finish gate](../../verification/loops/tds.read_row.finish.saw) sets the success tag without reading the caller’s row.
 

@@ -1,0 +1,88 @@
+/// Exercise the retained and allocating paths against the same split values.
+namespace tds
+
+// Three ten-byte chunks. A partial length or body is never consumed.
+priv fn consumed_split_bytes(cut: u64) -> u64 {
+    for boundary in [54u64, 50, 40, 36, 26, 22, 12, 8] {
+        if boundary <= cut { return boundary }
+    }
+    0
+}
+
+test "all cuts of a fragmented binary field preserve the old row and commit whole pieces" {
+    let payload = Vec.from_fn<u8>(30, { i => ((i * 131) % 256).to_u8() })
+    for total in [payload.len(), PLP_UNKNOWN] {
+        let field = std.bytes.Bytes.new()
+        field.push_bytes(FRAME_PREFIX)
+        field.push_u64_le(total)
+        append_partition(mut field, payload, (1u64 << 9) | (1u64 << 19))
+        let base = FRAME_PREFIX.len()
+        for room in [0u64, 1, 29, 30, 40, 256] {
+            for cut in 0u64..=field.len() - base {
+                let r = std.bytes.Reader.new(field.view_of()[..base + cut])
+                assert r.seek(base).is_some()
+                let row: Vec<Value> = [.Binary(Vec.filled<u8>(room, 0x55))]
+                let kept = row.clone()
+                let result = try read_field(mut r, binary_plp_wire(), .{}, mut row, 0)
+                assert r.pos() == base + consumed_split_bytes(cut)
+                assert row == [.Null(.Binary)] && kept == [.Binary(Vec.filled<u8>(room, 0x55))]
+                if cut < 54 {
+                    assert result is .Err(.Protocol(_))
+                } else {
+                    let assert .Ok(.Binary(actual)) = move result
+                    assert actual == payload
+                    assert actual.cap() <= MAX_LOB_EXPANSION * payload.len()
+                    if room == 40 { assert actual.cap() == room }
+                    if cut > 54 { assert r.peek_u8() == .Some(0xfd) }
+                }
+            }
+        }
+    }
+}
+
+test "fragmented binary growth across one packet keeps only useful capacity" {
+    let packet = MAX_PACKET_SIZE.to_u64()
+    for size in [packet - 1, packet, packet + 1] {
+        let payload = Vec.filled<u8>(size, 0x19)
+        payload[0] = 0xff
+        payload[size - 1] = 0x00
+        for hint in [size, PLP_UNKNOWN] {
+            let frame = std.bytes.Bytes.new()
+            frame.push_u64_le(hint)
+            frame.push_u32_le(16)
+            frame.push_bytes(payload[..16])
+            frame.push_u32_le((size - 16).to_u32())
+            frame.push_bytes(payload[16..])
+            frame.push_u32_le(0)
+            for room in [0u64, 20_000, packet, packet + 1] {
+                let row: Vec<Value> = [.Binary(Vec.filled<u8>(room, 0x11))]
+                let r = std.bytes.Reader.new(frame.view_of())
+                let value = read_field(mut r, binary_plp_wire(), .{}, mut row, 0)?
+                let assert .Binary(actual) = move value
+                assert r.is_empty() && actual == payload
+                if size <= packet { assert actual.cap() <= packet }
+                if room == 0 { assert actual.cap() == size }
+            }
+        }
+    }
+}
+
+test "malformed fragmented UDTs reject at the same cursor with and without storage" {
+    for hint in [4u64, 6, PLP_UNKNOWN] {
+        let field = std.bytes.Bytes.new()
+        field.push_u64_le(hint)
+        append_partition(mut field, [0x01, 0x02, 0x03, 0x04, 0x05, 0x06], 0b1010)
+        for width in [5u32, 7] {
+            let wire = WireType { sql_type: .Udt, tag: 0xf0, width, format: .Data(.Binary), fixed_clr: true }
+            for room in [0u64, 12] {
+                let row: Vec<Value> = [.Udt(Vec.filled<u8>(room, 0x41))]
+                let r = std.bytes.Reader.new(field.view_of())
+                let result = try read_field(mut r, wire, .{}, mut row, 0)
+                assert result is .Err(.Protocol(_)) && row == [.Null(.Udt)]
+                if hint == 6 && width == 5 { assert r.pos() == 8 }
+                else if hint == 4 || width == 5 { assert r.pos() == 24 }
+                else { assert r.peek_u8() == .Some(0xfd) }
+            }
+        }
+    }
+}
