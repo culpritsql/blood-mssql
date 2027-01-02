@@ -102,6 +102,14 @@ The same partitions pass through `read_data` and `read_legacy` with the encoded 
 
 For nonempty successful conversions the checked output includes all three words of the inline string, including the length marker and zero padding. For empty fields the checks distinguish a strict UTF-8 inline marker from the zero length and capacity of the other supported empty cases. The standard library allocates in its malformed UTF-8 replacement path. That allocation and its resulting lossy text remain outside these direct checks.
 
+### Windows-1252 output batches
+
+The [writer](../../tds/codec/windows1252.blood) reads eight bytes together when at least three input bytes follow. An ASCII word fits in one checked store. If the next complete word is also ASCII, the writer searches for the end of the run and copies the whole prefix. For a mixed word each four-byte table store advances by one to three bytes. The reserved tail guarantees room even when the last character occupies only one byte. Later writes overwrite all temporary padding before the text can be returned.
+
+The [compiled checks](../../verification/llvm/tds.write_windows1252.saw) compare the exact UTF-8 bytes against the independent code page and scalar formulas. They cover arbitrary inputs of 1, 7, 8 and 11 bytes, and high octets throughout 11 and 19 bytes. Two more checks cover an ASCII word before a high octet at offset 8 of a 16-byte input and two ASCII words before any final three bytes. The output view has the exact encoded size. The checks also preserve the source and descriptor. Every source octet is independent in an exact-length array. Each scalar contributes one assertion covering all of its encoded bytes. The guard compares an arbitrary spare byte against its original value. Before the multi-byte checks the script compares its compact C1 lookup with all 256 entries of the independent reference.
+
+[Guarded runtime tests](../../tds/codec/windows1252_tests.blood) vary the high byte position across both word boundaries on unaligned slices. They include truncated short, legacy and PLP fields, both text policies and storage shared with a retained row.
+
 ### Ownership of the final UTF-8 PLP payload
 
 The [direct contract](../../verification/llvm/tds.finish_plp_utf8.saw) checks the canonical empty vector and all valid one- through four-byte exact-fit vectors. The returned text reuses the original nonempty allocation, byte contents, length and capacity. The negative control subtracts one from that capacity.
