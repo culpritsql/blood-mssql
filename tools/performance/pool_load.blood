@@ -1,0 +1,148 @@
+/// Reconstruct every caller's progress from the ordered replies. Reject a
+/// replay even when the number of completed requests and their sum match.
+namespace checks
+
+// Each of the 336 trials has at most 36 numeric outcomes. All times
+// (including warm-ups) are disjoint intervals of one 180 second test.
+priv const MAX_POOL_LOAD_BYTES: u64 = 131_072
+priv const POOL_LOAD_TIMEOUT_NS: u64 = 180_000_000_000
+
+@derive(std.Json)
+priv struct LoadTrial {
+    priv duration_ns: u64,
+    priv peak: u64,
+    priv waves: Vec<Vec<u64>>,
+}
+
+@derive(std.Json)
+priv struct PoolLoadSeries {
+    priv capacity: u64,
+    priv callers: u64,
+    priv held_ns: Vec<u64>,
+    priv held_full: u64,
+    priv trials: Vec<LoadTrial>,
+    priv hits: u64,
+    priv misses: u64,
+    priv rejected_full: u64,
+    priv idle: u64,
+    priv in_use: u64,
+    priv closed: u64,
+}
+
+priv struct LoadSummary {
+    priv durations: Vec<u64> = [],
+    priv peak: u64 = 0,
+    priv full: u64 = 0,
+    priv checksum: u64 = 0,
+}
+
+priv fn count_load_time(mut elapsed: u64, duration: u64) fails { Failure } {
+    if duration == 0 || duration > POOL_LOAD_TIMEOUT_NS - elapsed {
+        fail .Evidence("invalid pool load duration")
+    }
+    elapsed += duration
+}
+
+priv fn checked_load_trial(trial: LoadTrial, capacity: u64, callers: u64, first: u64) -> (u64, u64) fails { Failure } {
+    if trial.peak == 0 || trial.peak > std.num.min(capacity, callers) || trial.waves.len() > callers {
+        fail .Evidence("invalid pool load concurrency")
+    }
+    let pending: Vec<u64> = []
+    for value in first..(first + callers) { pending.push(value) }
+    let full = 0u64
+    let digest = 0u64
+    for wave in trial.waves {
+        if pending.is_empty() || wave.len() != pending.len() { fail .Evidence("wrong pool submission count") }
+        let next: Vec<u64> = []
+        for i in 0..wave.len() {
+            if wave[i] == 0 {
+                next.push(pending[i])
+            } else {
+                if wave[i] != pending[i] { fail .Evidence("wrong or replayed pool command") }
+                digest += wave[i]
+            }
+        }
+        // Every wave starts with the entire pool idle. A refusal requires
+        // at least capacity other submissions in the same wave to succeed.
+        if !next.is_empty() && wave.len() - next.len() < capacity {
+            fail .Evidence("pool refusals without enough successful checkouts")
+        }
+        full += next.len()
+        pending = move next
+    }
+    if !pending.is_empty() { fail .Evidence("unresolved pool submissions") }
+    (full, digest)
+}
+
+priv fn checked_pool_load(
+    series: PoolLoadSeries, capacity: u64, callers: u64, mut elapsed: u64,
+) -> LoadSummary from {} fails { Failure } {
+    let count = POOL_WARMUPS + BENCHMARK_SAMPLES
+    if series.capacity != capacity || series.callers != callers || series.trials.len() != count || series.held_ns.len() != count {
+        fail .Evidence("wrong pool load dimensions")
+    }
+    // Filling the pool owns all misses. The final same-session inspection
+    // adds one hit per slot after the concurrent commands have completed.
+    if series.held_full != count * callers || series.misses != capacity || series.hits != count * callers + capacity ||
+        series.in_use != 0 || series.idle != capacity || series.closed != capacity {
+        fail .Evidence("incorrect pool load accounting or open owners")
+    }
+    let summary = LoadSummary {}
+    let rejected = series.held_full
+    for i in 0..count {
+        let trial = series.trials[i]
+        count_load_time(mut elapsed, series.held_ns[i])?
+        count_load_time(mut elapsed, trial.duration_ns)?
+        let (full, digest) = checked_load_trial(trial, capacity, callers, 1 + i * callers)?
+        rejected += full
+        if i >= POOL_WARMUPS {
+            summary.durations.push(trial.duration_ns)
+            summary.peak = std.num.max(summary.peak, trial.peak)
+            summary.full += full
+            summary.checksum += digest
+        }
+    }
+    if series.rejected_full != rejected || summary.checksum != expected_digest(callers) {
+        fail .Evidence("pool load refusals or checksum disagree with results")
+    }
+    move summary
+}
+
+priv fn append_pool_load(mut table: str, series: PoolLoadSeries, summary: LoadSummary) fails { Failure } {
+    let concurrent = checked_batches(summary.durations, 1)?
+    let held = checked_batches(series.held_ns[POOL_WARMUPS..], 1)?
+    let commands = series.callers * BENCHMARK_SAMPLES
+    let rate = series.callers.to_f64() * 1_000_000_000.0 / concurrent.mean_ns_per_iter
+    let refused = series.callers.to_f64() * 1_000_000_000.0 / held.mean_ns_per_iter
+    require_counter(rate)?
+    require_counter(refused)?
+    append_cells(mut table, [
+        "${series.capacity}", "${series.callers}", "$BENCHMARK_SAMPLES", "${summary.peak}", "$commands",
+        "${summary.full}", "${concurrent.median_ns_per_iter}", "${concurrent.p95_ns_per_iter}", "$rate",
+        "${summary.checksum}", "$commands", "${held.median_ns_per_iter}", "${held.p95_ns_per_iter}", "$refused",
+        "${series.misses}", "${series.closed}",
+    ])?
+}
+
+priv fn pool_load_table(raw: str) -> str from {} fails { Failure } {
+    if raw.len() > MAX_POOL_LOAD_BYTES { fail .Evidence("oversized pool load report") }
+    let .Ok(samples) = try std.json.decode<Vec<PoolLoadSeries>>(raw) else { fail .Evidence("invalid pool load report") }
+    let capacities = [1u64, 2u64, 4u64]
+    let widths = [1u64, 2u64, 4u64, 8u64]
+    if samples.len() != capacities.len() * widths.len() || std.json.encode(samples) != raw {
+        fail .Evidence("incomplete or noncanonical pool load report")
+    }
+    let table = "capacity\tcallers\tsamples\tpeak_in_use\tcommands\tconcurrent_full\tconcurrent_median_ns\tconcurrent_p95_ns\t"
+    table.push("commands_per_second\tchecksum\theld_full\theld_median_ns\theld_p95_ns\theld_refusals_per_second\topened\tclosed\n")
+    let elapsed = 0u64
+    let at = 0u64
+    for capacity in capacities {
+        for callers in widths {
+            let series = samples[at]
+            let summary = checked_pool_load(series, capacity, callers, mut elapsed)?
+            append_pool_load(mut table, series, summary)?
+            at += 1
+        }
+    }
+    move table
+}
