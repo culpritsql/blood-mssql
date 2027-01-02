@@ -1,0 +1,96 @@
+namespace checks
+
+test "Browser reply clock binds the allocation and the two sampled reads" {
+    let contract = sampled_browser_reply()
+    let owner = "blood$$mssql_mssql.receive_browser_reply_3ffe39b74686a57694d4d2becd386b$$2ae896aee7d33acfd8f27380b620dc4f"
+    let slots = contract.thread
+    let args = optimizer(.AllocatedReader, owner, "in", "out", .Standard, .Standalone, slots, .None, true)?
+    assert !args.is_empty()
+    assert (try optimizer(.AllocatedReader, owner, "in", "out", .Expanded, .Standalone, slots, .None, true)).is_err()
+    assert (try optimizer(.AllocatedReader, "other", "in", "out", .Standard, .Standalone, slots, .None, true)).is_err()
+    assert (try optimizer(.AllocatedReader, owner, "in", "out", .Standard, .Standalone, .None, .None, true)).is_err()
+    require_clock_profile(contract)?
+    assert static_clock_sites(contract.name) == 3
+    assert assumption_label(.Clock, contract.name).contains("nondecreasing")
+    let counts = clock_read_counts(contract.name)
+    assert counts.len() == contract.goals
+    for reads in counts { assert reads == 2 }
+    assert direct_bindings(contract)? == clock_sequence_binding()
+    let changed = contract.clone()
+    changed.thread = .Some(guarded_release_thread())
+    assert (try require_clock_profile(changed)).is_err()
+    changed = contract.clone()
+    changed.assumption = .None
+    assert (try require_reader_allocation(changed)).is_err()
+    changed = contract.clone()
+    changed.partition_law = .None
+    assert (try require_clock_profile(changed)).is_err()
+    for i in 0..contract.helpers.len() {
+        let missing = contract.clone()
+        let _ = missing.helpers.try_remove(i)
+        assert (try require_reader_allocation(missing)).is_err()
+    }
+}
+
+priv fn browser_timer_fixture() -> str from {} {
+    let source = specimen_allocation().replace("<runtime.call>", FRESH_BYTES_SYMBOL).replace("%count", "1027")
+    let assembly: Vec<str> = [
+        "define void @owner() {", "entry_alloca:",
+        "  %now = call i64 @$CLOCK_PRIMITIVE(i32 8)",
+        "  %carry = icmp ugt i64 %now, -1000000001", "  %next = add i64 %now, 1000000000",
+        "  %end = select i1 %carry, i64 -1, i64 %next",
+        "  %until = call i64 @llvm.umin.i64(i64 %arg_4, i64 %end)", move source,
+        "  %room = extractvalue { i64, i64, i64 } %memory, 2",
+        "  %ok = icmp ugt i64 %room, 1026", "  call void @llvm.assume(i1 %ok)",
+        "  %bytes = extractvalue { i64, i64, i64 } %memory, 0",
+        "  store i64 %bytes, ptr %slot_7, align 8",
+        "  %length = getelementptr inbounds nuw i8, ptr %slot_7, i64 8", "  store i64 0, ptr %length, align 8",
+        "  %capacity = getelementptr inbounds nuw i8, ptr %slot_7, i64 16", "  store i64 %room, ptr %capacity, align 8",
+        "  br label %bb_1", "", "bb_1:",
+        "  %r_69.i.i.i.i = call i64 @$CLOCK_PRIMITIVE(i32 8), !noalias !0",
+        "  %first = icmp ult i64 %r_69.i.i.i.i, %until",
+        "  %r_69.i.i.i.i32 = call i64 @$CLOCK_PRIMITIVE(i32 8), !noalias !9",
+        "  %again = icmp ult i64 %r_69.i.i.i.i32, %until", "  ret void",
+    ]
+    std.text.join(assembly, "\n")
+}
+
+test "Browser reply clock rejects changed timer, capacity and loop inputs" {
+    let owner = browser_timer_fixture()
+    require_browser_deadline(owner)?
+    for (before, after) in [
+        ("-1000000001", "-1000000000"), ("%now, 1000000000", "%now, 1000000001"),
+        ("i64 -1, i64 %next", "i64 0, i64 %next"), ("umin", "umax"),
+        ("1027", "1026"), ("1026", "1025"), ("i1 %ok", "i1 true"),
+        ("%memory, 0", "%memory, 1"), ("%room, ptr %capacity", "%bytes, ptr %capacity"),
+        ("0, ptr %length", "1, ptr %length"), ("br label %bb_1", "br label %late"),
+        ("bb_1:\n", "bb_1:\n  br label %early\n"), ("i32 8), !noalias !0", "i32 0), !noalias !0"),
+        ("i.i, %until", "i.i, %end"), ("i.i32, %until", "i.i32, %end"),
+    ] {
+        let changed = replace_once(owner, before, after)?
+        assert (try require_browser_deadline(changed)).is_err()
+    }
+}
+
+test "Browser reply clock rejects a missing, repeated or redirected sized release" {
+    let call = "  %code = call fastcc i8 @\"$FREE_PAYLOAD_SYMBOL\"(i64 %base, i64 %room, i64 1) #17"
+    let owner = std.text.join([
+        "bb_3:", "  store i64 %kind, ptr %cause, align 8",
+        "  %address = getelementptr inbounds nuw i8, ptr %slot_7, i64 16",
+        "  %room = load i64, ptr %address, align 8", "  %empty = icmp eq i64 %room, 0",
+        "  br i1 %empty, label %done, label %free", "", "free:",
+        "  %bytes = load ptr, ptr %slot_7, align 8", "  %base = ptrtoint ptr %bytes to i64", call.clone(),
+        "  br label %done", "", "done:", "  store i8 1, ptr %__sret, align 1",
+        "  br label %common.ret", "", "common.ret:", "  ret void",
+    ], "\n")
+    require_browser_expiry(owner)?
+    for (before, after) in [
+        ("i64 16", "i64 8"), ("load ptr, ptr %slot_7", "load ptr, ptr %slot_8"),
+        ("i64 %room, 0", "i64 %room, 1"), ("i64 %room, i64 1", "i64 %room, i64 2"),
+        ("label %done, label %free", "label %free, label %done"), (call.clone(), "$call\n$call"),
+        (move call, ""), ("store i8 1", "store i8 0"),
+    ] {
+        let changed = replace_once(owner, before, after)?
+        assert (try require_browser_expiry(changed)).is_err()
+    }
+}

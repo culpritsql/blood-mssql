@@ -201,6 +201,20 @@ arbitrary concurrent cancellation remain external.
 
 ## Receiving a browser reply
 
+The [direct receive proof](../../verification/llvm/mssql.receive_browser_reply.saw)
+takes two nondecreasing samples from the external ARM64 Darwin clock.
+The connection deadline can come first, coincide with the one-second
+timer or follow it. The timer may also saturate. At or past the earlier
+deadline the first checkpoint returns `Timeout` with cancellation masked.
+The descriptor, poller, address and instance remain unread.
+
+Between the two samples the driver requests 1,027 bytes on an uncached
+thread with an empty slab. An [independent allocator check](../../verification/llvm/channels.saw)
+verifies 1,536 writable bytes followed by a zero guard. The owner check
+requires exactly one 1,544-byte charge, restores the task and slab state,
+and [checks release by the same capacity](../../tools/llvm/browser_reply.blood).
+Neither receive nor retry executes in these five cases.
+
 The [receive handoff](../../verification/continuation/mssql.receive_browser_reply.cfg)
 samples one start time. Its [timer contract](../../verification/continuation/mssql.receive_browser_reply.timer.saw)
 checks every pair of 64-bit times against a 65-bit sum. The response
