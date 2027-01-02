@@ -2,18 +2,28 @@
 /// A base value has no nullable length prefix and cannot itself be a variant.
 namespace tds
 
-priv fn variant_property_count(tag: u8) -> u8 fails { Error } {
+// Resolve the property layout once. Fixed-width tags already carry the
+// complete descriptor, including the physical tag and payload width.
+@derive(Copy)
+priv enum VariantBase { Resolved(WireType), Scaled, Decimal, Binary, Text }
+
+@inline(always)
+priv fn variant_properties(tag: u8) -> (u8, VariantBase) fails { Error } {
     match tag {
-        TYPE_GUID | TYPE_DATE => 0,
-        TYPE_TIME | TYPE_DATETIME2 | TYPE_DATETIMEOFFSET => 1,
-        TYPE_DECIMAL | TYPE_NUMERIC | TYPE_VARBINARY | TYPE_BINARY => 2,
-        TYPE_VARCHAR | TYPE_CHAR | TYPE_NVARCHAR | TYPE_NCHAR => 7,
+        TYPE_GUID => (0, .Resolved(.{ sql_type: .Guid, tag, width: 16 })),
+        TYPE_DATE => (0, .Resolved(.{ sql_type: .Date, tag, width: 3 })),
+        TYPE_TIME | TYPE_DATETIME2 | TYPE_DATETIMEOFFSET => (1, .Scaled),
+        TYPE_DECIMAL | TYPE_NUMERIC => (2, .Decimal),
+        TYPE_VARBINARY | TYPE_BINARY => (2, .Binary),
+        TYPE_VARCHAR | TYPE_CHAR | TYPE_NVARCHAR | TYPE_NCHAR => (7, .Text),
         TYPE_VARIANT => fail .Protocol("nested sql_variant"),
-        _ => {
-            let _ = fixed_wire(tag)?
-            0
-        },
+        _ => (0, .Resolved(fixed_wire(tag)?)),
     }
+}
+
+priv fn variant_property_count(tag: u8) -> u8 fails { Error } {
+    let (count, _) = variant_properties(tag)?
+    count
 }
 
 priv fn variant_storage(tag: u8, width: u16, collation: Option<[u8; 5]>) -> WireType fails { Error } {
@@ -31,23 +41,22 @@ priv fn variant_storage(tag: u8, width: u16, collation: Option<[u8; 5]>) -> Wire
 priv fn read_variant_base(mut r: std.bytes.Reader) -> WireType fails { Error } {
     let tag = read_u8(mut r)?
     let count = read_u8(mut r)?
-    if count != variant_property_count(tag)? { fail .Protocol("incorrect sql_variant property count") }
-    match tag {
-        TYPE_GUID => .{ sql_type: .Guid, tag, width: 16 },
-        TYPE_DATE => .{ sql_type: .Date, tag, width: 3 },
-        TYPE_TIME | TYPE_DATETIME2 | TYPE_DATETIMEOFFSET => read_scaled_type(mut r, tag)?,
-        TYPE_DECIMAL | TYPE_NUMERIC => {
+    let (expected, base) = variant_properties(tag)?
+    if count != expected { fail .Protocol("incorrect sql_variant property count") }
+    match base {
+        .Resolved(wire) => wire,
+        .Scaled => read_scaled_type(mut r, tag)?,
+        .Decimal => {
             let precision = read_u8(mut r)?
             let scale = read_u8(mut r)?
             if !valid_precision(precision, scale) { fail .Protocol("invalid sql_variant decimal") }
             .{ sql_type: .Decimal { precision, scale }, tag, width: decimal_width(precision).to_u32() }
         },
-        TYPE_VARBINARY | TYPE_BINARY => variant_storage(tag, read_u16(mut r)?, .None)?,
-        TYPE_VARCHAR | TYPE_CHAR | TYPE_NVARCHAR | TYPE_NCHAR => {
+        .Binary => variant_storage(tag, read_u16(mut r)?, .None)?,
+        .Text => {
             let collation = read_collation(mut r)?
             variant_storage(tag, read_u16(mut r)?, .Some(collation))?
         },
-        _ => fixed_wire(tag)?,
     }
 }
 
@@ -65,6 +74,27 @@ priv fn read_variant_data(mut r: std.bytes.Reader, wire: WireType, code_page: In
     checked_scalar(mut r, wire.sql_type, bytes.to_u8())?
 }
 
+@inline(always)
+priv fn take_variant_box(mut cells: Vec<Value>, i: u64) -> Option<std.Box<Value>> from {} {
+    let prior = take_previous_field(mut cells, i, .Variant)
+    match move prior {
+        .Variant { base, .. } => .Some(move base),
+        _ => .None,
+    }
+}
+
+// A caller can lend an empty box or a base of any type. Only a
+// complete short buffer can outlive that base. Preserve the box itself.
+priv fn take_variant_storage(mut cells: Vec<Value>, i: u64) -> (Option<std.Box<Value>>, Vec<u8>) from {} {
+    match take_variant_box(mut cells, i) {
+        .Some(base) => {
+            let buffer = if base.is_empty() { [] } else { short_field_storage(base.take()) }
+            (.Some(move base), move buffer)
+        },
+        .None => (.None, []),
+    }
+}
+
 priv fn read_variant(
     mut r: std.bytes.Reader, capacity: u32, mut cells: Vec<Value>, i: u64, code_page: InvalidText = .Reject,
 ) -> Value from {} fails { Error } {
@@ -73,18 +103,32 @@ priv fn read_variant(
     check_variant_length(length, capacity)?
     let field = std.bytes.Reader.new(read_span(mut r, length.to_u64())?)
     let wire = read_variant_base(mut field)?
-    let value = read_variant_data(mut field, wire, code_page)?
-    if !field.is_empty() { fail .Protocol("trailing sql_variant data") }
-    let max_bytes = if wire.format is .Data(_) { wire.width.to_u16() } else { 0u16 }
-    // A previous variant can contribute only its one-value box. Replace
-    // the base after validation and always publish the new wire properties.
-    let prior = take_previous_field(mut cells, i, .Variant)
-    let box = match move prior {
-        .Variant { base, .. } => {
+    let size = field.remaining()
+    // Every complete binary or Windows-1252 payload is valid. Other
+    // decoders must succeed before the previous cell can lend its box.
+    let (previous, value) = if wire.format is .Data(encoding) && size <= wire.width
+        && (encoding is .Binary | .Windows1252)
+        && i < cells.len() {
+        let bytes = read_span(mut field, size)?
+        let (previous, storage) = take_variant_storage(mut cells, i)
+        let value = if encoding is .Binary {
+            Value.Binary(owned_payload(bytes, move storage))
+        } else {
+            Value.Text(decode_windows1252(bytes, move storage)?)
+        }
+        (move previous, move value)
+    } else {
+        let value = read_variant_data(mut field, wire, code_page)?
+        if !field.is_empty() { fail .Protocol("trailing sql_variant data") }
+        (take_variant_box(mut cells, i), move value)
+    }
+    let box = match move previous {
+        .Some(base) => {
             base.set(move value)
             move base
         },
-        _ => std.Box.new(move value),
+        .None => std.Box.new(move value),
     }
+    let max_bytes = if wire.format is .Data(_) { wire.width.to_u16() } else { 0u16 }
     .Variant { base: move box, tag: wire.tag, max_bytes, collation: wire.collation }
 }

@@ -28,6 +28,11 @@ Three [storage selection checks](../../verification/llvm/tds.take_field_storage.
 
 For compatible fields the proof starts with a single cell and requires the same row with that slot replaced by a typed NULL. A binary cell with capacity 1 through 8,000 and any valid old length transfers the same address, length and capacity. Separate controls exchange the length and capacity or change the address to null. Every inline text marker for lengths 0 through 23 returns empty storage, regardless of the payload bytes. A static text descriptor with zero capacity and length below 24 or above 8,000 does the same for any nonnegative signed 64-bit length, without reading its payload. Moving previous heap text and detaching shared allocations remain outside these checks.
 
+The [shared buffer selector](../../verification/llvm/tds.short_field_storage.saw)
+also runs directly on the same binary and nonreusable text descriptors.
+Both controls apply to its binary return. The [variant reader](symbolic-values.md#sql_variant)
+can supply a previous boxed value after checking the new span and its width.
+
 Two compiled checks exercise the inline and bulk copy paths of a complete
 short binary value. They cover every length from 1 through 8,000 and the
 eight-byte rowversion case. The prior allocation is uniquely owned, with
