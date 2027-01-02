@@ -1,0 +1,75 @@
+namespace checks
+
+test "only the byte parameter observer receives the reviewed copy profile" {
+    let source = parameter_copy_contract()
+    require_reader_allocation(source)?
+    assert thread_extraction(source) == "Extraction.AllocatedReader@thread(rt=17,allocs=6,bytes=6,deadline=3,copy)"
+    let changed = source.clone()
+    changed.observes = .None
+    assert (try require_reader_allocation(changed)).is_err()
+    changed.observes = .Some("mssql.sql.sql_value")
+    assert (try require_reader_allocation(changed)).is_err()
+    changed = source.clone()
+    changed.helpers = []
+    assert (try require_reader_allocation(changed)).is_err()
+    changed = source.clone()
+    changed.extraction = .LoopReader
+    assert (try require_reader_allocation(changed)).is_err()
+    assert (try optimizer(.LoopReader, "other", "in", "out", .Standard, .Standalone, source.thread)).is_err()
+    changed = source.clone()
+    changed.secondary_control = .None
+    assert (try require_reader_allocation(changed)).is_err()
+    let binding = copy_thread()
+    binding.copy_charge = false
+    changed = source.clone()
+    changed.thread = .Some(binding)
+    assert (try require_reader_allocation(changed)).is_err()
+    changed = row_delivery("tds.ReplyStream.next", first_event_helpers())
+    changed.thread = source.thread
+    assert (try require_reader_allocation(changed)).is_err()
+}
+
+test "copy charging checks both TLS globals and all three address sites" {
+    let binding = ThreadBindings { runtime: 0, copy_charge: true }
+    let source = "@__blood_buffer_copies = hidden thread_local(initialexec) global i64 0, align 8\n"
+    source.push("@__blood_copy_deadline = hidden thread_local(initialexec) global i64 -1, align 8\n")
+    source.push("declare nonnull ptr @llvm.threadlocal.address.p0(ptr nonnull) #8\n")
+    let at = "call align 8 ptr @llvm.threadlocal.address.p0(ptr @__blood_"
+    let count = "${at}buffer_copies)"
+    let deadline = "${at}copy_deadline)"
+    source.push("  %read = $count\n  %limit = $deadline\n  %write = $count\n")
+    let bound = bind_thread_addresses(source, binding)?
+    assert bound.contains("%read = getelementptr i8, ptr @__blood_buffer_copies, i64 0")
+    assert bound.contains("%write = getelementptr i8, ptr @__blood_buffer_copies, i64 0")
+    assert bound.contains("%limit = getelementptr i8, ptr @__blood_copy_deadline, i64 0")
+    assert (try bind_thread_addresses(source, .{ runtime: 0 })).is_err()
+    for broken in [
+        replace_once(source, "i64 0, align", "i64 1, align")?,
+        replace_once(source, "i64 -1, align", "i32 -1, align")?,
+        replace_once(source, "  %write = $count\n", "")?,
+        replace_once(source, deadline, count)?,
+        "${source}  %extra = $deadline\n",
+        "${source}@alias = alias i64, ptr @__blood_buffer_copies\n",
+    ] { assert (try bind_thread_addresses(broken, binding)).is_err() }
+}
+
+test "the buffer copy return must come from one complete helper called by the observer" {
+    let triple = "{ i64, i64, i64 }"
+    let call = "  %v = call fastcc $triple @\"$COPY_RUNTIME\"(i64 1, i64 2, i64 2, i64 1, i64 1, i64 1)"
+    let owner = "define hidden fastcc void @\"sender\"() #7 {\n$call\n  ret void\n}\n"
+    let helper = "define internal fastcc $triple @\"$COPY_RUNTIME\"("
+    helper.push("i64 noundef %arg_0, i64 noundef %arg_1, i64 noundef %arg_2, ")
+    helper.push("i64 noundef %arg_3, i64 noundef %arg_4, i64 noundef %arg_5) #3 {\n")
+    helper.push("  %a = insertvalue $triple poison, i64 %arg_0, 0\n")
+    helper.push("  %b = insertvalue $triple %a, i64 %arg_1, 1\n")
+    helper.push("  %c = insertvalue $triple %b, i64 %arg_2, 2\n  ret $triple %c\n}\n")
+    let ir = "$owner$helper"
+    assert normalize_copy_return(ir, "sender")? == replace_once(ir, "poison", "zeroinitializer")?
+    for broken in [
+        replace_once(ir, "i64 noundef %arg_5", "i32 noundef %arg_5")?,
+        replace_once(ir, call, "")?, replace_once(ir, call, "$call\n$call")?,
+        replace_once(ir, "%arg_2, 2", "%arg_2, 1")?,
+        replace_once(ir, "  %b =", "  %used = extractvalue $triple %a, 0\n  %b =")?,
+        "$ir$helper",
+    ] { assert (try normalize_copy_return(broken, "sender")).is_err() }
+}

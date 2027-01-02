@@ -1,0 +1,59 @@
+set_path_sat_solver "z3";
+enable_what4_eval;
+
+// One copy and one fresh allocation are available on this thread.
+let copy_count n = do {
+    llvm_points_to (llvm_global "__blood_buffer_copies") (llvm_term n);
+    llvm_points_to (llvm_global "__blood_copy_deadline") (llvm_term {{ 1 : [64] }});
+};
+
+// The two smallest byte classes reserve an eight-byte guard after
+// the usable capacity. The unused payload tail is uninitialized.
+let copied_bytes out size bytes = do {
+    let room = {{ if size <= 24 then 24 else 56 : [64] }};
+    copy <- uncached_block room;
+    let grant = llvm_cast_pointer copy (llvm_array 64 (llvm_int 8));
+    let zero_word = llvm_term {{ 0 : [64] }};
+    llvm_conditional_points_to_at_type {{ size <= 24 }} (llvm_elem grant 24) (llvm_int 64) zero_word;
+    llvm_conditional_points_to_at_type {{ size > 24 }} (llvm_elem grant 56) (llvm_int 64) zero_word;
+    adapter_value out {{ 9 : [8] }};
+    llvm_points_to_at_type (adapter_field out 1) (llvm_pointer (llvm_int 8)) copy;
+    llvm_points_to (adapter_field out 2) (llvm_term size);
+    llvm_points_to (adapter_field out 3) (llvm_term room);
+    _ <- for (eval_list {{ [0..31] : [32][64] }}) (\offset -> do {
+        let destination = llvm_elem grant (eval_int offset);
+        llvm_conditional_points_to {{ offset < size }} destination (llvm_term {{ bytes @ offset }});
+    });
+    return ();
+};
+
+// Use the exact descriptor domain returned by observe_udt for every
+// nonempty input, including equality at the remaining allowance.
+copied <- verify_reader (do {
+    uncached_thread;
+    llvm_alloc_global "__blood_buffer_copies";
+    llvm_alloc_global "__blood_copy_deadline";
+    copy_count {{ 0 : [64] }};
+    size <- llvm_fresh_var "length" (llvm_int 64);
+    left <- llvm_fresh_var "remaining" (llvm_int 64);
+    llvm_precond {{ (size > 0) && (size <= 32) && (size <= left) }};
+    bytes <- llvm_fresh_var "payload" (llvm_array 32 (llvm_int 8));
+    storage <- llvm_alloc_readonly (llvm_array 32 (llvm_int 8));
+    value <- llvm_alloc_readonly (llvm_array 6 (llvm_int 64));
+    let payload = llvm_struct_value [llvm_elem storage 0,llvm_term size,llvm_term {{ 32 : [64] }}];
+    let descriptor = llvm_struct_type [llvm_pointer (llvm_int 8), llvm_int 64, llvm_int 64];
+    let caller = do {
+        llvm_points_to_at_type (llvm_elem value 0) (llvm_int 8) (llvm_term {{ 5 : [8] }});
+        llvm_points_to_at_type (llvm_elem value 1) descriptor payload;
+        llvm_points_to storage (llvm_term bytes);
+    };
+    caller;
+    budget <- llvm_alloc (llvm_int 64);
+    llvm_points_to budget (llvm_term left);
+    out <- result_buffer 4;
+    llvm_execute_func [out,value,budget];
+    llvm_points_to budget (llvm_term {{ left - size }});
+    caller;
+    copy_count {{ 1 : [64] }};
+    copied_bytes out size bytes;
+});
