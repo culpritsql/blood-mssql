@@ -1,0 +1,111 @@
+namespace checks
+
+test "live audit reads one saved run without running SQL Server or accepting selection flags" {
+    let opts = parse_options(["audit-live", "--from", "existing outputs"])?
+    assert opts.task == .AuditLive && opts.source_directory == .Some("existing outputs")
+    let invalid: Vec<Vec<str>> = [
+        ["audit-live"], ["audit-live", "--from", ""], ["audit-live", "--from", "a", "--from", "b"],
+        ["audit-live", "--from", "a", "--reports", "b"], ["audit-live", "--from", "a", "--client", "go"],
+        ["audit-live", "--from", "a", "--measure-pool"], ["audit-live", "--from", "a", "--measure-rows"],
+        ["audit-live", "--from", "a", "--with-dialect"], ["audit-live", "--from", "a", "--visit"],
+    ]
+    for args in invalid { assert (try parse_options(args)) is .Err(.Usage(_)) }
+}
+
+priv fn saved_rows(visit: bool) -> Vec<RowSeries> {
+    let jobs = row_cases(visit)
+    let rows: Vec<RowSeries> = []
+    for job in jobs { rows.push(row_fixture(job)) }
+    for i in 0..jobs.len() { rows.push(row_fixture(jobs[jobs.len() - 1 - i])) }
+    move rows
+}
+
+test "live audit requires every row series in both orders and checks the final trial" {
+    for visit in [false, true] {
+        let rows = saved_rows(visit)
+        let raw = std.json.encode(rows)
+        let table = row_timings_table(raw, visit)?
+        let lines = table.trim().split("\n")
+        assert lines.len() == rows.len() + 1
+        assert lines[1].starts_with("Forward\tNumeric.Buffered\t")
+        assert lines[rows.len()].starts_with("Reverse\tNumeric.Buffered\t")
+        assert table.contains("Reverse\tUnicode.Visit\t") == visit
+        assert (try row_timings_table(raw, !visit)) is .Err(.Evidence(_))
+        assert (try row_timings_table("$raw\n", visit)) is .Err(.Evidence(_))
+        let last = rows.len() - 1
+        rows[last].samples[BENCHMARK_SAMPLES - 1].digest += 1
+        assert (try row_timings_table(std.json.encode(rows), visit)) is .Err(.Evidence(_))
+        rows[last] = row_fixture(row_cases()[1])
+        assert (try row_timings_table(std.json.encode(rows), visit)) is .Err(.Evidence(_))
+    }
+}
+
+priv fn save_live_measurements(opts: Options) needs { std.sys.Fs } fails { Failure } {
+    create_dir("run")?
+    for name in ["tree", "complete"] { write_text("run/$name", "0123456789abcdef0123456789abcdef01234567\n")? }
+    write_text("run/compiler", "blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)\n")?
+    write_text("run/invocation.tsv", invocation_table(opts, 123))?
+    write_text("run/server", "$SERVER_IMAGE\n17.0.5075.4 Enterprise Developer Edition (64-bit)\n")?
+    write_text("run/observer", "blood-lab-confirmed\n")?
+    if opts.measure_pool {
+        let reuse = std.json.encode(sample_timings())
+        let load = std.json.encode(load_matrix())
+        write_text("run/pool-samples.json", reuse)?
+        write_text("run/pool-timings.tsv", pool_timings_table(reuse)?)?
+        write_text("run/pool-load-samples.json", load)?
+        write_text("run/pool-load-timings.tsv", pool_load_table(load)?)?
+    }
+    if opts.measure_rows {
+        if opts.visit { write_text("run/delivery.tsv", delivery_table(.Live))? }
+        let raw = std.json.encode(saved_rows(opts.visit))
+        write_text("run/row-samples.json", raw)?
+        write_text("run/row-timings.tsv", row_timings_table(raw, opts.visit)?)?
+    }
+}
+
+@tag("host")
+test "live audit binds the measurement inventory and optional visit passes to the saved run" {
+    for (pool, rows, visit) in [
+        (true, false, false), (false, true, false), (false, true, true), (true, true, false), (true, true, true),
+    ] {
+        provide { std.sys.MemFs } {
+            let opts = Options { task: .Live, measure_pool: pool, measure_rows: rows, visit }
+            save_live_measurements(opts)?
+            let result = audit_live("run")?
+            assert result.contains("Fresh\t1\t25") == pool
+            assert result.contains("held_full") == pool
+            assert result.contains("Forward\tNumeric.Pull\t") == rows
+            assert result.contains("Reverse\tUnicode.Visit\t") == visit
+            write_text("run/invocation.tsv", invocation_table(Options { task: .Live, measure_pool: !pool, measure_rows: !rows }, 123))?
+            assert (try audit_live("run")) is .Err(.Evidence(_))
+        }
+    }
+}
+
+@tag("host")
+test "live audit rejects stale summaries, invalid counters and a mismatched server or completion marker" {
+    provide { std.sys.MemFs } {
+        let opts = Options { task: .Live, provider: true, measure_pool: true, measure_rows: true, visit: true }
+        save_live_measurements(opts)?
+        let _ = audit_live("run")?
+        let load = load_matrix()
+        load[11].closed -= 1
+        for (name, replacement) in [
+            ("complete", "1111111111111111111111111111111111111111\n"),
+            ("compiler", "other compiler\n"), ("server", "17.0.5075.4 Developer Edition"),
+            ("observer", "not confirmed\n"), ("delivery.tsv", delivery_table(.Profile)),
+            ("invocation.tsv", invocation_table(Options { task: .Compare }, 123)),
+            ("pool-load-samples.json", std.json.encode(load)), ("row-samples.json", "[]"),
+            ("pool-timings.tsv", "stale"), ("pool-load-timings.tsv", "stale"), ("row-timings.tsv", "stale"),
+        ] {
+            let path = "run/$name"
+            let saved = read_text(path)?
+            write_text(path, replacement)?
+            assert (try audit_live("run")) is .Err(.Evidence(_))
+            write_text(path, saved)?
+        }
+        let _ = audit_live("run")?
+        write_text("run/extra", "unexpected")?
+        assert (try audit_live("run")) is .Err(.Evidence(_))
+    }
+}

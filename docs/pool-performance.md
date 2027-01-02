@@ -17,6 +17,8 @@ Append `--with-dialect` to include the optional provider. After the ordinary liv
 | [Connection reuse](../tests/live/pool_timing_tests.blood) | `pool-samples.json` | `pool-timings.tsv` | [Reuse checks](../tools/performance/pool_samples.blood) |
 | [Pool load](../tests/live/pool_load_tests.blood) | `pool-load-samples.json` | `pool-load-timings.tsv` | [Load checks](../tools/performance/pool_load.blood) |
 
+The [offline audit](testing.md#live-sql-server) rebuilds both tables from a completed measurement directory. It checks every retry and refusal as well as the final pool and socket counters.
+
 ## Pool load and forced saturation
 
 The load test starts a new pool for each combination of 1, 2 or 4 slots and 1, 2, 4 or 8 callers. Each pool runs two experiments in order, each with three warm-ups and 25 measured samples. A sample covers one complete group of callers.
