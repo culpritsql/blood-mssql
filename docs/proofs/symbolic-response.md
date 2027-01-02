@@ -171,6 +171,15 @@ The typed case accepts query and RPC without an earlier failure. The
 ordered query can follow an ERROR. Its original diagnostic and failure
 bit must survive delivery.
 
+The LLVM queue still occupies exactly 13 read-only bytes. The oracle takes
+those bytes from the prefix of an arbitrary array. A separate [projection
+law](../../verification/llvm/tds.ReplyStream.next_batch.saw) proves that
+every 13-byte input embeds in such an array and that zeroing all later
+bytes preserves the failure stage, cursor, null decisions and both
+four-byte reads. This lets Yices check the delivery obligations without
+a symbolic array update. Each compiled entry still runs its own checks
+and controls.
+
 These calls include the [uncached allocation](response-loops.md#committing-one-decoded-row)
 with one spare row descriptor and no active named call. They require a
 fresh two-cell vector, the exact active value bytes or typed nulls, a
