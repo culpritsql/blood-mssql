@@ -10,9 +10,40 @@ priv struct LiveRecord {
 priv struct LiveSerialized {
     priv path: Vec<u8>,
     priv shape: Vec<u8>,
+    priv place: Vec<u8>,
     priv path_bytes: Vec<u8>,
     priv shape_bytes: Vec<u8>,
+    priv place_bytes: Vec<u8>,
     priv missing: Option<Vec<u8>>,
+}
+
+priv fn verify_rebound_values(mut c: mssql.Conn, source: LiveSerialized)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.test.Asserts }
+    fails { Error }
+{
+    // The adapter binds bytes. Only the server knows which CLR type to construct.
+    let statement = "DECLARE @h hierarchyid = CONVERT(hierarchyid, ?1), @g geometry = CONVERT(geometry, ?2), "
+    statement.push("@p geography = CONVERT(geography, ?3); ")
+    statement.push("SELECT @h, @g, @p, @h.ToString(), @g.STSrid, @g.STX, @g.STY, @p.STSrid, @p.Lat, @p.Long")
+    let echoed = query(mut c, statement, [
+        .Bytes(source.path.clone()), .Bytes(source.shape.clone()), .Bytes(source.place.clone()),
+    ])?
+    assert echoed.items.len() == 1
+    assert echoed.items[0].vals == [
+        sql.Val.Bytes(source.path_bytes.clone()), .Bytes(source.shape_bytes.clone()), .Bytes(source.place_bytes.clone()),
+        .Text("/1/2/"), .Int(4326), .Real(12.5), .Real(-7.25), .Int(4326), .Real(-30.25), .Real(60.5),
+    ]
+}
+
+priv fn verify_invalid_geometry(mut c: mssql.Conn)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, tls.Tls, std.test.Asserts }
+{
+    let assert .Err(error) = try query(mut c, "SELECT CONVERT(geometry, ?)", [.Bytes([0xff])])
+    let assert .Some(driver) = error.driver
+    assert error.code == .Internal && driver.kind == .Server
+    assert driver.stage == .Receive && driver.outcome == .Completed
+    let assert .Some(server) = driver.server
+    assert server.number == 6522
 }
 
 priv fn verify_serialized_types(mut c: mssql.Conn)
@@ -20,12 +51,17 @@ priv fn verify_serialized_types(mut c: mssql.Conn)
     fails { Error }
 {
     let query_text = "DECLARE @h hierarchyid = hierarchyid::Parse(N'/1/2/'); DECLARE @g geometry = geometry::Point(12.5,-7.25,4326); "
-    query_text.push("SELECT @g AS shape, CAST(NULL AS hierarchyid) AS missing, @h AS path, ")
-    query_text.push("CONVERT(varbinary(892), @h) AS path_bytes, CONVERT(varbinary(max), @g) AS shape_bytes")
+    query_text.push("DECLARE @p geography = geography::Point(-30.25,60.5,4326); ")
+    query_text.push("SELECT @g AS shape, CAST(NULL AS hierarchyid) AS missing, @h AS path, @p AS place, ")
+    query_text.push("CONVERT(varbinary(892), @h) AS path_bytes, CONVERT(varbinary(max), @g) AS shape_bytes, ")
+    query_text.push("CONVERT(varbinary(max), @p) AS place_bytes")
     let rows = query_as<LiveSerialized>(mut c, query_text, [])?
     assert rows.len() == 1 && rows[0].missing.is_none()
     assert !rows[0].path.is_empty() && rows[0].path == rows[0].path_bytes
     assert !rows[0].shape.is_empty() && rows[0].shape == rows[0].shape_bytes
+    assert !rows[0].place.is_empty() && rows[0].place == rows[0].place_bytes
+    verify_invalid_geometry(mut c)
+    verify_rebound_values(mut c, rows[0])?
 
     // A binary value cannot satisfy a text field in a derived row.
     let wrong = "SELECT 1 AS id, hierarchyid::Parse(N'/1/') AS label"
