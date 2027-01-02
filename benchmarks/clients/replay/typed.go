@@ -13,12 +13,13 @@ const (
 	largeValueCount = 256
 )
 
-// Include each field's length bytes. Even when a PLP crosses a packet
-// boundary, all rows reuse one of two complete encodings.
+// Include each field's length bytes and any PLP chunk markers. Encode
+// both non-NULL alternatives just once, before starting the client.
 type valuePair struct {
 	info      []byte // TYPE_INFO
 	odd, even []byte
 	userType  uint32
+	nullable  bool
 }
 
 type typedColumn struct {
@@ -36,29 +37,14 @@ func single(count uint64, values valuePair) typedFixture {
 }
 
 func typedShape(shape string) (typedFixture, error) {
+	if values, ok := fixedScalar(shape); ok {
+		return single(typedCount, values), nil
+	}
 	switch shape {
-	case "Bit":
-		return single(typedCount, bitValues()), nil
-	case "TinyInt":
-		return single(typedCount, fixed(0x30, []byte{7}, []byte{251})), nil
-	case "SmallInt":
-		return single(typedCount, fixed(0x34, smallInt(-12345), smallInt(23456))), nil
-	case "Int":
-		return single(typedCount, intValues()), nil
-	case "BigInt":
-		return single(typedCount, bigIntValues()), nil
-	case "Real":
-		return single(typedCount, fixed(0x3b, realValue(-123.125), realValue(456.5))), nil
-	case "Float":
-		return single(typedCount, fixed(0x3e, floatValue(-1234567.625), floatValue(987654.125))), nil
 	case "Decimal":
 		return single(typedCount, decimalValues()), nil
 	case "Decimal38":
 		return single(typedCount, numericValues()), nil
-	case "SmallMoney":
-		return single(typedCount, fixed(0x7a, intValue(-1_231_250), intValue(54_328_750))), nil
-	case "Money":
-		return single(typedCount, fixed(0x3c, money(-12_345_676_250), money(9_876_541_250))), nil
 	case "Date":
 		return single(typedCount, dateValues()), nil
 	case "Time":
@@ -67,10 +53,6 @@ func typedShape(shape string) (typedFixture, error) {
 		return single(typedCount, dateTime2Values()), nil
 	case "DateTimeOffset":
 		return single(typedCount, offsetValues()), nil
-	case "SmallDateTime":
-		return single(typedCount, smallDateTimeValues()), nil
-	case "DateTime":
-		return single(typedCount, dateTimeValues()), nil
 	case "Guid":
 		return single(typedCount, guidValues()), nil
 	case "Binary":
@@ -98,14 +80,24 @@ func typedShape(shape string) (typedFixture, error) {
 	case "Xml":
 		return single(lobCount, xmlValues()), nil
 	case "BinaryMax":
-		return single(largeValueCount, binaryMaxValues()), nil
+		return single(largeValueCount, binaryMaxValues(knownTotal)), nil
 	case "UnicodeMax":
-		return single(largeValueCount, unicodeMaxValues()), nil
+		return single(largeValueCount, unicodeMaxValues(knownTotal)), nil
 	case "MixedRow":
 		return typedFixture{typedCount, []typedColumn{
 			{"k", bigIntValues()}, {"enabled", bitValues()}, {"amount", decimalValues()},
 			{"changed", dateTime2Values()}, {"id", guidValues()}, {"payload", varBinaryValues()}, {"label", labelValues()},
 		}}, nil
+	case "Char":
+		return single(typedCount, charValues()), nil
+	case "NChar":
+		return single(typedCount, ncharValues()), nil
+	case "RowVersion":
+		return single(typedCount, rowVersionValues()), nil
+	case "BinaryPlp":
+		return single(largeValueCount, binaryMaxValues(unknownTotal)), nil
+	case "UnicodePlp":
+		return single(largeValueCount, unicodeMaxValues(unknownTotal)), nil
 	default:
 		return typedFixture{}, errors.New("unknown shape")
 	}
@@ -116,22 +108,40 @@ func (fixture typedFixture) metadata() []byte {
 	binary.LittleEndian.PutUint16(data[1:], uint16(1+len(fixture.columns)))
 	for _, c := range fixture.columns {
 		data = binary.LittleEndian.AppendUint32(data, c.userType)
-		data = append(data, 0, 0) // NOT NULL
+		var flags byte
+		if c.nullable {
+			flags = 1
+		}
+		data = append(data, flags, 0)
 		data = append(data, c.info...)
 		data = shortName(data, c.name)
 	}
 	return data
 }
 
-func (fixture typedFixture) suffixes() (odd, even []byte) {
+// Nullable fields use ROW and zero length on the second row in each
+// group of four. The last row still carries the even non-NULL value.
+type rowCycle [4][]byte
+
+func (v valuePair) cycle() rowCycle {
+	second := v.even
+	if v.nullable {
+		second = []byte{0}
+	}
+	return rowCycle{v.odd, second, v.odd, v.even}
+}
+
+func (fixture typedFixture) suffixes() rowCycle {
 	if len(fixture.columns) == 1 {
-		return fixture.columns[0].odd, fixture.columns[0].even
+		return fixture.columns[0].cycle()
 	}
+	var suffixes rowCycle
 	for _, c := range fixture.columns {
-		odd = append(odd, c.odd...)
-		even = append(even, c.even...)
+		for i, field := range c.cycle() {
+			suffixes[i] = append(suffixes[i], field...)
+		}
 	}
-	return odd, even
+	return suffixes
 }
 
 func typedRows(shape string) ([]byte, uint64, error) {
@@ -140,22 +150,21 @@ func typedRows(shape string) ([]byte, uint64, error) {
 		return nil, 0, err
 	}
 	const rowPrefix, doneBytes = 1 + 4, 1 + 2 + 2 + 8
-	odd, even := fixture.suffixes()
-	pairSize := 2*rowPrefix + len(odd) + len(even)
-	data := slices.Grow(fixture.metadata(), int(fixture.count/2)*pairSize+doneBytes)
-	for n := uint64(1); n <= fixture.count; n++ {
-		data = binary.LittleEndian.AppendUint32(append(data, rowToken), uint32(n))
-		if n%2 == 1 {
-			data = append(data, odd...)
-		} else {
-			data = append(data, even...)
-		}
+	cycle := fixture.suffixes()
+	size := rowPrefix * len(cycle)
+	for _, field := range cycle {
+		size += len(field)
+	}
+	data := slices.Grow(fixture.metadata(), int(fixture.count)/len(cycle)*size+doneBytes)
+	for i := 0; i < int(fixture.count); i++ {
+		data = binary.LittleEndian.AppendUint32(append(data, rowToken), uint32(i+1))
+		data = append(data, cycle[i%len(cycle)]...)
 	}
 	return data, fixture.count, nil
 }
 
-// Counts are even. Change only the last column of the last row, including
-// its length markers. The first six values of a MixedRow remain untouched.
+// Change only the final field, including its length markers. Keep the
+// first six fields of a MixedRow unchanged.
 func replaceLastValue(shape string, data []byte) ([]byte, error) {
 	fixture, err := typedShape(shape)
 	if err != nil {

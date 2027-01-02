@@ -5,10 +5,12 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
+	"strings"
 	"testing"
 )
 
-// Widths include any length and PLP markers. The pinned identity covers
+// Non-NULL widths include length and PLP markers. The pinned identity covers
 // the entire ordinary response including TDS headers and packet boundaries.
 type typedCase struct {
 	name            string
@@ -52,6 +54,22 @@ func TestTypedReplies(t *testing.T) {
 		{"BinaryMax", 256, 10016, 14016, 3080502, "344d11c2ad56eea6bf3b058f94d5988796e1b40b7dad3e9e761d13104b1eceee"},
 		{"UnicodeMax", 256, 10016, 14016, 3080507, "4b94433374b9b66b301055a544d880150d07fd14b25e67221865ccb823ed4571"},
 		{"MixedRow", 16384, 189, 249, 3673862, "a0a628bfbf8554941cc5c49a98d987e634f904220fb763e7976d66eb6fec0cbb"},
+		{"NullableBit", 16384, 2, 2, 110741, "0a4c6076e4dc9eef267485b2680d34a18e81f34122ba8cce186d459c973343f1"},
+		{"NullableTinyInt", 16384, 2, 2, 110741, "0d40d3c12992a5e60cf1ce26cebb2b9f0d60d82bdfa45a795c53c7481570fe4e"},
+		{"NullableSmallInt", 16384, 3, 3, 123045, "8f2be75d1920801870bcf850cfddf79f83c76b0fceaa7342f9c3ecb0907f9b81"},
+		{"NullableInt", 16384, 5, 5, 147645, "7178de94984bc5e37f7bf1243a6cca5f09c73052c3d4aadecf5fb01dec24857a"},
+		{"NullableBigInt", 16384, 9, 9, 196845, "7301877eee0463a534a673cf441e7bac5e136ba0c786c582b08e7d8bd5713454"},
+		{"NullableReal", 16384, 5, 5, 147645, "93cf002e9a13ba90066727ab369e28993d778dbe2c1e89484c6a091f4b1807e5"},
+		{"NullableFloat", 16384, 9, 9, 196845, "fb59b3e358e3e7211c0635645d130fef45013f14f36b09d5b63fefb8378a84f0"},
+		{"NullableSmallMoney", 16384, 5, 5, 147645, "796fa2fe48f7e4bee1c651c97ecd5e90aea064ebbb1c58cd66bb54e8faf8eea8"},
+		{"NullableMoney", 16384, 9, 9, 196845, "e58ddf577f2dce7205bf4610f2e46b7a3ef533db3f8c381eec563fe13705dc9c"},
+		{"NullableSmallDateTime", 16384, 5, 5, 147645, "941d207f54552e41fa7022c9178d6321d8c775041687956e3355f0ce8f293f84"},
+		{"NullableDateTime", 16384, 9, 9, 196845, "c931e6ea748dc5ce071085b21c1d8944583320556e479430bf4bef3064b4c2e1"},
+		{"Char", 16384, 34, 34, 639659, "134e387a16d3bb7fc733914c17e2a7b2793c0c278036b7396eb9d1b3f6e679c6"},
+		{"NChar", 16384, 66, 66, 1164475, "6f35d198d86002df47360b2aff3b0ddd798afa87c93720337f2dceea0f75ba5b"},
+		{"RowVersion", 16384, 10, 10, 246046, "141ecb568eb1d1f7f421b4c4a57ae351eff5a767eaf5e603827ff0ad1cfd0e1d"},
+		{"BinaryPlp", 256, 10024, 14028, 3083062, "d43096ae7ece2aecc3558d4e48fa72e47fe1883a984426201e30a5d0a37dee90"},
+		{"UnicodePlp", 256, 10024, 14028, 3083067, "008e316650d9572d382b73d0485aede66ce6bedeb1c65b4432a8dc30e2d385de"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -66,17 +84,72 @@ func TestTypedReplies(t *testing.T) {
 			if !ok {
 				t.Fatal("missing final SELECT row count")
 			}
-			odd, even := checkAlternation(t, tc, rows)
+			odd, even := checkFields(t, tc, rows)
 			checkTypedControls(t, tc.name, rows, done, odd, even)
 		})
 	}
 }
 
-// Locate the rows using the published cardinality and field widths, without
-// sharing the encoder's type definitions or its choice of odd/even data.
-func checkAlternation(t *testing.T, tc typedCase, rows []byte) ([]byte, []byte) {
+// Read each ordinal and its expected field bytes without using the
+// encoder's row cycle. NULL must be exactly one zero length octet.
+func verifyRows(data []byte, count int, fields ...[]byte) error {
+	for index := range count {
+		if len(data) < 5 || data[0] != 0xd1 || binary.LittleEndian.Uint32(data[1:]) != uint32(index+1) {
+			return fmt.Errorf("wrong token or ordinal at row %d", index+1)
+		}
+		rest, ok := bytes.CutPrefix(data[5:], fields[index%len(fields)])
+		if !ok {
+			return fmt.Errorf("wrong field at row %d", index+1)
+		}
+		data = rest
+	}
+	if len(data) != 0 {
+		return fmt.Errorf("extra row bytes: %d", len(data))
+	}
+	return nil
+}
+
+// A nullable field uses the same fixed-width samples as its non-nullable
+// counterpart. Check its complete metadata, including flag and width.
+func verifyNullable(data []byte, tc typedCase, base string) ([]byte, []byte, error) {
+	family := map[string]byte{
+		"Bit": 0x68, "TinyInt": 0x26, "SmallInt": 0x26, "Int": 0x26, "BigInt": 0x26,
+		"Real": 0x6d, "Float": 0x6d, "SmallMoney": 0x6e, "Money": 0x6e,
+		"SmallDateTime": 0x6f, "DateTime": 0x6f,
+	}
+	fixed, err := typedShape(base)
+	if err != nil {
+		return nil, nil, err
+	}
+	values := fixed.columns[0]
+	width := byte(tc.odd - 1)
+	if len(values.odd) != tc.odd-1 || len(values.even) != tc.even-1 || tc.odd != tc.even {
+		return nil, nil, fmt.Errorf("non-NULL width mismatch for %s", base)
+	}
+	header := []byte{
+		0x81, 2, 0, 0, 0, 0, 0, 0, 0, 0x38, 1, 'n', 0,
+		0, 0, 0, 0, 1, 0, family[base], width, 1, 'v', 0,
+	}
+	rows, ok := bytes.CutPrefix(data, header)
+	if !ok {
+		return nil, nil, fmt.Errorf("unexpected %s metadata", base)
+	}
+	odd := append([]byte{width}, values.odd...)
+	even := append([]byte{width}, values.even...)
+	return odd, even, verifyRows(rows, tc.rows, odd, []byte{0}, odd, even)
+}
+
+func checkFields(t *testing.T, tc typedCase, rows []byte) ([]byte, []byte) {
 	t.Helper()
-	const prefix = 5 // ROW and INT ordinal
+	if base, ok := strings.CutPrefix(tc.name, "Nullable"); ok {
+		odd, even, err := verifyNullable(rows, tc, base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return odd, even
+	}
+	// Locate the alternating rows using independent counts and widths.
+	const prefix = 5
 	size := tc.rows / 2 * (2*prefix + tc.odd + tc.even)
 	if len(rows) <= size {
 		t.Fatal("no metadata or missing row bytes")
@@ -87,15 +160,8 @@ func checkAlternation(t *testing.T, tc typedCase, rows []byte) ([]byte, []byte) 
 	if bytes.Equal(odd, even) {
 		t.Fatal("alternating values coincide")
 	}
-	for n := 1; n <= tc.rows; n++ {
-		field := odd
-		if n%2 == 0 {
-			field = even
-		}
-		if rest[0] != 0xd1 || binary.LittleEndian.Uint32(rest[1:]) != uint32(n) || !bytes.HasPrefix(rest[prefix:], field) {
-			t.Fatalf("wrong ordinal, token or field at row %d", n)
-		}
-		rest = rest[prefix+len(field):]
+	if err := verifyRows(rest, tc.rows, odd, even); err != nil {
+		t.Fatal(err)
 	}
 	if tc.name == "MixedRow" {
 		// Only the last NVARCHAR label changes. It includes a two-byte length
@@ -123,7 +189,7 @@ func checkTypedControls(t *testing.T, shape string, rows, done, odd, even []byte
 }
 
 func TestTypedFixtureGuards(t *testing.T) {
-	for _, name := range []string{"", "int", "DateTimeOffset ", "Unknown", "MixedRows"} {
+	for _, name := range []string{"", "int", "DateTimeOffset ", "Unknown", "MixedRows", "NullableGuid", "NullableNullableInt", "BinaryPLP"} {
 		if _, err := dataReply(name); err == nil {
 			t.Errorf("accepted shape %q", name)
 		}
@@ -133,5 +199,74 @@ func TestTypedFixtureGuards(t *testing.T) {
 	}
 	if _, err := replaceLastValue("Guid", []byte{0}); err == nil {
 		t.Fatal("replaced a missing or truncated final GUID")
+	}
+}
+
+func TestNullableGuards(t *testing.T) {
+	tc := typedCase{name: "NullableBit", rows: 4, odd: 2, even: 2}
+	full, _, err := typedRows(tc.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const metadata = 24
+	sample := full[:metadata+7+6+7+7]
+	if _, _, err := verifyNullable(sample, tc, "Bit"); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []struct {
+		name        string
+		offset      int
+		replacement byte
+	}{
+		{"missing nullable flag", 17, 0}, {"wrong family", 19, 0x26}, {"wrong width", 20, 2},
+		{"unexpected NULL", metadata + 5, 0}, {"missing NULL", metadata + 7 + 5, 1},
+		{"wrong value", metadata + 6, 0},
+	} {
+		altered := bytes.Clone(sample)
+		altered[bad.offset] = bad.replacement
+		if _, _, err := verifyNullable(altered, tc, "Bit"); err == nil {
+			t.Error("accepted", bad.name)
+		}
+	}
+}
+
+func TestUnknownTotalPlp(t *testing.T) {
+	for _, kind := range []string{"Binary", "Unicode"} {
+		t.Run(kind, func(t *testing.T) {
+			known, err := typedShape(kind + "Max")
+			if err != nil {
+				t.Fatal(err)
+			}
+			streamed, err := typedShape(kind + "Plp")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(known.metadata(), streamed.metadata()) {
+				t.Fatal("different MAX metadata")
+			}
+			a, b := known.columns[0], streamed.columns[0]
+			checkPlpChunks(t, a.odd, b.odd, 4095, 4095, 1810)
+			checkPlpChunks(t, a.even, b.even, 4095, 4095, 4095, 1715)
+		})
+	}
+}
+
+func checkPlpChunks(t *testing.T, known, streamed []byte, lengths ...int) {
+	t.Helper()
+	if len(streamed) < 8 || binary.LittleEndian.Uint64(streamed) != 0xfffffffffffffffe {
+		t.Fatal("expected unknown PLP total")
+	}
+	streamed = streamed[8:]
+	payload := known[12 : len(known)-4]
+	for i, n := range lengths {
+		if len(streamed) < 4+n || int(binary.LittleEndian.Uint32(streamed)) != n ||
+			len(payload) < n || !bytes.Equal(payload[:n], streamed[4:4+n]) {
+			t.Fatalf("wrong length or payload in chunk %d", i)
+		}
+		streamed = streamed[4+n:]
+		payload = payload[n:]
+	}
+	if len(payload) != 0 || !bytes.Equal(streamed, []byte{0, 0, 0, 0}) {
+		t.Fatal("truncated payload or invalid PLP terminator")
 	}
 }

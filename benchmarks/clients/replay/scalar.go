@@ -3,6 +3,14 @@ package main
 import (
 	"encoding/binary"
 	"math"
+	"strings"
+)
+
+const (
+	bitNType      = 0x68
+	floatNType    = 0x6d
+	moneyNType    = 0x6e
+	dateTimeNType = 0x6f
 )
 
 func fixed(tag byte, odd, even []byte) valuePair {
@@ -11,6 +19,46 @@ func fixed(tag byte, odd, even []byte) valuePair {
 
 func byteLength(info, odd, even []byte) valuePair {
 	return valuePair{info: info, odd: append([]byte{byte(len(odd))}, odd...), even: append([]byte{byte(len(even))}, even...)}
+}
+
+// Fixed and nullable columns share exact payloads. The nullable family
+// adds its byte width to TYPE_INFO and a length octet to each non-NULL value.
+func fixedScalar(shape string) (valuePair, bool) {
+	base, nullable := strings.CutPrefix(shape, "Nullable")
+	var values valuePair
+	var family byte
+	switch base {
+	case "Bit":
+		values, family = bitValues(), bitNType
+	case "TinyInt":
+		values, family = fixed(0x30, []byte{7}, []byte{251}), intNType
+	case "SmallInt":
+		values, family = fixed(0x34, smallInt(-12345), smallInt(23456)), intNType
+	case "Int":
+		values, family = intValues(), intNType
+	case "BigInt":
+		values, family = bigIntValues(), intNType
+	case "Real":
+		values, family = fixed(0x3b, realValue(-123.125), realValue(456.5)), floatNType
+	case "Float":
+		values, family = fixed(0x3e, floatValue(-1234567.625), floatValue(987654.125)), floatNType
+	case "SmallMoney":
+		values, family = fixed(0x7a, intValue(-1_231_250), intValue(54_328_750)), moneyNType
+	case "Money":
+		values, family = fixed(0x3c, money(-12_345_676_250), money(9_876_541_250)), moneyNType
+	case "SmallDateTime":
+		values, family = smallDateTimeValues(), dateTimeNType
+	case "DateTime":
+		values, family = dateTimeValues(), dateTimeNType
+	default:
+		return valuePair{}, false
+	}
+	if nullable {
+		info := []byte{family, byte(len(values.odd))}
+		values = byteLength(info, values.odd, values.even)
+		values.nullable = true
+	}
+	return values, true
 }
 
 func smallInt(v int16) []byte {
