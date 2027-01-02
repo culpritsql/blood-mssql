@@ -34,7 +34,7 @@ reused <- with_clock (\now -> do {
     llvm_points_to_at_type (llvm_elem out 5) connection_layout (llvm_term {{ take `{122} entry }});
 });
 
-// A retained buffer can take one more owner after the expired slot.
+// Retained storage has room for two expired owners and a guard.
 let retained_retirement p = do {
     retired <- llvm_alloc (llvm_array 255 (llvm_int 64));
     let room = {{ 2 : [64] }};
@@ -54,7 +54,7 @@ let new_retirement p = do {
     return (allocated,room,eval_int {{ payload / 8 }},{{ 1 : [64] }},charge);
 };
 
-// The disposer must see an empty list after the connection is consumed.
+// The disposer must see an empty list after every owner is consumed.
 let retirement_buffer storage p place deferred = do {
     let active = if deferred then {{ 1 : [1] }} else {{ 0 : [1] }};
     (clean,state,queue) <- empty_drop_queue active;
@@ -78,33 +78,35 @@ let idle_image source offset place = do {
     return times;
 };
 
-// The top slot expires. A second slot, when present, is still eligible.
+// Count each expiration once. Lifetime wins when both age limits
+// apply. A failed drain invalidates the ticket without undoing the
+// recorded hit or miss.
+let expiry_totals ledger removed hit expired lifetime failed = do {
+    let idle = {{ expired - lifetime }};
+    llvm_precond {{ if hit == 1 then ledger@2 != ~zero else ledger@3 != ~zero }};
+    llvm_precond {{ (ledger@4 <= ~zero - idle) && (ledger@5 <= ~zero - lifetime) }};
+    if failed then llvm_precond {{ ledger@6 != ~zero }} else return ();
+    let veto = if failed then {{ 1 : [64] }} else {{ 0 : [64] }};
+    let after = {{ [ledger@0, ledger@1 + 1 - veto, ledger@2 + hit, ledger@3 + (1 - hit),
+        ledger@4 + idle, ledger@5 + lifetime, ledger@6 + veto, ledger@7, ledger@8] }};
+    return (removed after);
+};
+
 let expired_admission p now source slots times saved = do {
     (config,ledger,stale,idle,removed) <- occupied_admission p source slots times now;
-    let hit = {{ slots - 1 }};
-    llvm_precond {{ (stale || idle) && (if hit == 1 then ledger@2 != ~zero else ledger@3 != ~zero) }};
-    llvm_precond {{ if stale then ledger@5 != ~zero else ledger@4 != ~zero }};
-    if saved then llvm_precond {{ ledger@6 != ~zero }} else return ();
-    let veto = if saved then {{ 1 : [64] }} else {{ 0 : [64] }};
-    let after = {{ [ledger@0, ledger@1 + 1 - veto, ledger@2 + hit, ledger@3 + (1 - hit),
-        ledger@4 + (if stale then 0 else 1), ledger@5 + (if stale then 1 else 0),
-        ledger@6 + veto, ledger@7, ledger@8] }};
-    return (config,{{ ledger@0 }},removed after);
+    llvm_precond {{ stale || idle }};
+    let lifetime = {{ (if stale then 1 else 0) : [64] }};
+    final <- expiry_totals ledger removed {{ slots - 1 }} {{ 1 : [64] }} lifetime saved;
+    return (config,{{ ledger@0 }},final);
 };
 
-let fresh_after_expiry p out now place saved = do {
-    source <- llvm_alloc_readonly (llvm_array 124 (llvm_int 64));
-    times <- idle_image source 0 place;
-    (_,issuer,removed) <- expired_admission p now source {{ 1 : [64] }} times saved;
+let create_after_expiry p out issuer now = do {
     let grant = granted_ticket out p {{ [issuer,now] }} {{ 0 : [8] }};
     let no_later_error errors next = return next;
-    return ({{ 1 : [64] }},removed,grant,no_later_error);
+    return (grant,no_later_error);
 };
 
-let reuse_after_expiry candidate p out now place saved = do {
-    source <- llvm_alloc_readonly (llvm_array 248 (llvm_int 64));
-    times <- idle_image source 124 place;
-    (config,issuer,removed) <- expired_admission p now source {{ 2 : [64] }} times saved;
+let reuse_survivor candidate source config p out issuer now = do {
     (selected,later) <- candidate;
     kept <- idle_image source 0 selected;
     let stale = slot_expired {{ kept@0 }} {{ config@3 }} now;
@@ -114,8 +116,54 @@ let reuse_after_expiry candidate p out now place saved = do {
         granted_ticket out p {{ [issuer,kept@0] }} {{ 1 : [8] }};
         selected (llvm_cast_pointer (llvm_elem out 5) connection_layout);
     };
+    return (grant,later);
+};
+
+let fresh_after_expiry p out now place saved = do {
+    source <- llvm_alloc_readonly (llvm_array 124 (llvm_int 64));
+    times <- idle_image source 0 place;
+    (_,issuer,removed) <- expired_admission p now source {{ 1 : [64] }} times saved;
+    (grant,later) <- create_after_expiry p out issuer now;
+    return ({{ 1 : [64] }},removed,grant,later,place);
+};
+
+let reuse_after_expiry candidate p out now place saved = do {
+    source <- llvm_alloc_readonly (llvm_array 248 (llvm_int 64));
+    times <- idle_image source 124 place;
+    (config,issuer,removed) <- expired_admission p now source {{ 2 : [64] }} times saved;
+    (grant,later) <- reuse_survivor candidate source config p out issuer now;
     let returned = if saved then {{ 2 : [64] }} else {{ 1 : [64] }};
-    return (returned,removed,grant,later);
+    return (returned,removed,grant,later,place);
+};
+
+// Two consecutive expirations fill the retirement buffer. A third
+// idle owner, if present, is eligible. Its failure follows both others.
+let expire_pair reuse p out now first saved = do {
+    let hit = if reuse then {{ 1 : [64] }} else {{ 0 : [64] }};
+    let slots = {{ 2 + hit }};
+    source <- llvm_alloc_readonly (llvm_array (eval_int {{ 124 * slots }}) (llvm_int 64));
+    top <- idle_image source (eval_int {{ 124 * (hit + 1) }}) first;
+    (second,report) <- shutdown_owner (if saved then grouped_shutdown else simple_shutdown false);
+    next <- idle_image source (eval_int {{ 124 * hit }}) second;
+    (config,ledger,stale,idle,removed) <- occupied_admission p source slots top now;
+    let stale_next = slot_expired {{ next@0 }} {{ config@3 }} now;
+    let idle_next = slot_expired {{ next@1 }} {{ config@2 }} now;
+    llvm_precond {{ (stale || idle) && (stale_next || idle_next) }};
+    let lifetime = {{ (if stale then 1 else 0) + (if stale_next then 1 else 0) : [64] }};
+    final <- expiry_totals ledger removed hit {{ 2 : [64] }} lifetime saved;
+    (grant,later) <- if reuse then reuse_survivor (shutdown_owner grouped_shutdown) source config p out {{ ledger@0 }} now
+        else create_after_expiry p out {{ ledger@0 }} now;
+    let returned = if saved then slots else {{ 2 : [64] }};
+    let reports errors offset = do {
+        position <- report errors offset;
+        later errors position;
+    };
+    let both base = do {
+        first base;
+        let entries = llvm_cast_pointer base (llvm_array 244 (llvm_int 64));
+        second (llvm_cast_pointer (llvm_elem entries 122) connection_layout);
+    };
+    return (returned,final,grant,reports,both);
 };
 
 let retired_failure out earlier later = do {
@@ -132,9 +180,9 @@ let retire_during_admission storage setup deferred cause now = do {
     (p,out,enter_pool) <- admission_scope_with caller 127 (return []);
     (count,wake) <- pool_held_permit (pool_permits p);
     (place,report,saved) <- reportable_owner local_shutdown_prefix cause;
-    (returned,removed,grant,later) <- setup p out now place saved;
+    (returned,removed,grant,later,retired) <- setup p out now place saved;
     llvm_precond {{ count <= ~zero - returned }};
-    (disposed,allocs,charge) <- retirement_buffer storage p place deferred;
+    (disposed,allocs,charge) <- retirement_buffer storage p retired deferred;
     let limit = {{ allocs + 1 }};
     start_heap_counters limit;
     enter_pool;
@@ -163,4 +211,10 @@ both <- with_clock (reuse_ticket grouped_shutdown true grouped_shutdown);
 let grown_ticket = retire_during_admission new_retirement fresh_after_expiry;
 allocated <- with_clock (grown_ticket true (simple_shutdown false));
 reported <- with_clock (grown_ticket false grouped_shutdown);
+
+let retired_pair reuse = retire_during_admission retained_retirement (expire_pair reuse) true;
+pair_fresh <- with_clock (retired_pair false (simple_shutdown false));
+pair_failed <- with_clock (retired_pair false grouped_shutdown);
+pair_hit <- with_clock (retired_pair true (simple_shutdown false));
+pair_vetoed <- with_clock (retired_pair true grouped_shutdown);
 growth_arithmetic;
