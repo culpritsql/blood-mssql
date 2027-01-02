@@ -1,12 +1,18 @@
 # Streaming reads across six SQL Server clients
 
-In a [53-workload replay](../benchmarks/clients/results/0.0.30/paired/README.md)
-with Blood 0.0.30, callback streaming led the other clients on **52 of 53**
-workloads and reached at least 2× every measured competitor in both
-orders on **35 of 53**. Median throughput was **2.30×** the faster Rust
-client. Pull streaming led on **51 of 53** with a median of **1.27×**.
-Rust led on fragmented `VARBINARY(MAX)`. The replay includes TLS and
-client validation and runs without SQL Server.
+In the [addd2e0 replay](../benchmarks/clients/results/0.0.30/paired/addd2e0.md)
+with Blood 0.0.30, both streaming APIs led the other clients on **52 of 53**
+workloads by pooled throughput. Callback streaming reached at least 2×
+every measured competitor in both orders on **37 of 53**. Median
+throughput was **2.71×** the faster Rust client for callback and **1.32×**
+for pull. Rust led on fragmented `VARBINARY(MAX)`. The replay includes TLS
+and client validation and runs without SQL Server.
+
+The [previous run](../benchmarks/clients/results/0.0.30/paired/859b496.md)
+used the same 53 workloads on a different runner. The callback reached
+2× in both orders on 35 workloads with a median of 2.30× over Rust.
+The [paired results](../benchmarks/clients/results/0.0.30/paired/README.md)
+include both sets of raw samples.
 
 In a [previous 37-workload replay](../benchmarks/clients/results/0.0.30/paired/37-workloads.md),
 both streaming APIs were fastest against other clients on **36 of 37
