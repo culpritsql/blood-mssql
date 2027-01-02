@@ -12,11 +12,15 @@ priv fn token_case(flow: SecurityCase) -> bool {
     flow is .Required | .Optional | .Unsupported | .MissingAck | .Denied
 }
 
-priv fn security_config(mut cfg: Config, flow: SecurityCase) {
+priv fn security_target(mut cfg: Config) {
     cfg.certificate_name = .Some("sql.example.test")
     cfg.client_name = "client"
     cfg.packet_size = 8192
     cfg.read_only = true
+}
+
+priv fn security_config(mut cfg: Config, flow: SecurityCase) {
+    security_target(mut cfg)
     if token_case(flow) {
         cfg.auth = .AccessToken(std.Redacted.new<str>("mock"))
     } else if !(flow is .Routing | .InvalidRoute) {
@@ -29,7 +33,8 @@ priv const ENCODING_OK: str = "ae0a0100000001ff"
 priv const TOKEN_OK: str = "ae02000000000a0100000001ff"
 priv const TEST_CHALLENGE: str = "ed0200a6b7"
 
-priv fn expect_auth_fields(body: [u8], flow: SecurityCase) fails { PeerError } {
+// The synthetic grants each contain four UTF-16 code units.
+priv fn expect_auth_fields(body: [u8], flow: SecurityCase, token_hex: str = "6d006f0063006b00") fails { PeerError } {
     if body.len() < 94 || std.bytes.load_u32_le(body, 8) != 8192 || !login_matches(body, 36, "client") ||
         body[26] != 0x20 || body[27] != 0x10 || body[24] != 0xe0 { fail .Payload }
     if flow is .Routing | .InvalidRoute { return }
@@ -39,7 +44,7 @@ priv fn expect_auth_fields(body: [u8], flow: SecurityCase) fails { PeerError } {
         if body[25] != 3 || pointer + 4 > body.len() { fail .Payload }
         let offset = std.bytes.load_u32_le(body, pointer).to_u64()
         let echo = if flow == .Optional { "02" } else { "03" }
-        let features = bytes_of("020d000000${echo}080000006d006f0063006b000a0100000001ff")?
+        let features = bytes_of("020d000000${echo}08000000${token_hex}0a0100000001ff")?
         if offset > body.len() || !std.bytes.eq(body[offset..], features.view_of()) { fail .Payload }
     } else {
         let offset = std.bytes.load_u16_le(body, 78).to_u64()
@@ -55,19 +60,29 @@ priv fn require_continuation(mut peer: Peer) needs { std.sys.Net, std.sys.Clock,
     if !std.bytes.eq(token.view_of(), [0xc3, 0xd4]) { fail .Payload }
 }
 
+priv fn expect_federation(options: [u8]) fails { PeerError } {
+    if options.len() != 45 || options[25] != 6 || options[44] != 1 { fail .Payload }
+}
+
+priv fn offer_token_login(mut peer: Peer, required: bool)
+    needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError }
+{
+    let flag = if required { "01" } else { "00" }
+    respond(mut peer, "00000b00060600110001ff110000010000$flag")?
+}
+
 priv fn serve_security(mut peer: Peer, flow: SecurityCase)
     needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { PeerError }
 {
     let options = expect_message(mut peer, 0x12, 4096)?
     if token_case(flow) {
-        if options.len() != 45 || options[25] != 6 || options[44] != 1 { fail .Payload }
+        expect_federation(options.view_of())?
         if flow == .Unsupported {
             respond(mut peer, SERVER_OPTIONS)?
             await_abandon(mut peer)?
             return
         }
-        let required = if flow == .Optional { "00" } else { "01" }
-        respond(mut peer, "00000b00060600110001ff110000010000$required")?
+        offer_token_login(mut peer, flow != .Optional)?
     } else { respond(mut peer, SERVER_OPTIONS)? }
     if flow == .StartFailure {
         await_abandon(mut peer)?

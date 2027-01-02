@@ -11,7 +11,7 @@ The owner validates endpoint, options and credential choice before opening, auth
 * **Encoding.** Request UTF8_SUPPORT explicitly. An absent acknowledgment leaves it disabled. Only an offered feature can be acknowledged. Validate identity, uniqueness, length, value and terminator before updating session state.
 * **Redirect.** A type 20 ENVCHANGE follows LOGINACK and contains a nonempty TCP address and positive port. Both byte counts and the old value must match. Success still requires the final DONE and a clean channel boundary. Report the validated route to the caller, discard all other state, release the original channel and never forward credentials implicitly.
 
-Review findings include a potential credential leak through derived formatting of a redirect host, ambiguity between a missing feature and false, and a final SSPI token followed by ordinary login tokens. Errors display categories only. Feature validation and the integrated dialogue have distinct state transitions. Authentication bytes cannot enter error text, evidence files or the persistent session.
+Review findings include a potential credential leak through derived formatting of a redirect host, ambiguity between a missing feature and false, and a final SSPI token followed by ordinary login tokens. Errors display categories only. Feature validation and the integrated dialogue have distinct state transitions. The driver omits credentials from formatted errors and session state. Treat raw server messages as sensitive. A server may echo input even when the displayed driver error contains only the failure category.
 
 ## Provider ownership checks
 
@@ -19,4 +19,21 @@ The [startup schedules](../../mssql/fault/provider_start_tests.blood) stop an in
 
 The [challenge schedules](../../mssql/fault/challenge_tests.blood) check interrupted continuations and the round limit. The [release schedules](../../mssql/fault/provider_release_tests.blood) stop the provider after LOGINACK and require the client to abandon the session.
 
-The credential provider is part of the trusted base. An encrypted peer with synthetic provider data establishes message order, redaction, error behavior and lifetime observations. Qualifying Windows or Entra interoperability additionally needs an authorized domain or tenant, corresponding credentials and a configured SQL Server. The local SQL-login-only Developer instance cannot supply that evidence.
+## Application-managed access tokens
+
+The application obtains an access token for the selected principal and SQL target before opening a physical connection. It supplies the redacted value through [Config.auth](../../mssql/config.blood). The driver receives no expiration metadata and never requests a replacement. A denial ends that attempt. To change the credentials of a [pool](../pool.md), construct a separate pool and retire the old one.
+
+The [token renewal example](../../mssql/fault/token_refresh_tests.blood) uses one simulated endpoint, a virtual clock and synthetic grants. It replaces a grant when the requested principal changes or when the grant cannot cover the next connection's full login budget. That timing rule belongs to the example. The peer checks the exact FEDAUTH bytes on four new connections.
+
+| Application action | Expected observation |
+| --- | --- |
+| Open as the first principal | The peer accepts the original grant and returns database user ID 42. |
+| Open again at expiry | A replacement grant yields the same database user ID. |
+| Change principal before expiry | The peer receives the other grant and returns user ID 43. |
+| Receive a denial for a time-valid grant | Error 18456 remains available to the caller. The display omits the echoed fixture token and the driver closes the connection without retrying. |
+
+## Live prerequisites
+
+The credential provider is part of the trusted base. An encrypted peer with synthetic provider data establishes message order, redaction, error behavior and lifetime observations. The [live SQL fixture](../../tests/live/fixture_tests.blood) uses SQL authentication. It cannot qualify Windows, Unix integrated or Entra login.
+
+Run each live profile separately with an authorized account, a matching SQL login or database user, and the intended trust roots. For integrated login, supply the platform provider and its expected service name for the verified host and selected port. For Entra, use an authorized tenant and an application token issuer for the target. Compare the login and database principal observed by the server with the expected identities. Record only the comparison outcomes and failure categories. Test expiry, revocation and wrong credentials separately. A scripted denial does not demonstrate those identity-service decisions.

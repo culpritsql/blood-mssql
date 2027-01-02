@@ -1,0 +1,152 @@
+// Application-owned grants for one fixed target. The test clock and
+// synthetic issuer stay outside Config and the driver.
+namespace mssql
+
+@derive(Copy, Eq)
+priv enum FixturePrincipal { Reader, Operator }
+
+priv struct IssuedLogin {
+    priv principal: FixturePrincipal,
+    priv expires_ns: u64,
+    priv config: Config,
+}
+
+priv fn issue_login(
+    port: u16, principal: FixturePrincipal, move value: std.Redacted<str>,
+) -> IssuedLogin needs { std.sys.Clock } {
+    let config = Config {
+        host: BROWSER_ALIAS.clone(), port, auth: .AccessToken(move value),
+        connect_timeout_ms: OPENING_LIMIT_MS,
+    }
+    security_target(mut config)
+    IssuedLogin { principal, expires_ns: std.sys.Clock.now() + NS_PER_SECOND, config }
+}
+
+// Obtain a new grant before a physical open if the current one cannot
+// cover the login budget or belongs to a different requested principal.
+priv fn select_login(mut login: IssuedLogin, principal: FixturePrincipal) needs { std.sys.Clock } {
+    let through = std.sys.Clock.now() + login.config.connect_timeout_ms * NS_PER_MS
+    if login.principal != principal || login.expires_ns <= through {
+        let replacement = match principal { .Reader => "next", .Operator => "beta" }
+        login = issue_login(login.config.port, principal, std.Redacted.new(move replacement))
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TokenReply { Original, Refreshed, Changed, Denied }
+
+// The peer requires the exact token bytes, independently of the caller.
+// The last login fails with a synthetic error 18456 whose message
+// echoes the synthetic grant. Displaying the error must omit it.
+priv fn serve_token_login(
+    move state: OpeningPeer, listener: std.os.Fd, expected: TokenReply,
+) -> OpeningPeer needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, tls.Tls } fails { PeerError } {
+    match move state {
+        .Hello(hs, identity) => {
+            defer tls.Tls.close_server(move identity)
+            let peer = finish_opening_handshake(move hs)?
+            errdefer close_peer(move peer)
+            if peer.stream.alpn() != .Some("tds/8.0") { fail .Setup }
+            let options = expect_message(mut peer, 0x12, 4096)?
+            expect_federation(options.view_of())?
+            offer_token_login(mut peer, true)?
+            .Options(move peer)
+        },
+        .Options(peer) => {
+            errdefer close_peer(move peer)
+            let login = expect_message(mut peer, 0x10, 4096)?
+            defer login.zeroize()
+            let encoded = match expected {
+                .Original => "6d006f0063006b00",
+                .Refreshed => "6e00650078007400",
+                .Changed | .Denied => "6200650074006100",
+            }
+            expect_auth_fields(login, .Required, encoded)?
+            if expected == .Denied {
+                respond(mut peer, "aa1a0018480000010e0400620065007400610001730001700078563412fd020000000000000000000000")?
+                return .Finished(move peer, .Login)
+            }
+            respond(mut peer, "$AUTH_OK$TOKEN_OK$FINAL_DONE")?
+            .LoggedIn(move peer)
+        },
+        .LoggedIn(peer) => {
+            errdefer close_peer(move peer)
+            expect_batch(mut peer, "SELECT USER_ID() AS i", 0)?
+            let other = "81010000000000000038016900d12b000000fd100000000100000000000000"
+            respond(mut peer, if expected == .Changed { other } else { SINGLE_ROW })?
+            .Finished(move peer, .Receive)
+        },
+        .Listening(identity) => issue_challenge(listener, move identity)?,
+        other => { close_opening_peer(move other); fail PeerError.Assertion("unexpected extra login") },
+    }
+}
+
+priv fn inspect_token_login(
+    login: IssuedLogin, move roots: tls.TrustStore, listener: std.os.Fd,
+    state: view std.sync.Mutex<OpeningPeer>, expected: TokenReply,
+) needs {
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sim.ClockCtrl, tls.Tls, std.test.Asserts,
+} fails { Error } {
+    provide { LoginPoll(listener, state, .Token(expected)) } {
+        match try connect_with_roots(login.config, move roots) {
+            .Err(error) => {
+                if expected != .Denied { fail error }
+                assert error.stage == .Login && error.kind == .Server && error.outcome == .NotSent
+                assert error.server is .Some(message) && message.number == 18456 && message.message == "beta"
+                assert error.cleanup.is_none() && !std.text.show(error).contains("beta")
+            },
+            .Ok(c) => {
+                defer c.close()
+                assert expected != .Denied
+                let result = c.simple_query("SELECT USER_ID() AS i")?
+                let principal_id = if login.principal == .Reader { 42i32 } else { 43i32 }
+                assert result.sets.len() == 1 && result.sets[0].rows.len() == 1
+                assert result.sets[0].rows[0] == [tds.Value.Int(principal_id)]
+            },
+        }
+    }
+}
+
+priv fn token_session(
+    listener: std.os.Fd, cert: TestAuthority, login: IssuedLogin, expected: TokenReply,
+) needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, tls.Tls,
+    std.sim.ClockCtrl, std.sim.NetCtrl, std.test.Asserts,
+} fails { PeerError, std.sys.IoError, tls.CertRejected, Error } {
+    let roots = simulated_roots(cert)?
+    let identity = test_listener_identity(cert, [TDS_ALPN])?
+    let state = std.sync.Mutex.new<OpeningPeer>(.Listening(move identity))
+    let result: Result<(), Error> = try inspect_token_login(login, move roots, listener, state, expected)
+    let path = if expected == .Denied { OpenPath.Denied } else { OpenPath.Ready }
+    inspect_open_peer(std.sync.Mutex.into_inner(move state), path)?
+    result?
+    assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+}
+
+@tag("fault")
+@timeout(ms: 15000)
+test "an application replaces expired or mismatched access tokens only on new physical connections" {
+    provide { SimulatedNetwork, tls.Unaudited } {
+        defer assert_no_handles()
+        std.sim.ClockCtrl.set_wall_base(SIMULATED_WALL_NS)
+        std.sys.DnsTable.set(BROWSER_ALIAS, ["127.0.0.1"])
+        let cert = issue_test_certificate("sql.example.test")?
+        defer std.mem.volatile_zero(mut cert.signing_key)
+        let listener = open_listener()?
+        defer std.sys.Net.close_quiet(move listener)
+        let login = issue_login(std.sys.Net.local_port(listener)?, .Reader, std.Redacted.new("mock"))
+        token_session(listener, cert, login, .Original)?
+        let now = std.sim.ClockCtrl.peek_ns()
+        assert login.expires_ns > now
+        std.sim.ClockCtrl.advance(login.expires_ns - now)
+        select_login(mut login, .Reader)
+        token_session(listener, cert, login, .Refreshed)?
+        assert std.sim.ClockCtrl.peek_ns() + OPENING_LIMIT_MS * NS_PER_MS < login.expires_ns
+        select_login(mut login, .Operator)
+        token_session(listener, cert, login, .Changed)?
+        let valid_until = login.expires_ns
+        select_login(mut login, .Operator)
+        assert login.expires_ns == valid_until
+        token_session(listener, cert, login, .Denied)?
+    }
+}
