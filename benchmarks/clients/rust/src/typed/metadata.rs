@@ -3,19 +3,19 @@ use mssql_rs::ColumnType as M;
 use tiberius::ColumnType as T;
 
 pub trait Column {
-    fn matches(&self, name: &str, kind: Kind) -> bool;
+    fn matches(&self, name: &str, kind: Kind, nullable: bool) -> bool;
 }
 
 impl Column for tiberius::Column {
-    fn matches(&self, name: &str, kind: Kind) -> bool {
-        self.name() == name && Some(self.column_type()) == kind.tiberius()
+    fn matches(&self, name: &str, kind: Kind, nullable: bool) -> bool {
+        self.name() == name && Some(self.column_type()) == kind.tiberius(nullable)
     }
 }
 
 impl Column for mssql_rs::Column {
-    fn matches(&self, name: &str, kind: Kind) -> bool {
+    fn matches(&self, name: &str, kind: Kind, nullable: bool) -> bool {
         self.name() == name
-            && !self.nullable()
+            && self.nullable() == nullable
             && !self.is_identity()
             && !self.is_computed()
             && !self.is_case_sensitive()
@@ -33,9 +33,12 @@ impl Column for mssql_rs::Column {
 
 impl Kind {
     // This API exposes only the name and SQL type, without lengths or flags.
-    fn tiberius(self) -> Option<T> {
+    fn tiberius(self, nullable: bool) -> Option<T> {
         use Kind::*;
         Some(match self {
+            Bit if nullable => T::Bitn,
+            SmallMoney if nullable => T::Money,
+            SmallDateTime | DateTime if nullable => T::Datetimen,
             Bit => T::Bit,
             TinyInt => T::Int1,
             SmallInt => T::Int2,
@@ -54,7 +57,9 @@ impl Kind {
             SmallDateTime => T::Datetime4,
             DateTime => T::Datetime,
             Guid => T::Guid,
-            Binary => T::BigBinary,
+            Binary | RowVersion => T::BigBinary,
+            Char => T::BigChar,
+            NChar => T::NChar,
             VarBinary | BinaryMax => T::BigVarBin,
             VarChar | Utf8 => T::BigVarChar,
             Variant => T::SSVariant,
@@ -89,6 +94,9 @@ impl Kind {
             SmallDateTime => (M::Datetime4, 4),
             DateTime => (M::Datetime, 8),
             Guid => (M::Guid, 16),
+            Char => (M::Char, 32),
+            NChar => (M::NChar, 64),
+            RowVersion => (M::Binary, 8),
             Binary => (M::Binary, 32),
             VarBinary => (M::BigVarBin, 256),
             VarChar => (M::Varchar, 256),
@@ -136,6 +144,7 @@ impl Kind {
 
     fn user_type(self) -> u32 {
         match self {
+            Self::RowVersion => 0x50,
             Self::Vector => 255,
             _ => 0,
         }
@@ -144,9 +153,13 @@ impl Kind {
     fn collation(self) -> Option<(u32, u8)> {
         match self {
             Self::Utf8 => Some((0x24d0_0409, 0)),
-            Self::VarChar | Self::LegacyText | Self::NText | Self::UnicodeMax | Self::Label => {
-                Some((0x00d0_0409, 52))
-            }
+            Self::Char
+            | Self::NChar
+            | Self::VarChar
+            | Self::LegacyText
+            | Self::NText
+            | Self::UnicodeMax
+            | Self::Label => Some((0x00d0_0409, 52)),
             _ => None,
         }
     }

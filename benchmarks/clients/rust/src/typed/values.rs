@@ -6,6 +6,7 @@ pub trait TypedRow {
 }
 
 pub enum Value {
+    Null(Kind),
     Bit(bool),
     TinyInt(u8),
     SmallInt(i16),
@@ -133,6 +134,12 @@ impl Kind {
                 0xfedcba98_7654_3210_0123_456789abcdef,
             ]
             .map(V::Guid),
+            Self::Char => text("Aé€ñ", 8, "BÅ£ø", 8),
+            Self::NChar => text("λ雪🌿", 8, "β水🚲", 8),
+            Self::RowVersion => [
+                V::Bytes(vec![1, 2, 3, 4, 5, 6, 7, 8]),
+                V::Bytes(vec![255, 254, 253, 252, 251, 250, 249, 248]),
+            ],
             Self::Binary | Self::Udt => bytes(8, 8),
             Self::VarBinary => bytes(32, 48),
             Self::Image => bytes(64, 128),
@@ -157,6 +164,15 @@ impl TypedRow for tiberius::Row {
 
         let value = self.get_column_data(index).map_err(|_| "missing field")?;
         Ok(match (expected, value) {
+            (V::Null(Kind::Bit), Data::Bit(None))
+            | (V::Null(Kind::TinyInt), Data::U8(None))
+            | (V::Null(Kind::SmallInt), Data::I16(None))
+            | (V::Null(Kind::Int), Data::I32(None))
+            | (V::Null(Kind::BigInt), Data::I64(None))
+            | (V::Null(Kind::Real), Data::F32(None))
+            | (V::Null(Kind::Float | Kind::SmallMoney | Kind::Money), Data::F64(None))
+            | (V::Null(Kind::SmallDateTime), Data::SmallDateTime(None))
+            | (V::Null(Kind::DateTime), Data::DateTime(None)) => true,
             (V::Bit(a), Data::Bit(Some(b))) => a == b,
             (V::TinyInt(a), Data::U8(Some(b))) => a == b,
             (V::SmallInt(a), Data::I16(Some(b))) => a == b,
@@ -219,6 +235,7 @@ impl TypedRow for mssql_rs::Row {
         // materializes an owned copy of each field, including max-length values.
         let value = self.raw_value(index).ok_or("missing field")?;
         Ok(match (expected, value) {
+            (V::Null(_), Data::Null) => true,
             (V::Bit(a), Data::Bit(b)) => a == b,
             (V::TinyInt(a), Data::TinyInt(b)) => a == b,
             (V::SmallInt(a), Data::SmallInt(b)) => a == b,

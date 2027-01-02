@@ -26,6 +26,74 @@ fn alternatives(name: &str, ty: Type, a: Data<'static>, b: Data<'static>) {
 }
 
 #[test]
+fn rejection_identifies_each_wire_workload() {
+    for name in [
+        "NullableBit",
+        "NullableTinyInt",
+        "NullableSmallInt",
+        "NullableInt",
+        "NullableBigInt",
+        "NullableReal",
+        "NullableFloat",
+        "NullableSmallMoney",
+        "NullableMoney",
+        "NullableSmallDateTime",
+        "NullableDateTime",
+        "Char",
+        "NChar",
+        "RowVersion",
+        "BinaryPlp",
+        "UnicodePlp",
+    ] {
+        let job = Fixture::parse(name).unwrap();
+        let err = job
+            .check(&field(4, Type::Int4, Data::I32(None)), 4)
+            .unwrap_err();
+        assert_eq!(err, format!("{} value", name.to_ascii_lowercase()));
+    }
+}
+
+#[test]
+fn nullable_positions_check_typed_nulls_before_crediting_a_row() {
+    use Data::*;
+    let cases = [
+        ("Bit", Type::Bitn, Bit(None)),
+        ("TinyInt", Type::Int1, U8(None)),
+        ("SmallInt", Type::Int2, I16(None)),
+        ("Int", Type::Int4, I32(None)),
+        ("BigInt", Type::Int8, I64(None)),
+        ("Real", Type::Float4, F32(None)),
+        ("Float", Type::Float8, F64(None)),
+        ("SmallMoney", Type::Money, F64(None)),
+        ("Money", Type::Money, F64(None)),
+        ("SmallDateTime", Type::Datetimen, SmallDateTime(None)),
+        ("DateTime", Type::Datetimen, DateTime(None)),
+    ];
+    for (name, ty, empty) in cases {
+        let job = Fixture::parse(&format!("Nullable{name}")).unwrap();
+        let row = field(2, ty, empty);
+        job.layout().check(row.columns()).unwrap();
+        assert_eq!(job.check(&row, 2), Ok(2));
+        assert!(job.check(&row, 1).is_err());
+        assert!(job.check(&row, 4).is_err());
+        assert!(job.check(&field(2, ty, Bit(Some(false))), 2).is_err());
+        assert!(Fixture::parse(name).unwrap().check(&row, 2).is_err());
+    }
+    let job = Fixture::parse("NullableInt").unwrap();
+    assert!(job.check(&field(2, Type::Int4, I64(None)), 2).is_err());
+    assert_eq!(
+        job.check(&field(3, Type::Int4, I32(Some(-123456789))), 3),
+        Ok(1)
+    );
+    assert_eq!(
+        job.check(&field(4, Type::Int4, I32(Some(1234567890))), 4),
+        Ok(2)
+    );
+    assert!(Fixture::parse("NullableMixedRow").is_err());
+    assert!(Fixture::parse("NullableNullableInt").is_err());
+}
+
+#[test]
 fn signed_unsigned_and_floating_point_values_are_exact() {
     use Data::*;
     alternatives("Bit", Type::Bit, Bit(Some(true)), Bit(Some(false)));
@@ -199,6 +267,7 @@ fn guid_order_complete_payloads_and_exact_text() {
         ("Udt", Type::Udt, 8, 8),
         ("Image", Type::Image, 64, 128),
         ("BinaryMax", Type::BigVarBin, 2500, 3500),
+        ("BinaryPlp", Type::BigVarBin, 2500, 3500),
     ] {
         alternatives(
             name,
@@ -213,9 +282,18 @@ fn guid_order_complete_payloads_and_exact_text() {
         ("LegacyText", Type::Text, "café £", 32, "naïve €", 48),
         ("NText", Type::NText, "λz", 96, "東京🌍", 64),
         ("UnicodeMax", Type::NVarchar, "λz", 2500, "東京🌍", 1750),
+        ("UnicodePlp", Type::NVarchar, "λz", 2500, "東京🌍", 1750),
+        ("Char", Type::BigChar, "Aé€ñ", 8, "BÅ£ø", 8),
+        ("NChar", Type::NChar, "λ雪🌿", 8, "β水🚲", 8),
     ] {
         alternatives(name, kind, string(a, m), string(b, n));
     }
+    alternatives(
+        "RowVersion",
+        Type::BigBinary,
+        Data::Binary(Some(vec![1, 2, 3, 4, 5, 6, 7, 8].into())),
+        Data::Binary(Some(vec![255, 254, 253, 252, 251, 250, 249, 248].into())),
+    );
     let xml = |text: &str| {
         Data::Xml(Some(std::borrow::Cow::Owned(tiberius::xml::XmlData::new(
             text,

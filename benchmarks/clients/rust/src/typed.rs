@@ -28,6 +28,9 @@ pub enum Kind {
     SmallDateTime,
     DateTime,
     Guid,
+    Char,
+    NChar,
+    RowVersion,
     Binary,
     VarBinary,
     VarChar,
@@ -62,6 +65,7 @@ const MAX_TYPE_ROWS: u32 = 256;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Layout {
     Pair(Kind),
+    Nullable(Kind),
     Mixed,
 }
 
@@ -72,18 +76,17 @@ impl Layout {
         };
         let single;
         let expected = match self {
-            Self::Pair(kind) => {
+            Self::Pair(kind) | Self::Nullable(kind) => {
                 single = [("v", kind)];
                 single.as_slice()
             }
             Self::Mixed => MIXED_COLUMNS.as_slice(),
         };
-        if !ordinal.matches("n", Kind::Int)
+        if !ordinal.matches("n", Kind::Int, false)
             || fields.len() != expected.len()
-            || !fields
-                .iter()
-                .zip(expected)
-                .all(|(column, &(name, kind))| column.matches(name, kind))
+            || !fields.iter().zip(expected).all(|(column, &(name, kind))| {
+                column.matches(name, kind, matches!(self, Self::Nullable(_)))
+            })
         {
             return Err("column metadata");
         }
@@ -97,12 +100,38 @@ pub enum Fixture {
         values: [Value; 2],
         mismatch: &'static str,
     },
+    Nullable {
+        kind: Kind,
+        values: [Value; 2],
+        mismatch: &'static str,
+    },
     Mixed(Box<[[Value; 2]; 7]>),
 }
 
 impl Fixture {
     pub fn parse(name: &str) -> Result<Self> {
         use Kind::*;
+        if let Some(base) = name.strip_prefix("Nullable") {
+            let (kind, mismatch) = match base {
+                "Bit" => (Bit, "nullablebit value"),
+                "TinyInt" => (TinyInt, "nullabletinyint value"),
+                "SmallInt" => (SmallInt, "nullablesmallint value"),
+                "Int" => (Int, "nullableint value"),
+                "BigInt" => (BigInt, "nullablebigint value"),
+                "Real" => (Real, "nullablereal value"),
+                "Float" => (Float, "nullablefloat value"),
+                "SmallMoney" => (SmallMoney, "nullablesmallmoney value"),
+                "Money" => (Money, "nullablemoney value"),
+                "SmallDateTime" => (SmallDateTime, "nullablesmalldatetime value"),
+                "DateTime" => (DateTime, "nullabledatetime value"),
+                _ => return Err("unknown nullable scalar"),
+            };
+            return Ok(Self::Nullable {
+                kind,
+                mismatch,
+                values: kind.values(),
+            });
+        }
         let (kind, mismatch) = match name {
             "Bit" => (Bit, "bit value"),
             "TinyInt" => (TinyInt, "tinyint value"),
@@ -122,6 +151,9 @@ impl Fixture {
             "SmallDateTime" => (SmallDateTime, "smalldatetime value"),
             "DateTime" => (DateTime, "datetime value"),
             "Guid" => (Guid, "guid value"),
+            "Char" => (Char, "char value"),
+            "NChar" => (NChar, "nchar value"),
+            "RowVersion" => (RowVersion, "rowversion value"),
             "Binary" => (Binary, "binary value"),
             "VarBinary" => (VarBinary, "varbinary value"),
             "VarChar" => (VarChar, "varchar value"),
@@ -135,7 +167,9 @@ impl Fixture {
             "Image" => (Image, "image value"),
             "Xml" => (Xml, "xml value"),
             "BinaryMax" => (BinaryMax, "binarymax value"),
+            "BinaryPlp" => (BinaryMax, "binaryplp value"),
             "UnicodeMax" => (UnicodeMax, "unicodemax value"),
+            "UnicodePlp" => (UnicodeMax, "unicodeplp value"),
             "MixedRow" => {
                 return Ok(Self::Mixed(Box::new(
                     MIXED_COLUMNS.map(|(_, kind)| kind.values()),
@@ -153,6 +187,7 @@ impl Fixture {
     pub fn layout(&self) -> Layout {
         match self {
             Self::Pair { kind, .. } => Layout::Pair(*kind),
+            Self::Nullable { kind, .. } => Layout::Nullable(*kind),
             Self::Mixed(_) => Layout::Mixed,
         }
     }
@@ -179,6 +214,20 @@ impl Fixture {
                 values, mismatch, ..
             } => {
                 if !row.matches_value(1, &values[which])? {
+                    return Err(mismatch);
+                }
+            }
+            Self::Nullable {
+                kind,
+                values,
+                mismatch,
+            } => {
+                let expected = if ordinal % 4 == 2 {
+                    &Value::Null(*kind)
+                } else {
+                    &values[which]
+                };
+                if !row.matches_value(1, expected)? {
                     return Err(mismatch);
                 }
             }
