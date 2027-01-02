@@ -296,7 +296,7 @@ and `profile` both default to `QueryStream.next_into`.
 For allocation and CPU measurements, run
 `blood run --frozen -- profile --types --visit` from `tools`. The
 [profiling guide](../benchmarks/clients/README.md) explains how the
-visitor accounts for completion and how to read the three layers.
+visitor accounts for completion and how to compare packet-aligned and chunked input.
 
 The visitor borrows an event until its callback returns. It uses the same
 field checks as the pull loop and accepts the observations only after

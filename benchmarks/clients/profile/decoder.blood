@@ -1,4 +1,4 @@
-/// Replay complete packets through the public TDS decoder. Retain
+/// Replay packet-aligned or chunked input through the public TDS decoder. Retain
 /// events only in the later untimed pass for the consumer measurement.
 namespace rowbench
 
@@ -59,28 +59,53 @@ priv fn finish_decoding(move state: Decoding) -> RowObservation fails { Stage } 
     row
 }
 
+// Use the public prefix reservation protocol from the channel refill.
+// The fixed-size source is memory, so there is no waiting or socket I/O.
+priv fn refill(
+    mut reader: tds.MessageReader, mut scratch: std.bytes.Bytes, chunk: [u8],
+) fails { Stage } {
+    let reserved = reader.available()
+    scratch.resize(reserved, 0)
+    scratch.push_bytes(chunk)
+    if (try reader.push_reserved(mut scratch, reserved)).is_err() { fail .Measurement }
+}
+
 @inline
-priv fn decode_fixture(job: RowWorkload, wire: [u8], mut capture: Capture, pass: DecoderPass)
-    -> RowObservation fails { Stage }
-{
+priv fn decode_fixture(
+    job: RowWorkload, wire: [u8], mut capture: Capture, pass: DecoderPass, feed: PacketFeed = .Aligned,
+) -> RowObservation fails { Stage } {
     let tracing = pass == .Trace
     let startup = if tracing { heap_snapshot() } else { HeapCost {} }
     let reader = tds.MessageReader.new()
+    let scratch = std.bytes.Bytes.new()
     let .Ok(stream) = try tds.ReplyStream.new(.Query, .{}, native_types(job).incoming(true)) else { fail .Measurement }
     let state = Decoding { stream: move stream }
     if tracing { charge(mut capture.trace.startup, startup) }
-    let offset = 0u64
-    while offset < wire.len() {
+    let supplied = 0u64
+    let delivered = 0u64
+    while delivered < wire.len() {
         let before = if tracing { heap_snapshot() } else { HeapCost {} }
-        let size = std.num.min(PROFILE_FRAME_BYTES, wire.len() - offset)
-        let end = offset + size
-        if (try reader.push(wire[offset..end])).is_err() { fail .Measurement }
-        let .Ok(.Some(packet)) = try reader.next_packet_view(PROFILE_FRAME_BYTES.to_u16()) else { fail .Measurement }
-        if packet.eom != (end == wire.len()) || packet.payload.len() + HEADER_BYTES != size { fail .Measurement }
-        if tracing { charge(mut capture.trace.frames, before) }
-        deliver_packet(mut state, job, packet.payload, mut capture, pass, packet.eom)?
-        offset = end
+        let size = std.num.min(PROFILE_FRAME_BYTES, wire.len() - delivered)
+        let end = delivered + size
+        if feed == .Aligned {
+            if (try reader.push(wire[delivered..end])).is_err() { fail .Measurement }
+            supplied = end
+        }
+        let .Ok(next) = try reader.next_packet_view(PROFILE_FRAME_BYTES.to_u16()) else { fail .Measurement }
+        if move next is .Some(packet) {
+            if packet.eom != (end == wire.len()) || packet.payload.len() + HEADER_BYTES != size { fail .Measurement }
+            if tracing { charge(mut capture.trace.frames, before) }
+            deliver_packet(mut state, job, packet.payload, mut capture, pass, packet.eom)?
+            delivered = end
+        } else {
+            if feed == .Aligned || supplied == wire.len() { fail .Measurement }
+            let limit = supplied + std.num.min(PROFILE_CHUNK_BYTES, wire.len() - supplied)
+            refill(mut reader, mut scratch, wire[supplied..limit])?
+            if tracing { charge(mut capture.trace.refills, before) }
+            supplied = limit
+        }
     }
+    if supplied != wire.len() || !reader.is_idle() { fail .Measurement }
     let before = if tracing { heap_snapshot() } else { HeapCost {} }
     let result = finish_decoding(move state)?
     if tracing { charge(mut capture.trace.finish, before) }

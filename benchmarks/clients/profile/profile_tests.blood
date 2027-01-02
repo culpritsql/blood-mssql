@@ -71,7 +71,7 @@ test "profile traces exactly one response without retaining or charging event co
     let capture = capture_for(job)
     let before = heap_snapshot()
     let row = decode_fixture(job, packet, mut capture, .Trace)?
-    complete_trace(job, mut capture.trace, .Decoder { bytes: packet.len() }, 3, row, before)?
+    complete_trace(job, mut capture.trace, .Decoder { bytes: packet.len(), feed: .Aligned }, 3, row, before)?
     assert row.rows == 1 && row.digest == 2 && capture.events.is_empty()
     assert capture.trace.incomplete.calls == 0 && capture.trace.completion.calls == 1
     assert capture.trace.first.calls == 1 && capture.trace.recurring[0].calls == 0
@@ -90,7 +90,7 @@ test "profile rejects corrupt traces, wrong row values and incorrect done counts
     let capture = capture_for(job)
     let before = heap_snapshot()
     let row = decode_fixture(job, packet, mut capture, .Trace)?
-    let scope = TraceScope.Decoder { bytes: packet.len() }
+    let scope = TraceScope.Decoder { bytes: packet.len(), feed: .Aligned }
     assert (try complete_trace(job, mut capture.trace, .Client, 3, row, before)) is .Err(.Measurement)
     assert (try complete_trace(job, mut capture.trace, scope, 2, row, before)) is .Err(.Measurement)
     capture.trace.validation.calls -= 1
@@ -98,13 +98,82 @@ test "profile rejects corrupt traces, wrong row values and incorrect done counts
     capture.trace.validation.calls += 1
     capture.trace.finish.heap.bytes += 1
     assert (try complete_trace(job, mut capture.trace, scope, 3, row, before)) is .Err(.Measurement)
+    // A changed final value, a wrong row count or a failing DONE must
+    // invalidate the result even after the sole row has been delivered.
     let value_offset = 36
     let count_offset = 49
-    packet[value_offset] = 2
-    let wrong = capture_for(job)
-    assert (try decode_fixture(job, packet, mut wrong, .Trace)) is .Err(.Measurement)
-    packet[value_offset] = 1
-    packet[count_offset] = 2
-    let bad_count = capture_for(job)
-    assert (try decode_fixture(job, packet, mut bad_count, .Trace)) is .Err(.Measurement)
+    let status_offset = 45
+    for feed in [PacketFeed.Aligned, .Chunked] {
+        let wrong = numeric_reply_packet()
+        wrong[value_offset] = 2
+        let observation = capture_for(job)
+        assert (try decode_fixture(job, wrong, mut observation, .Trace, feed)) is .Err(.Measurement)
+        wrong[value_offset] = 1
+        wrong[count_offset] = 2
+        assert (try decode_fixture(job, wrong, mut observation, .Measure, feed)) is .Err(.Measurement)
+        wrong[count_offset] = 1
+        wrong[status_offset] = 0x12
+        assert (try decode_fixture(job, wrong, mut observation, .Measure, feed)) is .Err(.Measurement)
+    }
+}
+
+// Reuse the one-row fixture's COLMETADATA and DONE prefix to build a
+// response that straddles both packet and input-chunk boundaries.
+priv fn numeric_packets(rows: u64) -> std.bytes.Bytes fails { tds.Error } {
+    let packet = numeric_reply_packet()
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(packet[8..31])
+    for n in 1u64..=rows {
+        body.push_byte(0xd1)
+        body.push_u32_le(n.to_u32())
+        body.push_u64_le(n * n)
+    }
+    body.push_bytes(packet[44..49])
+    body.push_u64_le(rows)
+    tds.frame(.Response, body.view_of(), 8_000)?
+}
+
+test "profile chunked feed consumes coalesced packets, a split row and both reservation paths" {
+    let job = row_workload("Numeric.Pull", "")?
+    // The second refill supplies four bytes or 9,684 bytes respectively.
+    // The first chunk leaves a 384-byte prefix in both cases.
+    for rows in [1256u64, 2000u64] {
+        job.count = rows
+        let wire = numeric_packets(rows)?
+        let tail = if rows == 1256 { 4u64 } else { 9684u64 }
+        assert wire.len() == 16_384 + tail
+        let capture = capture_for(job)
+        let expected = decode_fixture(job, wire.view_of(), mut capture, .Measure)?
+        let before = heap_snapshot()
+        let row = decode_fixture(job, wire.view_of(), mut capture, .Trace, .Chunked)?
+        let scope = TraceScope.Decoder { bytes: wire.len(), feed: .Chunked }
+        complete_trace(job, mut capture.trace, scope, 3, row, before)?
+        assert row.rows == rows && row.digest == expected.digest && capture.events.is_empty()
+        assert capture.trace.refills.calls == 2 && capture.trace.completion.calls == 1
+        assert capture.trace.frames.calls == if rows == 1256 { 3u64 } else { 4u64 }
+        let start = heap_snapshot()
+        let measured = decode_fixture(job, wire.view_of(), mut capture, .Measure, .Chunked)?
+        let cost = heap_delta(start)
+        assert measured.digest == row.digest && cost == capture.trace.total
+    }
+}
+
+test "profile chunked feed rejects truncation, early or missing EOM and trailing bytes" {
+    let job = row_workload("Numeric.Visit", "")?
+    job.count = 1256
+    let frames = numeric_packets(job.count)?
+    let wire = frames.view_of().to_vec()
+    let capture = capture_for(job)
+    let result = decode_fixture(job, wire, mut capture, .Measure, .Chunked)?
+    assert result.rows == job.count
+    for end in [0u64, 7u64, 8000u64, 16_384u64, wire.len() - 1] {
+        assert (try decode_fixture(job, wire[..end], mut capture, .Measure, .Chunked)) is .Err(.Measurement)
+    }
+    for i in [1u64, 8001u64, 16_001u64] {
+        wire[i] ^= 1
+        assert (try decode_fixture(job, wire, mut capture, .Measure, .Chunked)) is .Err(.Measurement)
+        wire[i] ^= 1
+    }
+    wire.push(0)
+    assert (try decode_fixture(job, wire, mut capture, .Measure, .Chunked)) is .Err(.Measurement)
 }

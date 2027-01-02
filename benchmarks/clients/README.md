@@ -153,32 +153,53 @@ Use `--shape VarChar` to profile one workload. Omitting both selectors runs
 the original four. The detailed trace uses a private, temporary copy of the
 TLS peer’s exact reply. The peer removes that copy before reporting success.
 
-`profile-summary.tsv` gives 25 timed queries per layer. The client runs
-`mssql.QueryStream` over TLS. The decoder reads the same TDS packets from
-memory. The consumer validates events retained in a separate untimed pass.
-These layers overlap, so subtracting their times cannot isolate TLS cost.
+`profile-summary.tsv` gives 25 timed queries per layer. Every query
+checks the same metadata, row values, order and completion.
 
-`profile-allocations.tsv` follows the third warm-up of each client and
-decoder run. Read one workload and scope at a time. Each operation reports
-its call count and the combined Blood heap allocations, allocated bytes
-and buffer copy count. `total` is an independent reading across that
-warm-up. Both the benchmark and report reader check that all charges add
-up to it. TLS reads can split differently on the next query, so the client
-trace can differ from the timed averages.
+| Layer | Timed work |
+| --- | --- |
+| `client` or `client-visit` | The selected `mssql.QueryStream` method on the authenticated TLS connection. |
+| `decoder` | Feed one TDS packet at a time to a fresh `MessageReader`. Decode each payload and validate every event. |
+| `chunked` | Feed the same bytes in 16,384-byte chunks with a possibly shorter final chunk. Use the channel's prefix reservation sequence, then the same decoder and event checks. |
+| `consumer` | Validate the events retained in a separate untimed pass. |
+
+Before the offline measurements, Blood hashes the entire response file,
+including all TDS headers. The report reader checks its length and SHA-256
+against the peer and the workload's pinned response. Both offline decoders
+start each query with an empty packet queue and use the same 8,000-byte
+packet size. The chunked run also starts with an empty scratch buffer.
+It drains complete packets before refilling, reserves space for the unread
+prefix and calls `MessageReader.push_reserved`.
+
+Chunk sizes are fixed for repeatability. Real socket reads can split
+differently, and the live channel retains buffers between queries. The
+offline layers omit network waiting, TLS and request scheduling. The
+connected client has no public receive-only operation. Subtracting these
+overlapping measurements cannot isolate TLS cost.
+
+`profile-allocations.tsv` follows the third warm-up of the client and both
+decoders. Each operation reports its call count, Blood heap allocations,
+allocated bytes and buffer copy counter. The buffer copy counter does
+not measure all byte movement. The independent `total`
+covers that warm-up. The benchmark and reader reconcile every charge to
+it. Each timed offline decoder sample must match its own trace totals.
+The client can vary between queries.
 
 The first row has its own entry. Further rows use the row number modulo
 the value cycle. For example, `row-mod-8-1` starts with row nine.
-`validation` covers the consumer of each event. Only the decoder separates
-packet framing, input and polls that need more input. The client charges
-that work to the stream call that performed it.
+`validation` covers the consumer of each event. Both offline decoders
+separate framing, input and polls that need more input. In `chunked`,
+`refill` includes the unsuccessful packet poll and the next chunk.
+The client charges that work to the stream call that performed it.
 
-For pull delivery and the decoder, `completion` is the final empty poll.
+For pull delivery and both decoders, `completion` is the final empty poll.
 A visitor observes only callbacks and a returned result, so it records
 zero empty polls. Its `finish` includes the work from the last callback
 through the return of the connection and validation of the summary.
 
-The `profile-*.json` files retain individual readings and both traces.
-`profile-controls.tsv` records the responses rejected by the client.
+The `profile-*.json` files retain individual readings, three traces and
+the offline input identity. `profile-controls.tsv` records the responses
+rejected by the client.
 
 ## What each client reads
 

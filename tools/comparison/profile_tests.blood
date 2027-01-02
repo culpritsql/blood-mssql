@@ -35,12 +35,17 @@ priv fn profile_series_fixture(job: ReplayWorkload, cost: HeapCost) -> ProfileSe
 priv fn mixed_profile_fixture(job: ReplayWorkload) -> PeerReport<DriverProfile> from {} {
     let decoder_trace = mixed_profile_trace(job, true)
     let decoder = profile_series_fixture(job, decoder_trace.total)
+    let chunked_trace = mixed_profile_trace(job, true)
+    chunked_trace.refills = .{ calls: 94, heap: .{ allocations: 2, bytes: 32, copies: 1 } }
+    chunked_trace.total = .{ allocations: 5, bytes: 144, copies: 4 }
     let client = profile_series_fixture(job, .{ allocations: 4, bytes: 144, copies: 4 })
     client.samples[1].heap.bytes += 512
     PeerReport<DriverProfile> {
         peak_rss_bytes: 4096, stream_bytes: job.bytes, stream_sha256: job.digest.clone(), tls_version: 772, cipher_suite: 4865,
         client: DriverProfile {
             session: 51, protocol: 134217728, packet: 8000, client: move client, decoder: move decoder,
+            fixture: .{ bytes: job.bytes, sha256: job.digest.clone(), chunk_bytes: 16_384 },
+            chunked: profile_series_fixture(job, chunked_trace.total), chunked_trace: move chunked_trace,
             consumer: profile_series_fixture(job, .{}), client_trace: mixed_profile_trace(job, false),
             decoder_trace: move decoder_trace,
         },
@@ -53,7 +58,7 @@ test "each layer reconciles its own warmup even when live TLS costs change" {
     let checked = checked_profile("${std.json.encode(receipt)}\n", job)?
     let table = ""
     allocation_summary(mut table, job.shape, .Client, checked.client.client_trace)?
-    allocation_summary(mut table, job.shape, .Decoder { bytes: job.bytes }, checked.client.decoder_trace)?
+    allocation_summary(mut table, job.shape, .Decoder { bytes: job.bytes, feed: .Aligned }, checked.client.decoder_trace)?
     assert table.contains("MixedText\tclient\t3\trow-mod-8-1\t1023\t0\t0\t0\n")
     assert table.contains("MixedText\tdecoder\t3\tneed-input\t191\t0\t0\t0\n")
     assert table.contains("MixedText\tclient\t3\ttotal\t1\t3\t112\t3\n")
@@ -122,10 +127,10 @@ test "wrong phase counts, missing calls or hidden charges invalidate a profile" 
     assert (try check_profile_trace(job, trace, .Client)) is .Err(.Evidence(_))
     trace = mixed_profile_trace(job, true)
     assert (try check_trace(trace, .Client, 8192, 8)) == .Err(.Calls)
-    assert (try check_trace(trace, .Decoder { bytes: 0 }, 8192, 8)) == .Err(.Shape)
-    assert (try check_trace(trace, .Decoder { bytes: job.bytes }, 8192, 0)) == .Err(.Shape)
+    assert (try check_trace(trace, .Decoder { bytes: 0, feed: .Aligned }, 8192, 8)) == .Err(.Shape)
+    assert (try check_trace(trace, .Decoder { bytes: job.bytes, feed: .Aligned }, 8192, 0)) == .Err(.Shape)
     trace.warmup = 4
-    assert (try check_profile_trace(job, trace, .Decoder { bytes: job.bytes })) is .Err(.Evidence(_))
+    assert (try check_profile_trace(job, trace, .Decoder { bytes: job.bytes, feed: .Aligned })) is .Err(.Evidence(_))
 }
 
 test "profiling accepts one workload selection and no external clients or repeated rounds" {
@@ -176,4 +181,38 @@ test "all profile samples need nonzero timing and the exact result" {
     series.cpu_ns = 1
     series.samples.truncate(24)
     assert (try check_series(job, series)).is_err()
+}
+
+test "chunked profile verifies the complete fixture, refill count and independent timed costs" {
+    let job = replay_workload("MixedText")?
+    let receipt = mixed_profile_fixture(job)
+    let raw = "${std.json.encode(receipt)}\n"
+    let checked = checked_profile(raw, job)?
+    let table = ""
+    let scope = TraceScope.Decoder { bytes: job.bytes, feed: .Chunked }
+    allocation_summary(mut table, job.shape, scope, checked.client.chunked_trace)?
+    assert table.contains("MixedText\tchunked\t3\trefill\t94\t2\t32\t1\n")
+    assert table.contains("MixedText\tchunked\t3\tframing\t192\t0\t0\t0\n")
+    assert table.contains("MixedText\tchunked\t3\ttotal\t1\t5\t144\t4\n")
+    receipt.client.fixture.chunk_bytes = 8_000
+    assert (try checked_profile("${std.json.encode(receipt)}\n", job)) is .Err(.Evidence(_))
+    receipt.client.fixture.chunk_bytes = 16_384
+    receipt.client.fixture.bytes -= 1
+    assert (try checked_profile("${std.json.encode(receipt)}\n", job)) is .Err(.Evidence(_))
+    receipt.client.fixture.bytes += 1
+    receipt.client.fixture.sha256 = "wrong"
+    assert (try checked_profile("${std.json.encode(receipt)}\n", job)) is .Err(.Evidence(_))
+    receipt.client.fixture.sha256 = job.digest.clone()
+    receipt.client.chunked_trace.refills.calls -= 1
+    assert (try checked_profile("${std.json.encode(receipt)}\n", job)) is .Err(.Evidence(_))
+    receipt.client.chunked_trace.refills.calls += 1
+    receipt.client.chunked_trace.refills.heap.copies -= 1
+    assert (try checked_profile("${std.json.encode(receipt)}\n", job)) is .Err(.Evidence(_))
+    receipt.client.chunked_trace.refills.heap.copies += 1
+    receipt.client.chunked.samples[24].heap = receipt.client.decoder_trace.total
+    assert (try checked_profile("${std.json.encode(receipt)}\n", job)) is .Err(.Evidence(_))
+    receipt.client.chunked.samples[24].heap = receipt.client.chunked_trace.total
+    assert "${std.json.encode(receipt)}\n" == raw
+    receipt.client.chunked.samples[24].digest += 1
+    assert (try checked_profile("${std.json.encode(receipt)}\n", job)) is .Err(.Evidence(_))
 }
