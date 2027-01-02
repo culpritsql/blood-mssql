@@ -165,6 +165,36 @@ and separate fixtures with live pointers. They rely on the provider
 and each called operation to return values matching its declared
 contract. They do not establish OS behavior or eventual network progress.
 
+## Socket acquisition failure
+
+The [direct browser query](../../verification/llvm/mssql.query_browser.saw)
+checks what happens when the first UDP socket request fails. It runs the
+compiled family selector, live provider, POSIX adapter and error
+classification for both IPv4 and IPv6. The endpoint bytes outside its
+family tag and the deadline are arbitrary. The instance and request
+storage are unreadable. The request length fits in a signed 64-bit
+integer. The calling thread either masks interrupts or has an empty
+cancellation scope. Its 512 runtime bytes and the endpoint stay intact.
+
+On ARM64 Darwin the [socket model](../../tools/llvm/darwin_socket_model.blood)
+assumes one `socket(domain, type, protocol)` returns `-1` and one
+`__error()` gives access to a positive signed 32-bit errno other than
+`EINTR`. The [original call edges](../../tools/llvm/darwin_socket_origin.blood)
+and [both optimized loops](../../tools/llvm/darwin_socket_sites.blood)
+must match before the runner binds these declarations. A private trace
+records the call order, the address family (2 or 30), datagram type 2,
+protocol 0 and errno. An extra or reordered call poisons the trace.
+Each primitive has an independent check and altered observation in
+`host-models.tsv`.
+
+Four direct checks cover timeout and all other included errors for
+each family. The caller returns an inner error, with `Timeout` for errno
+60 or the classified I/O detail and an empty message. No descriptor
+passes to setup, send, receive or close. Controls change the expected
+socket type and error detail. This source counts once under
+`with_modeled_socket_failure`. Kernel behavior, interrupted retries,
+successful creation and network progress remain outside this contract.
+
 ## Datagram deadline and retry policy
 
 The [send contract](../../verification/llvm/mssql.send_browser_request.saw)
