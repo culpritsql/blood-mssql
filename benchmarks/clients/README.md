@@ -62,25 +62,44 @@ and background load can differ between runners.
 
 ### Audit a saved replay
 
-From `tools`, point the command at a single unpacked CI artifact or a
-complete local `compare --types` report. The directory must contain
-`tree` and `complete` directly. Single-method and paired comparisons
-support one to sixteen rounds. Keep the numbered round directories intact.
+From `tools`, point the command at a single unpacked CI artifact or a local
+`compare --types` report. Single-method and paired comparisons support
+one to sixteen rounds. Keep the numbered round directories intact.
+
+By default the audit requires all six clients and the `tree` and `complete`
+files at the top level.
 
 ```sh
 blood run --frozen -- audit-replay --from /path/to/replay
 ```
+
+For a report made with one or more `--client` options, repeat those exact
+options in their original order. This example checks a run made with
+`compare --types --paired --client mssql-rs --rounds 2`.
+
+```sh
+blood run --frozen -- audit-replay --from /path/to/replay --client mssql-rs
+```
+
+A focused audit requires `tree`, the matching `focused-complete` marker and
+an exact `focus.tsv`. The delivery record and round directories determine
+the Blood APIs and orders. Each selected client must account for the full
+workload catalog, including documented exclusions. Conflicting completion
+markers, single-shape runs and the default four workloads are rejected.
 
 The audit reads files only. It checks matching source tree markers, compiler
 and tool records, delivery labels, client support and both rejection
 records for every included pair. It checks the samples and scheduled order
 for the complete 53-workload catalog or its 37-workload predecessor. It
 then rebuilds each applicable summary, Rust, paired and aggregate table
-byte for byte. Partial catalogs and mixed rounds fail the audit.
+byte for byte. The audit rejects partial catalogs and mixed rounds. An
+older report without process clocks remains valid when all rounds omit
+those fields.
 
 After every check passes, the audit compares each Blood API with each
-other client, the best supported Rust client and the best supported peer
-overall. A different peer can lead each measure, workload and order.
+selected peer. When several peers are selected, the best overall row
+uses only those peers. The best Rust row requires both Rust clients.
+A different peer can lead each measure, workload and order.
 `shared` counts only workloads supported by both sides. Every ratio is the
 peer's cost divided by Blood's cost, so a value over one favors Blood.
 
@@ -109,10 +128,9 @@ lowest CPU time. [Memory and timing details](#reading-the-evidence) explain why
 a peak process reading cannot give per-row allocations.
 
 A pass establishes internal consistency. It cannot authenticate the recorded
-source, prove that the controls ran or reproduce the timings. Include all
-six clients. The three [earlier all-type runs](results/0.0.30/)
-predate the required per-direction Rust table and cannot be audited with
-this command.
+source, prove that the controls ran or reproduce the timings. The three
+[earlier all-type runs](results/0.0.30/) predate the required per-direction
+Rust table and cannot be audited with this command.
 
 ### Native runs
 
