@@ -36,11 +36,6 @@ jobs:
             task: ${{ github.ref == 'refs/heads/main' && 'published' || 'consumers' }}
             options: ""
             minutes: 20
-          - name: Offline verification
-            runner: ubuntu-24.04-arm
-            task: verify
-            options: --jobs 3
-            minutes: 60
           - name: Function coverage
             runner: ubuntu-24.04-arm
             task: coverage
@@ -124,6 +119,93 @@ jobs:
           path: ${{ runner.temp }}/profile
           if-no-files-found: error
           retention-days: 14
+
+  offline-parts:
+    name: Offline part ${{ matrix.part }}/2
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/toolchain
+        with:
+          task: verify
+
+      - name: Run the assigned offline checks
+        working-directory: tools
+        run: |
+          blood run --frozen --offline -- verify --jobs 3 \
+            --offline-part "${{ matrix.part }}/2" --reports "$RUNNER_TEMP/reports"
+
+      - name: Select portable evidence from the focused report
+        run: |
+          shopt -s nullglob
+          reports=("$RUNNER_TEMP"/reports/.blood-results.*)
+          test "${#reports[@]}" -eq 1
+          result="${reports[0]}"
+          git rev-parse "$GITHUB_SHA^{tree}" | cmp - "$result/focused-complete"
+          test ! -e "$result/complete"
+          printf 'task\ttarget\nTask.Verify\toffline-part=%s/2\n' "${{ matrix.part }}" | cmp - "$result/focus.tsv"
+          mkdir "$RUNNER_TEMP/receipt"
+          cp "$result"/{tree,compiler,package.lock,focused-complete,focus.tsv,duration_ns,jobs.tsv,offline.json} \
+            "$RUNNER_TEMP/receipt/"
+          cat "$result/phases.tsv"
+
+      - name: Save offline evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: offline-part-${{ matrix.part }}
+          path: ${{ runner.temp }}/receipt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+  offline:
+    name: Offline verification
+    needs: offline-parts
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - name: Require both workers to succeed
+        run: test "${{ needs.offline-parts.result }}" = success
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/toolchain
+        with:
+          task: verify-merge
+
+      - name: Fetch this run's offline evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: offline-part-*
+          path: ${{ runner.temp }}/parts
+          merge-multiple: false
+          digest-mismatch: error
+
+      - name: Rebuild the plan and cross-check all offline evidence
+        working-directory: tools
+        run: |
+          blood run --frozen --offline -- verify-merge \
+            --from "$RUNNER_TEMP/parts" --reports "$RUNNER_TEMP/reports"
+
+      - name: Match the complete report to the checked-out revision
+        run: |
+          shopt -s nullglob
+          reports=("$RUNNER_TEMP"/reports/.blood-results.*)
+          test "${#reports[@]}" -eq 1
+          result="${reports[0]}"
+          git rev-parse "$GITHUB_SHA^{tree}" | cmp - "$result/complete"
+          cat "$result/offline-jobs.tsv" "$result/phases.tsv"
 
   proof-shards:
     name: Contracts ${{ matrix.shard }}/${{ strategy.job-total }}
