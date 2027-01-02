@@ -10,9 +10,31 @@ Follow the [SQL Server lab setup and licensing instructions](testing.md#live-sql
 ACCEPT_EULA=Y blood run --frozen -- live --measure-pool --reports ../.blood/evidence
 ```
 
-Append `--with-dialect` to include the optional provider in that lab. Both modes use the native driver for the timing queries. The [release workload](../tests/live/pool_timing_tests.blood) runs once the live tests pass. The [verifier](../tools/performance/pool_samples.blood) checks the workload names, sizes, counters and checksums before recording `pool-samples.json` and `pool-timings.tsv`. Accept the run only when the independent server observation, container teardown and source identity checks also pass.
+Append `--with-dialect` to include the optional provider. After the ordinary live tests pass, two separate release processes use the native driver in the same lab. Keep the results only when the independent server observation, container teardown and source identity checks also pass.
 
-## Local measurements
+| Release workload | Raw samples | Summary | Validator |
+| --- | --- | --- | --- |
+| [Connection reuse](../tests/live/pool_timing_tests.blood) | `pool-samples.json` | `pool-timings.tsv` | [Reuse checks](../tools/performance/pool_samples.blood) |
+| [Pool load](../tests/live/pool_load_tests.blood) | `pool-load-samples.json` | `pool-load-timings.tsv` | [Load checks](../tools/performance/pool_load.blood) |
+
+## Pool load and forced saturation
+
+The load test starts a new pool for each combination of 1, 2 or 4 slots and 1, 2, 4 or 8 callers. Each pool runs two experiments in order, each with three warm-ups and 25 measured samples. A sample covers one complete group of callers.
+
+| Experiment | Work inside the timer | Expected result |
+| --- | --- | --- |
+| Held slots | After nested callbacks have occupied every slot on distinct SQL Server sessions, schedule one submission per caller and join the tasks. | Every submission returns `.Full` before dispatch with no shutdown errors. No SQL, reset or retry runs inside this interval. |
+| Concurrent checkouts | Start with all slots idle. Schedule one bound RPC per caller, check each result, return the session through reset and resubmit eligible refusals. | Every caller receives its distinct integer once. Each completed checkout reports `.Idle`. |
+
+The [caller loop](../tests/live/pool_load_trials_tests.blood) joins all tasks in a wave before starting the next one. Only a clean `.Full` admission refusal permits another attempt. Each wave must complete at least the smaller of the pool capacity and the pending count. Even a one-slot pool gets at most eight waves. Cancellation, missing replies, other admission failures, command errors and failed releases invalidate the run. The driver has no automatic retry.
+
+Each admitted borrower samples transaction depth and state **before** reading the session context, since the read can itself start a statement transaction. The RPC sets the key read-only and returns its value from SQL Server together with the session ID and the three observations. The client requires one row, both transaction values zero and the key absent on arrival. A final untimed inspection holds every slot again and requires the same clean sessions. The client also checks that it closed each opened socket exactly once before exiting.
+
+The raw load report keeps all 28 rounds per experiment. Within each wave, positive integers identify completed commands in submission order and zero marks a refusal. The verifier reconstructs each retry, checks every integer and the independent arithmetic sum, then reconciles the results with pool counters. Each pool must have one miss per slot, 28 hits per caller and one final inspection hit per slot. The rejection count combines 28 forced refusals per caller with all concurrent retries. Every slot must be idle at shutdown.
+
+The summary excludes warm-ups from durations, rates, refusal counts, peak occupancy and checksums. Peak occupancy is the largest in-use count seen at entry to a measured callback. Scheduling can make it lower than the configured capacity. Concurrent throughput divides completed commands by total elapsed seconds including resubmissions. The held-slots rate counts only forced refusals. Across all twelve combinations, a complete run checks 1,125 measured commands with one reset each, 1,125 measured forced refusals and 28 socket closures.
+
+## Earlier measurements of connection reuse
 
 Opening a new connection dominated the cost of one query on this host. Reusing an idle session took a median **2.15–2.78 ms** including reset. A query on an already open connection took **0.54–2.12 ms**. When several commands share one checkout, reset runs once at the end of the scope.
 
@@ -33,7 +55,7 @@ In both runs the pooled and scoped cases each opened once and reused that connec
 
 The client ran in native release mode on an Apple M4 Pro with 14 cores and 48 GiB of RAM, Darwin 25.6.0 arm64 and Blood 0.0.28. SQL Server Developer 17.0.5075.4 ran in a local Linux x86-64 container under emulation. The image digest was `sha256:f37f7e7a69b4a2b009a838d72cc4327a8a54352e241e9cc245db95c85d166e3f`. Other jobs shared the host. The short runs and variable load make these numbers unsuitable for a capacity estimate or a comparison between drivers.
 
-## Measurement design
+## Connection reuse workloads
 
 Use the same authenticated endpoint, trust snapshot and bound `SELECT @P1` for every sample. Every query must return exactly the requested integer in one row and one column. Validate the returned value while its owner is alive and accumulate an independent checksum. Decline to report timings when a command, reset, required close or server readback fails.
 
@@ -48,7 +70,7 @@ Use the same authenticated endpoint, trust snapshot and bound `SELECT @P1` for e
 
 ## Review and acceptance
 
-* Avoid timing cold compiler work or fixture setup. Run optimized code after the ordinary correctness tests. Include three untimed warm-ups per workload. Keep 25 unaggregated sample durations for reproducibility.
+* Avoid timing cold compiler work or fixture setup. Run optimized code after the ordinary correctness tests. Exclude three warm-ups per workload from the summary. Keep 25 unaggregated sample durations for reproducibility.
 * Keep different numbers of commands visible. Report median and p95 wall time for a complete sample and compute command throughput from total commands and elapsed nanoseconds. A four-command sample is a unit of work. Its percentile cannot establish per-command tail latency.
 * Check actual hit, miss, expiry and rejection counters against expected checkout totals, including warm-ups. A parallel checkout can create up to four sessions. Scheduling determines how many overlap. The independent live correctness tests force overlap and check distinct session IDs.
 * The release process receives only the ordinary test fixture settings and a private output path. The parent validates the expected mode, test identity, workload names, raw times, command counts, results and dispositions. Archive numeric observations only. Retain the existing independent server observation, ownership checks and mandatory container teardown.
