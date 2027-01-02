@@ -63,21 +63,25 @@ priv fn read_variant_base(mut r: std.bytes.Reader) -> WireType fails { Error } {
 priv fn read_variant_data(mut r: std.bytes.Reader, wire: WireType, code_page: InvalidText = .Reject) -> Value from {} fails { Error } {
     let bytes = r.remaining()
     if bytes > wire.width { fail .Protocol("sql_variant exceeds base width") }
+    // Build the validated payload in a local cell. Its previous owner
+    // stays untouched if conversion or scalar validation fails.
+    let value = Value.Null(wire.sql_type)
     if wire.format is .Data(encoding) {
         // Unicode variant bases remain strict. Only a narrow character
         // base delegates malformed bytes to the caller's code-page choice.
-        return decode_data(read_span(mut r, bytes)?, encoding, .{ code_page })?
+        value = decode_data(read_span(mut r, bytes)?, encoding, .{ code_page })?
+    } else {
+        // DECIMAL can use fewer limbs than the maximum for its precision.
+        if bytes != wire.width && !(wire.sql_type is .Decimal { .. }) { fail .Protocol("short sql_variant scalar") }
+        read_scalar_into(mut r, wire.sql_type, bytes.to_u8(), mut value)?
     }
-    // DECIMAL may occupy fewer limbs than the maximum for its precision.
-    // Other scalar readers require exactly the width of the selected type.
-    if bytes != wire.width && !(wire.sql_type is .Decimal { .. }) { fail .Protocol("short sql_variant scalar") }
-    checked_scalar(mut r, wire.sql_type, bytes.to_u8())?
+    move value
 }
 
 @inline(always)
 priv fn take_variant_box(mut cells: Vec<Value>, i: u64) -> Option<std.Box<Value>> from {} {
-    let prior = take_previous_field(mut cells, i, .Variant)
-    match move prior {
+    if i >= cells.len() { return .None }
+    match std.mem.replace(mut cells[i], Value.Null(.Variant)) {
         .Variant { base, .. } => .Some(move base),
         _ => .None,
     }
@@ -103,6 +107,7 @@ priv fn read_variant(
     check_variant_length(length, capacity)?
     let field = std.bytes.Reader.new(read_span(mut r, length.to_u64())?)
     let wire = read_variant_base(mut field)?
+    let max_bytes = if wire.format is .Data(_) { wire.width.to_u16() } else { 0u16 }
     let size = field.remaining()
     // Every complete binary or Windows-1252 payload is valid. Other
     // decoders must succeed before the previous cell can lend its box.
@@ -129,6 +134,5 @@ priv fn read_variant(
         },
         .None => std.Box.new(move value),
     }
-    let max_bytes = if wire.format is .Data(_) { wire.width.to_u16() } else { 0u16 }
     .Variant { base: move box, tag: wire.tag, max_bytes, collation: wire.collation }
 }
