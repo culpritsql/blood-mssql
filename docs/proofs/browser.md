@@ -245,6 +245,17 @@ outcomes. The [driver test](../../mssql/browser/exchange_tests.blood)
 uses long messages to exercise allocated storage. The contract starts
 after a failed release and covers its error construction.
 
+The [direct browser close](../../verification/llvm/mssql.close_browser.saw)
+follows the same release through the live network wrapper under the
+[one-call Darwin close model](supplied-transport.md#direct-socket-close-with-a-modeled-host).
+All eight combinations of exchange, poller and socket outcomes preserve
+the earliest error and the order of later diagnostics. Independent
+checks follow allocated text pointers or whole diagnostic words. With
+three errors, the two cleanup causes move to a fresh four-slot vector
+with a trailing zero guard. This costs one 200-byte charge on the
+uncached thread. The other paths charge nothing. A clean release also
+forwards all 56 bytes of an arbitrary well-tagged reply.
+
 The [browser close handoff](../../verification/continuation/mssql.close_browser.cfg)
 pins one socket close on the original descriptor. Its
 [release contract](../../verification/continuation/mssql.close_browser.release.saw)
