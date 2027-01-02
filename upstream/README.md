@@ -24,11 +24,11 @@ blood run --frozen -- dialect
 
 The [Blood verifier](../tools/stage.blood) copies the pinned SQL package and driver workspace into a temporary directory, applies the `pkg/sql` part of the diff, resolves the local dependency offline, and checks, lints and tests that workspace. It leaves the original package sources, lockfile and cached SQL package unchanged. The loopback tests use synthetic certificates and require no SQL Server credentials.
 
-To check the complete patch, including the migration note and the existing SQLite and PostgreSQL test suites, set `BLOOD_CHECKOUT` to a local Blood repository containing the base commit. Start in this repository.
+To check the complete patch, including the migration note and the existing SQLite and PostgreSQL test suites, set `BLOOD_CHECKOUT` to a local Blood repository containing the v0.0.30 release. Start in this repository.
 
 ```sh
 patch_file="$PWD/upstream/mssql-dialect.patch"
-base=4f0ffc28d23908117d00cd9f296c6c7e1e807bb1
+base=c28f09053cb2fdabfd3bd6ee6aa8222ad3614309
 scratch=$(mktemp -d)
 git -C "$BLOOD_CHECKOUT" archive "$base" | tar -xf - -C "$scratch"
 (
@@ -42,7 +42,7 @@ git -C "$BLOOD_CHECKOUT" archive "$base" | tar -xf - -C "$scratch"
 )
 ```
 
-The complete SQL suite passed all 247 tests on the dev snapshot and the pinned release. The released tree predates the new migration file. When testing the release, use `--include='pkg/sql/*'` for both `git apply` invocations. Use automatic engine selection so the two deterministic fiber tests run on the VM. Full-checkout lint reports an existing unused `tls.Tls` advice in `pkg/sql/pg/pool_model_tests.blood`. The staged adapter and SQL package lint cleanly.
+The complete patch applies to the [v0.0.30 source tree](https://github.com/anomalyco/blood/tree/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309), including its migration file. The packaged dependency contains only the SQL library. The verifier applies the `pkg/sql` portion there. Use automatic engine selection so the deterministic fiber tests can run on the VM. The full SQL suite passed 252 tests. Full-checkout lint reported the same 36 advisories as the unmodified release.
 
 ## Use the scoped provider
 
@@ -63,6 +63,7 @@ provide { mssql.sql.Open(move connection) } {
 ## Rendering and limits
 
 - Adding `Dialect.Mssql` requires downstream exhaustive matches to handle the new case. `DialectCaps.quote_byte` is the opening delimiter. SQL Server identifiers use `[name]`. Generated values use `?` slots translated by the adapter. Literal SQL stays intact.
+- Generated values must occupy their own slots. `Query.build` and predicate rendering reject values inside quotes, identifiers or comments, and values joined to a variable name, a digit or another marker. A batch checks these positions before submitting its first statement. Explicitly indexed placeholders such as `?2 - ?1` remain available in raw SQL with a separate argument list.
 - The [SQL Server limits](https://learn.microsoft.com/en-us/sql/sql-server/maximum-capacity-specifications-for-sql-server) allow 2,100 procedure parameters. The renderer reserves the statement and declaration arguments of `sp_executesql`, leaving **2,098 binds**. The bulk helpers also honor the [1,000-row limit](https://learn.microsoft.com/en-us/sql/t-sql/queries/table-value-constructor-transact-sql#limitations) on `INSERT ... VALUES`. A multi-chunk insert uses one deferred transaction. Running it under an existing `InTx` needs a savepoint and is unsupported.
 - `sql.order(col, .Asc, .First)` and `sql.desc(col)` use native NULL placement. Non-native placement, including the `sql.asc` default, returns `Usage`. Ordering suffixes are now deferred, so equality and display of those fragments can differ from equivalent raw literals.
 - The patch supports `SET DEFAULT`, rejects generated `RETURNING`, and advertises no `ON CONFLICT` or array support. Write T-SQL `OUTPUT INSERTED.column` or `OUTPUT DELETED.column` explicitly and use a `Query.returning_*` method. `Batch.returning_*` is disabled.

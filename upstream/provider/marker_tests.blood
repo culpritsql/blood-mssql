@@ -1,0 +1,57 @@
+/// A01. Exchange the positions of a generated value and a literal question
+/// mark. Both would render to identical bytes if the dialect lost their origin.
+namespace mssql.sql
+
+priv fn marker_predicate(
+    open: str, close: str, opaque_first: bool, active: sql.Query, opaque: sql.Query,
+) -> sql.Query from {} {
+    let left = sql.unsafe_raw(open)
+    let right = sql.unsafe_raw(close)
+    let inert = sql"$left$opaque$right"
+    let comparison = sql"[i] = $active"
+    if opaque_first { sql"$inert AND $comparison" } else { sql"$comparison AND $inert" }
+}
+
+priv fn marker_update(predicate: sql.Query) -> (str, Vec<sql.Val>) from {} fails { sql.Error } {
+    let update = sql.Update.new("t")?
+    update.set("n", sql.int(15))?
+    update.where_query(predicate)?
+    update.build(.Mssql)?
+}
+
+priv fn check_marker_placement(open: str, close: str, opaque_first: bool)
+    needs { std.test.Asserts } fails { sql.Error, Error }
+{
+    let value = sql.bind(-8i64)
+    let literal = sql.frag("?")
+    let misplaced = marker_predicate(open, close, opaque_first, literal, value)
+    assert (try misplaced.build(.Mssql)).err() == .Some(.Usage)
+    assert (try marker_update(misplaced)).err() == .Some(.Usage)
+
+    let valid = marker_predicate(open, close, opaque_first, value, literal)
+    let inert = "$open?$close"
+    let (before, after) = if opaque_first { ("$inert AND [i] = ", "") } else { ("[i] = ", " AND $inert") }
+    let (text, values) = sql"SELECT 1 WHERE $valid".build(.Mssql)?
+    let query = bind(text, values.view_of())?
+    assert query.text == "SELECT 1 WHERE $before@P1$after" && query.params == [tds.Value.BigInt(-8)]
+
+    let (write, inputs) = marker_update(valid)?
+    let statement = bind(write, inputs.view_of())?
+    assert statement.text == "UPDATE [t] SET [n] = @P1 WHERE $before@P2$after"
+    assert statement.params == [tds.Value.BigInt(15), .BigInt(-8)]
+}
+
+test "A01 only visible generated markers bind across quoted and commented predicates" {
+    for (open, close) in [
+        ("N'it''s ", "' IS NOT NULL"),
+        ("[a]]", "] IS NULL"),
+        ("\"a\"\"", "\" IS NULL"),
+        ("1 = 1 /* /* ", " */ */"),
+        ("1 = 1 -- ", "\r"), ("1 = 1 -- ", "\n"), ("1 = 1 -- ", "\r\n"),
+    ] {
+        for padding in [0u64, 1, 23, 24, 31, 32, 33, 63, 64, 65] {
+            let prefix = std.text.repeat(" ", padding)
+            for first in [false, true] { check_marker_placement("$prefix$open", close, first)? }
+        }
+    }
+}

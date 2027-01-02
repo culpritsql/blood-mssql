@@ -317,7 +317,7 @@ index 5cab35ee..a8065be5 100644
  }
  
 diff --git a/pkg/sql/lex.blood b/pkg/sql/lex.blood
-index f58f150b..1a9915fc 100644
+index f58f150b..9b92ba3e 100644
 --- a/pkg/sql/lex.blood
 +++ b/pkg/sql/lex.blood
 @@ -190,7 +190,7 @@ priv fn find_block_stop(bs: [u8], i: u64, end: u64, nested: bool) -> u64 {
@@ -334,7 +334,7 @@ index f58f150b..1a9915fc 100644
  priv enum QuoteEscape { None, Backslash, EString }
  
 +@derive(Copy)
-+priv enum BracketSyntax { None, FirstClose, DoubledClose }
++priv enum BracketSyntax { Disabled, FirstClose, DoubledClose }
 +
  @derive(Copy)
  priv struct SpanSyntax {
@@ -350,7 +350,7 @@ index f58f150b..1a9915fc 100644
      match dialect {
          .Postgres | .Duckdb => SpanSyntax {
 -            quote_escape: .EString, backtick: false, bracket: false,
-+            quote_escape: .EString, backtick: false, bracket: .None,
++            quote_escape: .EString, backtick: false, bracket: .Disabled,
              dash_needs_ws: false, hash_comment: false, stop_on_cr: true,
              nested_block: true, dollar_quote: true,
          },
@@ -362,7 +362,7 @@ index f58f150b..1a9915fc 100644
          },
          .Mysql => SpanSyntax {
 -            quote_escape: .Backslash, backtick: true, bracket: false,
-+            quote_escape: .Backslash, backtick: true, bracket: .None,
++            quote_escape: .Backslash, backtick: true, bracket: .Disabled,
              dash_needs_ws: true, hash_comment: true, stop_on_cr: false,
              nested_block: false, dollar_quote: false,
          },
@@ -382,7 +382,7 @@ index f58f150b..1a9915fc 100644
 -        return SqlSpan.Quote { end: skip_sql_bracket_ident(src, i)? }
 +    if b == '[' {
 +        match syn.bracket {
-+            .None => {},
++            .Disabled => {},
 +            .FirstClose => return .Quote { end: skip_sql_bracket_ident(src, i)? },
 +            .DoubledClose => return .Quote { end: skip_sql_quoted(src, i, ']', false)? },
 +        }
@@ -488,7 +488,7 @@ index a4a9671d..07301078 100644
          for i in 0u64..cols.len() {
              if i > 0u64 { qb_push_sql(mut q, ", ") }
 diff --git a/pkg/sql/query.blood b/pkg/sql/query.blood
-index 9f4ca73b..7e45291c 100644
+index c50e8da4..4c870ceb 100644
 --- a/pkg/sql/query.blood
 +++ b/pkg/sql/query.blood
 @@ -7,6 +7,7 @@ namespace sql;
@@ -569,20 +569,37 @@ index 9f4ca73b..7e45291c 100644
              QueryHole.GuardStart { .. } | QueryHole.GuardEnd { .. } => cursor += 1u64,
          }
      }
-@@ -545,9 +556,9 @@ priv fn guard_scan_leave(
+@@ -544,10 +555,26 @@ priv fn guard_scan_leave(
+     }
  }
  
++priv fn joins_mssql_marker(b: u8) -> bool {
++    is_sql_ident_continue(b) || b == '@' || b == '#' || b == '$' || b == '?'
++}
++
++// Inspect the rendered prefix through the generated '?'. A hidden value can
++// otherwise bind to a different raw marker, or a digit can turn it into '?N'.
++priv fn guard_mssql_marker(mut scan: GuardScan, buf: str, q: Query, hole: u64) fails { Error } {
++    guard_scan_advance(mut scan, buf)
++    if !(scan.mode is .Plain) { fail Error.Usage }
++    if buf.len() > 1 && joins_mssql_marker(buf.byte(buf.len() - 2)) { fail Error.Usage }
++    let cursor = hole + 1
++    let (_, next) = peek_next_rendered_byte(q, hole, hole_cut(q.holes[hole]), .Mssql, mut cursor)
++    if joins_mssql_marker(next) { fail Error.Usage }
++}
++
  /// Render `q` into a dialect-native `(sql, params)` pair without consuming `q`.
 -/// Emits `?` for `Dialect.Sqlite`/`Dialect.Mysql` and 1-based monotonic `$1`, `$2`, ... for
 -/// `Dialect.Postgres`/`Dialect.Duckdb`, and quotes deferred identifiers with backticks on
 -/// `Dialect.Mysql` and double quotes elsewhere, with checked 1-based `u64` placeholder numbering.
 +/// Emits `?` for SQLite, MySQL and SQL Server and checked 1-based `$1`, `$2`, ... for PostgreSQL and DuckDB.
 +/// Identifiers use brackets on SQL Server, backticks on MySQL and double quotes elsewhere.
-+/// SQL Server returns `Error.Usage` for more than 2,098 values or non-native NULL placement.
++/// SQL Server returns `Error.Usage` for more than 2,098 values, non-native NULL placement
++/// or a generated value inside a quote, comment or another token.
  /// Identifier slots do not increment placeholder indices or append to `params`.
  /// Literal text (including `?` inside SQL string literals) is copied verbatim. Clause-joiner
  /// delimiter guards (from `and_all`, `or_all`, `where_all`, `where_any`, `set_all`,
-@@ -564,18 +575,13 @@ pub fn Query.build(q: Query, dialect: Dialect) -> (str, Vec<Val>) fails { Error
+@@ -564,18 +591,13 @@ pub fn Query.build(q: Query, dialect: Dialect) -> (str, Vec<Val>) fails { Error
      let n: u64 = q.holes.len()
      if q.param_count > n { fail Error.Usage }
      if n == 0u64 { return (q.sql.clone(), Vec.new<Val>()) }
@@ -603,7 +620,12 @@ index 9f4ca73b..7e45291c 100644
          }
      }
      let buf: str = str_reserve_heap(sat_add_u64(sql_len, extra))
-@@ -596,6 +602,7 @@ pub fn Query.build(q: Query, dialect: Dialect) -> (str, Vec<Val>) fails { Error
+@@ -592,10 +614,12 @@ pub fn Query.build(q: Query, dialect: Dialect) -> (str, Vec<Val>) fails { Error
+             QueryHole.Val { val, .. } => {
+                 if idx == 0u64 { fail Error.Usage }
+                 push_placeholder(dialect, mut buf, idx)
++                if dialect is .Mssql { guard_mssql_marker(mut scan, buf, q, i)? }
+                 idx = if idx == U64_MAX { 0u64 } else { idx + 1u64 }
                  args.push(clone_val_fast(val))
              },
              QueryHole.Ident { name, .. } => push_ident_raw(dialect, mut buf, name),
@@ -611,9 +633,15 @@ index 9f4ca73b..7e45291c 100644
              QueryHole.GuardStart { .. } => guard_scan_enter(mut scan, buf)?,
              QueryHole.GuardEnd { .. } => guard_scan_leave(mut scan, mut buf, q, i, cut, dialect, mut peek_cursor)?,
          }
-@@ -630,6 +637,7 @@ priv fn qb_push_query(mut qb: QueryBuf, q: Query) fails { Error } {
+@@ -628,8 +652,12 @@ priv fn qb_push_query(mut qb: QueryBuf, q: Query) fails { Error } {
+         if cut < prev || cut > sql_len { fail Error.Usage }
+         if cut > prev { push_str_slice(mut qb.buf, q.sql, prev, cut) }
          match q.holes[i] {
-             QueryHole.Val { val, .. } => qb_push_val(mut qb, clone_val_fast(val))?,
+-            QueryHole.Val { val, .. } => qb_push_val(mut qb, clone_val_fast(val))?,
++            QueryHole.Val { val, .. } => {
++                qb_push_val(mut qb, clone_val_fast(val))?
++                if qb.dialect is .Mssql { guard_mssql_marker(mut scan, qb.buf, q, i)? }
++            },
              QueryHole.Ident { name, .. } => push_ident_raw(qb.dialect, mut qb.buf, name),
 +            QueryHole.Order { dir, nulls, .. } => push_order_suffix(qb.dialect, mut qb.buf, dir, nulls)?,
              QueryHole.GuardStart { .. } => guard_scan_enter(mut scan, qb.buf)?,
@@ -931,10 +959,10 @@ index e5500960..db01d18f 100644
  /// `!dialect.caps().has_set_default` (such as `Dialect.Sqlite`). Also fails with
 diff --git a/pkg/sql/mssql_tests.blood b/pkg/sql/mssql_tests.blood
 new file mode 100644
-index 00000000..52565ce2
+index 00000000..842eb937
 --- /dev/null
 +++ b/pkg/sql/mssql_tests.blood
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,204 @@
 +/// SQL Server rendering contracts at the Db boundary. No network backend is required.
 +namespace sql.tests;
 +
@@ -1086,6 +1114,57 @@ index 00000000..52565ce2
 +        assert calls[2] is .TxExec { params, .. } && params.len() == 2_097
 +        assert calls[3] is .TxExec { params, .. } && params.len() == 3
 +        assert calls[4] is .Rollback { tx_id: 1 }
++    }
++}
++
++test "Mssql generated values cannot become indexed markers or join another token" {
++    let a = 41i64
++    let b = 99i64
++    // Taking the suffixes as raw marker indices would swap the two arguments.
++    let swapped = sql"SELECT ${a}2, ${b}1"
++    assert (try swapped.build(.Mssql)).err() == .Some(.Usage)
++    let slot = sql.bind(a)
++    for neighbor in ["0", "1", "9", "2098", "name", "_", "#", "@", "$$", "λ", "?"] {
++        let fragment = sql.unsafe_raw(neighbor)
++        assert (try sql"SELECT $slot$fragment".build(.Mssql)).err() == .Some(.Usage)
++        assert (try sql"SELECT $fragment$slot".build(.Mssql)).err() == .Some(.Usage)
++    }
++    assert (try sql"SELECT $a$b".build(.Mssql)).err() == .Some(.Usage)
++    let (raw, args) = sql.frag("SELECT ?2, ?1, ?2").build(.Mssql)?
++    assert raw == "SELECT ?2, ?1, ?2" && args.is_empty()
++}
++
++test "Mssql generated values remain visible across quote, comment and fragment boundaries" {
++    let value = 8i64
++    let slot = sql.bind(value)
++    // Each extra raw marker would account for a hidden value in a count-only check.
++    for q in [
++        sql"SELECT N'it''s $slot', ?",
++        sql"SELECT [a]]$slot], ?",
++        sql"SELECT \"a\"\"$slot\", ?",
++        sql"SELECT ? -- $slot\r",
++        sql"SELECT /* /* */ $slot */ ?",
++    ] {
++        assert (try q.build(.Mssql)).err() == .Some(.Usage)
++    }
++    let safe = sql"SELECT N'it''s ?', [a]]?], /* /* ? */ */ $slot -- ?\r, -$slot/$slot"
++    let (text, args) = safe.build(.Mssql)?
++    assert text == "SELECT N'it''s ?', [a]]?], /* /* ? */ */ ? -- ?\r, -?/?"
++    assert args == [sql.int(8), sql.int(8), sql.int(8)]
++}
++
++test "Mssql invalid generated predicates and late batch values fail before Db execution" {
++    let value = 8i64
++    provide { sql.Recorder(.Mssql) } {
++        let u = sql.Update.new("order")?
++        u.set("rank", sql.int(4))?
++        u.where_query(sql"[id] = ? /* $value */")?
++        assert (try u.exec()).err() == .Some(.Usage)
++        let batch = sql.batch()
++        let _ = batch.exec(sql"DELETE FROM [order] WHERE [id] = $value")
++        let _ = batch.exec(sql"DELETE FROM [order] WHERE [id] = ${value}1")
++        assert (try batch.run()).err() == .Some(.Usage)
++        assert sql.RecorderCtrl.calls() == [sql.RecordedCall.Dialect, .Dialect]
 +    }
 +}
 diff --git a/releases/migrations/to-0.0.30.blood b/releases/migrations/to-0.0.30.blood
