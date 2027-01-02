@@ -1,21 +1,25 @@
 # Streaming reads across six SQL Server clients
 
-In the [9e838c4f Linux x86-64 replay](../benchmarks/clients/results/0.0.30/paired/9e838c4f.md),
-callback streaming led every supported peer on throughput in both orders
-on **53 of 53 workloads**. Pull streaming led on **51 of 53**. Median pooled
-throughput relative to the faster Rust client per workload was **2.67×**
-for callbacks and **1.46×** for pull.
+Both Blood streaming APIs led on pooled throughput across all 53 workloads
+in the [043b157c Linux x86-64 replay](../benchmarks/clients/results/0.0.30/paired/043b157c.md).
+The callback median was **2.74×** and the pull median **1.54×** relative
+to the faster Rust client per workload.
 
-The callback reached twice every peer's throughput in both orders on
-38 workloads. Requiring a twofold lead on throughput, CPU per row, query
-p95 and peak process memory together left **36 of 53** for callbacks
-and **1 of 53** for pull. Rust mssql-rs used less CPU on [two large binary
-workloads](../benchmarks/clients/results/0.0.30/paired/9e838c4f.md#large-binary-reads).
+Pull led on throughput in both orders on 53 workloads. Callbacks did so
+on 51 and reached twice every peer's throughput on 37. Requiring a
+twofold lead on throughput, CPU per row, query p95 and peak process
+memory in both orders left **34 of 53** for callbacks and **1 of 53**
+for pull. The [two large binary workloads](../benchmarks/clients/results/0.0.30/paired/043b157c.md#large-binary-reads)
+accounted for every loss. Rust mssql-rs used less CPU on both.
 
-The [two-round Linux ARM64 replay](../benchmarks/clients/results/0.0.30/paired/9e838c4f-arm64)
-used the same source tree. Callbacks won all four pooled measures on 53
-workloads and led in every order on 52. Requiring twice the performance
-on every measure in every pass left 35 callback and three pull workloads.
+In the [two-round Linux ARM64 replay](../benchmarks/clients/results/0.0.30/paired/043b157c-arm64),
+both APIs led on pooled throughput across all 53 workloads. Pull led on
+all four measures in every pass on 51 workloads, callbacks on 52. Requiring
+a twofold lead throughout left five pull and 34 callback workloads.
+
+The [separate callback profile](../benchmarks/clients/results/0.0.30/profile/README.md)
+recorded two or three fewer heap allocations and 23,992 to 55,968 fewer
+bytes per query on every workload compared with [9e838c4f](../benchmarks/clients/results/0.0.30/paired/9e838c4f.md).
 
 The [previous pair of replays](../benchmarks/clients/results/0.0.30/paired/repeated-53.md)
 show how much the host can matter. With identical driver sources, callback

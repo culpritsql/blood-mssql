@@ -1,5 +1,35 @@
 # Streaming CPU and allocation profiles
 
+## Linux x86-64 callback profile at 043b157c
+
+The [043b157c profile](043b157c/profile-summary.tsv) measured **two or
+three fewer allocations per query on all 53 workloads** compared with
+[9e838c4f](9e838c4f/profile-summary.tsv). The heap charge fell by 23,992
+to 55,968 bytes per query. These are averages over 25 queries in the
+`client-visit` layer. The [CI job](https://github.com/culpritsql/blood-mssql/actions/runs/53305820294/job/165081691214)
+collected the profile separately after the [paired replay](../paired/043b157c.md).
+
+| Workload | Allocations before | Allocations after | Bytes before | Bytes after |
+| --- | ---: | ---: | ---: | ---: |
+| [Numeric](043b157c/profile-Numeric.json) | 10 | 8 | 25,384 | 1,392 |
+| [Unicode](043b157c/profile-Unicode.json) | 11 | 9 | 25,776 | 1,784 |
+| [MixedRow](043b157c/profile-MixedRow.json) | 12 | 10 | 26,624 | 2,632 |
+| [BinaryMax](043b157c/profile-BinaryMax.json) | 13 | 10 | 81,120 | 25,152 |
+| [BinaryPlp](043b157c/profile-BinaryPlp.json) | 13 | 10 | 87,120 | 31,152 |
+| [UnicodePlp](043b157c/profile-UnicodePlp.json) | 13 | 10 | 88,120 | 32,152 |
+
+CPU time per row was lower on 50 workloads and higher on `MixedText`,
+`BinaryMax` and `BinaryPlp`. Host scheduling and the changed revision
+both vary between CI runs. The profiles alone cannot attribute a timing
+change to a specific edit. The [heap trace](043b157c/profile-allocations.tsv)
+covers warm-up. All [106 controls](043b157c/profile-controls.tsv) passed.
+
+Run the offline audit from `tools` in a checkout with the archive.
+
+```sh
+blood run --frozen -- audit-profile --from ../benchmarks/clients/results/0.0.30/profile/043b157c
+```
+
 ## Linux x86-64 callback profile at 9e838c4f
 
 The [9e838c4f profile](9e838c4f/profile-summary.tsv) covers 53 workloads

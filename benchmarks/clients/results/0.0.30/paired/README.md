@@ -1,7 +1,8 @@
 # Comparing the two streaming APIs
 
-The table covers Linux x86-64. The [9e838c4f report](9e838c4f.md) also
-includes a two-round Linux ARM64 comparison.
+The table covers Linux x86-64 throughput. The [043b157c](043b157c.md)
+and [9e838c4f](9e838c4f.md) reports also include two-round Linux ARM64
+comparisons.
 
 Each paired run measures `QueryStream.next_into` and `QueryStream.for_each`
 against the same competitor samples. The clients connect to a loopback
@@ -9,6 +10,7 @@ TDS replay peer over TLS 1.3. SQL Server does no work in these tests.
 
 | Blood 0.0.30 revision | Workloads | Median pull / Rust | Median callback / Rust | Callback led, pooled | Callback ≥2× every peer, both orders |
 | --- | ---: | ---: | ---: | ---: | ---: |
+| [043b157c](043b157c.md) | 53 | 1.54× | 2.74× | 53 | 37 |
 | [9e838c4f](9e838c4f.md) | 53 | 1.46× | 2.67× | 53 | 38 |
 | [a4ba9b93](a4ba9b93.md) | 53 | 1.32× | 2.70× | 51 | 36 |
 | [4ee5564](4ee5564.md) | 53 | 1.29× | 2.34× | 53 | 36 |
