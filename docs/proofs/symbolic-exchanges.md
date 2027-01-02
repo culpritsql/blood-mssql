@@ -4,7 +4,7 @@ A returned host operation can change whether a result is safe to deliver. These 
 
 | Evidence | Targets | Positive SAW obligations | Altered postconditions with witnesses |
 | --- | ---: | ---: | ---: |
-| [Direct function contracts](../../tools/llvm/targets/exchanges.blood) | 29 | 95 | 45 |
+| [Direct function contracts](../../tools/llvm/targets/exchanges.blood) | 29 | 96 | 45 |
 | [Returned effects](../../tools/llvm/continuation.blood) | 69 regions in 18 callers | 130 | 69 |
 | [Direct alert refusal](../../verification/llvm/mssql.notify_peer.saw) | 1 | 1 | 1 |
 
@@ -95,7 +95,7 @@ Each pair uses the same [checked release path](response-loops.md) as a rejected 
 
 ### Buffered exchange
 
-[accept_terminal](../../verification/llvm/mssql.accept_terminal.saw) has four obligations and [finish_response](../../verification/llvm/mssql.finish_response.saw) has five. They check the [actual exchange](../../mssql/connection/exchange.blood) against one [session model](../../verification/llvm/sessions.saw). The first pair for each function quantifies all seven phases, three transaction tags, 64-bit descriptor pairs, five command types and sixteen reply-flag combinations. The consumed byte count never exceeds the queued size. An idle TDS boundary has zero TLS-buffered input. A stale boundary can have any TLS-buffered size and must fail first.
+[accept_terminal](../../verification/llvm/mssql.accept_terminal.saw) has four obligations and [finish_response](../../verification/llvm/mssql.finish_response.saw) has six. They check the [actual exchange](../../mssql/connection/exchange.blood) against one [session model](../../verification/llvm/sessions.saw). The first pair for each function quantifies all seven phases, three transaction tags, 64-bit descriptor pairs, five command types and sixteen reply-flag combinations. The consumed byte count never exceeds the queued size. An idle TDS boundary has zero TLS-buffered input. A stale boundary can have any TLS-buffered size and must fail first.
 
 * Acceptance checks the full session and return discriminant or rejection code. The buffer is vacant or has capacity 1 through 256. Lengths greater than one require a branch that skips the list or rejects its first item. The first active environment change ranges over the seven supported tags. String replacement uses the specific static or inline capacities in `session_change`. The peer-closed branch stays outside this contract.
 * Direct completion covers all pre-checkpoint failure paths in the same model with zero or one static change and a static result. A failed statement with an accepted server rollback has a completed outcome. Fatal errors and failed control operations use the uncertain outcome. The postcondition checks session, diagnostic, stage, outcome and cause tag. A zero-capacity, one-item change is a non-owning memory fixture for this proof. There is no claim a wire decoder emits that storage shape.
@@ -107,7 +107,9 @@ Two further checks per function enter Reading with the [live buffered channel](t
 
 A fifth direct completion check adds a live affected-row count buffer to the pre-checkpoint failures with no changes. Its length can range from zero to any positive capacity below 2⁴⁵. The eight-byte slots contain arbitrary bytes followed by a zero guard word. Result sets and messages have zero capacity. The message data pointer is null. The check runs the real release with an uncached worker and a zeroed runtime root and preserves both runtime blocks. It excludes shared or cached allocations.
 
-The [release checks](../../tools/llvm/result_storage.blood) follow both Receive failures into the reply destructor. They check the result, change and diagnostic slots in order. Within the result the count release sits between the set and message drops. Only positive capacity permits release, using the original count pointer, capacity and eight-byte stride. All five direct cases check that the source diagnostic and change descriptors are cleared. The two altered outcomes misclassify a completed rollback or leave stale diagnostic data.
+A sixth check keeps that count buffer and gives the failed statement its own one-element rollback vector with a zero guard word. A strict payload prefix remains in the next record. The original pin can be active or rollback-only. Both matching and invalid descriptors must consume the change and preserve the original diagnostic. The [vector checks](../../tools/llvm/storage_release.blood) bind iteration to the live length and release to the original pointer, capacity and 32-byte stride. The generated element destructor visits string fields only for database and language changes. The rollback descriptor goes straight to the return. Both paths clear the change descriptor before the enclosing reply can drop it again.
+
+The [release checks](../../tools/llvm/result_storage.blood) follow both Receive failures into the reply destructor. They check the result, change and diagnostic slots in order. Within the result the count release sits between the set and message drops. Only positive capacity permits release, using the original count pointer, capacity and eight-byte stride. All six direct cases check that the source diagnostic and change descriptors are cleared. The two altered outcomes misclassify a completed rollback or leave stale diagnostic data.
 
 The [pending result check](../../verification/continuation/mssql.finish_response.admit.saw) uses [allocated query vectors](../../verification/llvm/exchanges.saw) for result sets, counts and messages. Each has an independent positive capacity below 2⁴⁸ and any length through that capacity. Only their descriptors can be read. The check stops before the host checkpoint. It does not dispose of a live result on a late failure.
 
