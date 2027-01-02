@@ -34,18 +34,33 @@ The cancellation worker and the socket use a barrier at the RPC write. The worke
 
 Six [direct close cases](../../mssql/fault/scope_close_tests.blood) bring the total to 31 runs. They call `close_checked()` on a live handle inside an already cancelled scope. A clean shutdown succeeds. Four single faults retain the cause from a poller close, TLS notification write, TCP half-close or socket close. The combined case checks all three failures in [release order](release-failures.md). Each case requires cancellation to remain set on return and every handle to be gone.
 
+## Interrupted procedures
+
+The [procedure replay](../../mssql/fault/procedure_scope_tests.blood) adds 20 encrypted exchanges through `Conn.tx`. Both `Tx.call` and `Tx.stream_call` face a deadline or task cancellation just after the RPC write. A fifth case stops the visitor at EndSet with EOM already received. Only this case delivers the metadata, row and EndSet. It completes the drain locally. The other four send exactly one ATTENTION and accept at most one racing procedure reply before the acknowledgment.
+
+Each reply supplies one of two declared outputs, then two ERROR tokens. The first message, server name and procedure name each exceed the inline string capacity. All fields of the first diagnostic must survive later errors, another connection use attempt and final disposal. The four endings below apply to every interruption.
+
+| Ending | Caller observation |
+| --- | --- |
+| Recovery and rollback succeed | No cleanup or rollback error. The same connection runs a new batch. |
+| Malformed acknowledgment or malformed local completion | Unknown outcome and a wire error in `Error.cleanup`. No rollback is sent. |
+| Rollback reports two errors | `scoped_rollback_error()` retains the first rollback message and a Server cause. |
+| Rollback reports an error then an unknown token | The rollback diagnostic survives alongside the wire failure. |
+
+An accepted local completion reports Completed even when rollback later fails. Every retirement reports the injected poller and socket failures in order through `close_checked()`. Each case checks the descriptor on every request, the exact close count of all three handles and both diagnostics after disposal. The [source mutations](../../tools/proofs/procedure_mutants.blood) replace the racing diagnostic and erase the saved rollback message separately.
+
 ## Sensitivity and limits
 
 In isolated source copies, the scoped test failed its assertions for each of four changes. The changes overwrote the first server diagnostic on a later malformed reply, dropped the rollback diagnostic, forgot the stored shutdown failure, or used the request budget for rollback. The unchanged native baseline passed. These were manual sensitivity checks, separate from the automated mutation inventory.
 
-This is a finite collection of fault schedules. It exercises one RPC shape and one ciphertext cut at each selected write. The [transport checks](transport.md) and [call graph](exchanges.md) cover other boundaries. No claim extends to arbitrary task interleavings, SQL execution or transaction durability on a real server.
+These are finite fault schedules with one parameterized statement, one named procedure with a table argument and two outputs, and one ciphertext cut at each selected short write. The [transport checks](transport.md) and [call graph](exchanges.md) cover other boundaries. No claim extends to arbitrary task interleavings, SQL execution or transaction durability on a real server.
 
-Run all three tests from the workspace root with Blood 0.0.30.
+Run the scope tests from the workspace root with Blood 0.0.30.
 
 ```text
-blood test mssql/fault/scope*_tests.blood --engine native --dev --frozen
-blood test mssql/fault/scope*_tests.blood --engine native --guard --frozen
-blood lint mssql/fault/scope*_tests.blood --frozen
+blood test mssql/fault/scope*_tests.blood mssql/fault/procedure_scope_tests.blood --engine native --dev --frozen
+blood test mssql/fault/scope*_tests.blood mssql/fault/procedure_scope_tests.blood --engine native --guard --frozen
+blood lint mssql/fault/scope*_tests.blood mssql/fault/procedure_scope_tests.blood --frozen
 ```
 
 ## Compiled connection pin checks

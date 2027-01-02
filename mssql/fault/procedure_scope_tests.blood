@@ -1,0 +1,189 @@
+/// A procedure can report an error during cancellation. Keep it separate
+/// from the automatic rollback and both failures during retirement.
+namespace mssql
+
+@derive(Copy, Eq)
+priv enum ProcedureStop { CallDeadline, CallCancelled, StreamDeadline, StreamCancelled, EndSet }
+
+@derive(Copy, Eq)
+priv enum ProcedureCleanup { Restored, MalformedDrain, RejectedRollback, MalformedRollback }
+
+// Each ERROR has three independently owned strings longer than 23 bytes.
+// Supply the wire bytes separately from the expected ServerMessage.
+priv fn procedure_diagnostic_token() -> str {
+    let token = "aaac003ac7000003101b0070007200690076006100740065002000700072006f006300650064007500720065002000760069006f006c006100740069006f006e00"
+    token.push("1a700072006f0063006500640075007200650020007200650070006f007200740069006e0067002000730065007200760065007200")
+    token.push("1a700072006f006300650064007500720065002000720065007400750072006e0069006e0067002000760061006c00750065007300abaa0201")
+    token
+}
+
+priv fn rollback_diagnostic_token() -> str {
+    let token = "aaa8003bc70000070d1a007000720069007600610074006500200072006f006c006c006200610063006b002000720065006a0065006300740069006f006e00"
+    token.push("1972006f006c006c006200610063006b0020007200650070006f007200740069006e0067002000730065007200760065007200")
+    token.push("1a72006f006c006c006200610063006b002000720065006a0065006300740069006e0067002000730065007300730069006f006e002301d0ba")
+    token
+}
+
+priv fn procedure_replies(stop: ProcedureStop, cleanup: ProcedureCleanup) -> Vec<str> {
+    let failure = procedure_diagnostic_token()
+    let reply = "$CALL_ROW$CALL_INTEGER$failure$CALL_DUPLICATE"
+    let replies: Vec<str> = [BEGAN]
+    if stop == .EndSet {
+        replies.push(if cleanup == .MalformedDrain { "${reply}00" } else { "$reply$CALL_END" })
+    } else {
+        replies.push("")
+        let ack = if cleanup == .MalformedDrain { "${SECOND_DIAGNOSTIC}00" } else { ATTN_ACK }
+        replies.push("$reply$CALL_END/$ack")
+    }
+    match cleanup {
+        .Restored => replies.push(UNDONE.clone()),
+        .RejectedRollback => replies.push("${rollback_diagnostic_token()}$SECOND_DIAGNOSTIC$BATCH_ABORTED"),
+        .MalformedRollback => replies.push("${rollback_diagnostic_token()}00"),
+        .MalformedDrain => (),
+    }
+    move replies
+}
+
+priv fn scoped_procedure(
+    mut c: Conn, stop: ProcedureStop, mut events: Vec<tds.ReplyEvent>,
+) -> tds.ProcedureResult from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+{
+    c.tx<tds.ProcedureResult>(|tx: Tx| -> tds.ProcedureResult {
+        let arguments = procedure_arguments()
+        if stop is .CallDeadline | .CallCancelled { return tx.call("p", arguments)? }
+        tx.stream_call("p", arguments, |move event: tds.ReplyEvent| -> StreamAction {
+            let at_end = event is .EndSet(_)
+            events.push(move event)
+            if at_end { .Cancel } else { .Continue }
+        })?
+    })?
+}
+
+priv fn stopped_procedure(mut c: Conn, stop: ProcedureStop) -> Result<tds.ProcedureResult, Error> from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts }
+{
+    let events = Vec.new<tds.ReplyEvent>()
+    let result = try scoped_procedure(mut c, stop, mut events)
+    if stop == .EndSet {
+        assert events == [.Metadata([expected_int_column()]), .Row([.Int(42)]), .EndSet(.Some(1))]
+    } else { assert events.is_empty() }
+    move result
+}
+
+priv fn scoped_procedure_at_write(
+    mut c: Conn, stop: ProcedureStop, sent: std.sync.WaitFlag, cancelled: std.sync.WaitFlag,
+) -> Result<tds.ProcedureResult, Error> from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.test.Asserts }
+{
+    provide { WriteBarrier(sent, cancelled, SCOPE_RPC) } { stopped_procedure(mut c, stop) }
+}
+
+priv fn interrupt_procedure(mut c: Conn, stop: ProcedureStop) -> Result<tds.ProcedureResult, Error> from {}
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls, std.tasks.Tasks, std.test.Asserts }
+{
+    if stop is .CallCancelled | .StreamCancelled {
+        return cancel_on_signal<Result<tds.ProcedureResult, Error>>(mut c, |mut client, sent, cancelled| {
+            scoped_procedure_at_write(mut client, stop, sent, cancelled)
+        })
+    }
+    stopped_procedure(mut c, stop)
+}
+
+priv fn expected_procedure_stop(stop: ProcedureStop, cleanup: ProcedureCleanup) -> Error {
+    let broken = cleanup == .MalformedDrain
+    .{
+        stage: .Receive,
+        kind: if stop is .CallDeadline | .StreamDeadline { .Timeout } else { .Cancelled },
+        outcome: if stop == .EndSet && !broken { .Completed } else { .Unknown },
+        cleanup: if broken { .Some(.Wire(.Unsupported("response token"))) } else { .None },
+        server: .Some(.{
+            number: 51002, state: 3, severity: 16, line: 0x0102aaab,
+            message: "private procedure violation", server: "procedure reporting server",
+            procedure: "procedure returning values",
+        }),
+    }
+}
+
+priv fn expected_procedure_rollback(cleanup: ProcedureCleanup) -> Option<Error> {
+    if cleanup is .Restored | .MalformedDrain { return .None }
+    .Some(.{
+        stage: .Receive, outcome: .Unknown,
+        kind: if cleanup == .RejectedRollback { .Server } else { .Wire(.Unsupported("response token")) },
+        server: .Some(.{
+            number: 51003, state: 7, severity: 13, line: 0xbad00123,
+            message: "private rollback rejection", server: "rollback reporting server",
+            procedure: "rollback rejecting session",
+        }),
+    })
+}
+
+priv fn check_procedure_scope(
+    move transport: Transport, move peer: Peer, stop: ProcedureStop, cleanup: ProcedureCleanup,
+) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sim.ClockCtrl, std.sim.NetCtrl,
+    tls.Tls, std.test.Asserts, std.tasks.Tasks,
+} fails { PeerError, std.sys.IoError }
+{
+    let c = ready_connection(move transport)
+    errdefer c.close()
+    errdefer close_peer(move peer)
+    let schedule = queue_replies(c, mut peer, procedure_replies(stop, cleanup))?
+    let start = std.sim.ClockCtrl.peek_ns()
+    let outcome = provide { ScriptedDelivery(move schedule), FailTerminalRelease, ReportClosedSocket } {
+        interrupt_procedure(mut c, stop)
+    }
+    let wait = if stop is .CallDeadline | .StreamDeadline { 20 * NS_PER_MS } else { 0 }
+    assert std.sim.ClockCtrl.peek_ns() == start + wait
+    let assert .Err(primary) = outcome
+    let secondary = c.scoped_rollback_error()
+    expect_transaction(mut peer, .Begin, 0)?
+    expect_procedure(mut peer, PEER_DESCRIPTOR)?
+    if stop != .EndSet { expect_attention(mut peer)? }
+    if cleanup != .MalformedDrain { expect_transaction(mut peer, .Rollback, PEER_DESCRIPTOR)? }
+    if cleanup == .Restored {
+        assert observe_call_boundary(c)? == .Idle
+        drive_exchange(mut c, mut peer, .Batch, true, 0)?
+    } else {
+        assert observe_call_boundary(c)? == .Retired
+        check_retired(mut c)
+        assert network_resources() == NetworkResources { sockets: 1, pollers: 0 }
+    }
+    assert peer.inbox.is_empty() && queued_ciphertext(peer)? == 0
+    assert c.scoped_rollback_error() == secondary
+    let shutdown = c.close_checked()
+    close_peer(move peer)
+    assert_no_handles()
+
+    // Both caller-owned diagnostics must outlive the connection and peer.
+    assert primary == expected_procedure_stop(stop, cleanup)
+    assert secondary == expected_procedure_rollback(cleanup)
+    assert !std.text.show(primary).contains("private")
+    if secondary is .Some(error) { assert !std.text.show(error).contains("private") }
+    if cleanup == .Restored { assert shutdown.is_none() }
+    else { assert shutdown == .Some(reported_closes()) }
+}
+
+@tag("fault")
+@timeout(ms: 30000)
+test "interrupted Tx procedures retain distinct server rollback and ordered shutdown failures" {
+    provide { tls.Unaudited } {
+        let config = replay_config()?
+        defer close_pair_config(move config)
+        for stop in [ProcedureStop.CallDeadline, .CallCancelled, .StreamDeadline, .StreamCancelled, .EndSet] {
+            for cleanup in [ProcedureCleanup.Restored, .MalformedDrain, .RejectedRollback, .MalformedRollback] {
+                provide { SimulatedNetwork, std.tasks.PoolTasks } {
+                    let (transport, peer) = start_pair(config)?
+                    let client = transport.stream.borrow_fd().raw_fd()
+                    let server = peer.stream.borrow_fd().raw_fd()
+                    let releases = std.sync.Shared.new_mutex<CallReleases>(.{})
+                    defer std.sync.Shared.release_mutex<CallReleases>(move releases)
+                    provide { CountPollReleases(releases), CountSocketReleases(releases) } {
+                        check_procedure_scope(move transport, move peer, stop, cleanup)?
+                    }
+                    check_pair_releases(releases, client, server)
+                }
+            }
+        }
+    }
+}
