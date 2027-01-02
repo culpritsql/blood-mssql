@@ -1,44 +1,7 @@
-/// Read only fixed receipt names, never a path from the evidence. A full
-/// paired round uses about 860 KB of samples. Tables cannot exceed their
-/// recomputed size. Bound the read even if a file grows after stat.
 namespace checks
 
 // A complete paired round contains more than a MiB of canonical samples.
 priv const REPLAY_SAMPLE_LIMIT: u64 = 2_097_152
-priv const REPLAY_METADATA_LIMIT: u64 = 4096
-
-priv fn replay_contents(fd: std.os.Fd, name: str, limit: u64) -> str from {}
-    needs { std.sys.Fs } fails { Failure }
-{
-    let .Ok(info) = try std.sys.Fs.stat_fd(fd) else { fail .Evidence("cannot inspect $name") }
-    if info.kind != .File || info.len == 0 || info.len > limit {
-        fail .Evidence("invalid file or size for $name")
-    }
-    let bytes = std.bytes.Bytes.new()
-    let .Ok(count) = try std.sys.Fs.read_at(fd, 0, info.len + 1, mut bytes) else {
-        fail .Evidence("cannot read $name")
-    }
-    if count != info.len { fail .Evidence("size changed while reading $name") }
-    try { bytes.to_str()? } catch { _ => fail .Evidence("invalid UTF-8 in $name") }
-}
-
-priv fn replay_file(directory: str, name: str, limit: u64 = REPLAY_METADATA_LIMIT) -> str from {}
-    needs { std.sys.Fs } fails { Failure }
-{
-    let .Ok(fd) = try std.sys.Fs.open("$directory/$name", .ReadNonBlockNoFollow) else {
-        fail .Evidence("cannot open replay file $name")
-    }
-    let content = try replay_contents(fd, name, limit)
-    if (try std.sys.Fs.close(move fd)).is_err() { fail .Evidence("cannot close replay file $name") }
-    match move content {
-        .Ok(text) => move text,
-        .Err(reason) => fail move reason,
-    }
-}
-
-priv fn match_replay_file(directory: str, name: str, expected: str) needs { std.sys.Fs } fails { Failure } {
-    if replay_file(directory, name, expected.len())? != expected { fail .Evidence("mismatched $name") }
-}
 
 priv fn check_replay_invocation(table: str, task: Task) fails { Failure } {
     let rows = table.trim().split("\n")
@@ -51,22 +14,8 @@ priv fn check_replay_invocation(table: str, task: Task) fails { Failure } {
     }
 }
 
-priv fn replay_entries(directory: str) -> std.os.DirListing from {} needs { std.sys.Fs } fails { Failure } {
-    // Strip trailing separators before lstat so a link cannot be made
-    // to look like a real directory by appending a slash.
-    let end = directory.len()
-    while end > 1 && directory.byte(end - 1) == '/' { end -= 1 }
-    let path = directory[..end].clone()
-    if path.contains("\0") || path.ends_with("/.") { fail .Evidence("invalid replay directory") }
-    let .Ok(root) = try std.sys.Fs.stat(path) else { fail .Evidence("missing replay directory") }
-    if root.kind != .Dir { fail .Evidence("expected a replay directory") }
-    let .Ok(entries) = try std.sys.Fs.list_lossless(directory) else { fail .Evidence("cannot list replay directory") }
-    if !entries.invalid.is_empty() { fail .Evidence("invalid replay filename") }
-    move entries
-}
-
 priv fn require_round_files(directory: str) needs { std.sys.Fs } fails { Failure } {
-    let files = replay_entries(directory)?
+    let files = receipt_entries(directory)?
     if files.entries.len() != 2 { fail .Evidence("expected two files per replay round") }
     for entry in files.entries {
         if entry.kind != .File || (entry.name != "client-samples.json" && entry.name != "client-summary.tsv") {
@@ -85,7 +34,7 @@ priv fn replay_round_number(name: str) -> u64 fails { Failure } {
 }
 
 priv fn saved_delivery(directory: str) -> BloodClient needs { std.sys.Fs } fails { Failure } {
-    let table = replay_file(directory, "delivery.tsv")?
+    let table = receipt_file(directory, "delivery.tsv")?
     if table == paired_delivery_table() { return .Paired }
     if table == delivery_table(.Compare) { return .Visit }
     fail .Evidence("unexpected replay delivery")
@@ -101,7 +50,7 @@ priv struct ReplayArchive {
 // A downloaded artifact contains just the replay files. A local --reports
 // directory also has the enclosing run's standard diagnostic files.
 priv fn replay_archive(directory: str, focus: [str] = []) -> ReplayArchive needs { std.sys.Fs } fails { Failure } {
-    let files = replay_entries(directory)?
+    let files = receipt_entries(directory)?
     let mode = BloodClient.Pull
     let rounds = 0u64
     let last = 0u64
@@ -130,7 +79,7 @@ priv fn replay_archive(directory: str, focus: [str] = []) -> ReplayArchive needs
             "delivery.tsv" => mode = saved_delivery(directory)?,
             "architecture-edges.json" | "architecture-map.json" | "bench-lint.json" |
             "duration_ns" | "host" | "package.lock" | "phases.tsv" => {},
-            "invocation.tsv" => check_replay_invocation(replay_file(directory, "invocation.tsv")?, .Compare)?,
+            "invocation.tsv" => check_replay_invocation(receipt_file(directory, "invocation.tsv")?, .Compare)?,
             _ => fail .Evidence("unexpected file in replay"),
         }
     }
@@ -140,7 +89,7 @@ priv fn replay_archive(directory: str, focus: [str] = []) -> ReplayArchive needs
     }
     // Bind the requested filters exactly as recorded. The selected clients
     // then follow catalog order, independent of the order of the flags.
-    if !focus.is_empty() { match_replay_file(directory, "focus.tsv", focus_table(.Compare, focus))? }
+    if !focus.is_empty() { match_receipt_file(directory, "focus.tsv", focus_table(.Compare, focus))? }
     let marker = if focus.is_empty() { "complete" } else { "focused-complete" }
     let clients = selected_clients(focus, mode)
     let identity = receipt_identity(directory, clients, marker)?
@@ -194,15 +143,15 @@ priv struct ReceiptIdentity {
 priv fn receipt_identity(directory: str, clients: Vec<str>, marker: str)
     -> ReceiptIdentity from {} needs { std.sys.Fs } fails { Failure }
 {
-    let value = replay_file(directory, "tree")?
+    let value = receipt_file(directory, "tree")?
     let source = value.trim()
     if value != "$source\n" || !lower_hex(source, 40) || source == "0000000000000000000000000000000000000000" {
         fail .Evidence("invalid replay source tree")
     }
-    match_replay_file(directory, marker, value)?
-    let compiler = replay_file(directory, "compiler")?
+    match_receipt_file(directory, marker, value)?
+    let compiler = receipt_file(directory, "compiler")?
     check_replay_compiler(compiler)?
-    let versions = replay_file(directory, "client-tools.tsv")?
+    let versions = receipt_file(directory, "client-tools.tsv")?
     check_replay_tools(versions, clients)?
     ReceiptIdentity { tree: move source, compiler: move compiler, versions: move versions }
 }
