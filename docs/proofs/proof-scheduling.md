@@ -281,7 +281,7 @@ remaining roots equals the number of empty workers, the planner assigns
 one root to each.
 These placement rules leave the obligations and their prerequisites intact.
 
-The estimates use elapsed job durations from four Linux x86-64 runs
+The original estimates use elapsed job durations from four Linux x86-64 runs
 ([one](https://github.com/culpritsql/blood-mssql/actions/runs/53220435550),
 [two](https://github.com/culpritsql/blood-mssql/actions/runs/53229327783),
 [three](https://github.com/culpritsql/blood-mssql/actions/runs/53234879437),
@@ -306,7 +306,8 @@ after 4s. The slowest worker ran for 13m22s. Collection started 3s later
 and took 55s.
 
 The table **estimates** the cost of 1,395 distinct jobs on the revised
-catalog. Dispatch counts include every execution of a shared prerequisite.
+catalog with the original timing estimates. Dispatch counts include every
+execution of a shared prerequisite.
 Elapsed time starts with the first worker and includes setup, evidence
 transfer and collection. Runner minutes sum the time on all proof runners
 and the collector, excluding queue time and unrelated checks.
@@ -334,6 +335,42 @@ sample a worker overhead and its duration factor together, and sample
 checkout, installation and publication time from the later run. Allow
 the same 3s handoff and 55s collection in each trial. The actual collector
 cost may change with the number of receipts. No proof results are reused.
+
+### Windows-1252 queue replay
+
+The two later hosted runs measured `tds.pack_windows1252` at
+[139.14s](https://github.com/culpritsql/blood-mssql/actions/runs/53269544524)
+and [201.41s](https://github.com/culpritsql/blood-mssql/actions/runs/53296009758).
+This was the only family missing from the original table with a median
+above two minutes over these runs. Its rounded median of 170s raises its
+placement cost from one unit to 28 and its queue priority from nine to 28.
+The other estimates stay fixed.
+
+To isolate placement and queue priority, replay the 1,395 jobs at
+`043b157c` with 13 workers and four slots per worker. Use the runner
+normalization above within each sample, take the median normalized
+duration per job and retain structural estimates for the four new jobs.
+The table reports the longest simulated queue on equal-speed runners.
+Both plans dispatch 1,604 jobs including repeated prerequisites.
+
+| Timing sample | Original table | With the packer estimate |
+| --- | ---: | ---: |
+| Earlier run | 478.53s | 458.35s |
+| Later run | 446.71s | 418.69s |
+| Both runs | 461.40s | 438.65s |
+
+With both runs, the packer starts after 107.82s instead of 240.91s.
+These estimates hold the proof scripts fixed and exclude runner setup,
+collection and transfer.
+
+Including those costs gives a **modeled** median of 10m52s before and
+10m32s after calibration. For each queue, pair each of the 16 runner
+factors and corresponding overheads with each of the eight external setup
+and transfer times. At any deadline, multiply the fractions of each
+worker's 128 combinations that finish by then, assuming independent
+workers. Take the first deadline where the product reaches one half and
+add the same 3s handoff and 55s collection. Hosted timings are still
+needed to measure the effect on CI.
 
 ### Collecting evidence
 
