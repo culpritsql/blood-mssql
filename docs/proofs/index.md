@@ -4,8 +4,8 @@
 
 **Full formal verification is open.** Three kinds of evidence answer different questions. Symbolic contracts apply to the emitted functions under specific input assumptions. Exhaustive model checks apply to reachable states of stated abstractions. Executions show the behavior of particular builds, inputs and hosts. A real SQL Server exchange can detect a mistake in both a model and a parser.
 
-At [`859b496`](https://github.com/culpritsql/blood-mssql/tree/859b496ca466fdbf1e6ed7d939326d29a907db1f) the [compiled proof run](https://github.com/culpritsql/blood-mssql/actions/runs/53229327783/job/164851334001) covered all **491 tracked TDS functions and trait implementations**, 367 of 377 native client subjects and **all 27 adapter subjects**.
-Of the 885 subjects with a direct contract, 797 have one without either host assumption. Among the remaining subjects, 73 use only the [external clock](deadlines.md#direct-caller-checks-with-the-darwin-clock-assumption), 9 use only the [Darwin close model](transport.md#recording-a-handshake-close) and 6 require both. The
+At [`addd2e0`](https://github.com/culpritsql/blood-mssql/tree/addd2e05bcffa2d6cbe0d38a20536c574f3bc985) the [compiled proof run](https://github.com/culpritsql/blood-mssql/actions/runs/53234879437/job/164865648473) covered all **499 tracked TDS functions and trait implementations**, 370 of 377 native client subjects and **all 27 adapter subjects**.
+Of the 896 subjects with a direct contract, 805 have at least one without a modeled host call. The rest depend on a specific assumption. 73 use only the [external clock](deadlines.md#direct-caller-checks-with-the-darwin-clock-assumption), 10 use only the [Darwin close model](transport.md#recording-a-handshake-close) and 6 require both. One covers a [socket failure](transport.md#resolving-and-opening-sockets) and one covers a [poller creation failure](browser.md#poller-creation-failure). The
 [typed batch contract](symbolic-adapter.md#checking-a-complete-typed-batch)
 covers one concrete row type and bounded batches. The [inventory](contract-backlog.md)
 counts a subject once it has one direct contract. A contract may establish
