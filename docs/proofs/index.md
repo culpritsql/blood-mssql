@@ -4,8 +4,8 @@
 
 **Full formal verification is open.** Three kinds of evidence answer different questions. Symbolic contracts apply to the emitted functions under specific input assumptions. Exhaustive model checks apply to reachable states of stated abstractions. Executions show the behavior of particular builds, inputs and hosts. A real SQL Server exchange can detect a mistake in both a model and a parser.
 
-At [`691fced`](https://github.com/culpritsql/blood-mssql/tree/691fced3083a90358adf755ca111ee4d7e8c586a) the [compiled proof run](https://github.com/culpritsql/blood-mssql/actions/runs/53220435550/job/164826329446) covered all **480 tracked TDS functions and trait implementations**, 356 of 377 native client subjects and **all 27 adapter subjects**.
-Of the 863 subjects with a direct contract, 786 have one without either host assumption. Among the remaining subjects, 73 rely on the [external clock](deadlines.md#direct-caller-checks-with-the-darwin-clock-assumption) and 4 on the [Darwin close model](transport.md#recording-a-handshake-close). The
+At [`859b496`](https://github.com/culpritsql/blood-mssql/tree/859b496ca466fdbf1e6ed7d939326d29a907db1f) the [compiled proof run](https://github.com/culpritsql/blood-mssql/actions/runs/53229327783/job/164851334001) covered all **491 tracked TDS functions and trait implementations**, 367 of 377 native client subjects and **all 27 adapter subjects**.
+Of the 885 subjects with a direct contract, 797 have one without either host assumption. Among the remaining subjects, 73 use only the [external clock](deadlines.md#direct-caller-checks-with-the-darwin-clock-assumption), 9 use only the [Darwin close model](transport.md#recording-a-handshake-close) and 6 require both. The
 [typed batch contract](symbolic-adapter.md#checking-a-complete-typed-batch)
 covers one concrete row type and bounded batches. The [inventory](contract-backlog.md)
 counts a subject once it has one direct contract. A contract may establish
