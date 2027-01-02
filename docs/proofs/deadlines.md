@@ -145,3 +145,30 @@ retirement independently.
 ~~~text
 blood run --frozen -- symbolic --jobs 1 --target aarch64-apple-darwin --subject mssql.recover_interruption --subject mssql.interrupt_query --subject mssql.QueryStream.cancel
 ~~~
+
+### Recovery proof timing
+
+The [hosted run](https://github.com/culpritsql/blood-mssql/actions/runs/53305820294)
+at `043b157c` ran this contract on two of its 13 shards. Their job times were
+197.84s and 162.29s, including preparation. Both shards still need the
+complete proof for their own callers.
+
+The updated script uses Yices for path feasibility and shares What4
+expressions. Z3 continues to check the postconditions and the growth law.
+Each local replay checked all 17 goals, the law and both counterexamples
+on identical `aarch64-apple-darwin` bitcode. Each had the same sequence
+of clock reads, including one in each control.
+
+| Replay order | Path solver | Simulation | Elapsed | User and system CPU |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Z3 | 78.34s | 131.04s | 106.74s |
+| 2 | Yices | 30.72s | 81.03s | 75.59s |
+| 3 | Yices | 31.73s | 82.95s | 75.44s |
+| 4 | Z3 | 78.36s | 131.21s | 105.23s |
+
+The replays used SAW 1.6 with `-T --detect-vacuity +RTS -A32m -RTS`,
+Yices 2.6.5 and Z3 5.4.1. They ran serially without a solver cache.
+Simulation sums the 17 intervals from `Simulating` to
+`Checking proof obligations`. Elapsed time covers the whole direct script,
+including controls. Other work shared the host. These observations exclude
+compiler emission, extraction, prerequisite jobs and CI collection.
