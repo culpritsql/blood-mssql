@@ -1,0 +1,125 @@
+/// Read only fixed receipt names, never a path from the evidence. A full
+/// run currently uses about 735 KB of samples. Tables cannot exceed their
+/// recomputed size. Bound the read even if a file grows after stat.
+namespace checks
+
+priv const REPLAY_SAMPLE_LIMIT: u64 = 1_048_576
+priv const REPLAY_METADATA_LIMIT: u64 = 4096
+
+priv fn replay_contents(fd: std.os.Fd, name: str, limit: u64) -> str from {}
+    needs { std.sys.Fs } fails { Failure }
+{
+    let .Ok(info) = try std.sys.Fs.stat_fd(fd) else { fail .Evidence("cannot inspect $name") }
+    if info.kind != .File || info.len == 0 || info.len > limit {
+        fail .Evidence("invalid file or size for $name")
+    }
+    let bytes = std.bytes.Bytes.new()
+    let .Ok(count) = try std.sys.Fs.read_at(fd, 0, info.len + 1, mut bytes) else {
+        fail .Evidence("cannot read $name")
+    }
+    if count != info.len { fail .Evidence("size changed while reading $name") }
+    try { bytes.to_str()? } catch { _ => fail .Evidence("invalid UTF-8 in $name") }
+}
+
+priv fn replay_file(directory: str, name: str, limit: u64 = REPLAY_METADATA_LIMIT) -> str from {}
+    needs { std.sys.Fs } fails { Failure }
+{
+    let .Ok(fd) = try std.sys.Fs.open("$directory/$name", .ReadNonBlockNoFollow) else {
+        fail .Evidence("cannot open replay file $name")
+    }
+    let content = try replay_contents(fd, name, limit)
+    if (try std.sys.Fs.close(move fd)).is_err() { fail .Evidence("cannot close replay file $name") }
+    match move content {
+        .Ok(text) => move text,
+        .Err(reason) => fail move reason,
+    }
+}
+
+priv fn match_replay_file(directory: str, name: str, expected: str) needs { std.sys.Fs } fails { Failure } {
+    if replay_file(directory, name, expected.len())? != expected { fail .Evidence("mismatched $name") }
+}
+
+priv fn check_replay_invocation(table: str) fails { Failure } {
+    let rows = table.trim().split("\n")
+    if rows.len() != 2 { fail .Evidence("invalid invocation.tsv") }
+    let fields = rows[1].split("\t")
+    if fields.len() != 5 { fail .Evidence("invalid invocation fields") }
+    let start = try { std.num.parse_i64(fields[2])? } catch { _ => fail .Evidence("invalid invocation time") }
+    if start <= 0 || table != invocation_table(Options { task: .Compare }, start) {
+        fail .Evidence("unexpected comparison invocation")
+    }
+}
+
+// A downloaded artifact contains just the replay files. A local --reports
+// directory also has the enclosing run's standard diagnostic files.
+priv fn replay_delivery(directory: str) -> BloodClient needs { std.sys.Fs } fails { Failure } {
+    // Strip trailing separators before lstat so a link cannot be made
+    // to look like a real directory by appending a slash.
+    let end = directory.len()
+    while end > 1 && directory.byte(end - 1) == '/' { end -= 1 }
+    let path = directory[..end].clone()
+    if path.contains("\0") || path.ends_with("/.") { fail .Evidence("invalid replay directory") }
+    let .Ok(root) = try std.sys.Fs.stat(path) else { fail .Evidence("missing replay directory") }
+    if root.kind != .Dir { fail .Evidence("expected a replay directory") }
+    let .Ok(entries) = try std.sys.Fs.list_lossless(directory) else { fail .Evidence("cannot list replay directory") }
+    if !entries.invalid.is_empty() { fail .Evidence("invalid replay filename") }
+    let delivery = BloodClient.Pull
+    for entry in entries.entries {
+        if entry.kind != .File { fail .Evidence("expected only regular replay files") }
+        match entry.name {
+            "compiler" | "tree" | "complete" | "client-tools.tsv" | "client-controls.tsv" |
+            "client-capabilities.tsv" | "client-rust.tsv" | "client-rust-passes.tsv" |
+            "client-summary.tsv" | "client-samples.json" => {},
+            "delivery.tsv" => {
+                match_replay_file(directory, "delivery.tsv", delivery_table(.Compare))?
+                delivery = .Visit
+            },
+            "architecture-edges.json" | "architecture-map.json" | "bench-lint.json" |
+            "duration_ns" | "host" | "package.lock" | "phases.tsv" => {},
+            "invocation.tsv" => check_replay_invocation(replay_file(directory, "invocation.tsv")?)?,
+            _ => fail .Evidence("unexpected file in single-round replay"),
+        }
+    }
+    delivery
+}
+
+priv fn check_replay_compiler(compiler: str) fails { Failure } {
+    let .Ok(body) = try compiler.strip_prefix("blood 0.0.30 (#") else { fail .Evidence("unexpected replay compiler") }
+    let .Ok(ids) = try body.strip_suffix(")\n") else { fail .Evidence("invalid replay compiler") }
+    let parts = ids.split(", store vintage #")
+    if parts.len() != 2 || !lower_hex(parts[0], 8) || !lower_hex(parts[1], 8) {
+        fail .Evidence("invalid replay compiler identity")
+    }
+}
+
+priv fn check_replay_tools(versions: str) fails { Failure } {
+    let .Ok(body) = try versions.strip_suffix("\n") else { fail .Evidence("truncated replay tool versions") }
+    let tools = comparison_tools(client_catalog())
+    let rows = body.split("\n")
+    if rows.len() != tools.len() + 1 || rows[0] != "tool\tversion" { fail .Evidence("invalid replay tools") }
+    for i in 0..tools.len() {
+        let fields = rows[i + 1].split("\t")
+        if fields.len() != 2 || fields[0] != tools[i] || fields[1].is_empty() || fields[1].trim() != fields[1] {
+            fail .Evidence("invalid replay tool version")
+        }
+        let bytes: [u8] = fields[1]
+        let digit = false
+        for b in bytes {
+            if b < 32 || b > 126 { fail .Evidence("invalid replay tool character") }
+            if std.text.is_ascii_digit(b) { digit = true }
+        }
+        if !digit { fail .Evidence("missing version for ${tools[i]}") }
+    }
+}
+
+priv fn replay_identity(directory: str) -> str from {} needs { std.sys.Fs } fails { Failure } {
+    let value = replay_file(directory, "tree")?
+    let source = value.trim()
+    if value != "$source\n" || !lower_hex(source, 40) || source == "0000000000000000000000000000000000000000" {
+        fail .Evidence("invalid replay source tree")
+    }
+    match_replay_file(directory, "complete", value)?
+    check_replay_compiler(replay_file(directory, "compiler")?)?
+    check_replay_tools(replay_file(directory, "client-tools.tsv")?)?
+    move source
+}

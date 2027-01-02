@@ -1,0 +1,121 @@
+namespace checks
+
+test "replay audit accepts only the directory of a saved comparison" {
+    let opts = parse_options(["audit-replay", "--from", "existing outputs"])?
+    assert opts.task == .AuditReplay && opts.source_directory == .Some("existing outputs")
+    let invalid: Vec<Vec<str>> = [
+        ["audit-replay"], ["audit-replay", "--from"], ["audit-replay", "--from", ""],
+        ["audit-replay", "--from", "--visit"], ["audit-replay", "--from", "a", "--from", "b"],
+        ["audit-replay", "--from", "a", "--reports", "b"], ["audit-replay", "--from", "a", "--visit"],
+        ["audit-replay", "--from", "a", "--types"], ["audit-replay", "--from", "a", "--client", "go"],
+        ["audit-replay", "--from", "a", "--rounds", "1"], ["compare", "--from", "a"],
+    ]
+    for args in invalid { assert (try parse_options(args)) is .Err(.Usage(_)) }
+}
+
+priv fn saved_identity() needs { std.sys.Fs } fails { Failure } {
+    create_dir("run")?
+    for name in ["tree", "complete"] { write_text("run/$name", "0123456789abcdef0123456789abcdef01234567\n")? }
+    write_text("run/compiler", "blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)\n")?
+    let tools = "tool\tversion\ngo\tgo version go1.26.11 linux/amd64\nopenssl\tOpenSSL 3.0.13\n"
+    tools.push("dotnet\t10.0.403\ncargo\tcargo 1.100.1\nrustc\trustc 1.100.1\nnode\tv22.23.5\nnpm\t10.9.9\n")
+    write_text("run/client-tools.tsv", tools)?
+}
+
+priv fn saved_comparison(mode: BloodClient)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Failure }
+{
+    saved_identity()?
+    let plan = comparison_plan(selected_clients([], mode), .Types)?
+    write_text("run/client-capabilities.tsv", plan.capabilities)?
+    let opts = Options { task: .Compare, visit: visits_events(mode), replay: .Types }
+    assert !record_selection("run", opts)?
+    provide { ReplayPeer(426, 426, mode) } { measure_clients("run", "peer", plan.groups, 1)? }
+}
+
+@tag("host")
+test "replay audit rebuilds the two complete 37-workload formats and rejects mislabeled delivery" {
+    for mode in [BloodClient.Pull, .Visit] {
+        provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Null, std.sys.Env.Empty } {
+            saved_comparison(mode)?
+            let result = audit_replay("run")?
+            let method = if mode == .Visit { "QueryStream.for_each" } else { "QueryStream.next_into" }
+            assert result.contains("$method, 37 workloads, 426 processes, 10650 samples")
+            assert result.contains("Provenance was not verified.")
+            if mode == .Visit { std.sys.Fs.remove("run/delivery.tsv")? }
+            else { write_text("run/delivery.tsv", delivery_table(.Compare))? }
+            let assert .Err(.Evidence(detail)) = try audit_replay("run")
+            assert detail.contains("client-capabilities.tsv")
+        }
+    }
+}
+
+@tag("host")
+test "replay audit binds the saved controls, timings and both Rust tables byte for byte" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Null, std.sys.Env.Empty } {
+        saved_comparison(.Visit)?
+        for name in ["client-controls.tsv", "client-summary.tsv", "client-rust.tsv", "client-rust-passes.tsv"] {
+            let path = "run/$name"
+            let table = read_text(path)?
+            write_text(path, table.trim())?
+            assert (try audit_replay("run")) == .Err(.Evidence("mismatched $name"))
+            write_text(path, table)?
+        }
+        std.sys.Fs.remove("run/client-rust-passes.tsv")?
+        assert (try audit_replay("run")) is .Err(.Evidence(_))
+    }
+}
+
+@tag("host")
+test "replay audit rejects stale identities, unsafe files and conflicting completion markers" {
+    provide { std.sys.MemFs } {
+        saved_identity()?
+        assert replay_identity("run")? == "0123456789abcdef0123456789abcdef01234567"
+        for name in ["tree", "complete", "compiler", "client-tools.tsv"] {
+            let text = read_text("run/$name")?
+            write_text("run/$name", "$text\n")?
+            assert (try replay_identity("run")) is .Err(.Evidence(_))
+            write_text("run/$name", text)?
+        }
+        for name in ["focused-complete", "focus.tsv", "client-aggregate.tsv", "delivery.tsv"] {
+            write_text("run/$name", delivery_table(.Live))?
+            assert (try replay_delivery("run")) is .Err(.Evidence(_))
+            std.sys.Fs.remove("run/$name")?
+        }
+        write_text("run/invocation.tsv", invocation_table(Options { task: .Compare }, 12))?
+        assert replay_delivery("run")? == .Pull
+        write_text("run/invocation.tsv", invocation_table(Options { task: .Profile }, 12))?
+        assert (try replay_delivery("run")) is .Err(.Evidence(_))
+        std.sys.Fs.remove("run/invocation.tsv")?
+        assert (try replay_file("run", "tree", 40)) is .Err(.Evidence(_))
+        create_dir("run/round-1")?
+        assert (try replay_delivery("run")) is .Err(.Evidence(_))
+    }
+}
+
+test "replay audit validates every saved direction, identity and final sample against the plan" {
+    let plan = comparison_plan(["blood", "tiberius"], .Only("Numeric"))?
+    let job = plan.groups[0].job
+    for fault in 0u64..11 {
+        let runs: Vec<ClientPass> = []
+        for driver in ["blood", "tiberius", "tiberius", "blood"] {
+            let direction = if runs.len() < 2 { "Forward" } else { "Reverse" }
+            runs.push(.{ direction, shape: "Numeric", driver: driver.clone(), receipt: client_fixture(job) })
+        }
+        match fault {
+            0 => runs[3].shape = "Unicode",
+            1 => runs[3].direction = "Forward",
+            2 => runs[3].driver = "tiberius",
+            3 => runs[3].receipt.client.samples[24].digest += 1,
+            4 => runs[3].receipt.client.samples[24].rows -= 1,
+            5 => runs[3].receipt.client.samples[24].duration_ns = 0,
+            6 => runs[3].receipt.client.cpu_ns = 0,
+            7 => runs[3].receipt.stream_sha256 = job.shape.clone(),
+            8 => runs[3].receipt.client.packet = 4096,
+            9 => { let _ = runs.try_pop() },
+            _ => { runs.push(.{ direction: "Reverse", shape: "Numeric", driver: "blood", receipt: client_fixture(job) }) },
+        }
+        assert (try rebuild_client_table(plan.groups, runs)) is .Err(.Evidence(_))
+    }
+    for raw in ["[", "[]\n", "[{}]", "null"] { assert (try saved_passes(raw)) is .Err(.Evidence(_)) }
+}

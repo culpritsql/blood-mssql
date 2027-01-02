@@ -1,0 +1,63 @@
+/// Rebuild a complete, single-round comparison from recorded observations.
+/// This checks consistency within a receipt. It cannot authenticate the
+/// runner, establish the origin of the bytes or replay the negative tests.
+namespace checks
+
+priv fn replay_controls(groups: [ReplayGroup]) -> str from {} fails { Failure } {
+    let table = control_table()
+    for group in groups {
+        for driver in group.drivers {
+            for fault in replay_faults() {
+                append_cells(mut table, [group.job.shape.clone(), driver.clone(), fault.clone()])?
+            }
+        }
+    }
+    move table
+}
+
+priv fn saved_passes(raw: str) -> Vec<ClientPass> from {} fails { Failure } {
+    let .Ok(runs) = try std.json.decode<Vec<ClientPass>>(raw) else { fail .Evidence("malformed client-samples.json") }
+    if std.json.encode(runs) != raw { fail .Evidence("noncanonical client-samples.json") }
+    move runs
+}
+
+priv fn rebuild_client_table(groups: [ReplayGroup], runs: [ClientPass]) -> str from {} fails { Failure } {
+    let table = client_table()
+    let index = 0u64
+    for direction in replay_directions() {
+        for group in groups {
+            let job = group.job
+            for driver in round_order(group.drivers, 0, direction) {
+                if index == runs.len() { fail .Evidence("incomplete replay samples") }
+                let pass = runs[index]
+                if pass.direction != direction || pass.shape != job.shape || pass.driver != driver {
+                    fail .Evidence("expected $direction ${job.shape} $driver at process ${index + 1}")
+                }
+                require_peer(pass.receipt, job)?
+                require_client(pass.receipt.client, job)?
+                let _ = add_client_pass(mut table, pass, job)?
+                index += 1
+            }
+        }
+    }
+    if index != runs.len() { fail .Evidence("extra replay samples") }
+    move table
+}
+
+priv fn audit_replay(directory: str) -> str from {} needs { std.sys.Fs } fails { Failure } {
+    let mode = replay_delivery(directory)?
+    let tree = replay_identity(directory)?
+    let plan = comparison_plan(selected_clients([], mode), .Types)?
+    match_replay_file(directory, "client-capabilities.tsv", plan.capabilities)?
+    match_replay_file(directory, "client-controls.tsv", replay_controls(plan.groups)?)?
+    let runs = saved_passes(replay_file(directory, "client-samples.json", REPLAY_SAMPLE_LIMIT)?)?
+    let processes = runs.len()
+    let table = rebuild_client_table(plan.groups, runs)?
+    match_replay_file(directory, "client-summary.tsv", table)?
+    let summary = comparison_summary(plan.groups, 1, [move runs])?
+    match_replay_file(directory, "client-rust.tsv", summary.targets)?
+    match_replay_file(directory, "client-rust-passes.tsv", summary.orders)?
+    let method = if mode == .Visit { "QueryStream.for_each" } else { "QueryStream.next_into" }
+    let count = "${plan.groups.len()} workloads, $processes processes, ${processes * BENCHMARK_SAMPLES} samples"
+    "Replay internally consistent for recorded source tree $tree ($method, $count). Provenance was not verified."
+}

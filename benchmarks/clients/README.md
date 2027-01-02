@@ -50,6 +50,28 @@ CI runs these comparisons independently and uploads `client-replay` and
 result to the Rust measurements in the same artifact. Runners may differ
 in CPU model and background load.
 
+### Audit a saved replay
+
+From `tools`, point the command at a single unpacked CI artifact or a
+complete local `compare --types` report. The directory must contain
+`tree` and `complete` directly. Either Blood delivery method works.
+
+```sh
+blood run --frozen -- audit-replay --from /path/to/replay
+```
+
+The audit reads files only. It checks matching source tree markers, compiler
+and tool records, the delivery label, client support and both rejection
+records for every included pair. It verifies all 10,650 samples against the
+37 workloads in both orders and rebuilds `client-summary.tsv`,
+`client-rust.tsv` and `client-rust-passes.tsv` byte for byte.
+
+A pass establishes internal consistency. It cannot authenticate the recorded
+source, prove that the controls ran or reproduce the timings. Use a single
+round with all six clients. The three [earlier all-type runs](results/0.0.30/)
+predate the required per-direction Rust table and cannot be audited with
+this command.
+
 ### Native runs
 
 On Linux or macOS, install the workspace Blood toolchain, Go 1.25 or newer
