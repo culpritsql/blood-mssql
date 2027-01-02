@@ -1,0 +1,77 @@
+// The first word records the order of both external operations. Phase
+// three is absorbing, so an extra read or a repeated refusal is visible.
+// The remaining slots hold typed operands and an exact seed snapshot.
+namespace checks
+
+priv const MANUAL_TRACE: str = "__proof_manual_trace"
+priv const MANUAL_FAULT: str = "__proof_manual_fault"
+
+priv fn manual_cell(offset: u64) -> str from {} {
+    "ptr getelementptr inbounds (i8, ptr @$MANUAL_TRACE, i64 $offset)"
+}
+
+priv fn wall_read_body(group: str) -> str from {} {
+    let source = "define hidden fastcc noundef i64 @\"$WALL_CLOCK\"() #$group {\n"
+    source.push(call_phase(MANUAL_TRACE, 0, 1))
+    source.push("  %sample = load i64, ${manual_cell(8)}, align 8\n  ret i64 %sample\n}")
+    move source
+}
+
+priv fn manual_failure_body(effect: RuntimeEffect, group: str) -> str from {} fails { Failure } {
+    let parameters = effect.arguments.split(", ")
+    let names = ["result", "config", "fd", "seed", "sample", "handle", "site", "service"]
+    if parameters.len() != names.len() { fail .Evidence("wrong manual argument count") }
+    let signature: Vec<str> = []
+    for i in 0..names.len() { signature.push("${parameters[i]} %${names[i]}") }
+    let source = "define hidden fastcc void @\"$MANUAL_CLIENT\"(${std.text.join(signature, ", ")}) #$group {\n"
+    source.push(call_phase(MANUAL_TRACE, 1, 2))
+    source.push("  store i32 %fd, ${manual_cell(4)}, align 4\n")
+    source.push("  store i64 %sample, ${manual_cell(16)}, align 8\n")
+    source.push("  store ptr %config, ${manual_cell(24)}, align 8\n")
+    source.push("  store ptr %seed, ${manual_cell(32)}, align 8\n")
+    source.push("  store ptr %handle, ${manual_cell(40)}, align 8\n")
+    source.push("  store i32 %site, ${manual_cell(48)}, align 4\n")
+    source.push("  store ptr %service, ${manual_cell(56)}, align 8\n")
+    source.push("  %bytes = load [32 x i8], ptr %seed, align 1\n")
+    source.push("  store [32 x i8] %bytes, ${manual_cell(64)}, align 8\n")
+    source.push("  store i8 1, ptr %result, align 1\n")
+    source.push("  %error = getelementptr inbounds i8, ptr %result, i64 8\n")
+    source.push("  call void @llvm.memcpy.p0.p0.i32(ptr align 8 %error, ptr align 8 @$MANUAL_FAULT, i32 40, i1 false)\n")
+    source.push("  ret void\n}")
+    move source
+}
+
+// A distinct width leaves the original LLVM use-list order untouched.
+// Copy the active union representation without loading its unused words.
+priv fn manual_copy_intrinsic(ir: str) -> (str, str) from {} fails { Failure } {
+    let attributes = "; Function Attrs: nocallback nofree nounwind willreturn memory(argmem: readwrite)"
+    let inputs = "ptr noalias writeonly captures(none), ptr noalias readonly captures(none)"
+    let declaration = "declare void @llvm.memcpy.p0.p0.i64($inputs, i64, i1 immarg) #"
+    if ir.contains("@llvm.memcpy.p0.p0.i32") { fail .Evidence("existing manual refusal copy") }
+    let group = declaration_group(ir, declaration)?
+    let addition = "declare void @llvm.memcpy.p0.p0.i32($inputs, i32, i1 immarg) #$group"
+    let original = "\n$declaration$group\n"
+    (original.clone(), "$original\n$attributes\n$addition\n")
+}
+
+priv fn bind_manual_failure(ir: str, symbol: str) -> str from {} fails { Failure } {
+    require_shard_target(ir.split("\n"), DARWIN_ARM64, true)?
+    if ir.contains(MANUAL_TRACE) || ir.contains(MANUAL_FAULT) { fail .Evidence("existing manual client trace") }
+    let owner = anonymous_body(ir, "@\"$symbol\"")?
+    require_manual_owner(ir, owner, symbol)?
+    require_manual_entry(owner)?
+    let wall = wall_clock_effect()
+    let constructor = manual_client_effect(MANUAL_RESULT)
+    let read = provider_group(ir, symbol, wall, "inlinehint ")?
+    let create = provider_group(ir, symbol, constructor, "")?
+    let trace = "@$MANUAL_TRACE = hidden global [12 x i64] zeroinitializer, align 8"
+    let error = "@$MANUAL_FAULT = hidden global [5 x i64] zeroinitializer, align 8"
+    let clock = "declare hidden fastcc noundef i64 @\"$WALL_CLOCK\"() #$read"
+    let client = "declare hidden fastcc void @\"$MANUAL_CLIENT\"(${constructor.arguments}) #$create"
+    apply_observations(ir, [
+        manual_copy_intrinsic(ir)?,
+        ("\n@__blood_rt_tls =", "\n$trace\n$error\n@__blood_rt_tls ="),
+        ("\n$clock\n", "\n${wall_read_body(read)}\n"),
+        ("\n$client\n", "\n${manual_failure_body(constructor, create)?}\n"),
+    ])?
+}

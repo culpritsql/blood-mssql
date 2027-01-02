@@ -1,0 +1,131 @@
+// The trace is private to the externally supplied operations. At
+// offsets 0, 4 and 8 it holds the phase, descriptor and wall sample.
+// At 16..95 it records the actual inputs to client_manual.
+let manual_trace = llvm_global "__proof_manual_trace";
+let manual_fault = llvm_global "__proof_manual_fault";
+let manual_word index = llvm_elem (llvm_cast_pointer manual_trace (llvm_array 24 (llvm_int 32))) index;
+let manual_state phase fd = llvm_points_to (llvm_elem manual_trace 0) (llvm_term {{ fd # phase }});
+let manual_storage initial = do {
+    llvm_alloc_global "__proof_manual_trace";
+    sample <- llvm_fresh_var "wall clock" (llvm_int 64);
+    previous <- llvm_fresh_var "previous descriptor" (llvm_int 32);
+    manual_state initial previous;
+    llvm_points_to (llvm_elem manual_trace 1) (llvm_term sample);
+    return (sample,previous);
+};
+
+let verify_wall_read observe = verify_contract (do {
+    prior <- llvm_fresh_var "prior phase" (llvm_int 32);
+    (sample,descriptor) <- manual_storage prior;
+    payload <- llvm_fresh_var "previous trace" (llvm_array 10 (llvm_int 64));
+    let unchanged = llvm_points_to_at_type (llvm_elem manual_trace 2) (llvm_array 10 (llvm_int 64)) (llvm_term payload);
+    unchanged;
+    llvm_execute_func [];
+    llvm_return (llvm_term (observe sample));
+    llvm_points_to (llvm_elem manual_trace 1) (llvm_term sample);
+    manual_state {{ if prior == 0 then 1 else 3 : [32] }} descriptor;
+    unchanged;
+});
+
+// No config or report data are readable. The boundary records only
+// their addresses, plus the descriptor, site, sample and seed bytes.
+let manual_inputs sample = do {
+    llvm_alloc_global "__proof_manual_fault";
+    fd <- llvm_fresh_var "moved descriptor" (llvm_int 32);
+    client <- llvm_alloc (llvm_array 28 (llvm_int 64));
+    bytes <- llvm_fresh_var "seed bytes" (llvm_array 32 (llvm_int 8));
+    seed <- llvm_alloc (llvm_array 32 (llvm_int 8));
+    first <- llvm_alloc_readonly (llvm_int 64);
+    site <- llvm_fresh_var "report site" (llvm_int 32);
+    last <- llvm_alloc_readonly (llvm_int 64);
+    llvm_points_to seed (llvm_term bytes);
+    let at index ptr = llvm_points_to_at_type (llvm_elem manual_trace index) (llvm_pointer (llvm_int 8)) ptr;
+    let check next descriptor = do {
+        manual_state next descriptor;
+        llvm_points_to (llvm_elem manual_trace 2) (llvm_term sample);
+        at 3 client;
+        at 4 seed;
+        at 5 first;
+        llvm_points_to (manual_word 12) (llvm_term site);
+        at 7 last;
+        llvm_points_to_at_type (llvm_elem manual_trace 8) (llvm_array 32 (llvm_int 8)) (llvm_term bytes);
+        llvm_points_to seed (llvm_term bytes);
+    };
+    return (fd,client,seed,first,site,last,check);
+};
+
+// Use independent values for the sample in storage and the argument.
+// Only the caller establishes that they agree.
+let verify_manual_failure observe = verify_contract (do {
+    prior <- llvm_fresh_var "prior phase" (llvm_int 32);
+    (wall,_) <- manual_storage prior;
+    argument <- llvm_fresh_var "wall argument" (llvm_int 64);
+    (fd,client,seed,first,site,last,check) <- manual_inputs argument;
+    cause <- llvm_fresh_var "refusal bytes" (llvm_array 5 (llvm_int 64));
+    out <- llvm_alloc (llvm_array 15 (llvm_int 64));
+    llvm_points_to manual_fault (llvm_term cause);
+    llvm_execute_func [out,client,llvm_term fd,seed,llvm_term argument,first,llvm_term site,last];
+    check {{ if prior == 1 then 2 else 3 : [32] }} fd;
+    llvm_points_to (llvm_elem manual_trace 1) (llvm_term wall);
+    llvm_points_to manual_fault (llvm_term cause);
+    llvm_points_to_at_type out (llvm_int 8) (llvm_term {{ 1 : [8] }});
+    llvm_points_to_at_type (llvm_elem out 1) (llvm_array 5 (llvm_int 64)) (llvm_term (observe cause));
+});
+
+// Certificate, peer alert, protocol, truncation and disabled TLS errors
+// survive intact. Transport I/O consults the runtime cancellation state.
+let tls_failure_cases begin tag_for_tls observe = do {
+    tls <- verify_contract (do {
+        cause <- llvm_fresh_var "tls" (llvm_array 5 (llvm_int 64));
+        let tag = {{ drop `{56} (cause@0) }};
+        llvm_precond {{ (tag < 6) && (tag != 4) }};
+        (input,out,execute) <- begin;
+        llvm_points_to input (llvm_term cause);
+        execute;
+        llvm_points_to (llvm_cast_pointer out (llvm_int 8)) (llvm_term tag_for_tls);
+        let fields = llvm_cast_pointer (llvm_elem out 1) (llvm_array 5 (llvm_int 64));
+        llvm_points_to fields (llvm_term (observe cause));
+    });
+
+    // Every I/O variant runs the compiled cancellation probe. Only the
+    // discriminator and active 32-byte error are readable in the TLS union.
+    let tls_io_input = do {
+        unchanged <- idle_scope_thread;
+        (source,out,evaluate_fault) <- begin;
+        llvm_points_to_at_type (llvm_elem source 0) (llvm_int 8) (llvm_term {{ 4 : [8] }});
+        let payload = fault_words (llvm_elem source 1);
+        let execute = do {
+            evaluate_fault;
+            unchanged;
+        };
+        return (out,payload,execute);
+    };
+
+    let tls_io_move message = verify_contract (do {
+        (out,payload,execute) <- tls_io_input;
+        (place,code) <- reported_io message;
+        let kind = {{ drop `{56} code }};
+        llvm_precond {{ (kind < 13) && (kind != 8) }};
+        place payload code;
+        execute;
+        llvm_points_to_at_type (llvm_elem out 0) (llvm_int 8) (llvm_term {{ 4 : [8] }});
+        place (fault_words (llvm_elem out 1)) code;
+    });
+    raw <- tls_io_move (raw_io_message false);
+    owned <- tls_io_move (stored_io_message true);
+    borrowed <- tls_io_move (stored_io_message false);
+
+    // The timeout consumes the fault locally. Only the capacity and kind
+    // need initialized words when no string allocation needs freeing.
+    expired <- verify_contract (do {
+        (out,payload,execute) <- tls_io_input;
+        cap <- llvm_fresh_var "capacity" (llvm_int 64);
+        llvm_precond (pool_droppable cap);
+        llvm_points_to (llvm_elem payload 2) (llvm_term cap);
+        padding <- llvm_fresh_var "padding" (llvm_int 56);
+        llvm_points_to (llvm_elem payload 3) (llvm_term {{ padding # (8 : [8]) }});
+        execute;
+        llvm_points_to_at_type (llvm_elem out 0) (llvm_int 8) (llvm_term {{ 13 : [8] }});
+    });
+    return ();
+};
