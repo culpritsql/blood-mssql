@@ -27,7 +27,11 @@ The hosted compiled checks use [Yices 2.8.0](https://github.com/SRI-CSL/yices2/r
 
 ## Offline checks
 
-The workspace, verifier and collation generator use [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30). Keep that compiler, Git and Z3 on `PATH`. The symbolic proofs depend on the exact compiler output. Start in the repository root.
+The workspace, verifier and collation generator use [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30). Keep that compiler, Git and Z3 on `PATH`. The symbolic proofs depend on the exact compiler output.
+
+The [native dual-stack test](proofs/parallel-dial.md#two-reachable-loopback-listeners) needs TCP loopback on both `127.0.0.1` and `::1`. Its resolver and certificates are private to the test. A missing loopback family fails fixture setup. The [verifier](../tools/evidence/report.blood) rejects skipped native tests.
+
+Start in the repository root.
 
 ```sh
 blood pkg fetch

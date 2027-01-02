@@ -43,7 +43,7 @@ The [service trace](../../mssql/fault/candidate_trace_tests.blood) requires one 
 
 DNS and TCP consume 2 ms and 3 ms of the same 100 ms budget. The handshake rejects an invalid identity at 30 ms. Successful sessions check the original LOGIN7 host and open one nanosecond before the deadline. The first encrypted query uses its own request budget. Both listeners survive the sequence, and final disposal leaves zero simulated sockets and pollers.
 
-This replay exercises the public client and a scripted TLS peer. Actual DNS propagation, independent subnets and a SQL Server availability group remain separate environment checks.
+The [native dual-stack test](parallel-dial.md#two-reachable-loopback-listeners) shares the two-listener fixture, LOGIN7 checks and release trace. It leaves TCP readiness to the kernel and observes the selected address from the server side. Actual DNS propagation, independent subnets and a SQL Server availability group remain separate environment checks.
 
 ## Replay commands
 

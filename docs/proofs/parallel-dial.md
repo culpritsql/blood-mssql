@@ -34,13 +34,34 @@ Seven temporary source controls each triggered a native assertion failure. They 
 
 These traces assume the Blood service contracts. A failed connect start releases its own resources. A failed completion leaves the descriptor open. Close consumes the handle even if it reports an error. Cancellation is cooperative. A blocking resolver, a delayed service call or scheduler latency can exceed the requested deadline before control returns. The tests cover selected schedules and exclude operating-system event delivery, arbitrary thread interleavings, real failover and SQL Server availability.
 
-Use Blood 0.0.30 with a private compiler store in `DIAL_DB`. The two existing serial and constructor test files add six checks to the focused run.
+Use Blood 0.0.30 with a private compiler store in `DIAL_DB`. The network and opening replay files add seven checks to the focused run.
 
 ```text
 blood test mssql/fault/parallel*_tests.blood mssql/fault/network_tests.blood mssql/fault/open_replay_tests.blood --engine native --guard --db "$DIAL_DB" --frozen
 blood lint mssql/transport/parallel.blood mssql/connection/connect.blood mssql/fault/parallel*_tests.blood --db "$DIAL_DB" --frozen
 ```
 
-## Controlled loopback race
+## Two reachable loopback listeners
+
+The [native dual-stack test](../../mssql/peer/dual_stack_tests.blood) calls `connect_with_roots` with `MultiSubnetFailover=Yes` and `Encrypt=Strict`. The [fixture](../../mssql/peer/cluster_tests.blood) holds `127.0.0.1` and `::1` on one ephemeral port. The resolver supplies both address orders for `db.example.test`. The host kernel handles both TCP connections, readiness and completion. Either family can win on each call.
+
+Closing a pending socket can abort a connection before the server can accept it. To exercise two **established** connections, the fixture delays the first kernel poll until both listeners have accepted. Waiting for the signal uses the caller's poll budget and honors cancellation. The test passes through the actual readiness events in kernel order.
+
+The server identifies the selected family from queued bytes without consuming the TLS ClientHello. Before replying, it reads up to one byte from the other socket. That read must return EOF with no data. The server retries a read that would block. A reset or any received byte fails the test. The [client trace](../../mssql/fault/candidate_trace_tests.blood) independently checks the selected descriptor against the server observation. It requires two dial registrations, one completion check, release of the dial poller and loser before TLS registration, and one close per client socket and poller.
+
+* Each address order must complete one verified handshake, negotiate `tds/8.0`, exchange PRELOGIN and LOGIN7 with the original logical host, and return 42 from the first encrypted batch. The client checks shutdown and the server waits for the TLS stream to end.
+* Two further calls present a trusted certificate for a different name and a correctly named certificate with a different trust root. Each must fail during the handshake, before TDS or any retry. The losing socket still has to deliver a clean EOF.
+
+A disposable driver copy sent a single byte to the losing socket before closing it. The guarded run failed at the peer's unexpected-data assertion. This sensitivity check is separate from the registered mutation suite.
+
+The host must support both loopback families and return two pending nonblocking connects. The [simulated constructor](../../mssql/fault/parallel_open_tests.blood) covers immediate success, which legitimately ends launch early. Connecting has a three-second budget and the query has two seconds. Each server worker uses one eight-second limit for its nonblocking waits and joins before the next call. Exact deadline and cancellation interleavings use the simulated tests above.
+
+This exercises the host TCP stack with a scripted TLS and TDS peer. It leaves external DNS, independent subnets, SQL Server authentication and availability-group failover to separate environment tests.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test mssql/peer/dual_stack_tests.blood --engine native --guard --db "$DIAL_DB" --frozen
+```
+
+## One refused address and a live SQL Server
 
 L46 holds a connected TCP pair open throughout the dial. Its client port has an owner and no listener. A fixture resolver returns two spellings of the same IPv6 address followed by the local SQL Server address. The network layer maps only the first logical target to the held client port and passes both dial attempts to the kernel. A refusal may occur immediately or during poll. The second target is the unmodified SQL Server listener. Record every acquired descriptor and each close, check that only the winning descriptor remains after login and verify that it is also closed after the query. Never send a credential on the first connection. This is a real loopback TCP failure and real encrypted SQL login with a controlled resolver and port mapping. It does not establish failover between availability-group replicas.
