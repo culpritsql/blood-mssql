@@ -23,6 +23,9 @@ internal static class TypedValues
 
     internal static TypedField For(string name) => name switch
     {
+        "NullableBit" or "NullableTinyInt" or "NullableSmallInt" or "NullableInt" or "NullableBigInt" or
+        "NullableReal" or "NullableFloat" or "NullableSmallMoney" or "NullableMoney" or
+        "NullableSmallDateTime" or "NullableDateTime" => NullableScalar(name),
         "Bit" => new(new("bit", typeof(bool), 1), (r, i, odd) => r.GetBoolean(i) == odd),
         "TinyInt" => new(new("tinyint", typeof(byte), 1, 3), (r, i, odd) => r.GetByte(i) == (odd ? 7 : 251)),
         "SmallInt" => new(new("smallint", typeof(short), 2, 5), (r, i, odd) => r.GetInt16(i) == (odd ? -12345 : 23456)),
@@ -48,21 +51,30 @@ internal static class TypedValues
         "DateTime" => Dates(new("datetime", typeof(DateTime), 8, 23, 3),
             new(2000, 2, 29, 1, 2, 3, 120), new(2024, 12, 31, 21, 22, 23, 480)),
         "Guid" => Identifiers(),
+        "Char" => Text("char", 32, Repeat("Aé€ñ", 8), Repeat("BÅ£ø", 8)),
+        "NChar" => Text("nchar", 32, Repeat("λ雪🌿", 8), Repeat("β水🚲", 8)),
+        "RowVersion" => Bytes("timestamp", 8, [1, 2, 3, 4, 5, 6, 7, 8], [255, 254, 253, 252, 251, 250, 249, 248]),
         "Binary" => Bytes("binary", 32, 8, 8),
         "VarBinary" => Bytes("varbinary", 256, 32, 48),
         "Udt" => Bytes(PacketType, 32, 8, 8),
         "Image" => Bytes("image", int.MaxValue, 64, 128),
-        "BinaryMax" => Bytes("varbinary", int.MaxValue, 2500, 3500),
+        "BinaryMax" or "BinaryPlp" => Bytes("varbinary", int.MaxValue, 2500, 3500),
         "VarChar" => Text("varchar", 256, Repeat("café £", 16), Repeat("naïve €", 24)),
         "Utf8" => Text("varchar", 512, Repeat("café λ", 16), Repeat("東京🌍", 24)),
         "LegacyText" => Text("text", int.MaxValue, Repeat("café £", 32), Repeat("naïve €", 48), isLong: true),
         "NText" => Text("ntext", int.MaxValue / 2, Repeat("λz", 96), Repeat("東京🌍", 64), isLong: true),
-        "UnicodeMax" => UnicodeMax(),
+        "UnicodeMax" or "UnicodePlp" => UnicodeMax(),
         "Json" => Text("json", -1, """{"id":1,"s":"café"}""", """{"id":2,"s":"東京"}""", isLong: true),
         "Xml" => Text("xml", int.MaxValue, """<r id="1">café</r>""", """<r id="2">東京</r>""", isLong: true),
         "Vector" => Vector(),
         _ => throw new InvalidDataException()
     };
+
+    private static TypedField NullableScalar(string name)
+    {
+        var field = For(name["Nullable".Length..]);
+        return field with { Shape = field.Shape with { Nullable = true } };
+    }
 
     private static TypedField Integer(SqlShape shape) =>
         new(shape, (r, i, odd) => r.GetInt32(i) == (odd ? -123456789 : 1234567890));
@@ -132,6 +144,11 @@ internal static class TypedValues
     {
         byte[] first = RepeatBytes([0, 127, 128, 255], firstCount);
         byte[] second = RepeatBytes([255, 128, 127, 0], secondCount);
+        return Bytes(type, size, first, second);
+    }
+
+    private static TypedField Bytes(string type, int size, byte[] first, byte[] second)
+    {
         // Keep one spare byte to reject data appended to the longest valid value.
         var buffer = new byte[Math.Max(first.Length, second.Length) + 1];
         return new(new(type, typeof(byte[]), size, IsLong: size == int.MaxValue), (r, i, odd) =>

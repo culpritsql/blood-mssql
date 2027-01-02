@@ -2,14 +2,14 @@ using System.Data;
 using System.Data.Common;
 
 internal readonly record struct SqlShape(string Name, Type Clr, int Size,
-    int Precision = SqlShape.Unspecified, int Scale = SqlShape.Unspecified, bool IsLong = false)
+    int Precision = SqlShape.Unspecified, int Scale = SqlShape.Unspecified, bool IsLong = false, bool Nullable = false)
 {
     // SqlClient uses 255 for precision and scale that do not apply.
     private const int Unspecified = byte.MaxValue;
 
     internal void Require(DbColumn column, int ordinal, string label)
     {
-        if (column.ColumnOrdinal != ordinal || column.ColumnName != label || column.AllowDBNull != false ||
+        if (column.ColumnOrdinal != ordinal || column.ColumnName != label || column.AllowDBNull != Nullable ||
             column.DataTypeName != Name || column.DataType != Clr || column.ColumnSize != Size ||
             column.NumericPrecision != Precision || column.NumericScale != Scale || column.IsLong != IsLong)
             throw new InvalidDataException();
@@ -17,7 +17,19 @@ internal readonly record struct SqlShape(string Name, Type Clr, int Size,
 }
 
 internal delegate bool ValueMatcher(DbDataReader reader, int ordinal, bool odd);
-internal sealed record TypedField(SqlShape Shape, ValueMatcher Matches, string Label = "v");
+internal sealed record TypedField(SqlShape Shape, ValueMatcher Matches, string Label = "v")
+{
+    internal bool Accepts(DbDataReader reader, int column, int ordinal, bool odd)
+    {
+        if (Shape.Nullable)
+        {
+            bool missing = reader.IsDBNull(column);
+            if (ordinal % 4 == 2) return missing;
+            if (missing) return false;
+        }
+        return Matches(reader, column, odd);
+    }
+}
 
 internal sealed class TypedRows
 {
@@ -41,7 +53,8 @@ internal sealed class TypedRows
     {
         "MixedRow" => new(ScalarRows, TypedValues.Mixed()),
         "LegacyText" or "NText" or "Image" or "Xml" => new(LargeRows, [TypedValues.For(name)]),
-        "BinaryMax" or "UnicodeMax" => new(MaxTypeRows, [TypedValues.For(name)], CommandBehavior.SequentialAccess),
+        "BinaryMax" or "UnicodeMax" or "BinaryPlp" or "UnicodePlp" =>
+            new(MaxTypeRows, [TypedValues.For(name)], CommandBehavior.SequentialAccess),
         _ => new(ScalarRows, [TypedValues.For(name)])
     };
 
@@ -87,7 +100,7 @@ internal sealed class TypedRows
                 throw new InvalidDataException();
             bool odd = (ordinal & 1) != 0;
             for (int i = 0; i < fields.Length; i++)
-                if (!fields[i].Matches(reader, i + 1, odd))
+                if (!fields[i].Accepts(reader, i + 1, ordinal, odd))
                     throw new InvalidDataException();
             digest += ordinal + (odd ? 1 : 2);
         }
