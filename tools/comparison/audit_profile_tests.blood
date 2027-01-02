@@ -1,0 +1,116 @@
+namespace checks
+
+test "profile audit reads just one directory without profiling options" {
+    let opts = parse_options(["audit-profile", "--from", "existing outputs"])?
+    assert opts.task == .AuditProfile && opts.source_directory == .Some("existing outputs")
+    let invalid: Vec<Vec<str>> = [
+        ["audit-profile"], ["audit-profile", "--from", ""], ["audit-profile", "--from", "--types"],
+        ["audit-profile", "--from", "a", "--from", "b"], ["audit-profile", "--from", "a", "--reports", "b"],
+        ["audit-profile", "--from", "a", "--shape", "Numeric"], ["audit-profile", "--from", "a", "--visit"],
+    ]
+    for args in invalid { assert (try parse_options(args)) is .Err(.Usage(_)) }
+}
+
+@tag("host")
+test "profile inventories require one complete catalog or an exact focused shape" {
+    provide { std.sys.MemFs } {
+        create_dir("run")?
+        let names: Vec<str> = []
+        for shape in replay_shapes() { names.push("profile-$shape.json") }
+        assert profile_selection("run", false, names)? is .Standard
+        for job in typed_workloads() { names.push("profile-${job.shape}.json") }
+        assert profile_selection("run", false, names)? is .Types
+        names[names.len() - 1] = "profile-unregistered.json"
+        assert (try profile_selection("run", false, names)) is .Err(.Evidence(_))
+        names.truncate(37)
+        assert (try profile_selection("run", false, names)) is .Err(.Evidence(_))
+        write_text("run/focus.tsv", focus_table(.Profile, ["shape=MixedText"]))?
+        assert (try profile_selection("run", true, ["profile-BigInt.json"])) is .Err(.Evidence(_))
+        assert (try profile_selection("run", false, ["profile-MixedText.json"])) is .Err(.Evidence(_))
+    }
+}
+
+priv fn saved_mixed_readings(job: ReplayWorkload, mode: BloodClient) -> str from {} {
+    let receipt = mixed_profile_fixture(job)
+    for i in 0..receipt.client.client.samples.len() {
+        receipt.client.client.samples[i].instructions = .Some(3 * job.result.rows)
+        receipt.client.client.samples[i].cycles = .Some(5 * job.result.rows)
+    }
+    if mode == .VisitProfile {
+        receipt.client.client_trace.completion.calls = 0
+        let wrapper = visit_fixture(move receipt, "MixedText.Visit")
+        return "${std.json.encode(wrapper)}\n"
+    }
+    "${std.json.encode(receipt)}\n"
+}
+
+priv fn save_focused_profile(mode: BloodClient) needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    saved_identity()?
+    std.sys.Fs.remove("run/complete")?
+    write_text("run/focused-complete", read_text("run/tree")?)?
+    write_text("run/client-tools.tsv", "tool\tversion\ngo\tgo version go1.26.11 linux/amd64\nopenssl\tOpenSSL 3.0.13\n")?
+    let opts = Options { task: .Profile, visit: visits_events(mode), replay: .Only("MixedText") }
+    assert record_selection("run", opts)?
+    let plan = comparison_plan(selected_clients([], mode), opts.replay)?
+    write_text("run/client-capabilities.tsv", plan.capabilities)?
+    let controls = profile_plan(opts.replay)?
+    write_text("run/profile-controls.tsv", replay_controls(controls.groups)?)?
+    let job = plan.groups[0].job
+    let raw = saved_mixed_readings(job, mode)
+    write_text("run/profile-MixedText.json", raw)?
+    let tables = ProfileTables {}
+    append_profile(mut tables, job, profile_scope(mode), raw)?
+    write_text("run/profile-summary.tsv", tables.summary)?
+    write_text("run/profile-allocations.tsv", tables.allocations)?
+}
+
+@tag("host")
+test "saved pull and visitor profiles retain exact output and independent counter availability" {
+    for mode in [BloodClient.Profile, .VisitProfile] {
+        provide { std.sys.MemFs } {
+            save_focused_profile(mode)?
+            let result = audit_profile("run")?
+            let method = if mode == .VisitProfile { "QueryStream.for_each" } else { "QueryStream.next_into" }
+            assert result.contains(method) && result.contains("Provenance was not verified.")
+            assert result.contains("go version go1.26.11 linux/amd64") && result.contains("#b47e811c")
+            assert result.contains("\t4.0\t164.48\t4.0\t3.0\t5.0\n")
+            assert result.contains("MixedText\tchunked\t25\t204800\t") && result.ends_with("\t-\t-")
+            assert result.ends_with(read_text("run/profile-summary.tsv")?.trim())
+            if mode == .VisitProfile { std.sys.Fs.remove("run/delivery.tsv")? }
+            else { write_text("run/delivery.tsv", delivery_table(.Profile))? }
+            assert (try audit_profile("run")) is .Err(.Evidence(_))
+        }
+    }
+}
+
+@tag("host")
+test "profile audit rejects edited traces, controls, measurements, identities and extra receipts" {
+    provide { std.sys.MemFs } {
+        save_focused_profile(.Profile)?
+        for name in [
+            "client-capabilities.tsv", "profile-controls.tsv", "profile-summary.tsv", "profile-allocations.tsv",
+            "profile-MixedText.json", "client-tools.tsv", "focus.tsv", "focused-complete",
+        ] {
+            let path = "run/$name"
+            let table = read_text(path)?
+            write_text(path, table.trim())?
+            assert (try audit_profile("run")) is .Err(.Evidence(_))
+            write_text(path, table)?
+        }
+        let tools = read_text("run/client-tools.tsv")?
+        let swapped = "tool\tversion\ngo\tOpenSSL 3.0.13\nopenssl\tgo version go1.26.11 linux/amd64\n"
+        write_text("run/client-tools.tsv", swapped)?
+        assert (try audit_profile("run")) is .Err(.Evidence(_))
+        write_text("run/client-tools.tsv", tools)?
+        let receipt = mixed_profile_fixture(replay_workload("MixedText")?)
+        receipt.client.consumer.samples[24].digest += 1
+        write_text("run/profile-MixedText.json", "${std.json.encode(receipt)}\n")?
+        let assert .Err(.Evidence(detail)) = try audit_profile("run")
+        assert detail.contains("incorrect replay result")
+        write_text("run/profile-Numeric.json", "extra")?
+        assert (try profile_archive("run")) is .Err(.Evidence(_))
+        std.sys.Fs.remove("run/profile-Numeric.json")?
+        write_text("run/complete", read_text("run/tree")?)?
+        assert (try profile_archive("run")) is .Err(.Evidence(_))
+    }
+}

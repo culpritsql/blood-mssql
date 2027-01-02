@@ -1,0 +1,95 @@
+/// Rebuild a profile from immutable measurements. Only catalog names can
+/// become filenames, including when a single workload was requested.
+namespace checks
+
+priv struct ProfileArchive {
+    priv mode: BloodClient,
+    priv selection: ReplaySelection,
+}
+
+priv fn profile_selection(directory: str, focused: bool, files: Vec<str>)
+    -> ReplaySelection from {} needs { std.sys.Fs } fails { Failure }
+{
+    if focused {
+        let focus = replay_file(directory, "focus.tsv")?
+        for shape in selected_shapes(.Types) {
+            if focus == focus_table(.Profile, ["shape=$shape"]) {
+                if files == ["profile-$shape.json"] { return .Only(shape.clone()) }
+                fail .Evidence("wrong receipts for focused profile")
+            }
+        }
+        fail .Evidence("unexpected profile focus")
+    }
+    for selection in [ReplaySelection.Standard, .Types] {
+        let shapes = selected_shapes(selection)
+        if files.len() != shapes.len() { continue }
+        for shape in shapes {
+            if !files.contains("profile-$shape.json") { fail .Evidence("missing profile-$shape.json") }
+        }
+        return selection.clone()
+    }
+    fail .Evidence("expected a complete profile catalog")
+}
+
+priv fn profile_archive(directory: str) -> ProfileArchive needs { std.sys.Fs } fails { Failure } {
+    let listing = replay_entries(directory)?
+    let mode = BloodClient.Profile
+    let files: Vec<str> = []
+    let complete = false
+    let focused = false
+    let has_focus = false
+    for entry in listing.entries {
+        if entry.kind != .File { fail .Evidence("expected regular profile files") }
+        match entry.name {
+            "compiler" | "tree" | "client-tools.tsv" | "client-capabilities.tsv" |
+            "profile-controls.tsv" | "profile-allocations.tsv" | "profile-summary.tsv" => {},
+            "complete" => complete = true,
+            "focused-complete" => focused = true,
+            "focus.tsv" => has_focus = true,
+            "delivery.tsv" => {
+                match_replay_file(directory, "delivery.tsv", delivery_table(.Profile))?
+                mode = .VisitProfile
+            },
+            // Optional diagnostics from a local --reports directory.
+            "profile-tests.json" | "profile-tests.list.json" | "bench-lint.json" |
+            "architecture-edges.json" | "architecture-map.json" | "duration_ns" |
+            "host" | "package.lock" | "phases.tsv" => {},
+            "invocation.tsv" => check_replay_invocation(replay_file(directory, "invocation.tsv")?, .Profile)?,
+            _ => files.push(entry.name.clone()),
+        }
+    }
+    if focused != has_focus || complete == focused { fail .Evidence("inconsistent profile completion") }
+    .{ mode, selection: profile_selection(directory, focused, files)? }
+}
+
+priv fn profile_report(identity: ReceiptIdentity, mode: BloodClient, workloads: u64, summary: str) -> str from {} {
+    let method = if visits_events(mode) { "QueryStream.for_each" } else { "QueryStream.next_into" }
+    let report = "# Profile internally consistent for recorded source tree ${identity.tree}.\n"
+    let count = if workloads == 1 { "1 workload" } else { "$workloads workloads" }
+    report.push("# $method, $count, $BENCHMARK_SAMPLES samples per layer. Provenance was not verified.\n")
+    report.push("# The four intervals overlap. Their differences do not isolate individual costs.\n")
+    report.push("# ${identity.compiler}")
+    for line in identity.versions.trim().split("\n") { report.push("# $line\n") }
+    report.push(summary.trim())
+    move report
+}
+
+priv fn audit_profile(directory: str) -> str from {} needs { std.sys.Fs } fails { Failure } {
+    let archive = profile_archive(directory)?
+    let marker = if archive.selection is .Only(_) { "focused-complete" } else { "complete" }
+    let clients = selected_clients([], archive.mode)
+    let identity = receipt_identity(directory, clients, marker)?
+    let plan = comparison_plan(clients, archive.selection)?
+    match_replay_file(directory, "client-capabilities.tsv", plan.capabilities)?
+    let controls = profile_plan(archive.selection)?
+    match_replay_file(directory, "profile-controls.tsv", replay_controls(controls.groups)?)?
+    let tables = ProfileTables {}
+    for group in plan.groups {
+        let job = group.job
+        let raw = replay_file(directory, "profile-${job.shape}.json", MAX_PROFILE_BYTES)?
+        append_profile(mut tables, job, profile_scope(archive.mode), raw)?
+    }
+    match_replay_file(directory, "profile-allocations.tsv", tables.allocations)?
+    match_replay_file(directory, "profile-summary.tsv", tables.summary)?
+    profile_report(identity, archive.mode, plan.groups.len(), tables.summary)
+}
