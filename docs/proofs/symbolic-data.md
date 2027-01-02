@@ -102,6 +102,8 @@ size.
 | [lob_text_buffer](../../verification/llvm/tds.lob_text_buffer.saw) | 2 | Reject all inline lengths and external static text of at most 23 or over 32,767 bytes through 16 MiB without reading the payload. |
 | [first_plp_chunk](../../verification/llvm/tds.first_plp_chunk.saw) | 5 | Check first-piece failures, empty values, a complete span followed by a zero count and a mismatched known total. An incomplete or nonzero next count leaves the first payload borrowed and the cursor at the next count. |
 | [measure_plp_bytes](../../verification/llvm/tds.measure_plp_bytes.saw) | 4 | From any initial byte count, stop on a terminator or malformed piece, either immediately or after one more complete piece. Check the final length or error class and the reader position. |
+| [next_plp_piece](../../verification/llvm/tds.next_plp_piece.saw) | 1 | At any valid offset, check all returned bytes, the nonempty width, the following count, exact cursor progress and preservation of the input. |
+| [append_plp_bytes](../../verification/llvm/tds.append_plp_bytes.saw) | 4 | An initially empty vector with sufficient capacity receives two validated pieces. Check every byte, including any unused capacity, the unchanged allocation and the exact length on all four combinations of short and bulk copies. |
 | [copy_plp_piece](../../verification/llvm/tds.copy_plp_piece.saw) | 3 | Check any byte of the assigned piece or unused tail. With a fresh destination, check safety and read back the first byte. Allow null addresses for an empty copy. |
 | [copy_plp_bytes](../../verification/llvm/tds.copy_plp_bytes.saw) | 4 | Copy two validated nonempty pieces into a mutable slice. For all four combinations of widths through and above 16 bytes, skip the intervening count and check any byte of the result or unused tail. |
 | [decode_plp_text](../../verification/llvm/tds.decode_plp_text.saw) | 3 | Reject odd UTF-16 totals through 16 KiB for any split into two nonempty pieces. Check two ASCII splits in Windows-1252 with retained output. |
@@ -225,25 +227,37 @@ two pieces. The [runtime tests](../../tds/response/stream/fragmented_text_tests.
 exercise the transition to heap storage with 16,382, 16,384 and 16,386
 bytes of UTF-16 input.
 
-After successful measurement, the [copy loop](../../verification/loops/tds.copy_plp_bytes.cfg)
-takes a private mutable destination and the immutable span from the first
-payload through the terminator. Both offsets start at zero. The
-[copy step](../../verification/loops/tds.copy_plp_bytes.step.saw) requires
-a nonempty piece followed by four available count bytes and enough output
-space. Across input and output lengths through 16 MiB, it proves that the
-output offset advances by exactly the payload length, the input remaining
-decreases by at least five bytes, and the next width is the unmodified
-little-endian count. The source bytes and the destination descriptor remain
-unchanged. An arbitrary output index checks the copied byte or the untouched
-prefix and tail. A second run leaves the destination uninitialized to detect
-any read of spare storage.
+After successful measurement, the [slice loop](../../verification/loops/tds.copy_plp_bytes.cfg)
+fills bounded scratch space. The [vector loop](../../verification/loops/tds.append_plp_bytes.cfg)
+builds a fresh binary or UDT value, or temporary text storage for inputs
+above 16 KiB. Its caller reserves capacity for the measured payload and
+starts with length zero. Each append initializes one piece and increments
+the logical length. No allocation uses an unverified length hint.
 
-For disjoint slices with sufficient room, Blood compiles the
-[piece helper](../../verification/llvm/tds.copy_plp_piece.saw) to a bulk
-copy for nonempty input. The direct and step checks execute the emitted
-code. The caller must preserve the validated span between measurement and
-copying. The step accepts any next count. These checks leave allocation and
-unbounded composition of the two loops open.
+Both loops start at the first payload byte. LLVM inlines the checked
+cursor helper into these two owners before outlining. The byte-copy
+routines retain their separate buffer optimization. The
+[slice step](../../verification/loops/tds.copy_plp_bytes.step.saw) and
+[vector step](../../verification/loops/tds.append_plp_bytes.step.saw)
+each require a nonempty piece, a complete four-byte count immediately
+after it and sufficient output space. The input cursor advances past both, reducing
+the remaining length by at least five bytes. The next width is the
+unmodified little-endian count. At any output offset, the proofs check
+the copied byte or preservation of the prior prefix and unused tail.
+The source stays intact. The slice descriptor stays unchanged, while
+the vector preserves its address and capacity and grows by exactly the
+payload length. A separate check leaves the destination uninitialized
+to detect any read of spare storage.
+
+The [slice copy helper](../../verification/llvm/tds.copy_plp_piece.saw)
+operates on disjoint slices with sufficient room. The vector uses the
+standard byte append. The direct contracts and steps execute the emitted
+implementations. Callers must preserve the validated span from measurement
+through copying. Allocation and unbounded composition of the measurement
+and assembly loops remain open. The [stream regression](../../tds/response/stream/chunks_tests.blood)
+feeds one byte at a time for every partition of payloads from zero through
+four bytes. Its negative control replays the beginning of the input in
+place of each later piece while preserving the piece lengths.
 
 The [outlined step](../../verification/loops/tds.read_plp.step.saw) executes the actual [chunk reader](../../verification/llvm/tds.read_plp_chunk.saw) inside the PLP loop. The [shared reference](../../verification/llvm/chunk.saw) covers every 64-bit total and declared capacity. The current payload is either empty with no storage or has a private initialized allocation of at most 32 MiB. Its length can range from zero to the full allocation. All failures and terminators are admitted independently of spare capacity. Successful appends require sufficient capacity without growth.
 

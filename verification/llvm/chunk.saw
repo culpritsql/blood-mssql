@@ -86,3 +86,74 @@ let plp_output data size = do {
     llvm_points_to dst descriptor;
     return (dst,descriptor);
 };
+
+// Both measured destinations use the same validated two-piece span.
+// The projected length counts payload only. The physical buffer may
+// include spare capacity, and the arbitrary probe covers it too.
+let measured_plp_pair first_bulk second_bulk = do {
+    first <- llvm_fresh_var "first" (llvm_int 64);
+    second <- llvm_fresh_var "second" (llvm_int 64);
+    room <- llvm_fresh_var "room" (llvm_int 64);
+    probe <- llvm_fresh_var "probe" (llvm_int 64);
+    llvm_precond {{ (first > 0) && (first <= 16777216) && (second > 0) && (second <= 16777216) }};
+    llvm_precond {{ (first + second <= room) && (room <= 16777216) }};
+    llvm_precond {{ (probe < room) && (first_bulk == (first > 16)) && (second_bulk == (second > 16)) }};
+    let size = {{ first + second }};
+    let len = {{ size + 8 }};
+    memory <- llvm_fresh_cryptol_var "input" {| Array [64] [8] |};
+    before <- llvm_fresh_cryptol_var "before" {| Array [64] [8] |};
+    let width = {{ (zero : [32]) # join (reverse (arrayRangeLookup memory first : [4][8])) }};
+    llvm_precond {{ (width == second) && ((arrayRangeLookup memory (size + 4) : [4][8]) == zero) }};
+    src <- llvm_symbolic_alloc true 1 len;
+    data <- llvm_symbolic_alloc false 1 room;
+    llvm_points_to_array_prefix src memory len;
+    llvm_points_to_array_prefix data before room;
+    return ((first,size,len,src,memory), (data,room,probe,before));
+};
+
+let check_plp_pair pair source_byte = do {
+    let ((_,size,len,src,memory), (data,room,probe,before)) = pair;
+    llvm_points_to_array_prefix src memory len;
+    let expected = {{ if probe >= size then arrayLookup before probe else arrayLookup memory source_byte }};
+    check_buffer_byte data room probe expected;
+};
+
+// The two assembly steps run with the same arbitrary offsets and
+// disjoint buffers. Leaving the destination unreadable tests that a
+// write needs no previous contents, even with a nonzero output offset.
+let measured_plp_step fresh bulk = do {
+    offset <- llvm_fresh_var "offset" (llvm_int 64);
+    width <- llvm_fresh_var "width" (llvm_int 64);
+    len <- llvm_fresh_var "len" (llvm_int 64);
+    room <- llvm_fresh_var "room" (llvm_int 64);
+    used <- llvm_fresh_var "used" (llvm_int 64);
+    probe <- llvm_fresh_var "probe" (llvm_int 64);
+    llvm_precond {{ (offset <= len) && (len <= 16777216) && (width > 0) && (width <= 16777216) }};
+    llvm_precond {{ (offset + width + 4 <= len) && (bulk == (width > 16)) }};
+    llvm_precond {{ (used <= room) && (room <= 16777216) && (used + width <= room) }};
+    llvm_precond {{ probe < room }};
+    memory <- llvm_fresh_cryptol_var "input" {| Array [64] [8] |};
+    before <- llvm_fresh_cryptol_var "before" {| Array [64] [8] |};
+    src <- llvm_symbolic_alloc true 1 len;
+    data <- llvm_symbolic_alloc false 1 room;
+    next_offset <- llvm_alloc (llvm_int 64);
+    next_width <- llvm_alloc (llvm_int 64);
+    llvm_points_to_array_prefix src memory len;
+    if fresh then return () else llvm_points_to_array_prefix data before room;
+    return ((offset,width,next_offset,next_width), (src,len,memory), (data,room,used,probe,before));
+};
+
+let measured_plp_advance state filled fresh at = do {
+    let ((offset,width,next_offset,next_width), (src,len,memory), (data,room,used,probe,before)) = state;
+    next <- llvm_fresh_cryptol_var "next" {| [64] |};
+    let count = {{ (zero : [32]) # join (reverse (arrayRangeLookup memory (offset + width) : [4][8])) }};
+    llvm_points_to next_offset (llvm_term next);
+    llvm_points_to next_width (llvm_term count);
+    llvm_points_to_array_prefix src memory len;
+    llvm_postcond {{ (next == offset + width + 4) && (next <= len) }};
+    llvm_postcond {{ (filled == used + width) && (used < filled) && (filled <= room) }};
+    let expected = {{ if (probe >= used) && (at < width) then arrayLookup memory (offset + at)
+                      else arrayLookup before probe }};
+    if fresh then return () else check_buffer_byte data room probe expected;
+    return next;
+};
