@@ -1,23 +1,21 @@
 # Streaming reads across six SQL Server clients
 
-In the [a4ba9b93 Linux x86-64 replay](../benchmarks/clients/results/0.0.30/paired/a4ba9b93.md),
-both Blood 0.0.30 streaming APIs led all measured peers on **51 of 53**
-workloads across throughput, CPU per row, query p95 and peak process
-memory in both orders. Median throughput relative to the faster Rust
-client on each workload was **2.70×** for callbacks and **1.32×** for pull.
+In the [9e838c4f Linux x86-64 replay](../benchmarks/clients/results/0.0.30/paired/9e838c4f.md),
+callback streaming led every supported peer on throughput in both orders
+on **53 of 53 workloads**. Pull streaming led on **51 of 53**. Median pooled
+throughput relative to the faster Rust client per workload was **2.67×**
+for callbacks and **1.46×** for pull.
 
-Callback streaming delivered at least twice every peer's throughput
-on **36 workloads**. Requiring a twofold advantage on all four measures
-in both orders left **35 of 53** for callback streaming and **1 of 53** for
-pull. Rust mssql-rs led on [two large binary workloads](../benchmarks/clients/results/0.0.30/paired/a4ba9b93.md#large-binary-reads).
-Peak memory includes runtime startup.
+The callback reached twice every peer's throughput in both orders on
+38 workloads. Requiring a twofold lead on throughput, CPU per row, query
+p95 and peak process memory together left **36 of 53** for callbacks
+and **1 of 53** for pull. Rust mssql-rs used less CPU on [two large binary
+workloads](../benchmarks/clients/results/0.0.30/paired/9e838c4f.md#large-binary-reads).
 
-A separate [Linux ARM64 comparison with mssql-rs](../benchmarks/clients/results/0.0.30/focused/a4ba9b93)
-used two runs of four passes each. Callback streaming won on all four pooled
-measures for all 53 workloads in both runs. The stricter per-pass count was
-52 of 53. Single-chunk `VARBINARY(MAX)` changed leaders by less than 1%.
-Across all eight passes, 29 callback workloads and two pull workloads
-cleared 2× on every measure.
+The [two-round Linux ARM64 replay](../benchmarks/clients/results/0.0.30/paired/9e838c4f-arm64)
+used the same source tree. Callbacks won all four pooled measures on 53
+workloads and led in every order on 52. Requiring twice the performance
+on every measure in every pass left 35 callback and three pull workloads.
 
 The [previous pair of replays](../benchmarks/clients/results/0.0.30/paired/repeated-53.md)
 show how much the host can matter. With identical driver sources, callback

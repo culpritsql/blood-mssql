@@ -1,6 +1,25 @@
 # Streaming CPU and allocation profiles
 
-## Linux x86-64 callback profile
+## Linux x86-64 callback profile at 9e838c4f
+
+The [9e838c4f profile](9e838c4f/profile-summary.tsv) covers 53 workloads
+in the [same CI job](https://github.com/culpritsql/blood-mssql/actions/runs/53296009758/job/165050867097)
+as the [paired replay](../paired/9e838c4f.md). The profiling run measures
+25 queries per layer separately from the client comparison. The following
+rows use the full client with `QueryStream.for_each`.
+
+| Workload | Client CPU (µs/row) | Allocations/query | Bytes/query |
+| --- | ---: | ---: | ---: |
+| [Numeric](9e838c4f/profile-Numeric.json) | 0.053 | 10 | 25,384 |
+| [BinaryMax](9e838c4f/profile-BinaryMax.json) | 7.459 | 13 | 81,120 |
+| [BinaryPlp](9e838c4f/profile-BinaryPlp.json) | 6.307 | 13 | 87,120 |
+
+Allocation counts and charges match a4ba9b93 for all three workloads.
+[Warm-up allocations](9e838c4f/profile-allocations.tsv) are outside the
+timed interval. The [106 controls](9e838c4f/profile-controls.tsv) check
+wrong values and late errors. Instruction and cycle counts were unavailable.
+
+## Linux x86-64 callback profile at a4ba9b93
 
 The [a4ba9b93 profile](a4ba9b93/profile-summary.tsv) covers 53 workloads
 with 25 samples per layer. The [CI job](https://github.com/culpritsql/blood-mssql/actions/runs/53269544524/job/164966689643)
