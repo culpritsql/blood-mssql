@@ -8,7 +8,7 @@ let query_request source framed = do {
     counters <- llvm_fresh_var "request state" (llvm_array 5 (llvm_int 64));
     if framed then do {
         llvm_points_to_at_type (llvm_elem source 276) (llvm_array 6 (llvm_int 64)) (llvm_term policy);
-        retained_bytes source 282 {{ 1 : [64] }};
+        abort_bytes source 282 {{ 1 : [64] }};
         llvm_points_to_at_type (llvm_elem source 285) (llvm_array 2 (llvm_int 64))
             (llvm_term {{ drop `{3} counters }});
     } else do {
@@ -18,14 +18,32 @@ let query_request source framed = do {
     };
 };
 
-let idle_query_source source framed = do {
+// The queue can contain an unread suffix and a consumed prefix.
+// Its procedure box is absent. Prior received bytes bound the queue.
+let query_cursor source pending = do {
+    (cursor,_,_,_,_,_,_,_) <- driver_cursor;
+    let input = llvm_elem source 189;
+    if pending then do {
+        count <- llvm_fresh_var "queue size" (llvm_int 64);
+        headPos <- llvm_fresh_var "consumed" (llvm_int 64);
+        received <- llvm_fresh_var "total received" (llvm_int 64);
+        let bound = {{ 2^^24 + 32767 : [64] }};
+        llvm_precond {{ (headPos < count) && (count <= received) && (received <= 2^^30) &&
+                        (count - headPos <= bound) && (count <= 2 * bound) }};
+        llvm_points_to_at_type input (llvm_array 52 (llvm_int 64)) (llvm_term {{ take `{52} cursor }});
+        retained_bytes source 241 count;
+        let outer = {{ [0,headPos,received,0,cursor@59] }};
+        llvm_points_to_at_type (llvm_elem source 244) (llvm_array 5 (llvm_int 64)) (llvm_term outer);
+    } else llvm_points_to_at_type input (llvm_array 60 (llvm_int 64)) (llvm_term cursor);
+};
+
+let query_source source pending framed = do {
     prior <- llvm_fresh_var "connection" connection_layout;
     llvm_precond {{ (drop `{56} (prior@0) == 0) && (drop `{56} (prior@112) == 0) }};
     local_diagnostic pool_droppable {{ take `{27} (drop `{68} prior) }};
     local_connection_strings pool_droppable prior;
     llvm_points_to_at_type (llvm_elem source 0) connection_layout (llvm_term prior);
-    (cursor,_,_,_,_,_,_,_) <- driver_cursor;
-    llvm_points_to_at_type (llvm_elem source 189) (llvm_array 60 (llvm_int 64)) (llvm_term cursor);
+    query_cursor source pending;
     progress <- llvm_fresh_var "stream state" (llvm_array 27 (llvm_int 64));
     let state = {{ drop `{56} (progress@0) }};
     llvm_precond {{ state <= 2 }};
@@ -35,13 +53,13 @@ let idle_query_source source framed = do {
     query_request source framed;
 };
 
-let drop_query framed retained testing failed = verify_reader (do {
+let drop_query pending framed retained testing failed = verify_reader (do {
     mask <- release_caller;
     start_heap_counters {{ 1 : [64] }};
     stable <- inactive_query_root;
     (fd,code,trace) <- close_request failed;
     source <- llvm_alloc (llvm_array 287 (llvm_int 64));
-    idle_query_source source framed;
+    query_source source pending framed;
     let channel = close_channel (llvm_elem source 122);
     place_abort_channel channel retained fd testing;
     services <- llvm_alloc_readonly (llvm_int 64);
@@ -53,7 +71,9 @@ let drop_query framed retained testing failed = verify_reader (do {
     release_reports (check_heap_counters {{ 1 : [64] }}) out testing failed {{ code # (6 : [32]) }};
 });
 // Empty capacity, retained channel, then a separately retained request.
-verify_shutdown_cases (drop_query false false);
-verify_shutdown_cases (drop_query false true);
-verify_shutdown_cases (drop_query true true);
+verify_shutdown_cases (drop_query false false false);
+verify_shutdown_cases (drop_query false false true);
+verify_shutdown_cases (drop_query false true true);
+// Queue, request and channel all own independent allocations.
+verify_shutdown_cases (drop_query true true true);
 growth_arithmetic;
