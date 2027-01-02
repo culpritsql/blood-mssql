@@ -284,14 +284,15 @@ payloads remain outside this finite comparison.
 ## Fragmented diagnostics and completion
 
 The [split-reply test](../../mssql/fault/query_prefix_tests.blood) starts
-with a provisional row and EndSet. Its 57-byte tail carries errors 2627
-and 1205 followed by DONE_ERROR. Each of the 57 proper prefixes, including
-the empty prefix, is tested with both `finish` and `cancel` on a fresh
-encrypted pair. Four deliveries per cut give 456 schedules.
+with a provisional row and EndSet. The 57-byte batch tail carries errors
+2627 and 1205 followed by DONE_ERROR. The 18-byte RPC tail carries
+RETURNSTATUS(−1) and DONEPROC after a counted DONEINPROC. Every proper
+prefix, including the empty prefix, reaches both `finish` and `cancel`
+on a fresh encrypted pair. Four deliveries per cut give 600 schedules.
 
 | Delivery | Required result |
 | --- | --- |
-| The next packet completes the reply | Completed with the first diagnostic. Finish reports Server and cancel reports Cancelled. |
+| The next packet completes the reply | Finish reports Server with the first diagnostic for the batch, or the exact status and one count for the RPC. Cancel reports Cancelled and Completed. |
 | The prefix ends the message | A missing DONE at a token boundary or a truncated token within one. Cancel records the fault as cleanup. Retire. |
 | A timeout precedes a racing ordinary reply and a separate ATTENTION acknowledgment | The timeout survives either consuming operation. Keep or recover the first diagnostic and allow another request. |
 | A timeout precedes a racing reply missing the last DONE byte | Keep the timeout, add the truncation as cleanup and retire. |

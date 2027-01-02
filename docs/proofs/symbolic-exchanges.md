@@ -80,7 +80,7 @@ decoder bytes stay unchanged. The slot check preserves one or two prior
 INTs, the backing address, capacity and guard word. The borrowed visitor
 keeps its previous event and makes no callback. These are single-poll
 contracts. [Split-reply tests](owned-stream.md#fragmented-diagnostics-and-completion)
-exercise actual refills and settlement for one fixed batch reply.
+exercise actual refills and settlement for a fixed batch failure and RPC success.
 
 At EOM the [consuming cursor](../../verification/llvm/mssql.finish_cursor.saw)
 checks the same prefix domain with matching caller and decoder kinds. It
