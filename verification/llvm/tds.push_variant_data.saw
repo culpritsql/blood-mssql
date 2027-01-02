@@ -27,15 +27,11 @@ let write_owned text empty = verify_reader (do {
     scalar_appended buf data room {{used + n}} frame;
     llvm_points_to sentinel initial;
 });
-binary <- write_owned false false;
-text <- write_owned true false;
-empty_binary <- write_owned false true;
-empty_variant_text <- write_owned true true;
 
 // Full 32-byte readback at every fitting cursor. The descriptor and
 // status also hold for dynamic allocations through the message cap.
-let write_inline fixed = verify_reader (do {
-    (tag, collation, value, raw, n) <- variant_inline_input;
+let write_copy input fixed = verify_reader (do {
+    (tag, collation, value, raw, n) <- input;
     let destination = if fixed then variant_fixed_output 32 else scalar_destination;
     (buf, data, memory, room, used) <- destination n;
     let frame = {{ arrayCopy memory used raw 0 n }};
@@ -46,8 +42,41 @@ let write_inline fixed = verify_reader (do {
     if fixed then llvm_points_to_at_type data (llvm_array 32 (llvm_int 8))
         (llvm_term {{ arrayRangeLookup frame 0 : [32][8] }}) else return ();
 });
-short_text <- write_inline true;
-inline_output <- write_inline false;
+
+// Non-ASCII takes the table lookup path. Check the exact output byte
+// and every unaffected destination position even on refusal.
+let high_width = {{ \(w:[8]) -> w > 1 }};
+let write_western encode small widths = verify_reader (do {
+    width <- widths;
+    llvm_precond {{ high_width width }};
+    (tag, collation, value, point) <- variant_western_input small width;
+    mapped <- reference_byte {{3 : [8]}} point;
+    let ok = {{ mapped != 0 }};
+    let size = {{ (if ok then 1 else 0) : [64] }};
+    (buf, data, memory, room, used) <- scalar_destination size;
+    let frame = {{ if ok then arrayRangeUpdate memory used [encode mapped] else memory }};
+    out <- result_buffer 4;
+    index <- stored_index;
+    llvm_execute_func [out, buf, value, tag, collation];
+    result_tag out {{ (if ok then 0 else 1) : [8] }};
+    llvm_conditional_points_to_at_type {{~ok}} (llvm_elem out 1) (llvm_int 8) (llvm_term {{3 : [8]}});
+    stored_octet buf data room {{used + size}} frame index;
+});
+let write_western_bmp encode small widths = do {
+    high <- write_western encode small widths;
+    ascii <- write_copy (variant_ascii_input small) true;
+    return ();
+};
+let western_output encode =
+    verify_scalar_families (write_western_bmp encode) (write_western encode);
+let mapped_byte = {{ \(byte:[8]) -> byte }};
+binary <- write_owned false false;
+western <- western_output mapped_byte;
+text <- write_owned true false;
+empty_binary <- write_owned false true;
+empty_variant_text <- write_owned true true;
+short_text <- write_copy variant_inline_input true;
+inline_output <- write_copy variant_inline_input false;
 
 // A missing collation and an unsupported narrow collation fail before
 // any value byte is read. The destination remains untouched, even if full.
@@ -77,3 +106,8 @@ let write_payload out buf value = do {
     llvm_execute_func [out, buf, value, tag, collation];
 };
 scalars <- scalar_outputs write_payload money_order true;
+let output_widths = {{ \(w:[8]) ->
+    scalar_width_law w && (western == expected_scalar_layouts) &&
+    ((w == variant_ascii_width) == (w == 1)) &&
+    (((bmp_width w || (w == pair_width)) && high_width w) == ((w >= 2) && (w <= 4))) }};
+prove_partition "tds.variant_western_output.part-1" output_widths;
