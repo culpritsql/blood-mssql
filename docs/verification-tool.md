@@ -12,7 +12,7 @@ The [driver design](architecture.md) isolates the three shipping packages. `tool
 | Function execution | Compile a fresh instrumented LLVM test executable in a private compiler cache. Use Clang's atomic profile counters and `llvm-profdata` to require runtime evidence for each reviewed symbol. See the [interpretation](proofs/index.md). |
 | Compiled contracts | Match primary definitions in LLVM emitted by Blood, extract and execute them symbolically, and require a counterexample to each altered expectation. Keep the [specifications](../verification/llvm/README.md) and solver tooling outside the application. |
 | Architecture and negative examples | Check compiler module edges and public ownership signatures. Compile prohibited aliases, missing services and lifetime escapes only in isolated packages. Require an exact diagnostic for each case. |
-| Packaging | Create one temporary tagged Git source and a private writable cache for each consumer. Resolve, inspect, compile and run all four projects independently. |
+| Packaging | Create one temporary tagged Git source and a private writable cache for each consumer. Check four application manifests and the standalone installation commands. |
 | Dialect | Copy the locked upstream SQL source and apply the reviewed patch in isolation. Use this same staging step for the optional provider and real-server tests. |
 | Solver | Run Z3 separately against the SMT-LIB suites. Require ordered, complete solver replies, nonempty guards and counterexamples for deliberate mutations. |
 | [Client replay](../benchmarks/clients/README.md) | Start a loopback peer and one client at a time. Require rejection of both faults, identical reply hashes and complete measurements in both directions. Paired mode measures both Blood APIs against each common client sample. |
@@ -55,6 +55,8 @@ A package can work in the source workspace and fail after a user installs it. Th
 5. Reopen the lock without network access. Require the same package versions and identities, then check and run each program offline. Require all four results and the final unchanged source snapshot. Run this check after a push to `main` when the public commit exists. A PR can use the offline fixtures before its commit is published.
 
 This command only reads public sources. It never writes to the remote, creates a tag or publishes a package.
+
+The offline `consumers` command also runs the [installation guide](getting-started.md#install) in a fifth project that starts without dependencies. It substitutes the local Git URL for the public repository. Both the local `main` branch and the fixture tag point to the same commit. The [command sequence](../tools/contracts/installation.blood) adds `tls`, `tls.io` and `mssql`, then checks and runs the driver example. It adds `sql`, `mssql.sql` and `tds` to that application and runs the combined example. Each stage reads the lock written by `blood pkg add` with `--frozen --offline`. Every existing package must keep its identity when the codec becomes a direct dependency.
 
 Blood rejects a package cache inside the checkout. When the configured temporary directory is inside the checkout, the verifier creates a private directory under `/tmp` for consumer checks. Local Git fixtures use the same fallback for paths that cannot appear in a file URL. The `--reports` directory can stay in the checkout.
 

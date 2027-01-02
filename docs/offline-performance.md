@@ -14,7 +14,7 @@ Run these commands from `tools` with the [pinned tools](verification-tool.md).
 | --- | --- |
 | `quick` | Native workspace, stock adapter, verifier tests, package checks, lint, ownership refusals, architecture, caller audit and SMT suites |
 | `proofs` | SMT properties, satisfiable guards and deliberate counterexamples |
-| `consumers` | Four independent package installations and applications on one temporary Git revision |
+| `consumers` | Four independent application manifests and the two-stage [installation guide](getting-started.md#install) on one temporary Git revision |
 | `mutations` | Fresh passing witnesses, changed production code and restoration checks |
 | `mutations --source tds/codec/character.blood` | All registered changes to that one source, including controls and restoration |
 | `symbolic --subject tds.decode_double_byte --jobs 2` | Selected compiled contracts and [registered prerequisites](proofs/proof-scheduling.md) |
@@ -109,11 +109,12 @@ reported. No cached test verdict is accepted.
   slots. The long native and thread sanitizer builds may use four slots
   each and overlapping builds can use three. The jobserver can always run the first worker of a new process.
   See the [compiler's jobserver](https://github.com/anomalyco/blood/blob/v0.0.30/compiler/drive_core/jobserver.blood).
-* The four consumers share a tagged, read-only source repository. Each
+* The five consumers share a tagged, read-only source repository. Each
   installation gets a private package cache, project, lockfile, compiler
   store and evidence file. Git is restricted to local file transport.
   Each consumer must resolve the intended package graph and capabilities,
-  compile and run.
+  compile and run. One uses `blood pkg add` and checks the same
+  application before and after adding the adapter and codec.
 * Each mutation worker owns one writable workspace and one compiler
   store. It runs its distinct witnesses together on the unchanged code.
   An edit is applied to exactly one original file. The worker lists and

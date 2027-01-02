@@ -67,7 +67,8 @@ priv fn check_package(fixture: PackageFixture, dep: LockedPackage, raw: str) fai
 }
 
 priv fn consumer_lock(kind: Consumer, raw: str, file: str) -> LockReport from {} fails { Failure } {
-    let lock = lock_report(raw, false)?
+    // pkg add writes its own lock. Its first read must already be frozen.
+    let lock = lock_report(raw, uses_pkg_add(kind))?
     let expected = consumer_packages(kind)
     // The compiler's JSON views do not currently report callback grants.
     if file.contains("allow_callbacks:") { fail .Evidence("consumer granted callbacks") }
@@ -94,12 +95,13 @@ priv fn consumer_build(lock: LockReport, report: CheckReport) fails { Failure } 
 priv fn write_consumer(ctx: Context, fixture: PackageFixture) -> str from {}
     needs { std.sys.Fs } fails { Failure }
 {
-    let name = consumer_name(fixture.kind)
+    let sample = if fixture.kind == .InstallDriver { Consumer.Driver } else { fixture.kind }
+    let name = consumer_name(sample)
     let work = "${fixture.root}/project"
     create_dir(work)?
     write_text("$work/package.blood", consumer_manifest(fixture.kind, fixture.source))?
     copy_tree("${ctx.root}/tests/consumers/$name.blood", "$work/main.blood")?
-    if fixture.kind == .Driver { copy_tree("${ctx.root}/examples/query.blood", "$work/query.blood")? }
+    if sample == .Driver { copy_tree("${ctx.root}/examples/query.blood", "$work/query.blood")? }
     move work
 }
 
@@ -109,13 +111,18 @@ priv fn check_consumer(ctx: Context, fixture: PackageFixture)
     create_dir(fixture.root)?
     seed_consumer_cache(ctx, fixture)?
     let work = write_consumer(ctx, fixture)?
+    if fixture.kind == .InstallDriver { return install_consumer(ctx, fixture, work)? }
     let raw = fixture_run(work, fixture.env, ["blood", "pkg", "lock", "--json", "--offline"])?
-    verify_consumer(ctx, fixture, work, raw)?
+    let _ = verify_consumer(ctx, fixture, work, raw)?
+}
+
+priv fn frozen_consumer_lock(work: str, env: [str]) -> str from {} needs { std.sys.Process } fails { Failure } {
+    fixture_run(work, env, ["blood", "pkg", "lock", "--json", "--frozen", "--offline"])?
 }
 
 // Once the lock has been resolved, the same offline checks apply to both
 // temporary tags and public revisions. No download environment is retained.
-priv fn verify_consumer(ctx: Context, fixture: PackageFixture, work: str, raw: str)
+priv fn verify_consumer(ctx: Context, fixture: PackageFixture, work: str, raw: str) -> LockReport from {}
     needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Failure }
 {
     let name = consumer_name(fixture.kind)
@@ -123,8 +130,7 @@ priv fn verify_consumer(ctx: Context, fixture: PackageFixture, work: str, raw: s
     write_text("${ctx.reports}/consumer-$name.json", raw)?
     let lock = consumer_lock(fixture.kind, raw, read_text("$work/package.lock")?)?
     verify_consumer_graph(ctx, fixture, work)?
-    let frozen = fixture_run(work, env, ["blood", "pkg", "lock", "--json", "--frozen", "--offline"])?
-    verify_frozen_lock(lock, frozen)?
+    if !uses_pkg_add(fixture.kind) { verify_frozen_lock(lock, frozen_consumer_lock(work, env)?)? }
     for dep in lock.deps {
         let info = fixture_run(work, env, ["blood", "pkg", "info", dep.name.clone(), "--json", "--frozen"])?
         check_package(fixture, dep, info)?
@@ -133,4 +139,5 @@ priv fn verify_consumer(ctx: Context, fixture: PackageFixture, work: str, raw: s
     consumer_build(lock, report)?
     let _ = fixture_run(work, env, ["blood", "run", "--db", "$work.store", "--frozen", "--offline", "consumer.main"])?
     say("Verified $name consumer")?
+    move lock
 }
