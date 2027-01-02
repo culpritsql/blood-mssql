@@ -1,0 +1,101 @@
+// Bind the original 32-byte stack slot on each of the three exits.
+// The two callers inline different exits and outline the rest.
+namespace checks
+
+priv const SEED_RESIZE: str = "blood$$std.rt.buf_resize_aligned$$04e0d9b10b796a11a9df26cd86c20352"
+
+@derive(Copy, Eq)
+priv enum SeedExit { Preparation, Authentication, Connected }
+
+@derive(Copy)
+priv struct SeedSite {
+    priv path: SeedExit,
+    priv endpoint: bool,
+}
+
+priv fn seed_label(site: SeedSite) -> u64 {
+    match site.path { .Preparation => 1, .Authentication => 2, .Connected => 3 }
+}
+
+priv fn seed_outline(site: SeedSite) -> u64 {
+    match site.path {
+        .Preparation => if site.endpoint { 0 } else { 8 },
+        .Authentication => if site.endpoint { 8 } else { 9 },
+        .Connected => 0,
+    }
+}
+
+priv fn seed_scope(site: SeedSite) -> str {
+    if !site.endpoint { return "" }
+    if site.path == .Preparation { ", !noalias !4" } else { ", !noalias !25" }
+}
+
+priv fn seed_body(ir: str, owner: str, symbol: str, site: SeedSite) -> str from {} fails { Failure } {
+    let index = seed_outline(site)
+    if index == 0 { return owner.clone() }
+    let target = "@\"$symbol.cold.$index\""
+    let helper = anonymous_body(ir, target)?
+    let prefix = "define internal void $target("
+    let head = strip_terminator(helper.split("\n")[0], ") #18 {")?
+    if !head.starts_with(prefix) { fail .Evidence("wrong stack cleanup transfer") }
+    let slot = seed_slot(site.endpoint)
+    let parameters = head[prefix.len()..].clone()
+    if parameters.split("ptr $slot, ").len() != 2 || ir.split(target).len() != 3 ||
+        !owner.contains("\n  call void $target($parameters) #22\n") {
+        fail .Evidence("unbound stack cleanup slot")
+    }
+    move helper
+}
+
+priv fn seed_barrier_edit(body: str, slot: str, site: SeedSite) -> (str, str) from {} fails { Failure } {
+    let scope = seed_scope(site)
+    let guarded = stack_wipe_shield(body, site)?
+    let wipe = "  call void @llvm.memset.p0.i64(ptr writeonly align 1 $slot, i8 0, i64 32, i1 true)$scope\n"
+    let barrier = "  ${memory_barrier(slot, 1, true)}$scope\n"
+    let record = "  call void @$SEED_EVENT(ptr $slot, i64 ${seed_label(site)})$scope\n"
+    let prefix = strip_terminator(guarded, "$wipe$barrier")?
+    (move guarded, "$prefix$wipe$record")
+}
+
+priv fn record_seed_free(ir: str, name: str) -> (str, str) from {} fails { Failure } {
+    let original = anonymous_body(ir, "@\"$name\"")?
+    let path: ReclamationPath = if name == BLOCK_RELEASE { .Block } else if name == STRING_FREE_SLOW { .StringSlow } else { .Buffer }
+    let bound = original.clone()
+    for (free, event) in reclamation_edits(path, SEED_RECLAMATION, "") {
+        bound = replace_once(bound, free, event)?
+    }
+    (move original, move bound)
+}
+
+priv fn bind_seed_observers(ir: str, symbol: str, name: str) -> str from {} fails { Failure } {
+    require_shard_target(ir.split("\n"), DARWIN_ARM64, true)?
+    let slot = checked_seed_slot(name)?
+    let owner = anonymous_body(ir, "@\"$symbol\"")?
+    if !owner.contains("\n  $slot = alloca [32 x i8], align 1\n") || ir.contains("__proof_") ||
+        ir.split(" asm ").len() != 4 || ir.split("@free").len() != 10 ||
+        !ir.contains("\nattributes #1 = { nounwind }\n") ||
+        !ir.contains("\nuselistorder ptr @free, { 6, 5, 4, 3, 2, 1, 0 }\n") {
+        fail .Evidence("wrong seed cleanup references")
+    }
+    let body = "${seed_snapshot_body()}\n\n${seed_reclamation_body()}"
+    let edits = wipe_observers(seed_trace_storage(), body)
+    for path in [SeedExit.Preparation, SeedExit.Authentication, SeedExit.Connected] {
+        let site = SeedSite { path, endpoint: name == SECURE_ENDPOINT }
+        edits.push(seed_barrier_edit(seed_body(ir, owner, symbol, site)?, slot, site)?)
+    }
+    for release in [SEED_RESIZE, STRING_FREE_SLOW, FREE_PAYLOAD_SYMBOL, BLOCK_RELEASE] {
+        edits.push(record_seed_free(ir, release)?)
+    }
+    apply_observations(ir, move edits)?
+}
+
+priv fn prepare_seed_observers(dir: str, modules: Modules, spec: Contract, symbol: str)
+    needs { std.sys.Process, std.sys.Fs } fails { Failure }
+{
+    require_close_profile(spec)?
+    if !prepares_seed(spec.name) || modules.triple != DARWIN_ARM64 || !contract_body(spec, symbol) {
+        fail .Evidence("wrong stack cleanup proof target")
+    }
+    let ir = verified_ir(dir, spec.name, .Observation)?
+    write_verified_ir(dir, spec.name, .Observation, bind_seed_observers(ir, symbol, spec.name)?)?
+}

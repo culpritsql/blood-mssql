@@ -1,0 +1,65 @@
+namespace checks
+
+test "canonical seed order keeps exactly three calls and rejects another ordering directive" {
+    for name in [SECURE_SOCKET, SECURE_ENDPOINT] {
+        let barrier = memory_barrier(checked_seed_slot(name)?, 1, true)
+        let calls = "  $barrier\n  $barrier\n  $barrier\n"
+        let ir = "$calls$SEED_ORDER\n"
+        assert canonical_seed_order(ir, name)? == calls
+        for wrong in [
+            calls.clone(), "$ir$SEED_ORDER\n", "$ir  $barrier\n",
+            "  $barrier\n  $barrier\n$SEED_ORDER\n",
+            ir.replace("1, 2, 0", "0, 1, 2"), ir.replace("sideeffect", "pure"),
+        ] {
+            assert (try canonical_seed_order(wrong, name)).is_err()
+        }
+        assert (try canonical_seed_order(ir, FINISH_BULK)).is_err()
+    }
+}
+
+priv fn check_seed_handoff(site: SeedSite, cold: u64, slot: str) fails { Failure } {
+    let target = "@\"owner.cold.$cold\""
+    let parameters = "ptr %caller, ptr $slot, ptr %out"
+    let owner = "define void @\"owner\"() {\n  call void $target($parameters) #22\n}\n"
+    let helper = "define internal void $target($parameters) #18 {\n  ret void\n}\n"
+    let ir = "$owner$helper"
+    assert seed_body(ir, owner, "owner", site)? == helper
+    let wrong = owner.replace(parameters, "ptr $slot, ptr %caller, ptr %out")
+    assert (try seed_body("$wrong$helper", wrong, "owner", site)).is_err()
+    assert (try seed_body("$ir$owner", owner, "owner", site)).is_err()
+    let alias = helper.replace(slot, "%alias")
+    assert (try seed_body("$owner$alias", owner, "owner", site)).is_err()
+}
+
+test "outlined wipes retain the caller stack slot and the same argument position" {
+    check_seed_handoff(.{ path: .Preparation, endpoint: false }, 8, "%slot_5")?
+    check_seed_handoff(.{ path: .Authentication, endpoint: false }, 9, "%slot_5")?
+    check_seed_handoff(.{ path: .Authentication, endpoint: true }, 8, "%slot_5.i")?
+}
+
+priv fn check_seed_deallocator(name: str, exit: str, block: bool) fails { Failure } {
+    let ir = "define internal void @\"$name\"() {\n"
+    let sites: Vec<str> = if block { ["%rtfp_0.i"] } else { ["%rtfp_0.i.i", "%rtfp_0.i221.i"] }
+    let input = if block { "%arg_1" } else { "%arg_0" }
+    for value in sites {
+        ir.push("  $value = inttoptr i64 $input to ptr\n")
+        ir.push("  call void @free(ptr nonnull $value)\n  br label %$exit\n")
+    }
+    ir.push("}\n")
+    let (original, observed) = record_seed_free(ir, name)?
+    assert original == ir
+    for value in sites {
+        let free = "  call void @free(ptr nonnull $value)"
+        assert observed.contains("  call void @$SEED_RECLAMATION(ptr $value)\n$free")
+        for changed in ["", "$free\n$free", "  call void @free(ptr nonnull %other)", "  call void @extra()\n$free"] {
+            assert (try record_seed_free(replace_once(ir, free, changed)?, name)).is_err()
+        }
+    }
+}
+
+test "all seven reclamation observations use the exact pointer cast and free" {
+    check_seed_deallocator(FREE_PAYLOAD_SYMBOL, "common.ret", false)?
+    check_seed_deallocator(STRING_FREE_SLOW, "bb_18", false)?
+    check_seed_deallocator(SEED_RESIZE, "common.ret", false)?
+    check_seed_deallocator(BLOCK_RELEASE, "common.ret", true)?
+}

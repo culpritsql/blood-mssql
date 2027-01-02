@@ -150,15 +150,27 @@ The [client construction](../../verification/continuation/mssql.secure_socket.cl
 
 The [authentication call](../../tools/llvm/continuation_secure_socket_control.blood) uses the prepared descriptor as the close-report key and passes the shared handle returned by the mutex constructor. Success [joins the updated watch and accepted stream](../../verification/continuation/mssql.secure_socket.authenticated.saw) into the 448-byte transport. Failure retrieves the report and hands the watch, original cause and release result to the checked handshake failure path. The [cleanup checks](../../tools/llvm/continuation_secure_socket_cleanup.blood) require one shielded release of the original report handle on each authentication exit. All three exits clear the original seed before the compiler barrier and restore the saved cancellation depth before publishing a result.
 
-Even an early socket preparation error reaches the mandatory [seed
-wipe](../../verification/continuation/mssql.secure_socket.discard.saw).
-SAW 1.6 cannot simulate the following inline assembly barrier. The
-runner retains it and checks the same address, the cancellation shield
-and the following handoff in the [compiled control flow](../../verification/continuation/mssql.secure_socket.cfg).
-The `secure_socket` and `secure_endpoint` results therefore remain
-continuation evidence. Physical erasure remains outside these checks.
+Even an early preparation error reaches the mandatory [seed wipe](../../verification/continuation/mssql.secure_socket.discard.saw). The [continuation checks](../../verification/continuation/mssql.secure_socket.cfg) retain the original compiler barrier and check its address, the surrounding cancellation shield and the following handoff.
 
 These checks require the separate close reporter, report retrieval, socket preparation, peer authentication and watch cleanup evidence. They leave allocator behavior, mutex internals, compiler drop effects and TLS provider behavior external. The compiled `secure_endpoint` proof requires this socket handoff before checking PRELOGIN.
+
+### Expiry before socket setup
+
+The direct checks for [secure_socket](../../verification/llvm/mssql.secure_socket.saw) and [secure_endpoint](../../verification/llvm/mssql.secure_endpoint.saw) start with a live nonnegative descriptor. Each has twelve cases, with three assumptions applied together in each case. The [clock](deadlines.md#direct-caller-checks-with-the-darwin-clock-assumption) returns one monotonic sample, [Darwin close](supplied-transport.md#direct-socket-close-with-a-modeled-host) succeeds or fails with errno 4, 5 or 9, and the empty assembly barrier observes the wiped address in program order while preserving application memory. A sample at the deadline and a sample strictly past it both produce a handshake timeout with no request sent. The proof checks a single close of the original descriptor and the separate cleanup diagnostic on failure. The endpoint case leaves the port arbitrary. Neither path needs readable service or configuration fields.
+
+The [ownership check](../../verification/llvm/seed_cleanup.saw) follows the addresses passed to `free` in order. Each [anchor](../../verification/llvm/exchanges.saw) owns independent DER bytes. The anchor vector holds one or two entries at full capacity. Each 144-byte entry ends with a 24-byte DER descriptor. Its positive length fits its eight-byte-aligned capacity below 2⁴⁸. A populated denial vector has a positive count up to its capacity below 2⁴³, with 32 bytes per entry.
+
+| [Peer identity](../../verification/llvm/channels.saw) | Expected releases in order |
+| --- | --- |
+| Owned DNS, aligned capacity from 24 to below 2⁴⁸ | Both DER buffers, anchors, denials, name |
+| Inline or static DNS | One DER buffer, anchors |
+| IPv4 or IPv6 | Both DER buffers, anchors, denials |
+
+Each case uses the uncached runtime with an empty root slab and cancellation already masked. The check requires the original thread state and slab on return and no heap growth. The observer compares each pointer at the call to `free`. The release count must match at the seed barrier and on return. A mismatch or extra release cannot be repaired by a later match.
+
+SAW 1.6 cannot execute the inline assembly. The [site check](../../tools/llvm/seed_sites.blood) removes only the reviewed LLVM use-list serialization directive for the three assembly calls. The [binding](../../tools/llvm/seed_binding.blood) checks each exit against the original stack allocation, its [cancellation shield](../../tools/llvm/seed_shield.blood), the volatile 32-byte zero fill and the immediately following empty assembly with a memory clobber. After optimization it binds [observers](../../tools/llvm/seed_observer.blood) to those three sites and all seven calls to `free`. The allocator calls remain intact. Reversing the observations must recover the input module exactly.
+
+Only the preparation exit executes in these direct cases. It must record one snapshot with all 32 bytes zero. The driver initializes that slot to zero before the timeout. The independent observer check uses arbitrary initial bytes, and the structural checks require the wipe even for an already cleared slot. Separate model checks cover release tracking, close and errno access. The direct cases make no claim about later authentication, physical erasure, backend ordering or operating-system cleanup.
 
 ## TLS to PRELOGIN
 
