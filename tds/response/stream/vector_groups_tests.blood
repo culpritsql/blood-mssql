@@ -1,0 +1,58 @@
+namespace tds
+
+// Give the decoder spare capacity on either side of each group boundary.
+priv fn initialized_vector(used: u64) -> Vec<f32> {
+    let words = Vec.with_capacity<f32>(13)
+    for _ in 0..used { words.push(-9.0) }
+    move words
+}
+
+@budget(max_heap_allocs: 0, runtime: true)
+priv fn replace_fitting_vector(data: [u8], count: VectorDimensions, mut cells: Vec<Value>) -> Value from {} fails { Error } {
+    decode_vector(data, count, mut cells, 0)?
+}
+
+test "vector replacement respects both field length and initialized length" {
+    // Distinct words across three full groups and a tail include both zeros,
+    // signed subnormals, the smallest normal and the largest finite values.
+    let words = [
+        0u32, 0x80000000, 1, 0x80000001, 0x007fffff, 0x00800000, 0x7f7fffff,
+        0xff7fffff, 0x3f800000, 0xbf800000, 0x40490fdb, 0x81122334, 0x12345678,
+    ]
+    // The field starts unaligned. Reserved bytes deliberately contain nonzero data.
+    let body: Vec<u8> = [0x55, 0xa9, 1, 0, 0, 0, 0xaa, 0xbb, 0xcc]
+    for count in 1..=words.len() {
+        body[3] = count.to_u8()
+        body.push_u32_le(words[count - 1])
+        let dimensions = VectorDimensions.new(count.to_u16())?
+        for used in [0u64, 1, 3, 4, 5, 7, 8, 9, 13] {
+            let previous = initialized_vector(used)
+            let room = previous.cap()
+            let cells: Vec<Value> = [.Vector(move previous)]
+            let value = replace_fitting_vector(body[1..], dimensions, mut cells)?
+            assert cells[0] == .Null(.Vector(dimensions))
+            let assert .Vector(elements) = move value
+            assert elements.len() == count && elements.cap() == room
+            for i in 0..count { assert elements[i].to_bits() == words[i] }
+        }
+    }
+}
+
+test "one non-finite vector lane clears the entire event without modifying an alias" {
+    // Five classes of non-finite input at every position in two groups and a tail.
+    for invalid in [0x7f800000u32, 0xff800000, 0x7fc00000, 0x7f800001, 0xff800001] {
+        for lane in 0..9 {
+            let stream = vector_slot_stream(["810100ff0000000100f52c0000017600"])?
+            let row = reply_bytes(["d12c00a901090000aabbcc"])?
+            for i in 0..9 { row.push_u32_le(if i == lane { invalid } else { 0x3f800000 }) }
+            stream.push(row)?
+            let slot = Option.Some(ReplyEvent.Row([.Vector(initialized_vector(9))]))
+            let kept = slot.clone()
+            let assert .Err(problem) = try stream.next_into(mut slot)
+            assert problem.cause == .Protocol("non-finite vector element") && slot.is_none()
+            let assert .Err(terminal) = try stream.finish()
+            assert terminal == problem
+            assert kept == .Some(.Row([.Vector(initialized_vector(9))]))
+        }
+    }
+}

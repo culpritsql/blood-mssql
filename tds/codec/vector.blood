@@ -5,6 +5,8 @@ namespace tds
 priv const VECTOR_DENSE: u8 = 0xa9
 priv const VECTOR_LAYOUT: u8 = 1
 priv const VECTOR_FLOAT32: u8 = 0
+priv const VECTOR_LANES: u64 = 4
+priv const VECTOR_EXPONENT_MASK: u32 = 0x7f800000
 
 // SQL Server 2025 uses this otherwise reserved UserType for VECTOR.
 priv const VECTOR_USER_TYPE: u32 = 255
@@ -37,6 +39,7 @@ priv fn read_vector_type(mut r: std.bytes.Reader) -> WireType fails { Error } {
 
 // Check the complete header before allocating. MS-TDS requires writers to
 // zero the reserved bytes and recommends that readers ignore those bytes.
+@inline(always)
 priv fn check_vector_header(bytes: [u8], dimensions: VectorDimensions) fails { Error } {
     if bytes.len() != vector_width(dimensions) { fail .Protocol("incorrect vector length") }
     if bytes[0] != VECTOR_DENSE || bytes[1] != VECTOR_LAYOUT { fail .Protocol("invalid vector layout") }
@@ -47,15 +50,32 @@ priv fn check_vector_header(bytes: [u8], dimensions: VectorDimensions) fails { E
 
 // Never grow a caller's old vector or retain an unbounded allocation.
 // A complete replacement owns its elements, including during failure cleanup.
+@inline(always)
 priv fn take_vector_storage(mut cells: Vec<Value>, i: u64, dimensions: VectorDimensions) -> Option<Vec<f32>> from {} {
     let prior = take_previous_field(mut cells, i, .Vector(dimensions))
     let .Vector(elements) = move prior else { return .None }
     let room = elements.cap()
     if room < dimensions.get() || room > MAX_VECTOR_DIMENSIONS { return .None }
-    elements.clear()
     .Some(move elements)
 }
 
+// Overwrite only complete initialized groups. An exponent containing
+// all ones identifies either infinity or NaN without rounding any bits.
+@inline(always)
+priv fn replace_vector_groups(bytes: [u8], mut values: [f32], count: u64) -> u64 fails { Error } {
+    let blocks = std.num.min(values.len(), count) / VECTOR_LANES
+    let exponent = std.simd.u32x4.splat(VECTOR_EXPONENT_MASK)
+    for block in 0..blocks {
+        let i = block * VECTOR_LANES
+        let start = VECTOR_HEADER_BYTES.to_u64() + VECTOR_ELEMENT_BYTES.to_u64() * i
+        let bits = std.simd.u32x4.load(bytes, start)
+        if ((bits & exponent) == exponent).any() { fail .Protocol("non-finite vector element") }
+        std.simd.f32x4.store_slice(std.simd.f32x4.from_bits(bits), mut values, i)
+    }
+    blocks * VECTOR_LANES
+}
+
+@inline(always)
 priv fn decode_vector(
     bytes: [u8], dimensions: VectorDimensions, mut cells: Vec<Value>, slot: u64,
 ) -> Value from {} fails { Error } {
@@ -65,7 +85,11 @@ priv fn decode_vector(
         .Some(previous) => move previous,
         .None => Vec.with_capacity<f32>(count),
     }
-    for i in 0..count {
+    let values = elements.view_of_mut()
+    let reused = replace_vector_groups(bytes, mut values, count)?
+    elements.truncate(reused)
+    // The checked scalar tail also initializes any new capacity.
+    for i in reused..count {
         let start = VECTOR_HEADER_BYTES.to_u64() + VECTOR_ELEMENT_BYTES.to_u64() * i
         let element = std.f32.from_bits(std.bytes.load_u32_le(bytes, start))
         if !element.is_finite() { fail .Protocol("non-finite vector element") }
