@@ -29,6 +29,17 @@ the runtime block and the mutex, without inventing a numeric thread ID.
 The caller starts with an uncontended lock and tracking disabled. Claims
 about mutual exclusion across different threads require a separate proof.
 
+The optional `copy` marker applies only to the
+[adapter byte-copy observation](symbolic-adapter.md). The compiled clone
+requests the address of `__blood_buffer_copies` twice and that of
+`__blood_copy_deadline` once. Both slots are 64-bit words aligned to eight
+bytes. The [binding tests](../../tools/llvm/parameter_copy_tests.blood)
+require both definitions and all three sites. The proof starts with
+the copy count at zero and the limit at one. The count reaches one
+while the copy limit remains unchanged.
+These limits are independent of the adapter’s remaining input bytes
+and the runtime heap allowance.
+
 ## What the runner checks
 
 The [binding checks](../../tools/llvm/thread_storage.blood) select the
