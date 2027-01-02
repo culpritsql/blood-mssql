@@ -1,6 +1,6 @@
 # Blood 0.0.30 · All-type baseline
 
-[Method and workload definitions](../../README.md) · [Recorded comparisons](../../../../docs/client-performance.md)
+[Latest streaming results](streaming/README.md) · [Method and workload definitions](../../README.md) · [Recorded comparisons](../../../../docs/client-performance.md)
 
 Three GitHub-hosted Linux x86-64 runs used the same driver sources,
 27 logical value variants and 37 workloads. Each run checked 170,956,800

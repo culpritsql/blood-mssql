@@ -1,6 +1,13 @@
 # Streaming reads across six SQL Server clients
 
-Blood 0.0.30 led on **32 of 37 workloads in all three Linux x86-64 runs**
+With Blood 0.0.30, [callback streaming](../benchmarks/clients/results/0.0.30/streaming/README.md)
+led all **37 workloads** on a GitHub-hosted Linux x86-64 runner. The
+median throughput advantage over the faster Rust client was **2.90×**.
+On 24 workloads it reached 2× in both orders. The pull API led 36 of 37
+in a separate job. Compare clients within each job because runner
+performance varies.
+
+In the initial runs, Blood 0.0.30 led on **32 of 37 workloads in all three Linux x86-64 runs**
 of the [all-type baseline](../benchmarks/clients/results/0.0.30/README.md).
 Blood beat the fastest supported Rust client in 197 of 222 individual
 passes. Vector maintained a 2× lead in every order. The largest shortfalls
@@ -304,7 +311,7 @@ supplements the default. Selecting a delivery method alone leaves the
 Look for `blood-visit` in the capability table, control receipts, samples
 and summaries. The ratio tables use `blood_visit_elapsed_ns` and
 `blood_visit_cpu_ns` for this mode. A separate pull run is required
-to compare the two APIs. The historical measurements above are unchanged.
+to compare the two APIs. The two [recorded runs](../benchmarks/clients/results/0.0.30/streaming/README.md) include separate per-order tables.
 
 For the live lab, add `--visit` to `live --measure-rows`. This retains
 the original six cases and adds `Numeric.Visit` and `Unicode.Visit` in
