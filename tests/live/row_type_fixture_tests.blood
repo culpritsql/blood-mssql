@@ -1,46 +1,91 @@
-/// Independent two-row TDS replies exercise the public decoder and the
-/// comparison validator locally. Every pair must reject each possible
+/// Independent short TDS replies exercise the public decoder and the
+/// comparison validator locally. Every reply must reject each
 /// one-cell substitution on the last row, including a duplicate ordinal.
 namespace mssql.sql
 
 priv fn reject_repeated_cells(job: RowWorkload, mut rows: tds.RowSet) needs { std.test.Asserts } {
-    let first = RowObservation {}
-    observe_header(job, mut first, rows.columns)
-    observe_values(job, mut first, rows.rows[0])
-    assert first.rows == 1 && first.stage == .Values
-    let missing_count = first
-    observe_values(job, mut missing_count, rows.rows[1])
+    let last = job.count - 1
+    let prefix = RowObservation {}
+    observe_header(job, mut prefix, rows.columns)
+    for i in 0..last { observe_values(job, mut prefix, rows.rows[i]) }
+    assert prefix.rows == last && prefix.stage == .Values
+    let missing_count = prefix
+    observe_values(job, mut missing_count, rows.rows[last])
     observe_end(job, mut missing_count, .None)
     assert missing_count.stage == .Rejected
     for i in 0..rows.columns.len() {
         let repeated = std.mem.replace(mut rows.rows[0][i], tds.Value.Null(.Int))
-        let original = std.mem.replace(mut rows.rows[1][i], move repeated)
-        let seen = first
-        observe_values(job, mut seen, rows.rows[1])
-        observe_end(job, mut seen, .Some(2))
-        assert seen.stage == .Rejected && seen.rows == 1
-        rows.rows[1][i] = move original
+        let original = std.mem.replace(mut rows.rows[last][i], move repeated)
+        let seen = prefix
+        observe_values(job, mut seen, rows.rows[last])
+        observe_end(job, mut seen, .Some(job.count))
+        assert seen.stage == .Rejected && seen.rows == last
+        rows.rows[last][i] = move original
     }
-    rows.columns[1].descriptor.max_bytes += 1
+}
+
+priv fn reject_changed_header(job: RowWorkload, columns: [tds.Column]) needs { std.test.Asserts } {
     let invalid = RowObservation {}
-    observe_header(job, mut invalid, rows.columns)
+    observe_header(job, mut invalid, columns)
     assert invalid.stage == .Rejected
 }
 
-priv fn check_typed_pair(shape: str, header: str, odd: str, even: str, count: u64)
+priv fn reject_metadata_changes(job: RowWorkload, mut rows: tds.RowSet) needs { std.test.Asserts } {
+    let original = rows.columns[1].descriptor
+    let other: Option<[u8; 5]> = if original.collation.is_some() { .None } else { .Some(WESTERN) }
+    for altered in [
+        tds.ColumnDescriptor { tag: 0, ..original },
+        tds.ColumnDescriptor { max_bytes: original.max_bytes + 1, ..original },
+        tds.ColumnDescriptor { user_type: original.user_type + 1, ..original },
+        tds.ColumnDescriptor { flags: original.flags ^ 1, ..original },
+        tds.ColumnDescriptor { collation: other, ..original },
+    ] {
+        rows.columns[1].descriptor = altered
+        reject_changed_header(job, rows.columns)
+    }
+    rows.columns[1].descriptor = original
+    rows.columns[1].nullable = !rows.columns[1].nullable
+    reject_changed_header(job, rows.columns)
+}
+
+priv fn reject_null_substitutions(job: RowWorkload, rows: tds.RowSet) needs { std.test.Asserts } {
+    let first = RowObservation {}
+    observe_header(job, mut first, rows.columns)
+    observe_values(job, mut first, rows.rows[0])
+    let missing = first
+    observe_values(job, mut missing, [.Int(2), rows.rows[3][1].clone()])
+    assert missing.stage == .Rejected
+    let mistyped = first
+    observe_values(job, mut mistyped, [.Int(2), .Null(.Guid)])
+    assert mistyped.stage == .Rejected
+    observe_values(job, mut first, rows.rows[1])
+    observe_values(job, mut first, [.Int(3), rows.rows[1][1].clone()])
+    assert first.stage == .Rejected
+}
+
+priv fn check_replay_witness(shape: str, wire: str, count: u64, sample: u64)
     needs { std.test.Asserts } fails { std.Malformed, tds.Error, RowTimingFailure }
 {
     let job = row_workload("${shape}.Pull", "fixture")?
     let visit = row_workload("${shape}.Visit", "fixture")?
     assert job.form == .Pull && visit.form == .Visit
     assert job.count == count && visit.count == count
-    job.count = 2
-    let bytes = std.enc.hex_decode_vec("${header}d101000000${odd}d102000000${even}fd1000c1000200000000000000")?
+    job.count = sample
+    let bytes = std.enc.hex_decode_vec(wire)?
     let native = tds.NativeTypes { json: shape == "Json", vector: shape == "Vector" }
     let reply = tds.decode_reply(bytes.view_of(), .Query, .{}, native.incoming(true))?
     let seen = completed_rows(observe_buffered(job, reply.result))?
-    assert seen.digest == 6 && seen.rows == 2
+    assert seen.digest == (if sample == 4 { 16u64 } else { 6u64 }) && seen.rows == sample
+    if reply.result.sets[0].columns[1].nullable { reject_null_substitutions(job, reply.result.sets[0]) }
     reject_repeated_cells(job, mut reply.result.sets[0])
+    reject_metadata_changes(job, mut reply.result.sets[0])
+}
+
+priv fn check_typed_pair(shape: str, header: str, odd: str, even: str, count: u64)
+    needs { std.test.Asserts } fails { std.Malformed, tds.Error, RowTimingFailure }
+{
+    let wire = "${header}d101000000${odd}d102000000${even}fd1000c1000200000000000000"
+    check_replay_witness(shape, wire, count, 2)?
 }
 
 priv fn typed_witness(shape: str, info: str, odd: str, even: str, count: u64 = 16384, user_type: str = "00000000")
@@ -50,20 +95,29 @@ priv fn typed_witness(shape: str, info: str, odd: str, even: str, count: u64 = 1
     check_typed_pair(shape, header, odd, even, count)?
 }
 
+priv fn scalar_witness(shape: str, fixed: str, nullable: str, width: str, odd: str, even: str)
+    needs { std.test.Asserts } fails { std.Malformed, tds.Error, RowTimingFailure }
+{
+    typed_witness(shape, fixed, odd, even)?
+    let header = "81020000000000000038016e00000000000100${nullable}${width}017600"
+    let rows = "d101000000${width}${odd}d10200000000d103000000${width}${odd}d104000000${width}${even}"
+    check_replay_witness("Nullable${shape}", "${header}${rows}fd1000c1000400000000000000", 16384, 4)?
+}
+
 test "typed replay checks numeric and IEEE widths" {
-    typed_witness("Bit", "32", "01", "00")?
-    typed_witness("TinyInt", "30", "07", "fb")?
-    typed_witness("SmallInt", "34", "c7cf", "a05b")?
-    typed_witness("Int", "38", "eb32a4f8", "d2029649")?
-    typed_witness("BigInt", "7f", "35fb048ee0feffff", "c0da778b27040000")?
-    typed_witness("Real", "3b", "0040f6c2", "0040e443")?
-    typed_witness("Float", "3e", "000000a087d632c1", "000000400c242e41")?
+    scalar_witness("Bit", "32", "68", "01", "01", "00")?
+    scalar_witness("TinyInt", "30", "26", "01", "07", "fb")?
+    scalar_witness("SmallInt", "34", "26", "02", "c7cf", "a05b")?
+    scalar_witness("Int", "38", "26", "04", "eb32a4f8", "d2029649")?
+    scalar_witness("BigInt", "7f", "26", "08", "35fb048ee0feffff", "c0da778b27040000")?
+    scalar_witness("Real", "3b", "6d", "04", "0040f6c2", "0040e443")?
+    scalar_witness("Float", "3e", "6d", "08", "000000a087d632c1", "000000400c242e41")?
     typed_witness("Decimal", "6a091204", "0900faca5b0700000000", "0901b25cde3a00000000")?
     typed_witness("Decimal38", "6c112608",
         "11004ef338de509049c4133302f0f6b04909",
         "1101158139aee88055a14b3a8f05fd9ca511")?
-    typed_witness("SmallMoney", "7a", "6e36edff", "aefd3c03")?
-    typed_witness("Money", "3c", "fdffffff26ee2320", "02000000420fb04c")?
+    scalar_witness("SmallMoney", "7a", "6e", "04", "6e36edff", "aefd3c03")?
+    scalar_witness("Money", "3c", "6e", "08", "fdffffff26ee2320", "02000000420fb04c")?
 }
 
 test "typed replay checks calendar epochs, UTC offsets and GUID ordering" {
@@ -71,8 +125,8 @@ test "typed replay checks calendar epochs, UTC offsets and GUID ordering" {
     typed_witness("Time", "2907", "0550ca27ab08", "0530951f26b3")?
     typed_witness("DateTime2", "2a07", "0850ca27ab0842240b", "0830951f26b3b2470b")?
     typed_witness("DateTimeOffset", "2b07", "0a504ed9bba341240b4a01", "0a3041e55107b3470b2eff")?
-    typed_witness("SmallDateTime", "3a", "e78e3e00", "57b20205")?
-    typed_witness("DateTime", "3d", "e78e0000080b1100", "57b2000024386001")?
+    scalar_witness("SmallDateTime", "3a", "6f", "04", "e78e3e00", "57b20205")?
+    scalar_witness("DateTime", "3d", "6f", "08", "e78e0000080b1100", "57b2000024386001")?
     typed_witness("Guid", "2410", "1033221100554477668899aabbccddeeff", "1098badcfe547610320123456789abcdef")?
 }
 
@@ -107,6 +161,42 @@ test "typed replay checks variable lengths, binary data and collations" {
         "f000${std.text.repeat("e69db1e4baacf09f8c8d", 24)}")?
 }
 
+test "typed replay checks fixed character encodings and rowversion" {
+    typed_witness("Char", "af20000904d00034",
+        "2000${std.text.repeat("41e980f1", 8)}",
+        "2000${std.text.repeat("42c5a3f8", 8)}")?
+    typed_witness("NChar", "ef40000904d00034",
+        "4000${std.text.repeat("bb03ea963cd83fdf", 8)}",
+        "4000${std.text.repeat("b203346c3dd8b2de", 8)}")?
+    typed_witness("RowVersion", "ad0800", "08000102030405060708", "0800fffefdfcfbfaf9f8", 16384, "50000000")?
+}
+
+// The first 4,095-byte boundary bisects a UTF-16 code unit. Frame the
+// raw bytes independently of the PLP writer and the logical references.
+priv fn unknown_plp(payload: str) -> str from {} fails { std.Malformed } {
+    let data = std.enc.hex_decode_vec(payload)?
+    let framed = "feffffffffffffff"
+    let start = 0u64
+    while start < data.len() {
+        let end = std.num.min(start + 4095, data.len())
+        let length = end - start
+        let prefix: [u8; 4] = [(length & 255).to_u8(), (length >> 8).to_u8(), 0, 0]
+        std.enc.push_hex(mut framed, prefix, 4)
+        std.enc.push_hex(mut framed, data.view_of()[start..end], length)
+        start = end
+    }
+    framed.push("00000000")
+    move framed
+}
+
+priv fn max_witness(shape: str, info: str, odd: str, even: str)
+    needs { std.test.Asserts } fails { std.Malformed, tds.Error, RowTimingFailure }
+{
+    typed_witness("${shape}Max", info, "102700000000000010270000${odd}00000000",
+        "b036000000000000b0360000${even}00000000", 256)?
+    typed_witness("${shape}Plp", info, unknown_plp(odd)?, unknown_plp(even)?, 256)?
+}
+
 test "typed replay checks legacy pointers and MAX payloads" {
     typed_witness("LegacyText", "23ffffff7f0904d0003400",
         "10000000000000000000000000000000000000000000000000c0000000${std.text.repeat("636166e920a3", 32)}",
@@ -117,12 +207,8 @@ test "typed replay checks legacy pointers and MAX payloads" {
     typed_witness("Image", "22ffffff7f00",
         "1000000000000000000000000000000000000000000000000000010000${std.text.repeat("007f80ff", 64)}",
         "1000000000000000000000000000000000000000000000000000020000${std.text.repeat("ff807f00", 128)}", 1024)?
-    typed_witness("BinaryMax", "a5ffff",
-        "102700000000000010270000${std.text.repeat("007f80ff", 2500)}00000000",
-        "b036000000000000b0360000${std.text.repeat("ff807f00", 3500)}00000000", 256)?
-    typed_witness("UnicodeMax", "e7ffff0904d00034",
-        "102700000000000010270000${std.text.repeat("bb037a00", 2500)}00000000",
-        "b036000000000000b0360000${std.text.repeat("7167ac4e3cd80ddf", 1750)}00000000", 256)?
+    max_witness("Binary", "a5ffff", std.text.repeat("007f80ff", 2500), std.text.repeat("ff807f00", 3500))?
+    max_witness("Unicode", "e7ffff0904d00034", std.text.repeat("bb037a00", 2500), std.text.repeat("7167ac4e3cd80ddf", 1750))?
 }
 
 test "mixed replay checks each field and charges each ordinal once" {
@@ -142,7 +228,7 @@ test "mixed replay checks each field and charges each ordinal once" {
 }
 
 test "typed replay rejects unknown shape names and suffixes" {
-    for name in ["bit.Pull", "Label.Pull", "Decimal38.Unknown", "MixedRow.Pull.extra", "NText", ".Pull"] {
+    for name in ["NullableGuid.Pull", "NullableDecimal.Visit", "NotNullableInt.Pull", "bit.Pull", "Label.Pull", "Decimal38.Unknown", "MixedRow.Pull.extra", "NText", ".Pull"] {
         assert (try row_workload(name, "fixture")) is .Err(.Workload)
     }
 }

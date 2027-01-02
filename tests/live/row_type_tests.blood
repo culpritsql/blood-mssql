@@ -1,5 +1,5 @@
-/// Alternating typed values for the replay peer. Construct the complete
-/// expected columns and both variants once before starting measurements.
+/// Construct the exact column metadata and both non-NULL references
+/// once before starting measurements.
 namespace mssql.sql
 
 priv const REPLAY_ROWS: u64 = 16_384
@@ -74,6 +74,24 @@ priv fn temporal_pair(shape: str) -> ReplayField from {} fails { RowTimingFailur
     }
 }
 
+priv fn nullable_pair(base: str) -> ReplayField from {} fails { RowTimingFailure } {
+    let field = match base {
+        "SmallDateTime" | "DateTime" => temporal_pair(base)?,
+        _ => scalar_pair(base)?,
+    }
+    field.column.descriptor.tag = match field.column.sql_type {
+        .Bit => 0x68,
+        .TinyInt | .SmallInt | .Int | .BigInt => 0x26,
+        .Real | .Float => 0x6d,
+        .SmallMoney | .Money => 0x6e,
+        .SmallDateTime | .DateTime => 0x6f,
+        _ => fail .Workload,
+    }
+    field.column.descriptor.flags = 1
+    field.column.nullable = true
+    move field
+}
+
 priv fn payload_pattern(repeats: u64, reversed: bool) -> Vec<u8> {
     let pattern: [u8; 4] = if reversed { [255, 128, 127, 0] } else { [0, 127, 128, 255] }
     let bytes = Vec.with_capacity<u8>(repeats * 4)
@@ -106,17 +124,26 @@ priv fn int_variant(n: i32) -> tds.Value {
 }
 
 priv fn replay_field(shape: str) -> ReplayField from {} fails { RowTimingFailure } {
+    if (try std.text.split_once(shape, "Nullable")) is .Ok(parts) && parts.before.is_empty() {
+        return nullable_pair(parts.after)?
+    }
     match shape {
         "Date" | "Time" | "DateTime2" | "DateTimeOffset" | "SmallDateTime" | "DateTime" => temporal_pair(shape)?,
         "LegacyText" | "NText" | "Image" => legacy_pair(shape)?,
         "Binary" => binary_pair(0xad, 32, 8, 8),
         "VarBinary" => binary_pair(0xa5, 256, 32, 48),
-        "BinaryMax" => binary_pair(0xa5, 65535, 2500, 3500),
+        "RowVersion" => row_pair(.Binary, .{ tag: 0xad, max_bytes: 8, user_type: 80 },
+            .Binary([1, 2, 3, 4, 5, 6, 7, 8]), .Binary([255, 254, 253, 252, 251, 250, 249, 248])),
+        "BinaryMax" | "BinaryPlp" => binary_pair(0xa5, 65535, 2500, 3500),
+        "Char" => row_pair(.Text, .{ tag: 0xaf, max_bytes: 32, collation: .Some(WESTERN) },
+            .Text(std.text.repeat("Aé€ñ", 8)), .Text(std.text.repeat("BÅ£ø", 8))),
+        "NChar" => row_pair(.Text, .{ tag: 0xef, max_bytes: 64, collation: .Some(WESTERN) },
+            .Text(std.text.repeat("λ雪🌿", 8)), .Text(std.text.repeat("β水🚲", 8))),
         "VarChar" => row_pair(.Text, .{ tag: 0xa7, max_bytes: 256, collation: .Some(WESTERN) },
             .Text(std.text.repeat("café £", 16)), .Text(std.text.repeat("naïve €", 24))),
         "Utf8" => row_pair(.Text, .{ tag: 0xa7, max_bytes: 512, collation: .Some(UTF8_COLLATION) },
             .Text(std.text.repeat("café λ", 16)), .Text(std.text.repeat("東京🌍", 24))),
-        "UnicodeMax" => row_pair(.Text, .{ tag: 0xe7, max_bytes: 65535, collation: .Some(WESTERN) },
+        "UnicodeMax" | "UnicodePlp" => row_pair(.Text, .{ tag: 0xe7, max_bytes: 65535, collation: .Some(WESTERN) },
             .Text(std.text.repeat("λz", 2500)), .Text(std.text.repeat("東京🌍", 1750))),
         "Variant" => row_pair(.Variant, .{ tag: 0x62, max_bytes: 8009 }, int_variant(-123456789), int_variant(1234567890)),
         "Udt" => row_pair(.Udt, .{ tag: 0xf0, max_bytes: 32 },
@@ -154,7 +181,7 @@ priv fn typed_workload(shape: str, name: str, form: RowForm, query: str) -> RowW
     let fields: Vec<ReplayField> = if shape == "MixedRow" { mixed_replay()? } else { [replay_field(shape)?] }
     let count = match shape {
         "LegacyText" | "NText" | "Image" | "Xml" => LOB_ROWS,
-        "BinaryMax" | "UnicodeMax" => LARGE_FIELD_ROWS,
+        "BinaryMax" | "UnicodeMax" | "BinaryPlp" | "UnicodePlp" => LARGE_FIELD_ROWS,
         _ => REPLAY_ROWS,
     }
     .{ name: name.clone(), form, query: query.clone(), count, values: .Typed(move fields) }
@@ -189,7 +216,11 @@ priv fn typed_digest(expected: [ReplayField], n: u64, fields: [tds.Value]) -> Op
     // if expression would copy every string and byte buffer on each row.
     let index = if n % 2 == 1 { 0u64 } else { 1u64 }
     for i in 0..expected.len() {
-        if !same_replay_value(fields[i + 1], expected[i].references[index]) { return .None }
+        // Nullable columns repeat A, NULL, A, B. The NULL still earns
+        // the even position credit once its logical type matches.
+        if n % 4 == 2 && expected[i].column.nullable {
+            if fields[i + 1] != tds.Value.Null(expected[i].column.sql_type) { return .None }
+        } else if !same_replay_value(fields[i + 1], expected[i].references[index]) { return .None }
     }
     .Some(index + 1)
 }
