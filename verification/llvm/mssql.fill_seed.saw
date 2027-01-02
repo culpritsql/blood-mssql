@@ -1,0 +1,102 @@
+set_path_sat_solver "z3";
+enable_what4_eval;
+
+let random_call data used room = do {
+    llvm_alloc_global "__proof_random_call";
+    llvm_alloc_global "__proof_random_reply";
+    llvm_alloc_global "__proof_wipe_trace";
+    random_request {{ 0 : [64] }} {{ 0 : [64] }};
+    random_reply data used room;
+    return (do {
+        random_request {{ 1 : [64] }} {{ 32 : [64] }};
+        random_reply data used room;
+    });
+};
+
+let random_failure out = do {
+    result_tag out {{ 1 : [8] }};
+    llvm_points_to_at_type (llvm_elem out 1) (llvm_int 8) (llvm_term {{ 3 : [8] }});
+};
+
+let unseen = {{ 256 : [64] }};
+let clear = {{ 0 : [64] }};
+let seed_shape = llvm_array 32 (llvm_int 8);
+
+// An error may have any inactive words. A zero-capacity vector has
+// zero length. Neither case may access the destination or free storage.
+let without_allocation failed = verify_reader (do {
+    (caller,root) <- release_worker true;
+    address <- llvm_fresh_var "address word" (llvm_int 64);
+    other <- llvm_fresh_var "second word" (llvm_int 64);
+    let used = if failed then other else clear;
+    let room = if failed then {{ ~zero : [64] }} else clear;
+    request <- random_call (llvm_term address) used room;
+    let unchanged = wipe_trace llvm_null clear clear clear unseen unseen;
+    unchanged;
+    out <- result_buffer 6;
+    seed <- llvm_alloc_readonly seed_shape;
+    llvm_execute_func [out,seed];
+    request;
+    unchanged;
+    root;
+    llvm_points_to (llvm_global "__blood_rt_tls") (llvm_term caller);
+    random_failure out;
+});
+
+// The exact-size case leaves the entire destination uninitialized.
+// A second case watches both adjacent words for an overrun.
+let guarded_destination = do {
+    storage <- llvm_alloc (llvm_array 6 (llvm_int 64));
+    left <- llvm_fresh_var "prefix" (llvm_int 64);
+    right <- llvm_fresh_var "suffix" (llvm_int 64);
+    let guards = do {
+        llvm_points_to (llvm_elem storage 0) (llvm_term left);
+        llvm_points_to (llvm_elem storage 5) (llvm_term right);
+    };
+    guards;
+    return (llvm_cast_pointer (llvm_elem storage 1) seed_shape,guards);
+};
+
+let destination copied guarded =
+    if copied then (if guarded then guarded_destination else do {
+        seed <- llvm_alloc seed_shape;
+        return (seed,return ());
+    }) else do {
+        seed <- llvm_alloc_readonly seed_shape;
+        return (seed,return ());
+    };
+
+let allocated_seed copied guarded partition = verify_reader (do {
+    (caller,root) <- release_worker true;
+    physical <- llvm_fresh_var "capacity" (llvm_int 48);
+    let room = {{ (zero : [16]) # physical }};
+    used <- llvm_fresh_var "size" (llvm_int 64);
+    probe <- llvm_fresh_var "arbitrary index" (llvm_int 64);
+    llvm_precond {{ (used <= room) && (probe < room) }};
+    llvm_precond (partition used room);
+    bytes <- llvm_fresh_cryptol_var "provider bytes" {| Array [64] [8] |};
+    (data,_) <- guarded_release_image room bytes;
+    request <- random_call data used room;
+    wipe_trace data room probe clear unseen unseen;
+    out <- result_buffer 6;
+    (seed,bounds) <- destination copied guarded;
+    llvm_execute_func [out,seed];
+    request;
+    bounds;
+    root;
+    llvm_points_to (llvm_global "__blood_rt_tls") (llvm_term caller);
+    wipe_trace data room probe {{ 2 : [64] }} {{ 0 : [64] }} clear;
+    if copied then do {
+        result_tag out {{ 0 : [8] }};
+        llvm_points_to seed (llvm_term {{ arrayRangeLookup bytes 0 : [32][8] }});
+    } else random_failure out;
+});
+
+exact <- allocated_seed true false (\used room -> {{ (used == 32) && (room == 32) }});
+spare <- allocated_seed true true (\used room -> {{ (used == 32) && (32 < room) }});
+reserved <- allocated_seed false false (\used room -> {{ used == 0 }});
+short <- allocated_seed false false (\used room -> {{ (0 < used) && (used < 32) }});
+oversized <- allocated_seed false false (\used room -> {{ 32 < used }});
+service <- without_allocation true;
+empty <- without_allocation false;
+growth_arithmetic;
